@@ -1,0 +1,61 @@
+{
+  "name": "Bug report",
+  "description": "Tell me what went wrong and how to reproduce it.",
+  "body": [
+    {
+      "type": "markdown",
+      "attributes": {
+        "value": "This report will be public. Leave out IP and MAC addresses, serial numbers, device IDs, server addresses, account and profile names, passwords, Developer Mode passphrases, keys and tokens. Don't attach raw logs, configuration files or screenshots with personal details. Review and redact any short excerpt before posting. Keep security reports private."
+      }
+    },
+    {
+      "type": "input",
+      "id": "more",
+      "attributes": {
+        "label": "Luge version"
+      }
+    },
+    {
+      "type": "input",
+      "id": "tv",
+      "attributes": {
+        "label": "TV model and webOS version"
+      }
+    },
+    {
+      "type": "textarea",
+      "id": "steps",
+      "attributes": {
+        "label": "Steps to reproduce"
+      }
+    },
+    {
+      "type": "textarea",
+      "id": "expected",
+      "attributes": {
+        "label": "What did you expect?"
+      }
+    },
+    {
+      "type": "textarea",
+      "id": "actual",
+      "attributes": {
+        "label": "What happened instead?"
+      }
+    },
+    {
+      "type": "textarea",
+      "id": "frequency",
+      "attributes": {
+        "label": "How often does it happen?"
+      }
+    },
+    {
+      "type": "textarea",
+      "id": "playback",
+      "attributes": {
+        "label": "For playback issues, which video, audio and subtitle formats were selected? What did your receiver display, if applicable?"
+      }
+    }
+  ]
+}
