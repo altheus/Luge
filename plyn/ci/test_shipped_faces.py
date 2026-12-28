@@ -88,7 +88,6 @@ LISTS = [
     ("the macOS simulator bundle", "ci/mkmacapp.py", r"^BUNDLE_PKG_FILES = \(", r"^\)"),
     ("the Windows/WSL simulator staging", "tools/sim.ps1", r"for file in appfont", r"; do$"),
     ("the GPL source bundle's pkg/ files", "ci/source_bundle.py", r"^PKG_FILES = \{", r"\}"),
-    ("the documentation stills' inputs", "tools/site_stills.py", r"^TREE_PATHS = \(", r"^\)"),
     ("the Tizen package payload (tizen/package.py PAYLOAD)", "tizen/package.py", r"^PAYLOAD = \(", r"^\)"),
 ]
 
@@ -209,13 +208,6 @@ class ShippedPkgAssets(unittest.TestCase):
                 sorted(runtime - sim_tokens), [],
                 "tools/sim.ps1 asset loop lacks runtime pkg/ assets",
             )
-
-        with self.subTest("tools/hud_bundle.py"):
-            hud_bundle = load_module("_shipped_pkg_hud_bundle", "tools/hud_bundle.py")
-            missing_hud = sorted(name for name in runtime if not hud_bundle.include_pkg_file(f"pkg/{name}"))
-            self.assertEqual(missing_hud, [], "tools/hud_bundle.py lacks runtime pkg/ assets")
-            for excluded in sorted(WEBOS_ONLY_PKG_FILES | {"lab.json", "auth.json", "telemetry.local.json"}):
-                self.assertFalse(hud_bundle.include_pkg_file(f"pkg/{excluded}"), excluded)
 
 
 if __name__ == "__main__":

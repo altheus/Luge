@@ -117,7 +117,7 @@ HOST_ONLY_GOALS = (
     # set-up and local tooling: a toolchain install, a launchd agent, the test media, the demo library
     # cache and the simulator's own instance root. None of them writes under pkg/.
     "setup-rust", "setup-env", "disk-watch", "disk-watch-uninstall",
-    "fixtures", "fixtures-quick", "fixtures-pipeline", "demo-library",
+    "fixtures", "fixtures-quick", "fixtures-pipeline",
     "sim-token", "sim-macos-token", "sim-clean", "sim-macos-clean",
     # print queries that were missing from QUERY_GOALS: `make -s print-rust-toolchain` is what a script
     # runs to learn the pin, and it deleted a release build as readily as a compile did
@@ -144,7 +144,7 @@ STAMPED_GOALS = {
     "check-ffmpeg": "needs the host FFmpeg in pkg/", "sim": "needs the host FFmpeg in pkg/",
     "sim-macos": "needs the host FFmpeg in pkg/", "sim-linux": "needs the host libass in pkg/",
     "sim-wsl": "needs the host libass in pkg/", "site-video-sim": "needs the host libass in pkg/",
-    "screenshots": "builds screenshots-sim", "screenshots-sim": "needs the host FFmpeg in pkg/",
+    "screenshots-sim": "needs the host FFmpeg in pkg/",
     "check-replay": "builds sim-macos", "sim-run": "builds sim-macos", "sim-shot": "builds sim-macos",
     "sim-play": "builds sim-macos", "sim-macos-run": "builds sim-macos", "sim-macos-shot": "builds sim-macos",
     "sim-macos-play": "builds sim-macos", "macapp": "packages from and into pkg/", "macapp-zip": "packages from and into pkg/",
