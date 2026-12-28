@@ -311,6 +311,25 @@ unsafe extern "C" fn collect(data: *const u8, size: usize, count: usize, body: *
 /// One small file of the film's, whole: a subtitle, a picture. `Err` is the server's status, 0 when
 /// there was no complete answer. Blocks, for up to 30 s a hop.
 pub fn fetch(url: &str, headers: Vec<String>, max: usize) -> Result<Vec<u8>, i32> {
+    fetch_file(url, headers, max, None)
+}
+
+struct Transfer<'a> {
+    reservation: &'a OpenReservation,
+    deadline: Option<Instant>,
+    held: &'a RenewableLink,
+}
+impl Transfer<'_> {
+    fn cancelled(&self) -> bool {
+        self.reservation.abort.as_ref().is_some_and(|a| a.is_set()) || self.held.failed()
+            || self.deadline.is_some_and(|limit| Instant::now() >= limit)
+    }
+}
+unsafe extern "C" fn transfer_progress(state: *const Transfer<'_>, _: i64, _: i64, _: i64, _: i64) -> c_int {
+    c_int::from((*state).cancelled())
+}
+
+fn fetch_file(url: &str, headers: Vec<String>, max: usize, transfer: Option<&Transfer<'_>>) -> Result<Vec<u8>, i32> {
     use read_ahead::raw;
     let curl = read_ahead::curl().ok_or(0)?;
     let headers = clean(headers);
@@ -330,6 +349,12 @@ pub fn fetch(url: &str, headers: Vec<String>, max: usize) -> Result<Vec<u8>, i32
             (curl.setopt)(easy, TIMEOUT, 30 as std::os::raw::c_long);
             (curl.setopt)(easy, raw::WRITEFUNCTION, collect as unsafe extern "C" fn(*const u8, usize, usize, *mut Body) -> usize);
             (curl.setopt)(easy, raw::WRITEDATA, &mut body as *mut Body);
+            if let Some(state) = transfer {
+                // CURLOPT_XFERINFODATA, CURLOPT_XFERINFOFUNCTION, CURLOPT_NOPROGRESS.
+                (curl.setopt)(easy, 10057, state as *const Transfer);
+                (curl.setopt)(easy, 20219, transfer_progress as unsafe extern "C" fn(*const Transfer, i64, i64, i64, i64) -> c_int);
+                (curl.setopt)(easy, 43, 0 as std::os::raw::c_long);
+            }
             let rc = (curl.easy_perform)(easy);
             (curl.getinfo)(easy, INFO_RESPONSE_CODE, &mut status as *mut std::os::raw::c_long);
             let next = curl.redirect(easy, &to);
@@ -338,6 +363,7 @@ pub fn fetch(url: &str, headers: Vec<String>, max: usize) -> Result<Vec<u8>, i32
             (rc, next)
         };
         if let Some(next) = next {
+            if transfer.is_some() && !read_ahead::same_origin(url, &next) { return Err(0) }
             to = next;
             continue;
         }
@@ -559,8 +585,18 @@ impl<A: UrlAuthorizer + Send + Sync + 'static> RangeFactory for ParallelFactory<
     }
     fn open_reserved_on_origin(&self, url: &str, origin: &Origin, reservation: OpenReservation,
         deadline: Option<Instant>, checkpoint: &mut dyn Checkpoint) -> Result<Box<dyn RangeReader>, OpenErr> {
-        if self.link.is_some() {
-            return Err(OpenErr::Local);
+        if let Some(link) = &self.link {
+            // Ordered HLS has no byte-range contract. Use the same sealed film
+            // transport as sidecars, scoped to this order and its TLS origin.
+            if !origin.is_tls() || !A::allows(url) || !read_ahead::same_origin(&link.lock().current.url, url)
+                || !read_ahead::same_origin(&origin.base(), url) { return Err(OpenErr::Local) }
+            let transfer = Transfer { reservation: &reservation, deadline, held: link };
+            if transfer.cancelled() { return Err(OpenErr::Aborted) }
+            let limit = if url.split('?').next().unwrap_or("").ends_with(".m3u8") { 1 << 20 } else { 16 << 20 };
+            let data = fetch_file(url, Vec::new(), limit, Some(&transfer));
+            if transfer.cancelled() { return Err(OpenErr::Aborted) }
+            let bytes = data.map_err(|s| if s > 0 { OpenErr::Status(s) } else { OpenErr::Local })?;
+            return Ok(Box::new(Segment { bytes, at: 0, reservation }))
         }
         self.plain.open_reserved_on_origin(url, origin, reservation, deadline, checkpoint)
     }
@@ -923,4 +959,35 @@ mod tests {
         assert!(home.len() >= 2 && home.iter().all(|(_, h)| h.matches("secret").count() == 2));
         assert!(away.len() >= 2 && away.iter().all(|(_, h)| !h.contains("secret")));
     }
+}
+
+/// One bounded, fully received Silo playlist or MPEG-TS segment.
+struct Segment { bytes: Vec<u8>, at: usize, reservation: OpenReservation }
+
+impl RangeReader for Segment {
+    fn body_receipt(&mut self) -> crate::stream::BodyReceipt {
+        crate::stream::BodyReceipt { ahead: self.size() - self.at as i64, finished: true, stepped: false }
+    }
+    fn body_complete(&self) -> bool { self.at == self.bytes.len() }
+    fn drain_available(&mut self, _: &mut [u8]) -> c_int { 0 }
+    fn read_until(&mut self, dst: &mut [u8], _: Option<Instant>, _: &mut dyn Checkpoint) -> c_int {
+        if self.reservation.abort.as_ref().is_some_and(|a| a.is_set()) { return -1 }
+        let n = dst.len().min(self.bytes.len() - self.at);
+        dst[..n].copy_from_slice(&self.bytes[self.at..self.at+n]);
+        self.at += n;
+        n as c_int
+    }
+    fn seek(&mut self, to: i64) -> bool {
+        if !(0..=self.size()).contains(&to) { return false }
+        self.at = to as usize;
+        true
+    }
+    fn reopen_until(&mut self, _: &str, _: Option<Instant>, _: &mut dyn Checkpoint) -> Result<(), OpenErr> {
+        Err(OpenErr::Local)
+    }
+    fn size(&self) -> i64 { self.bytes.len() as i64 }
+    fn status(&self) -> c_int { 200 }
+    fn body_failure(&self) -> Option<BodyFailure> { None }
+    fn note_reopen_unsent(&mut self, _: i64) {}
+    fn abort(&self) { if let Some(a) = &self.reservation.abort { a.signal(); } }
 }

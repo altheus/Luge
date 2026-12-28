@@ -47,6 +47,12 @@ fn headers(of: &Value) -> BTreeMap<String, Secret> { of.as_object().into_iter().
 pub fn media(way: &Way, plan: &Value, sign_in: bool) -> Link {
     let stream = &plan["stream"];
     let primary = text(&stream["url"]);
+    if super::transcode::hls(plan) {
+        // Silo signs the playlist and its children. No account headers on this route.
+        let mut link = way.stream(primary);
+        link.headers.clear();
+        return link
+    }
     let parallel = text(&stream["parallel_range_url"]);
     let ranged = !parallel.is_empty() && !sign_in;
     let mut link = way.stream(if ranged { parallel } else { primary });
@@ -626,7 +632,7 @@ pub fn order(p: Parts) -> Order {
     let next = neighbour(p.way, &extras["next"]);
     let duration = ms(either(&plan["source"]["duration_seconds"], &file["duration"]));
     let media = media(p.way, plan, p.sign_in);
-    Order {
+    let mut order = Order {
         id: p.id.into(), delivery: Delivery::File, container: container(plan, file), bitrate_kbps: whole(either(&plan["source"]["bitrate_kbps"], &file["bitrate"])),
         duration_ms: (duration > 0).then_some(duration), start_ms: p.at_ms, words: words(p.active, file, &video, dolby_vision, media.monitor_node), media, video,
         selected_audio: p.sound.map(sound_id).filter(|id| audio.iter().any(|a| a.id == *id)), audio,
@@ -647,7 +653,34 @@ pub fn order(p: Parts) -> Order {
             skip_back_subtitle: moment, reduce_motion: yes(&p.opening["reduce_motion"]),
         }),
         subtitles,
+    };
+    if super::transcode::hls(plan) {
+        let recipe = &plan["effective_recipe"];
+        order.delivery = Delivery::Hls;
+        order.container = "mpegts".into();
+        order.video = Video {
+            codec: "h264".into(), width: whole(&recipe["width"]), height: whole(&recipe["height"]),
+            fps: rate(&recipe["frame_rate"]), hdr: false, dolby_vision: None,
+        };
+        order.bitrate_kbps = whole(&recipe["bitrate_kbps"]);
+        order.words = Words {
+            route: if plan["delivery"] == "server_remux_hls" { "Silo remux" } else { "Silo transcode" }.into(),
+            picture: size(order.video.width, order.video.height), file: "HLS · H.264 · AAC".into(),
+        };
+        let index = p.active.sound().or(p.sound).unwrap_or(0);
+        let id = sound_id(index);
+        order.audio = vec![Audio {
+            id: id.clone(), ordinal: 0, codec: "aac".into(), profile: String::new(),
+            channels: if recipe["audio_channels"] == 1 { 1 } else { 2 }, sample_rate: 0, bitrate_kbps: 0,
+            atmos: false, language: text(&sound(file,index).unwrap_or(&Value::Null)["language"]).into(),
+            title: String::new(), default: true, words: "AAC".into(), row: "AAC".into(),
+        }];
+        order.selected_audio = Some(id);
+        order.subtitles.retain(|s| matches!(s.source, SubtitleSource::Link { .. }));
+        order.selected_subtitle = order.selected_subtitle.filter(|id| order.subtitles.iter().any(|s| &s.id == id));
+        if let Some(settings) = &mut order.settings { settings.dolby_vision = false; settings.skip_back_subtitle = None; }
     }
+    order
 }
 
 #[cfg(test)]

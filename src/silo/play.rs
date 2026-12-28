@@ -6,6 +6,7 @@ use super::control::{self, Action, Control};
 use super::parts::{self, Parts};
 use super::{id, list, num, pick, plan::{self, Active, Answer, App}, sound, text, yes};
 use serde_json::{json, Value};
+use super::transcode;
 use spool_handoff::{Command, Event, Failure, LinkReason, Order, Secret, State, Want};
 
 /// Silo ends a session after 45 s without a sign of life.
@@ -434,7 +435,11 @@ impl Play {
         let choices = self.open["choices"].clone();
         let file = pick::version(watch, &choices, num(&self.open["cap"]).map_or(2160, |n| n as u32)).cloned().unwrap_or_default();
         let only_sound = text(&file["codec_video"]).is_empty() && !list(&file["audio_tracks"]).is_empty();
-        if file.is_null() || only_sound || order::needs_another(&self.open, &file) { return self.cannot(desk, now) }
+        if file.is_null() || only_sound { return self.cannot(desk, now) }
+        if self.converting() && (!transcode::allowed(&file, &desk.kept) || !self.pinned()
+            || self.who.temporary || self.open["remote"].is_object() || Parts::of(watch, &file).is_some()) {
+            return self.cannot(desk, now)
+        }
         (self.watch, self.file) = (watch.clone(), file);
         // A server move carries a precise sample for one file. It is not a
         // resume, and falling back to another copy can put it on a different clock.
@@ -450,7 +455,7 @@ impl Play {
         }
         // From an asked-for place, else the saved one, a little before it: nobody remembers the last seconds.
         let from = num(&self.open["start"]).or_else(|| num(&watch["user_data"]["position_seconds"])).unwrap_or(0.0);
-        let back = if remote.is_object() { 0.0 } else { num(&desk.kept["player.resume_rewind_seconds"]).filter(|s| *s >= 0.0).map_or(7.0, |s| s.min(60.0)) };
+        let back = if remote.is_object() || self.converting() { 0.0 } else { num(&desk.kept["player.resume_rewind_seconds"]).filter(|s| *s >= 0.0).map_or(7.0, |s| s.min(60.0)) };
         self.sound = num(&choices["audioIndex"]).map(|n| n as i64);
         let index = num(&choices["subtitleIndex"]);
         self.pick = if yes(&choices["subtitleOff"]) || index.is_some_and(|n| n < 0.0) {
@@ -469,6 +474,7 @@ impl Play {
         } else {
             self.move_to(((from - back).max(0.0) * 1000.0).round() as u64, now);
         }
+        if !self.converting() && order::needs_another(&self.open, &self.file) { return self.offer(desk, now) }
         self.begin(Ask::Start, Then::First, now);
     }
 
@@ -591,7 +597,7 @@ impl Play {
                 return
             }
             if let Some(until) = desk.stopping(now).filter(|_| starts) { job.wake = Some(Wake::Cleanup(until)); return }
-            job.sent = Some(match (&job.ask, &self.active) {
+            let mut sent = match (&job.ask, &self.active) {
                 (Ask::Replan(node), Some(active)) => {
                     let request = format!("replan:{}", name());
                     let (body, tried) = match &job.then {
@@ -611,7 +617,11 @@ impl Play {
                     }
                     ("/playback/start".into(), body, Vec::new())
                 }
-            });
+            };
+            if yes(&self.open["convert"]) {
+                transcode::request(&mut sent.1, num(&self.open["cap"]).unwrap_or(1080.0) as u32);
+            }
+            job.sent = Some(sent);
         }
         let (path, body, _) = job.sent.as_ref().expect("made above");
         let id = desk.ask(&self.who, For::Plan { starts: matches!(job.ask, Ask::Start) }, "POST", path.clone(), Some(body));
@@ -682,6 +692,14 @@ impl Play {
         }
     }
     fn adopt(&mut self, desk: &mut Desk, now: u64, mut plan: Value) {
+        if self.converting() {
+            if !transcode::accepts(&plan, &self.file, num(&self.open["cap"]).unwrap_or(1080.0) as u32)
+                || !transcode::valid_url(&order::media(&self.way, &plan, false).url.0) {
+                return self.reject_file(desk, now, &plan)
+            }
+        } else if transcode::hls(&plan) {
+            return self.reject_file(desk, now, &plan)
+        }
         let asked = id(&self.file["file_id"]);
         let effective = id(&plan["effective_media_file_id"]);
         let parts = Parts::of(&self.watch, &self.file);
@@ -721,8 +739,8 @@ impl Play {
         // one. A new copy without a Watch entry has no usable track map.
         if (self.order.is_some() && effective.is_empty())
             || changed && (self.switching() || (selected.is_none() && parts.is_none()))
-            || selected.is_some_and(|f| order::needs_another(&self.open, f))
-            || order::needs_another_source(&self.open, &plan["source"]) {
+            || !self.converting() && (selected.is_some_and(|f| order::needs_another(&self.open, f))
+            || order::needs_another_source(&self.open, &plan["source"])) {
             return self.reject_file(desk, now, &plan)
         }
         if let Some(job) = self.job.as_ref().filter(|j| matches!(j.then, Then::Withdraw(_))) {
@@ -807,7 +825,7 @@ impl Play {
                 self.renewed = Some(now);
                 // The old session may already have expired. The file asked
                 // for still identifies the picture and sound in the player.
-                if !changed && captions_compatible && self.same_captions() { self.renew(desk); return self.done(desk, now) }
+                if !yes(&self.open["convert"]) && !changed && captions_compatible && self.same_captions() { self.renew(desk); return self.done(desk, now) }
                 self.move_to(self.place(now), now);
             }
             Then::Again => self.renewed = Some(now),
@@ -887,6 +905,9 @@ impl Play {
     }
     fn no_plan(&mut self, desk: &mut Desk, now: u64, said: Answer) {
         let Some(job) = self.job.take() else { return };
+        if matches!(job.then, Then::First) && matches!(&said, Answer::No { reason, .. } if matches!(reason.as_str(), "no_playable_file" | "adaptation_exhausted" | "adaptation_unavailable" | "client_hls_unsupported" | "no_alternate_version" | "bitrate_policy_unavailable")) {
+            return self.offer(desk, now)
+        }
         let away = matches!(said, Answer::Away(_) | Answer::Fault(_) | Answer::Moved | Answer::Gone);
         let why = match said { Answer::No { reason, .. } => reason, Answer::Fault(code) => code, Answer::Converted(_) => "not the original".into(), Answer::Away(_) => "no answer".into(), other => format!("{other:?}") };
         match job.then {
@@ -1185,6 +1206,7 @@ impl Play {
             if let Some(job) = &mut self.job { if let Then::Renew = job.then { job.then = Then::Again } return }
             return self.ask_again(Then::Again, now);
         }
+        if !self.started && matches!(why, Failure::Media | Failure::Decoder) { return self.offer(desk, now) }
         if pick::is_4k(&self.file) { self.leave(desk, now, Some(UNPLAYABLE)) } else { self.cannot(desk, now) }
     }
 
@@ -1255,6 +1277,7 @@ impl Play {
     pub fn next(&mut self) -> bool { if self.extras["next"].is_object() { self.wish = Some((Go::Next(false), self.order_id.clone())); true } else { false } }
     /// Another file at the same place, in a session of its own.
     pub fn switch(&mut self, desk: &mut Desk, now: u64, file: Value) {
+        if self.converting() { return self.refuse(desk, "Choose another version from the title page.") }
         self.clear_recovery(desk);
         self.move_to(self.place(now), now);
         self.control.close(desk);
@@ -1262,6 +1285,19 @@ impl Play {
         let was = Box::new(Was { file: std::mem::replace(&mut self.file, file), sound: self.sound });
         self.sound = pick::same_sound(&was.file, &self.file, was.sound);
         self.begin(Ask::Start, Then::Switch { was, back: false }, now)
+    }
+
+    fn converting(&self) -> bool { yes(&self.open["convert"]) }
+
+    fn offer(&mut self, desk: &mut Desk, now: u64) {
+        if self.converting() || self.who.temporary || self.open["remote"].is_object()
+            || !transcode::allowed(&self.file, &desk.kept) || Parts::of(&self.watch, &self.file).is_some() {
+            return self.cannot(desk, now)
+        }
+        let at = self.seconds(now);
+        self.finish(desk, now, Player::Stops);
+        desk.page(json!({"is":"over","n":self.who.n,"how":if pick::is_4k(&self.file) { "back" } else { "cannot" },"at":at,
+            "offerConversion":id(&self.file["file_id"])}));
     }
 
     /// Not for this player: the pages say what the file is.

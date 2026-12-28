@@ -1,5 +1,5 @@
-//! What we tell Silo about the player, what we ask, and what its answers mean. The player takes the original file and
-//! nothing else: the server is never asked to convert one.
+//! What we tell Silo about the player, what we ask, and what its answers mean. Original delivery is the default.
+//! Only a separate, viewer-approved play can replace that request.
 use super::{id, list, num, text};
 use serde_json::{json, Map, Value};
 
@@ -204,7 +204,7 @@ pub fn read(status: u16, body: &str, wait: Option<f64>) -> Answer {
         (200..=299, _) if body["outcome"] == "playable" && body["playback_plan"].is_object() => {
             let plan = body["playback_plan"].clone();
             if !super::valid_id(&id(&plan["session_id"])) { return Answer::Fault("missing playback session".into()) }
-            if plan["delivery"] == ORIGINAL { Answer::Plan(plan) } else { Answer::Converted(id(&plan["session_id"])) }
+            if plan["delivery"] == ORIGINAL || super::transcode::hls(&plan) { Answer::Plan(plan) } else { Answer::Converted(id(&plan["session_id"])) }
         }
         (200..=299, _) if body["terminal"].is_object() => Answer::No { reason: text(&body["terminal"]["reason"]).into(), again: super::yes(&body["terminal"]["retryable"]) },
         (200..=299, _) => Answer::Fine(body),

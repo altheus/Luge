@@ -95,10 +95,12 @@ pub(crate) fn native_slot_available() -> bool {
 // The HTTPS credential facade is media-owned (`curlio`); the Feed only calls this function.
 #[cfg(feature = "play-feed")]
 fn demux_transport() -> plx_play_feed::DemuxTransport {
-    plx_play_feed::DemuxTransport::new(
+    let mut transport = plx_play_feed::DemuxTransport::new(
         plx_media::curlio::range_factory(),
         plx_media::curlio::CREDENTIAL_GATE,
-    )
+    );
+    transport.silo_playlist = plx_media::spool::playlist();
+    transport
 }
 
 /// The session one demux attempt is handed: the Feed's clock, adaptive actuator, observer and effect

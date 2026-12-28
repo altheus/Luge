@@ -289,7 +289,7 @@ fn a_refusal_says_why_in_our_own_words() {
     assert_eq!(said(&order()), None);
     let mut hls = order();
     hls.delivery = spool_handoff::Delivery::Hls;
-    assert_eq!(said(&hls).as_deref(), Some("This player only plays the original file."));
+    assert_eq!(said(&hls).as_deref(), Some("Unsupported HLS stream."));
     let mut vc1 = order();
     vc1.video.codec = "vc1".into();
     assert_eq!(said(&vc1).as_deref(), Some("This TV can't play this picture format."));

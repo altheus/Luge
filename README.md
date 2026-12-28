@@ -4,19 +4,19 @@
 
 Luge is a native [Silo](https://siloserver.org/) client for LG webOS TVs, built on [Płyń](https://github.com/plyn-tv/plyn). Płyń’s developers showed me what an LG TV could do with Plex. I wanted that same player for my Silo library, especially for 4K Blu-ray remuxes.
 
-[Download Luge v0.1.0-alpha.1](https://github.com/altheus/Luge/releases/tag/v0.1.0-alpha.1) · [Installation](#recommended-setup) · [Lossless audio on the LG C1](#do-i-need-dts-enabler)
+[Download Luge v0.1.1-alpha.2](https://github.com/altheus/Luge/releases/tag/v0.1.1-alpha.2) · [Installation](#recommended-setup) · [Lossless audio on the LG C1](#do-i-need-dts-enabler)
 
-**First public alpha.** Expect bugs. Use Luge at your own risk. LG doesn't support it. Luge isn't in Homebrew Channel yet. I plan to submit it.
+**Public alpha.** Expect bugs. Use Luge at your own risk. LG doesn't support it. Luge isn't in Homebrew Channel yet. I plan to submit it.
 
 **I’m actively looking for maintainers.** I want Luge to be the best Silo client for LG TVs, with the best possible picture and sound. I’d love to share the work, and for the right person I’d happily hand over the project, name and all. If you’d like to help, [open a GitHub issue](https://github.com/altheus/Luge/issues/new) and tell me what you’d like to work on.
 
 ## What “bit for bit” means
 
-Pick an edition, choose the file and select your soundtrack and subtitles. Luge asks Silo for the original bytes of that file. Silo doesn’t re-encode the picture, convert the soundtrack or burn subtitles into the video for Luge.
+Pick an edition, choose the file and select your soundtrack and subtitles. Luge asks Silo for the original bytes of that file. On direct play, Silo doesn’t re-encode the picture, convert the soundtrack or burn subtitles into the video.
 
 Take a 4K MKV with Dolby TrueHD Atmos and Blu-ray PGS subtitles. On a suitably equipped LG C1, Luge can send the original lossless soundtrack over eARC to your receiver and draw the subtitles on the TV. Turning on subtitles doesn’t require your server to encode a new video.
 
-**The trade-off is compatibility.** Your network needs to keep up with the original bitrate, including peaks. If the TV and player can’t handle a file, playback can fail. If you have another version in Silo, you can choose it yourself.
+Luge tries the best available original that fits your settings first. If it can’t play directly, you can ask Silo to convert it for this play only. Luge never transcodes automatically. Conversion can reduce picture quality and won’t preserve lossless audio.
 
 “Bit for bit” describes the file delivered by Silo. What reaches the screen and speakers depends on your hardware and settings. Luge can decode audio locally or adapt Dolby Vision Profile 7 to Profile 8.1 or HDR10. Lossless passthrough needs the setup below. Full Enhancement Layer (FEL) support is experimental.
 
@@ -28,7 +28,7 @@ Take a 4K MKV with Dolby TrueHD Atmos and Blu-ray PGS subtitles. On a suitably e
 | --- | --- | --- |
 | Interface | Native Rust interface drawn on the GPU | Web interface running in the TV’s browser engine |
 | Playback | Płyń feeds the TV’s hardware decoder directly | The webOS video player handles playback |
-| When a file won’t play directly | Uses the original file and handles supported formats locally | Silo can repackage or convert the stream for HLS playback |
+| When a file won’t play directly | Asks before converting for this play only | Silo can repackage or convert the stream for HLS playback |
 | TrueHD and Blu-ray image subtitles | Can pass TrueHD Atmos to a compatible receiver on the configured C1 and render PGS locally | Hopper documents HLS playback for TrueHD or image subtitles |
 | Libraries | Movies and series | Movies, series, music and audiobooks |
 

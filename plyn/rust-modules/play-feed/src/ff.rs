@@ -47,6 +47,7 @@ fn pcm_output_does_not_mismatch_the_compressed_source() {
 /// Captured by the media composition and moved into one demux worker. Authorization is checked
 /// afresh on every request by the injected range factory and plaintext redirect gate.
 pub struct DemuxTransport {
+    pub silo_playlist: Option<String>,
     range: Arc<dyn RangeFactory>,
     credential_gate: plx_net::stream::redirect::CredentialGate,
     pub bitstream: plx_playback_contract::packet_sink::BitstreamPrefs,
@@ -70,6 +71,7 @@ impl DemuxTransport {
         credential_gate: plx_net::stream::redirect::CredentialGate) -> Self {
         Self {
             range,
+            silo_playlist: None,
             credential_gate,
             bitstream: plx_playback_contract::packet_sink::BitstreamPrefs {
                 h264: plx_playback_contract::packet_sink::BitstreamFormat::AnnexB {
@@ -6254,13 +6256,35 @@ pub fn hls_cursor_open(
     publishes_duration: bool,
     reserve: Option<&mut ReserveDeadlineState>,
 ) -> Result<HlsCursor, HlsExit> {
+    open_playlist(origin, path, aq, net, publishes_duration, reserve, None)
+}
+
+fn open_playlist(origin: &Origin, path: &str, aq: *mut AuQueue, net: &mut HlsNet,
+    publishes_duration: bool, reserve: Option<&mut ReserveDeadlineState>, silo_start: Option<u64>,
+) -> Result<HlsCursor, HlsExit> {
     let master_resource = crate::hls::Resource::new(origin.clone(), path)
         .map_err(|_| HlsExit::Failed("invalid HLS master URL"))?;
-    let auth = crate::hls::InheritedAuth::capture(&master_resource)
-        .map_err(|_| HlsExit::Failed("HLS master has no unique credential"))?;
+    let auth = match silo_start {
+        Some(ms) => crate::hls::InheritedAuth::silo(ms),
+        None => crate::hls::InheritedAuth::capture(&master_resource)
+            .map_err(|_| HlsExit::Failed("HLS master has no unique credential"))?,
+    };
     // Parsed against where the fetch LANDED: a redirected master's children are relative to it.
     let (master_text, master_ms, master_landed) =
         hls_fetch_text(&master_resource, &auth, aq, net, reserve)?;
+    if silo_start.is_some() && crate::hls::is_media_playlist(&master_text) {
+        // Encoded Silo titles have a complete VOD playlist, not a live edge.
+        return Ok(HlsCursor {
+            publishes_duration, declared_bps: 0, auth, media: master_landed,
+            tracker: crate::hls::MediaTracker::default(), pending: Default::default(),
+            ended: false, target_duration_secs: 1, start_applied: false, live: false,
+            live_start_skips: LiveStartSkipBudget::for_live(false),
+            live_splice_skips: LiveStartSkipBudget::for_live(false), live_pre_cushion: Vec::new(),
+            arrival_drawdown: plx_playback_contract::arrival_drawdown::ArrivalDrawdown::new(),
+            live_edge_growth_at: None, live_saw_empty_poll: false, live_empty_since: None,
+            live_seen_pause_elapsed: std::time::Duration::ZERO, live_unchanged_since: None, live_held_next: 0,
+        })
+    }
     if crate::hls::is_media_playlist(&master_text) {
         // A Live TV session: the URL is the media playlist itself, read again by the first
         // `hls_cursor_next` like any variant's. No declared rate exists for it.
@@ -6343,10 +6367,13 @@ fn hls_cursor_next(
         // Refreshed from the variant's own URL; its segments resolve against where it landed.
         let (media_text, media_ms, media_landed) =
             hls_fetch_text(&cursor.media, &cursor.auth, aq, net, reserve.as_deref_mut())?;
-        let media = crate::hls::parse_media(&media_landed, &media_text).map_err(|e| {
+        let mut media = crate::hls::parse_media(&media_landed, &media_text).map_err(|e| {
             plx_base::eventlog::log(&format!("hls: media rejected: {e}"));
             HlsExit::Failed("HLS media playlist rejected")
         })?;
+        if let Some(ms) = cursor.auth.silo_start_ms {
+            media.start_offset_micros = Some(i64::try_from(ms.saturating_mul(1000)).unwrap_or(i64::MAX));
+        }
         cursor.target_duration_secs = media.target_duration_secs;
         let start_index = if cursor.live {
             let durations_ns: Vec<i64> = media
@@ -7108,7 +7135,15 @@ fn hls_demux(
     }
     let bitstream = transport.bitstream;
     let mut net = HlsNet { hs, curl: None, range: transport.range, credential_gate: transport.credential_gate, observer: session.observer(), carry: None };
-    let mut cursor = hls_cursor_open(origin, path, aq, &mut net, true, None)?;
+    let mut cursor = if let Some(url) = transport.silo_playlist {
+        let start = session.clock().display_base_ns().max(0) as u64 / 1_000_000;
+        let actual = Origin::parse_connection(&url, 443).filter(|o| o.is_tls())
+            .ok_or(HlsExit::Failed("invalid playlist origin"))?;
+        let (_, path) = plx_net::net::origin::split(&url);
+        open_playlist(&actual, path, aq, &mut net, true, None, Some(start))?
+    } else {
+        hls_cursor_open(origin, path, aq, &mut net, true, None)?
+    };
     if abr.is_some() {
         session.media().publish(DemuxEffect::AbrHlsDeclared {
             kbps: i64::try_from(cursor.declared_bps / 1_000).unwrap_or(i64::MAX),

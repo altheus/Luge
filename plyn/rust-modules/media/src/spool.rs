@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 /// Stands for the film wherever the player wants an address. It leads nowhere on purpose: a request
 /// that reaches the network with it is a fault.
 pub const FILM_URL: &str = "http://spool.invalid/film";
+pub const PLAYLIST_URL: &str = "https://spool.invalid/film.m3u8";
 const KEY: &str = "spool:";
 /// More than any subtitle or picture needs.
 const MAX_FILE: usize = 32 << 20;
@@ -31,6 +32,7 @@ static TIMING: Mutex<Option<i32>> = Mutex::new(None);
 const NOTICE_TIME: Duration = Duration::from_secs(6);
 
 struct Film {
+    playlist: Option<String>,
     link: Arc<RenewableLink>,
     files: Vec<(String, Link)>,
     /// The order's name of each subtitle with a file of its own, and its [`key`].
@@ -309,6 +311,7 @@ pub fn open(order: &Order) {
         about.wash = before.about.wash.clone();
     }
     let new = Film {
+        playlist: (order.delivery == Delivery::Hls).then(|| order.media.url.0.clone()),
         link, files: files(order), subtitles: own_files(order), waiting: false, answers: 0, closed: false, up_next: order.up_next,
         id: order.id.clone(), about: Arc::new(about), cast: None, asks_cast: false,
     };
@@ -504,9 +507,28 @@ impl plx_net::range_io::UrlAuthorizer for OrderOnly {
     }
 }
 
+/// Only the demux transport sees the signed address. Its HTTP reader
+/// confines all playlist requests and redirects to the original TLS origin.
+pub fn playlist() -> Option<String> {
+    film().as_ref().filter(|f| !f.closed)?.playlist.clone()
+}
+
+struct PlaylistOnly;
+impl plx_net::range_io::UrlAuthorizer for PlaylistOnly {
+    fn allows(url: &str) -> bool {
+        use plx_net::net::origin::Origin;
+        let Some(master) = playlist() else { return false };
+        let origin = |s: &str| Origin::parse_connection(s, 443);
+        url.starts_with("https://") && origin(url).is_some_and(|o| Some(o) == origin(&master))
+    }
+}
+
 /// What reads the film: its order's address and nothing else.
 pub(crate) fn range_factory(config: Config) -> Arc<dyn plx_net::range_io::RangeFactory> {
     let link = film().as_ref().map(|f| f.link.clone()).unwrap_or_else(|| Arc::new(RenewableLink::new(String::new(), Vec::new())));
+    if playlist().is_some() {
+        return Arc::new(ParallelFactory::<PlaylistOnly> { config, plain: plx_net::range_io::AuthorizingRangeFactory::new(), link: Some(link) })
+    }
     Arc::new(ParallelFactory::<OrderOnly> { config, plain: plx_net::range_io::AuthorizingRangeFactory::new(), link: Some(link) })
 }
 

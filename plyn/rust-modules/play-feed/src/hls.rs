@@ -25,6 +25,7 @@ pub struct Resource {
 #[derive(Clone, PartialEq, Eq)]
 pub struct InheritedAuth {
     token_pair: String,
+    pub(crate) silo_start_ms: Option<u64>,
 }
 
 fn is_token_pair(pair: &str) -> bool {
@@ -39,6 +40,9 @@ impl fmt::Debug for InheritedAuth {
 }
 
 impl InheritedAuth {
+    pub(crate) fn silo(start_ms: u64) -> Self {
+        Self { token_pair: String::new(), silo_start_ms: Some(start_ms) }
+    }
     pub fn capture(master: &Resource) -> Result<Self, Error> {
         let query = master
             .path
@@ -55,12 +59,15 @@ impl InheritedAuth {
         }
         Ok(Self {
             token_pair: token_pair.to_owned(),
+            silo_start_ms: None,
         })
     }
 
     /// A request path for the same-origin transport. A playlist may repeat the route credential,
     /// but it may not replace it with another value.
     pub fn request_path(&self, resource: &Resource) -> Result<String, Error> {
+        // Silo signs each URI independently. Never propagate the master query.
+        if self.silo_start_ms.is_some() { return Ok(resource.path.clone()) }
         if let Some((_, query)) = resource.path.split_once('?') {
             let mut found = query.split('&').filter(|pair| is_token_pair(pair));
             if let Some(pair) = found.next() {

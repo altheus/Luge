@@ -1,6 +1,4 @@
-//! **An order from Spool as a route**: the original file, played as it is. Functions of their
-//! arguments alone, like [`super::plan`]. No server decides anything here and none converts: the
-//! plan is a Force Direct Play one, whose picks, menus and recoveries never ask for a conversion.
+//! Play exactly the transport selected by Luge. Only Luge may request conversion.
 use super::plan::{audio_declaration, audio_direct_plays_track_with, dp_sibling, embedded_subtitle_renderable, frozen_dv_decision, video_feed_supported};
 use super::{CarriedAudio, DirectPlayMode, ForcedFailure, Plan, PlayVerdict, TrackContext, UpNext};
 use crate::spool::{key, File};
@@ -324,8 +322,11 @@ pub(super) fn message(message: &str) -> Plan {
 /// The order as a plan. One without an address was refused, and its verdict says why.
 pub fn plan(order: &Order, tv: &Television) -> Plan {
     let item = item(order);
-    if order.delivery != Delivery::File {
-        return Plan { playing: Some(item), ..message("This player only plays the original file.") };
+    let hls = order.delivery == Delivery::Hls;
+    if hls && (order.video.codec != "h264" || order.video.hdr || order.video.dolby_vision.is_some()
+        || order.audio.len() != 1 || order.audio[0].codec != "aac" || order.audio[0].channels > 2
+        || !order.media.url.0.starts_with("https://") || !order.media.headers.is_empty()) {
+        return Plan { playing: Some(item), ..message("Unsupported HLS stream.") };
     }
     let vcodec = order.video.codec.to_ascii_lowercase();
     let dv = frozen_dv_decision(tv.dolby_vision_mode, tv.dolby_vision, item.dovi, &vcodec);
@@ -355,7 +356,13 @@ pub fn plan(order: &Order, tv: &Television) -> Plan {
     let (queue, up_next) = queue(order);
     Plan {
         direct_play_mode: DirectPlayMode::Forced,
-        url: crate::spool::FILM_URL.into(),
+        url: if hls { crate::spool::PLAYLIST_URL } else { crate::spool::FILM_URL }.into(),
+        contract: if hls {
+            plx_plex::plex::EncodeContract {
+                delivery: plx_plex::plex::TranscodeDelivery::FixedHls { seconds_per_segment: 2 },
+                ..Default::default()
+            }
+        } else { Default::default() },
         pq_item_id: THIS_ITEM.to_string(),
         acodec: audio_declaration(&acodec),
         src_acodec: audio_declaration(&acodec),

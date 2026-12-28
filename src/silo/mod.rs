@@ -12,6 +12,7 @@ mod parts;
 mod phone;
 mod pick;
 mod plan;
+mod transcode;
 mod play;
 #[cfg(test)]
 mod tests;

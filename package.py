@@ -50,7 +50,7 @@ def build(out, upstream, work):
             copy(font, ("fit/" if directory.name=="fit" else "fonts/subs/")+font.name)
     for name in ("icon.png","largeIcon.png","splash.png"):
         copy(root/"brand/png"/name)
-    (app/"build.txt").write_text("v0.1.0-alpha.1\n")
+    (app/"build.txt").write_text("v0.1.1-alpha.2\n")
     (app/"spool-storage.json").write_text(json.dumps({"silo-webos-local-settings":json.dumps({"player.native_player":True})}))
     info = dict(id=APP_ID,version=version,vendor="altheus",type="native",main="plxnative",
         title="Luge",appDescription=CAPTION,icon="icon.png",largeIcon="largeIcon.png",

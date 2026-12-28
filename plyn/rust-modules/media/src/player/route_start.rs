@@ -810,7 +810,11 @@ pub fn reload_at(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter
     if reload_is_seek {
         ps.step_readout(super::readout::ReadoutEvent::ReloadSeek { target_ns });
     }
-    super::arm_open(pa, target_ns);
+    if crate::route::url(ps) == crate::spool::PLAYLIST_URL {
+        super::rebase_transcode(ps, pa, target_ns.max(0));
+    } else {
+        super::arm_open(pa, target_ns);
+    }
     reload_start_outcome(ps, pa, ticket)
 }
 
@@ -979,6 +983,12 @@ fn resume_prelude(
     }
     if crate::route::url(ps).is_empty() {
         return ResumePrelude::Settled(ResumeOutcome::NoRoute);
+    }
+    // Silo serves a complete VOD manifest. The segment reader selects
+    // the starting segment, so no Plex resolve or byte seek is needed.
+    if crate::route::url(ps) == crate::spool::PLAYLIST_URL {
+        super::rebase_transcode(ps, pa, resume_ns);
+        return ResumePrelude::Settled(ResumeOutcome::Prepared);
     }
     if !crate::route::is_transcoding(ps) {
         super::arm_open(pa, resume_ns); // direct-play: av_seek the file at the first open

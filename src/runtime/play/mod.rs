@@ -60,6 +60,7 @@ impl Run {
 
 #[derive(Default)]
 struct Launch {
+    convert: bool,
     watch: Option<Value>,
     remote: Option<Value>,
     played: u64,
@@ -175,6 +176,7 @@ impl Play {
             "reduce_motion":reduced, "guided":local::audio_guidance_on(), "explicit":explicit,
             "choices":run.choices, "cap":run.cap, "count":launch.played, "goes_on":launch.goes_on,
         });
+        if launch.convert { message["convert"] = true.into(); }
         if !start.is_null() { message["start"] = if explicit { start["seek"].clone() } else { start }; }
         if let Some(remote) = launch.remote { message["remote"] = remote; }
         for (key, value) in [("series_id", run.item.get("SeriesId")), ("profile", fields.get("profileId")),

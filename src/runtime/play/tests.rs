@@ -614,3 +614,25 @@ fn subtitle_identity_live_never_saves_to_another_series() {
         assert!(queued(&mut f).is_empty(), "saved subtitles from a different title");
     }
 }
+
+#[test]
+fn conversion_is_opt_in_and_does_not_change_the_next_play() {
+    for accept in [false, true] {
+        let (_f, play, host, who) = setup();
+        play.ui.begin_page("film", "m");
+        play.start_ready(who.clone(), movie(), json!(0), json!({}), watch());
+        let n = host.last("open")["n"].clone();
+        play.event(&json!({"is":"over","n":n,"how":"cannot","at":12,"offerConversion":"8"}));
+        assert_eq!(host.all("open").len(), 1);
+        play.ui.choose(play.ui.current_panel(), usize::from(accept));
+        assert_eq!(host.all("open").len(), 1 + usize::from(accept));
+        if accept {
+            let again = host.last("open");
+            assert_eq!(again["convert"], true);
+            assert_eq!(again["start"], 12);
+            assert_eq!(again["choices"]["fileId"], "8");
+        }
+        play.start_ready(who, movie(), json!(0), json!({}), watch());
+        assert!(host.last("open").get("convert").is_none());
+    }
+}

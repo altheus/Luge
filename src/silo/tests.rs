@@ -1112,3 +1112,67 @@ fn audio_auto_omits_both_audio_overrides_on_start() {
     assert!(start["body"].get("audio_track_id").is_none());
     assert!(start["body"].get("audio_track_index").is_none());
 }
+
+#[test]
+fn conversion_needs_a_new_play_and_only_accepts_the_requested_file() {
+    let mut t = Trial::playing("/film");
+    t.fails(Failure::Decoder);
+    assert_eq!(t.over()["offerConversion"], "8");
+    assert!(t.quiet("/start"));
+    for (file_id, count) in [(7,0), (8,1)] {
+        let mut t = Trial::new();
+        t.open(1, json!({"convert":true,"choices":{"fileId":"8","pinsVersion":true}}));
+        t.server();
+        t.watch(1);
+        let start = t.asked("/start");
+        let ways = &start["body"]["client_playback_context"]["deliveries"];
+        assert_eq!(ways["original_http"]["enabled"], false);
+        assert_eq!(ways["hls"]["video_codecs"], json!(["h264"]));
+        assert_eq!(start["body"]["allow_alternate_versions"], false);
+        let mut response = plan("s2", file_id, "/playback/transcode/s2/master.m3u8?st=fixture");
+        let p = &mut response["playback_plan"];
+        p["delivery"] = "server_transcode_hls".into();
+        p["effective_recipe"] = json!({"video_codec":"h264","audio_codec":"aac","dynamic_range":"sdr","height":1080});
+        t.answer(&start, 200, response);
+        if count == 1 {
+            t.dress(1);
+            t.extras(1,json!({}));
+            assert_eq!(t.order().delivery, spool_handoff::Delivery::Hls);
+            assert!(t.order().media.headers.is_empty());
+            assert_eq!(t.order().video.codec, "h264");
+            assert_eq!(t.order().audio[0].codec, "aac");
+            assert_eq!(t.order().words.route, "Silo transcode");
+            t.fails(Failure::Decoder);
+            assert!(t.over().get("offerConversion").is_none());
+        }
+        assert_eq!(t.orders(), count);
+    }
+}
+
+#[test]
+fn the_offer_reuses_the_rewound_position_and_never_plays_unsolicited_hls() {
+    let mut t = Trial::new();
+    t.open(1,json!({"start":100}));
+    t.server();
+    t.watch(1);
+    let first = t.asked("/start");
+    assert_eq!(first["body"]["start_position"], 93.0);
+    t.answer(&first,201,json!({"outcome":"terminal","terminal":{"reason":"client_hls_unsupported"}}));
+    assert_eq!(t.over()["at"], 93.0);
+    assert_eq!(t.over()["offerConversion"], "8");
+    let mut approved = Trial::new();
+    approved.open(1,json!({"convert":true,"start":t.over()["at"],"choices":{"fileId":"8","pinsVersion":true}}));
+    approved.server();
+    approved.watch(1);
+    assert_eq!(approved.asked("/start")["body"]["start_position"], 93.0);
+    let mut original = Trial::new();
+    original.open(1,json!({}));
+    original.server();
+    original.watch(1);
+    let request = original.asked("/start");
+    let mut converted = plan("unexpected",8,"/master.m3u8");
+    converted["playback_plan"]["delivery"] = "server_transcode_hls".into();
+    original.answer(&request,201,converted);
+    assert_eq!(original.orders(),0);
+    assert_eq!(original.asked("/playback/unexpected")["method"],"DELETE");
+}

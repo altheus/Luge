@@ -111,6 +111,24 @@ impl Play {
         self.close(run);
         if !self.owns(run) || self.count.get() != run.n { return }
         let how = text(&message["how"]);
+        if let Some(file) = message["offerConversion"].as_str().filter(|s| !s.is_empty()) {
+            let play = Rc::downgrade(self);
+            let (n, viewer, who, item) = (run.n, run.viewer.clone(), run.who.clone(), run.item.clone());
+            let mut choices = run.choices.clone();
+            choices["fileId"] = file.into();
+            choices["pinsVersion"] = true.into();
+            let start = json!({"seek":message["at"]});
+            self.ui.ask("Try a compatible stream?",
+                "Conversion can reduce picture quality and won’t preserve lossless audio.",
+                "Ask Silo to convert", move || {
+                    let Some(play) = play.upgrade() else { return };
+                    if play.count.get() != n || play.active.get().is_some() || viewer != play.ui.viewer()
+                        || play.ui.client().check(&who).is_err() { return }
+                    play.open(who.clone(), item.clone(), start.clone(), choices.clone(),
+                        Launch { convert: true, ..Launch::default() });
+                }, "Cancel", false);
+            return
+        }
         if how == "cannot" {
             let facts = run.facts.take();
             let detail = if facts.is_empty() { String::new() } else { format!(" ({facts})") };
