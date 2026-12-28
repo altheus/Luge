@@ -9,7 +9,7 @@ pub extern "C" fn spool_pages() {
     said();
     // An update replaces the program's folder, so what it keeps lives outside. The file beside the program is the start of it.
     let id = plx_base::paths::app_id();
-    let mut store = crate::store::Store::open(vec![format!("/media/developer/{id}-spool.json").into(), format!("/media/internal/.{id}-spool.json").into()]);
+    let mut store = crate::store::Store::open_tv(std::path::Path::new("/media"), id);
     if store.is_empty() { store.fill(&seed) }
     crate::inside::begin(store)
 }

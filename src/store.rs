@@ -1,7 +1,9 @@
 //! What a browser would keep in localStorage: one file of this program's own, which only it can read (it holds the sign-in's
 //! refresh token). Written whole beside the old one and put in its place, so a power cut leaves one of the two.
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::fs::File;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
@@ -11,6 +13,7 @@ pub struct Store {
     /// Try the permitted locations until the first read or successful save.
     /// From then on keep one authority for sign-in and phone revocations.
     places: Vec<PathBuf>,
+    private: Option<PrivateDir>,
     changed: bool,
     reported_failure: bool,
     observer: Option<fn(&str, Option<&str>)>,
@@ -54,7 +57,148 @@ fn forget_removed(before: &str, after: &str, values: &mut BTreeMap<String, Strin
     });
 }
 
+// Keep the opened directory alive. A replacement at its public name
+// must never redirect a read, chmod, temporary write or rename.
+struct PrivateDir {
+    name: PathBuf,
+    handle: std::fs::File,
+}
+
+fn private_file(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.nlink() == 1 && m.mode() & 0o077 == 0
+}
+
+impl PrivateDir {
+    #[cfg(any(test, feature = "tv"))]
+    fn open(name: PathBuf) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(&name) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let handle = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&name)?;
+        let dir = Self { name, handle };
+        dir.secure()?;
+        Ok(dir)
+    }
+
+    fn file(&self) -> PathBuf { self.name.join("spool.json") }
+
+    fn read(&self) -> io::Result<File> {
+        // SAFETY: the directory is live, the name is a constant and a
+        // successful openat returns a new descriptor owned by this File.
+        let fd = unsafe { libc::openat(self.handle.as_raw_fd(), c"spool.json".as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if fd < 0 { return Err(io::Error::last_os_error()) }
+        let file = unsafe { File::from_raw_fd(fd) };
+        if !private_file(&file.metadata()?) { return Err(io::ErrorKind::PermissionDenied.into()) }
+        Ok(file)
+    }
+
+    fn replace(&self, text: &str) -> io::Result<()> {
+        self.secure()?;
+        match self.read() {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let dir = self.handle.as_raw_fd();
+        let temp = c"spool.json.new".as_ptr();
+        // SAFETY: both names are fixed, NUL-terminated children of the
+        // retained directory. O_EXCL creates a fresh, owned descriptor.
+        unsafe { libc::unlinkat(dir, temp, 0); }
+        let fd = unsafe { libc::openat(dir, temp, libc::O_WRONLY | libc::O_CREAT |
+            libc::O_EXCL | libc::O_CLOEXEC, 0o600 as libc::c_uint) };
+        if fd < 0 { return Err(io::Error::last_os_error()) }
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        self.secure()?;
+        if unsafe { libc::renameat(dir, temp, dir, c"spool.json".as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn secure(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let m = self.handle.metadata()?;
+        let named = std::fs::symlink_metadata(&self.name)?;
+        if m.uid() != unsafe { libc::geteuid() } || (m.dev(), m.ino()) != (named.dev(), named.ino()) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        self.handle.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        if self.handle.metadata()?.mode() & 0o7777 != 0o700 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+}
+
 impl Store {
+    // Metuant (Luge #1) found that on Developer Mode TVs only the temp
+    // subdirectory may be writable. Keep both historical locations first.
+    #[cfg(any(test, feature = "tv"))]
+    pub fn open_tv(media: &std::path::Path, id: &str) -> Store {
+        let developer = media.join("developer");
+        let mut places = vec![developer.join(format!("{id}-spool.json")),
+                              media.join(format!("internal/.{id}-spool.json"))];
+        let mut found = None;
+        let mut damaged = false;
+        for path in &places {
+            match File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                // An inaccessible file may contain a newer revocation.
+                // Only a fully read, malformed snapshot can be skipped.
+                Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => {
+                    let Ok(text) = io::read_to_string(file) else { return Self::unavailable() };
+                    let Ok(all) = serde_json::from_str(&text) else { damaged = true; continue };
+                    if found.is_some() { return Self::unavailable() }
+                    found = Some((path.clone(), all));
+                }
+                _ => return Self::unavailable(),
+            }
+        }
+        let name = developer.join("temp").join(format!("{id}-spool"));
+        let missing = || matches!(std::fs::symlink_metadata(&name), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        // Never pick a winner among competing snapshots. A stale copy
+        // could silently restore a signed-out account or a revoked phone.
+        let mut private = None;
+        if !missing() || (found.is_none() && !damaged) {
+            match PrivateDir::open(name.clone()) {
+                Ok(dir) => {
+                    match dir.read() {
+                        Ok(file) if found.is_none() && !damaged => {
+                            let Ok(all) = serde_json::from_reader(file) else { return Self::unavailable() };
+                            found = Some((dir.file(), all));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        _ => return Self::unavailable(),
+                    }
+                    places.push(dir.file());
+                    private = Some(dir);
+                }
+                Err(_) if missing() => {}
+                Err(_) => return Self::unavailable(),
+            }
+        }
+        let all = match found {
+            Some((path, all)) => { places = vec![path]; all }
+            None if damaged => return Self::unavailable(),
+            None => BTreeMap::new(),
+        };
+        let mut store = Store { all, places, private, ..Self::default() };
+        store.upgrade_preferences();
+        store
+    }
+
+    fn unavailable() -> Store {
+        crate::say("store: account storage unavailable or conflicting, saving disabled");
+        Self::default()
+    }
+
     /// The first of `places` with a file that can be read. Nothing there: empty.
     pub fn open(mut places: Vec<PathBuf>) -> Store {
         let found = places.iter().enumerate().find_map(|(n, p)| Some((n, serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?)));
@@ -104,7 +248,7 @@ impl Store {
             self.changed = true;
         }
     }
-    #[cfg(feature = "tv")]
+    #[cfg(any(test, feature = "tv"))]
     pub fn fill(&mut self, json: &str) { if let Ok(all) = serde_json::from_str(json) { self.all = all; self.upgrade_preferences(); self.changed = true } }
 
     /// The page can commit only its own account keys. Never accept a whole
@@ -154,29 +298,48 @@ impl Store {
     }
 
     fn commit(&mut self, next: BTreeMap<String, String>) -> bool {
-        let Some(place) = self.places.first() else { return false };
         let Ok(payload) = self.payload(&next) else { return false };
-        if write(place, &payload).is_err() { return false }
+        if !self.persist(&payload) {
+            crate::say("store: account or phone change could not be saved");
+            return false;
+        }
         self.all = next;
-        self.places.truncate(1);
-        self.changed = false;
-        self.reported_failure = false;
         true
+    }
+
+    fn persist(&mut self, text: &str) -> bool {
+        for place in &self.places {
+            let legacy_parent;
+            let parent = if let Some(dir) = self.private.as_ref().filter(|d| d.file() == *place) {
+                if dir.replace(text).is_err() { continue }
+                &dir.handle
+            } else {
+                let Some(path) = place.parent() else { continue };
+                let Ok(parent) = File::open(if path.as_os_str().is_empty() { std::path::Path::new(".") } else { path }) else { continue };
+                if write(place, text).is_err() { continue }
+                // The rename is visible. A sync failure must never send a
+                // subsequent write to a second file or retry a stale snapshot.
+                legacy_parent = parent;
+                &legacy_parent
+            };
+            if parent.sync_all().is_err() {
+                self.places.clear();
+                crate::say("store: cannot confirm account save, restart required");
+                return false;
+            }
+            self.places = vec![place.clone()];
+            self.changed = false;
+            self.reported_failure = false;
+            return true;
+        }
+        false
     }
 
     /// Keep failed writes dirty so the next save can retry without a new edit.
     pub fn save(&mut self) {
         if !self.changed || self.places.is_empty() { return }
         let Ok(text) = self.payload(&self.all) else { return };
-        for n in 0..self.places.len() {
-            if write(&self.places[n], &text).is_ok() {
-                let there = self.places.remove(n);
-                self.places = vec![there];
-                self.changed = false;
-                self.reported_failure = false;
-                return;
-            }
-        }
+        if self.persist(&text) { return }
         if !self.reported_failure {
             crate::say("store: failed to save changes, will retry");
             self.reported_failure = true;
@@ -196,6 +359,147 @@ fn write(to: &PathBuf, text: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mixed_legacy_files_and_competing_snapshots() {
+        let media = std::env::temp_dir().join(format!("luge-mixed-{}", std::process::id()));
+        let dir = media.join("developer/temp/test-spool");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(media.join("internal")).unwrap();
+        let first = media.join("developer/test-spool.json");
+        let second = media.join("internal/.test-spool.json");
+        let fallback = dir.join("spool.json");
+        let open = || Store::open_tv(&media, "test");
+        let edit = serde_json::json!([[REGISTRY, "after"]]).to_string();
+        std::fs::write(&first, "broken").unwrap();
+        std::fs::write(&second, serde_json::json!({(REGISTRY): "before"}).to_string()).unwrap();
+        let mut store = open();
+        assert_eq!(store.get(REGISTRY).as_deref(), Some("before"));
+        assert!(store.commit_account(&edit));
+        assert_eq!(open().get(REGISTRY).as_deref(), Some("after"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "broken");
+        write(&first, "{}").unwrap();
+        assert!(!open().commit_account(&edit));
+        std::fs::remove_file(first).unwrap();
+        write(&fallback, "{}").unwrap();
+        let mut conflict = open();
+        assert!(conflict.is_empty());
+        assert!(!conflict.commit_account(&edit));
+        assert!(!conflict.replace_phone_access("pair", None, "allowed"));
+        assert_eq!(std::fs::read_to_string(&fallback).unwrap(), "{}");
+        std::fs::remove_dir_all(media).unwrap();
+    }
+    #[test]
+    fn developer_mode_under_unprivileged_uid() {
+        if unsafe { libc::geteuid() } == 0 { return }
+        let media = std::env::temp_dir().join(format!("luge-modes-{}", std::process::id()));
+        let developer = media.join("developer");
+        let internal = media.join("internal");
+        let dir = developer.join("temp/test-spool");
+        let file = dir.join("spool.json");
+        std::fs::create_dir_all(developer.join("temp")).unwrap();
+        std::fs::create_dir(&internal).unwrap();
+        let first = developer.join("test-spool.json");
+        let second = internal.join(".test-spool.json");
+        write(&first, "{}").unwrap();
+        write(&second, &serde_json::json!({(REGISTRY): "stale"}).to_string()).unwrap();
+        std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0)).unwrap();
+        let mut locked = Store::open_tv(&media, "test");
+        assert!(locked.get(REGISTRY).is_none());
+        assert!(!locked.replace_phone_access("pair", None, "allowed"));
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(second).unwrap();
+        for path in [&developer, &internal] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let edit = serde_json::json!([[REGISTRY, "fixture"]]).to_string();
+        let open = || Store::open_tv(&media, "test");
+        assert!(open().commit_account(&edit));
+        assert_eq!(open().get(REGISTRY).as_deref(), Some("fixture"));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!open().commit_account(&edit));
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(media.join("target"), &file).unwrap();
+        assert!(!open().commit_account(&edit));
+        assert!(file.is_symlink());
+        for path in [&developer, &internal] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::remove_dir_all(media).unwrap();
+    }
+    #[test]
+    fn developer_mode_restart_preserves_account_and_signout() {
+        let media = std::env::temp_dir().join(format!("luge-gx-{}", std::process::id()));
+        let developer = media.join("developer");
+        let internal = media.join("internal");
+        let dir = developer.join("temp/test-spool");
+        let file = dir.join("spool.json");
+        std::fs::create_dir_all(developer.join("temp")).unwrap();
+        std::fs::create_dir(&internal).unwrap();
+        let first = developer.join("test-spool.json.new");
+        let second = internal.join(".test-spool.json.new");
+        for block in [&first, &second] { std::fs::create_dir(block).unwrap(); }
+        let open = || Store::open_tv(&media, "test");
+        let mut store = open();
+        store.fill(r#"{"theme":"dark"}"#);
+        let edit = serde_json::json!([[REGISTRY, "fixture"]]).to_string();
+        assert!(store.commit_account(&edit));
+        drop(store);
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        for block in [&first, &second] { std::fs::remove_dir(block).unwrap(); }
+        let mut again = open();
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(again.get(REGISTRY).as_deref(), Some("fixture"));
+        assert_eq!(again.get("theme").as_deref(), Some("dark"));
+        let logout = serde_json::json!([[REGISTRY, null]]).to_string();
+        let blocked = dir.join("spool.json.new");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(!again.commit_account(&logout));
+        assert_eq!(open().get(REGISTRY).as_deref(), Some("fixture"));
+        std::fs::remove_dir(blocked).unwrap();
+        assert!(again.commit_account(&logout));
+        assert!(open().get(REGISTRY).is_none());
+        assert!(!developer.join("test-spool.json").exists());
+        assert!(!internal.join(".test-spool.json").exists());
+        std::fs::rename(&dir, developer.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&internal, &dir).unwrap();
+        assert!(!again.commit_account(&edit));
+        assert!(!open().commit_account(&edit));
+        assert!(!internal.join("spool.json").exists());
+        std::fs::remove_dir_all(media).unwrap();
+    }
+
+    #[test]
+    fn existing_tv_accounts_stay_in_place_and_damaged_data_is_preserved() {
+        let media = std::env::temp_dir().join(format!("luge-old-{}", std::process::id()));
+        std::fs::create_dir_all(media.join("developer/temp")).unwrap();
+        std::fs::create_dir(media.join("internal")).unwrap();
+        for path in [media.join("developer/test-spool.json"), media.join("internal/.test-spool.json")] {
+            let open = || Store::open_tv(&media, "test");
+            let edit = serde_json::json!([[REGISTRY, "after"]]).to_string();
+            std::fs::write(&path, "broken").unwrap();
+            assert!(!open().commit_account(&edit));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken");
+            std::fs::write(&path, serde_json::json!({(REGISTRY): "before"}).to_string()).unwrap();
+            let mut store = open();
+            assert_eq!(store.get(REGISTRY).as_deref(), Some("before"));
+            assert!(store.commit_account(&edit));
+            assert_eq!(open().get(REGISTRY).as_deref(), Some("after"));
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(!media.join("developer/temp/test-spool").exists());
+        std::fs::remove_dir_all(media).unwrap();
+    }
+    #[test]
+    fn first_account_commit_uses_the_first_writable_location() {
+        let dir = std::env::temp_dir().join(format!("luge-first-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let paths = vec![dir.join("missing/a"), dir.join("b")];
+        let mut store = Store::open(paths.clone());
+        assert!(store.commit_account(&serde_json::json!([[REGISTRY, "fixture"]]).to_string()));
+        assert_eq!(Store::open(paths).get(REGISTRY).as_deref(), Some("fixture"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     #[test]
