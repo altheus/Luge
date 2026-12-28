@@ -1,8 +1,55 @@
 # Luge
 
-Luge is a Silo client for LG webOS TVs, built on Plyn. Plyn's amazing developers showed me what was possible. I want to get the original picture and sound to your hardware without converting either along the way.
+**Play the original file from your Silo server, bit for bit.**
+
+Luge is a native [Silo](https://siloserver.org/) client for LG webOS TVs, built on [Płyń](https://github.com/plyn-tv/plyn). Płyń’s developers showed me what an LG TV could do with Plex. I wanted that same player for my Silo library, especially for 4K Blu-ray remuxes.
+
+[Download Luge v0.1.0-alpha.1](https://github.com/altheus/Luge/releases/tag/v0.1.0-alpha.1) · [Installation](#recommended-setup) · [Lossless audio on the LG C1](#do-i-need-dts-enabler)
 
 **First public alpha.** Expect bugs. Use Luge at your own risk. LG doesn't support it. Luge isn't in Homebrew Channel yet. I plan to submit it.
+
+## What “bit for bit” means
+
+Pick an edition, choose the file and select your soundtrack and subtitles. Luge asks Silo for the original bytes of that file. Silo doesn’t re-encode the picture, convert the soundtrack or burn subtitles into the video for Luge.
+
+Take a 4K MKV with Dolby TrueHD Atmos and Blu-ray PGS subtitles. On a suitably equipped LG C1, Luge can send the original lossless soundtrack over eARC to your receiver and draw the subtitles on the TV. Turning on subtitles doesn’t require your server to encode a new video.
+
+**The trade-off is compatibility.** Your network needs to keep up with the original bitrate, including peaks. If the TV and player can’t handle a file, playback can fail. If you have another version in Silo, you can choose it yourself.
+
+“Bit for bit” describes the file delivered by Silo. What reaches the screen and speakers depends on your hardware and settings. Luge can decode audio locally or adapt Dolby Vision Profile 7 to Profile 8.1 or HDR10. Lossless passthrough needs the setup below. Full Enhancement Layer (FEL) support is experimental.
+
+## How Luge differs from Hopper and other webOS apps
+
+[Hopper](https://github.com/wjbeckett/hopper-webos#features) can direct play compatible files too. The difference is what happens when the TV’s web player can’t handle a track.
+
+| | Luge | Hopper |
+| --- | --- | --- |
+| Interface | Native Rust interface drawn on the GPU | Web interface running in the TV’s browser engine |
+| Playback | Płyń feeds the TV’s hardware decoder directly | The webOS video player handles playback |
+| When a file won’t play directly | Uses the original file and handles supported formats locally | Silo can repackage or convert the stream for HLS playback |
+| TrueHD and Blu-ray image subtitles | Can pass TrueHD Atmos to a compatible receiver on the configured C1 and render PGS locally | Hopper documents HLS playback for TrueHD or image subtitles |
+| Libraries | Movies and series | Movies, series, music and audiobooks |
+
+Web-based LG apps can use hardware decoding too. Luge’s advantage is control over how the file is opened, which tracks reach the decoder and receiver, and how subtitles are drawn. Other webOS apps vary in the formats and fallback options they offer.
+
+## What you can do with Silo in v0.1
+
+- **Sign in and switch viewers.** Scan a QR code, enter a sign-in code or use your username and password. Switch between saved accounts and servers, choose a household profile and use profile PINs and child restrictions.
+- **Make Home your own.** Choose which rows appear on Home and in each library and rearrange them. Poster badges follow your Silo profile settings.
+- **Browse movies and series.** Search across your library, sort and filter titles, explore collections, browse seasons and episodes, and check the release calendar.
+- **Find something to watch.** Browse For You, open Favorites and Watchlist, or use Pick Something for Us. Request missing titles and follow requests where your server allows it.
+- **Keep your place.** Resume from Continue Watching, review your history, mark titles watched or unwatched and sync progress with Silo.
+- **Choose what plays.** Pick an edition or file version, audio track and subtitles. Jump to chapters, skip intros, recaps and credits, and choose when the next episode prompt appears.
+- **Use subtitles without burning them in.** Choose embedded or external tracks, including SRT, WebVTT and styled ASS/SSA. Embedded image formats include Blu-ray PGS, DVD and DVB subtitles. Save preferences by profile and search for downloadable subtitles where your server offers them.
+- **Use your phone as a remote.** Approve a Silo phone connection on the TV to control playback.
+
+Some features depend on your Silo server version, library metadata and profile permissions. This alpha focuses on movies and series. It doesn’t include dedicated music, audiobook or Live TV browsing.
+
+- **Recover from a connection problem.** If a delivery node fails before the first frame, Luge can ask your main Silo server for the same original file.
+
+### Playback formats
+
+Luge requests H.264 and HEVC video in MKV, MP4, MOV and M4V files. Audio options include AAC, Dolby Digital, Dolby Digital Plus, Dolby TrueHD and DTS. For formats such as FLAC, ALAC and Opus, the player can decode to stereo locally. The TV model, firmware and connected audio equipment determine which combinations work.
 
 **Take it further.** My goal is the best possible Silo client with the best possible playback, and I'd love help getting there. Report a bug, send a fix, fork it or rewrite it. I'd welcome co-maintainers, and for the right person I'd happily hand over the project, name and all. If that's you, please get in touch.
 
