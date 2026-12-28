@@ -1792,9 +1792,7 @@ check-unlocked:
 	@# `target`.
 	$(CARGO_SEED) harvest target rust-modules/target --env-var CARGO_TARGET_DIR --env-base rust-modules
 
-# `check-cargo` is the serial union of three targets, in this order, and each is also a CI job
-# (.github/workflows/ci.yml runs them as parallel jobs on separate runners; ci/test_ci_split.py
-# pins that every cargo gate lives in exactly one of them and that CI runs each). A gate added to
+# `check-cargo` is the serial union of three targets, in this order. A gate added to
 # `check-cargo` goes into ONE of the three, never into this recipe. The Python half stays
 # `check-python`, untouched.
 check-cargo:
@@ -1834,7 +1832,7 @@ check-cargo-lint: lint
 # empty TMPDIR that it must leave empty, every
 # binary's `test result:` line printed, any failing binary fails the gate). It must run from
 # `rust-modules/` like the cargo line it wraps. UNIT_SUITE is the same package list as the literal
-# `-p` lists in the recipes below (those stay literal because ci/test_ci_split.py greps for them);
+# `-p` lists in the recipes below;
 # ci/test_test_crate.py pins the two equal.
 UNIT_RUN = python3 ../tools/cargo-test-parallel.py
 UNIT_SUITE = plxnative-modules plx_base plx_machine plx_os plx_acb plx_gfx plx_net plx_ui plx_plex plx_telemetry plx_data plx_session plx_media plx_playback_contract plx_play_uri plx_play_feed plx_feed_starfish plx_media_codecs plx_appkit plx_screens plx_shell_sdl plx_platform_webos plx_platform_desktop plx_platform_tizen plx_owp
@@ -2121,8 +2119,7 @@ build-bench build-bench-quick:
 # `check-python` is TWO branches run at once (tools/check-parallel.py, the same helper as
 # `check-unlocked`): `check-python-harness` is tests/test_harness.py alone, and `check-python-rest`
 # is every other Python/shell/C gate. They share nothing (the harness edits private copies of the
-# tree, never the checkout), and CI runs each as its own job (ci/test_ci_split.py pins that the two
-# are the whole of `check-python`). Measured 2026-10-05 on a 10-core Mac: the serial chain was ~370 s,
+# tree, never the checkout). Measured 2026-10-05 on a 10-core Mac: the serial chain was ~370 s,
 # the harness ~190 s of it; the two halves overlap now.
 #
 # `check-python-rest` is ITSELF concurrent: it is only the runner over ci/check-python-steps.txt, the
@@ -2131,8 +2128,7 @@ build-bench build-bench-quick:
 # PLX_CHECK_STEP_JOBS=N), printing each step's whole output, wall and CPU time when it ends and
 # running every step even when one fails. It was one serial recipe of ~200 s (~115 s of CPU: most of
 # the rest was steps waiting on timers and subprocesses), the longest branch of a lone `make check`
-# and the CI job. A gate is added to the manifest and nowhere else: this recipe never names one, CI
-# runs this target, and ci/test_ci_split.py fails on a test file no gate runs. Steps run beside each
+# and the CI job. A gate is added to the manifest and nowhere else: this recipe never names one. Steps run beside each
 # other, so they must not share a scratch path, a port or the checkout (the manifest's header, and
 # ci/test_check_collisions.py); the one exception is check-c-unit's access leg, whose probe paths are
 # the GPU driver's and so fixed, which takes a flock on /tmp.
