@@ -8,6 +8,8 @@ Luge is a native [Silo](https://siloserver.org/) client for LG webOS TVs, built 
 
 **First public alpha.** Expect bugs. Use Luge at your own risk. LG doesn't support it. Luge isn't in Homebrew Channel yet. I plan to submit it.
 
+**I’m actively looking for maintainers.** I want Luge to be the best Silo client for LG TVs, with the best possible picture and sound. I’d love to share the work, and for the right person I’d happily hand over the project, name and all. If you’d like to help, [open a GitHub issue](https://github.com/altheus/Luge/issues/new) and tell me what you’d like to work on.
+
 ## What “bit for bit” means
 
 Pick an edition, choose the file and select your soundtrack and subtitles. Luge asks Silo for the original bytes of that file. Silo doesn’t re-encode the picture, convert the soundtrack or burn subtitles into the video for Luge.
@@ -50,8 +52,6 @@ Some features depend on your Silo server version, library metadata and profile p
 ### Playback formats
 
 Luge requests H.264 and HEVC video in MKV, MP4, MOV and M4V files. Audio options include AAC, Dolby Digital, Dolby Digital Plus, Dolby TrueHD and DTS. For formats such as FLAC, ALAC and Opus, the player can decode to stereo locally. The TV model, firmware and connected audio equipment determine which combinations work.
-
-**Take it further.** My goal is the best possible Silo client with the best possible playback, and I'd love help getting there. Report a bug, send a fix, fork it or rewrite it. I'd welcome co-maintainers, and for the right person I'd happily hand over the project, name and all. If that's you, please get in touch.
 
 ### What you need
 
