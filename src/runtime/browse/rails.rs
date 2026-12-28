@@ -1,0 +1,325 @@
+use super::*;
+use crate::runtime::{
+    catalog::home::{self, Dismissals, HomeCache},
+    client::Request,
+    prefs::settings,
+};
+
+const ART: &str = "ui.title_art";
+const IMAGES: &str = "catalog.hide_unwatched_episode_images";
+const DESCRIPTIONS: &str = "catalog.hide_unwatched_episode_overviews";
+
+#[derive(Default)]
+pub(super) struct Rails {
+    known: HashMap<String, Vec<Value>>,
+    cache: HomeCache,
+    actions: Dismissals,
+    going: HashMap<u64, Value>,
+    refresh: u64,
+    // Only the current Home read can still return a pre-save layout.
+    confirmed_during_read: Option<Vec<Value>>,
+    sequence: u64,
+    art_read: bool,
+    art_revision: u64,
+    spoiler_revision: u64,
+}
+
+impl Rails {
+    pub(super) fn mark(&mut self, who: &Session, change: &WatchMark) {
+        self.cache.mark(who.fields(), change, None);
+        for rows in self.known.values_mut() { change.apply_rails(rows); }
+    }
+
+    // Completions and reads can share the same millisecond.
+    fn order(&mut self) -> f64 {
+        self.sequence += 1;
+        self.sequence as f64
+    }
+
+    fn home(&self, who: &Value) -> Option<Vec<Value>> {
+        let rows = self.cache.cached(who)?;
+        Some(home::without_removed(rows, &self.going.values().collect::<Vec<_>>()))
+    }
+}
+
+impl Browse {
+    // Back can expose the same Home rows before a library write settles.
+    // The full watched listener would also edit unrelated, newer visits.
+    pub(super) fn bind_home_mark(&self) {
+        let weak = Rc::downgrade(&self.state);
+        self.ui.bind_home_mark(move |who, change, popped| {
+            let state = weak.upgrade()?;
+            let mut state = state.borrow_mut();
+            if !state.owner.as_ref()?.same_page_scope(who) { return None }
+            let ticket = state.rails.cache.prepare_mark(who.fields(), change)?;
+            let generation = state.generation;
+            let (weak, who) = (weak.clone(), who.clone());
+            Some(Box::new(move |ui: &Ui, change: &WatchMark| {
+                if ticket.upgrade().is_none() || ui.viewer() != generation || ui.client().check(&who).is_err() {
+                    return
+                }
+                let Some(state) = weak.upgrade() else { return };
+                {
+                    let rails = &mut state.borrow_mut().rails;
+                    rails.cache.mark(who.fields(), change, Some(rails.refresh));
+                }
+                if let Some(apply) = popped { apply(ui, change); }
+                if !ui.at("rails", "home") { return }
+                let browse = Browse { ui: ui.clone(), state };
+                if let Ok(p) = browse.page() { browse.repaint_home(&p); }
+            }))
+        });
+    }
+
+    pub(crate) fn with_home_cache<T>(&self, who: &Session, work: impl FnOnce(&mut HomeCache) -> T) -> Result<T> {
+        self.ui.client().check(who)?;
+        if !who.temporary() { self.bind_viewer(who); }
+        Ok(work(&mut self.state.borrow_mut().rails.cache))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_home_rails(&self, who: &Session) -> Option<Vec<Value>> {
+        self.with_home_cache(who, |cache| cache.cached(who.fields()).map(<[Value]>::to_vec)).ok().flatten()
+    }
+
+    pub(crate) fn recent_home_rails(&self, who: &Session) -> Vec<Value> {
+        let now = self.ui.now() as i64;
+        self.with_home_cache(who, |cache| cache.recent(who.fields(), now).unwrap_or_default().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn home_layout_confirmed(&self, who: &Session, rows: &[Value]) {
+        if who.temporary() || !self.ui.at("rails", "home") { return }
+        let Ok(p) = self.page() else { return };
+        if !p.who.same_page_scope(who) { return }
+        self.state.borrow_mut().rails.confirmed_during_read = Some(rows.to_vec());
+        self.repaint_home(&p);
+    }
+
+    pub(crate) fn outdate_home_rails(&self, who: &Session) {
+        let _ = self.with_home_cache(who, |cache| cache.outdate(who.fields()));
+    }
+
+    pub(crate) fn forget_home_rails(&self, server: &str, user: &str) {
+        let mut state = self.state.borrow_mut();
+        let root = server.trim().trim_end_matches('/');
+        if state.owner.as_ref().is_some_and(|s| s.server().trim().trim_end_matches('/') == root && s.fields()["userId"] == user) {
+            state.rails.cache.clear();
+            state.rails.confirmed_during_read = None;
+            state.rails.refresh += 1;
+            state.rails.going.clear();
+            state.rails.actions.clear();
+        }
+    }
+
+    pub(crate) fn choose_title_art(&self, show: bool) {
+        let Ok(p) = self.page() else { return };
+        let Ok(cards) = self.ui.cards(&p.who) else { return };
+        {
+            let mut state = self.state.borrow_mut();
+            state.rails.art_read = true;
+            state.rails.art_revision += 1;
+        }
+        if cards.borrow().display.title_art == show { return }
+        cards.borrow_mut().display.title_art = show;
+        self.repaint_home(&p);
+    }
+
+    pub(crate) fn choose_spoilers(&self, images: bool, descriptions: bool) {
+        let Ok(p) = self.page() else { return };
+        let Ok(cards) = self.ui.cards(&p.who) else { return };
+        self.state.borrow_mut().rails.spoiler_revision += 1;
+        let changed = cards.borrow_mut().protect_episodes(images, descriptions);
+        if changed { self.repaint_home(&p); }
+    }
+
+    async fn effective(&self, who: &Session, keys: &[&str]) -> Result<Value> {
+        let client = self.ui.client();
+        let data = settings::effective_request(&client.device_id()?, keys);
+        let reply = client.request(who, Request::get(text(&data["path"])).television()).await?;
+        settings::effective_rows(&reply).ok_or_else(Error::invalid)
+    }
+
+    fn restore_appearance(&self, p: &Page) -> Result<()> {
+        let (art, spoilers) = {
+            let mut state = self.state.borrow_mut();
+            let rails = &mut state.rails;
+            if rails.art_read { return Ok(()) }
+            rails.art_read = true;
+            (rails.art_revision, rails.spoiler_revision)
+        };
+        // Do not request logos while waiting for the viewer's preference.
+        self.ui.cards(&p.who)?.borrow_mut().display.title_art = false;
+        let (this, p) = (self.clone(), p.clone());
+        self.ui.spawn(async move {
+            if !this.live(&p) { return }
+            let (mut show, mut images, mut descriptions, mut retry) = (true, true, true, false);
+            match this.effective(&p.who, &[ART,IMAGES,DESCRIPTIONS]).await {
+                Ok(values) => {
+                    show = values[ART]["value"] != false;
+                    images = values[IMAGES]["value"] == true;
+                    descriptions = values[DESCRIPTIONS]["value"] == true;
+                }
+                Err(error) if error.answered(422) && this.live(&p) &&
+                    this.state.borrow().rails.art_revision == art => {
+                    if let Ok(values) = this.effective(&p.who, &[ART]).await {
+                        show = values[ART]["value"] != false;
+                    }
+                }
+                Err(_) => retry = true,
+            }
+            if !this.live(&p) { return }
+            if this.state.borrow().rails.spoiler_revision == spoilers {
+                this.choose_spoilers(images, descriptions);
+            }
+            if this.state.borrow().rails.art_revision == art {
+                this.choose_title_art(show);
+                if retry { this.state.borrow_mut().rails.art_read = false; }
+            }
+        });
+        Ok(())
+    }
+
+    fn paint_rails(&self, p: &Page, id: &str, rails: &[Value]) -> Result<()> {
+        let cards = self.ui.cards(&p.who)?;
+        cards.borrow_mut().begin_badge_page(self.ui.visit());
+        let mut rows = vec![];
+        for rail in rails {
+            let mut row = cards.borrow_mut().row(rail, true)?;
+            if list(&row["cards"]).is_empty() { continue }
+            if id == "home" && !childs_app(p.who.fields()) && home::is_progress_row(rail) {
+                for card in row["cards"].as_array_mut().unwrap() {
+                    if list(&rail["items"]).iter().any(|i| i["Id"] == card["id"] && home::home_dismissal(i).is_some()) {
+                        card["hold"] = json!({"name":"cardMenu","args":[rail["id"],card["id"]]});
+                    }
+                }
+            }
+            rows.push(row);
+        }
+        self.ui.page("rails", id, json!({"rows":rows}));
+        if self.current(p) && self.ui.at("rails", id) {
+            let (this, page, id) = (self.clone(), p.clone(), id.to_owned());
+            self.ui.read_card_badges(&p.who, false, move |enabled| {
+                if !enabled || !this.current(&page) || !this.ui.at("rails", &id) { return }
+                if id == "home" { this.repaint_home(&page); return }
+                let rows = this.state.borrow().rails.known.get(&id).cloned();
+                if let Some(rows) = rows { let _ = this.paint_rails(&page, &id, &rows); }
+            });
+        }
+        Ok(())
+    }
+
+    fn repaint_home(&self, p: &Page) {
+        if !self.live(p) || !(self.ui.at("rails", "home") || self.ui.open().0 == "settings") { return }
+        let rows = self.state.borrow().rails.home(p.who.fields());
+        if let Some(rows) = rows { let _ = self.paint_rails(p, "home", &rows); }
+    }
+
+    pub(super) async fn load_rails(&self, p: &Page, id: &str) -> Result<()> {
+        let mut parts = id.split(':');
+        let section = parts.next().unwrap_or_default();
+        let library = parts.next().unwrap_or_default();
+        let home = section == "home";
+        let scoped = matches!(section, "movies" | "series");
+        if home { self.restore_appearance(p)?; }
+        let (ticket, from, before) = {
+            let mut state = self.state.borrow_mut();
+            let rails = &mut state.rails;
+            let before = if home {
+                rails.refresh += 1;
+                rails.confirmed_during_read = None;
+                rails.home(p.who.fields())
+            } else { rails.known.get(id).cloned() };
+            (rails.refresh, rails.order(), before)
+        };
+        if let Some(rows) = &before { self.paint_rails(p, id, rows)?; }
+        let result = async {
+            let api = self.ui.library(&p.who)?;
+            if home { return api.get_home_rails().await }
+            if section == "foryou" { return api.get_for_you_rails().await }
+            let selected = if scoped { self.selected_library(p, section, library).await? } else { None };
+            if !self.current(p) { return Err(Error::Changed) }
+            api.get_libraries_rails(selected.as_slice()).await
+        }.await;
+        if !self.current(p) || (home && self.state.borrow().rails.refresh != ticket) { return Ok(()) }
+        match result {
+            Ok(Value::Array(rows)) if home => {
+                let now = self.ui.now() as i64;
+                let visible = {
+                    let mut state = self.state.borrow_mut();
+                    let rails = &mut state.rails;
+                    let mut rows = rails.actions.without_removed_since(p.who.fields(), &rows, from);
+                    if let Some(before) = &before {
+                        rails.cache.reconcile_mark(p.who.fields(), ticket, before, &mut rows);
+                    }
+                    // Keep the new cards even on a cold start. A detached
+                    // save may have confirmed after this read started.
+                    if let Some(layout) = rails.confirmed_during_read.take() {
+                        rows = crate::runtime::catalog::layout::project(&rows, &layout);
+                    }
+                    let saved = rails.cache.store(&self.ui.saved().store.borrow(), p.who.fields(), rows, now);
+                    home::without_removed(&saved, &rails.going.values().collect::<Vec<_>>())
+                };
+                self.paint_rails(p, id, &visible)
+            }
+            Ok(Value::Array(rows)) => {
+                self.paint_rails(p, id, &rows)?;
+                self.state.borrow_mut().rails.known.insert(id.into(), rows);
+                Ok(())
+            }
+            Ok(_) => Err(Error::invalid()),
+            Err(error) if scoped && error.answered(404) => {
+                let instead = format!("browse:{section}:{library}");
+                self.ui.page("lead", "", json!([["rails",id],["grid",instead]]));
+                self.ui.show("grid", &instead);
+                Ok(())
+            }
+            Err(_) if before.is_some() => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn card_menu(&self, rail: &str, id: &str) {
+        if !self.ui.at("rails", "home") { return }
+        let Ok(p) = self.page() else { return };
+        if childs_app(p.who.fields()) { return }
+        let Some(rows) = self.state.borrow().rails.home(p.who.fields()) else { return };
+        let Some(row) = rows.iter().find(|r| r["id"] == rail && home::is_progress_row(r)) else { return };
+        let Some(item) = list(&row["items"]).iter().find(|i| i["Id"] == id && home::home_dismissal(i).is_some()) else { return };
+        self.menu(&p, item, Some(text(&row["title"])));
+    }
+
+    pub(super) fn remove(&self, p: &Page, item: &Value, title: &str) {
+        let Ok(api) = self.ui.library(&p.who) else { return };
+        let (ticket, action) = {
+            let mut state = self.state.borrow_mut();
+            let rails = &mut state.rails;
+            let Some(action) = rails.actions.begin(p.who.fields(), item) else { return };
+            let Some(ticket) = action["ticket"].as_u64() else { return };
+            rails.going.insert(ticket, item.clone());
+            (ticket, action)
+        };
+        self.repaint_home(p);
+        let (this,p,title) = (self.clone(),p.clone(),title.to_owned());
+        self.ui.spawn(async move {
+            let result = api.dismiss_home_item(text(&action["surface"]), text(&action["id"]), text(&action["anchor"])).await;
+            if !this.live(&p) { return }
+            let changed = {
+                let mut state = this.state.borrow_mut();
+                let rails = &mut state.rails;
+                if rails.going.remove(&ticket).is_none() { return }
+                let before = rails.cache.cached(p.who.fields()).map(<[Value]>::to_vec);
+                let at = result.is_ok().then(|| rails.order());
+                rails.actions.finish(&mut rails.cache, p.who.fields(), &action, at);
+                before.as_deref() != rails.cache.cached(p.who.fields())
+            };
+            if let Err(error) = result {
+                if this.current(&p) && error != Error::Changed {
+                    this.ui.notice(&error.text(&format!("Couldn't remove this title from {title}.")));
+                }
+            }
+            this.repaint_home(&p);
+            if changed && this.current(&p) { let _ = this.load_rails(&p, "home").await; }
+        });
+    }
+}

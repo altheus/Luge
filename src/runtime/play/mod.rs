@@ -1,0 +1,248 @@
+//! Core-side owner of a native film. A closed film no longer accepts commands,
+//! but its original sign-in belongs to it until Desk releases its final stop.
+mod events;
+mod extras;
+mod loading;
+mod phone;
+mod title;
+#[cfg(test)]
+mod tests;
+
+use super::{
+    account::profile::childs_app, catalog::metadata::order_picture, client::{self, Session},
+    details::{playback, Details}, library::cards::backdrop_url, prefs::local, tasks::Shared, ui::Ui,
+};
+use serde_json::{json, Value};
+use std::{cell::{Cell, RefCell}, collections::BTreeMap, future::{poll_fn, Future}, pin::pin, rc::Rc, task::Poll};
+
+pub(crate) trait Host {
+    fn film(&self, message: Value) -> Value;
+    fn account_headers(&self, who: &Session) -> client::Result<Value>;
+    fn details(&self) -> Details;
+    fn opened(&self, n: u64, who: &Session, item_id: &str, snapshot: Value);
+    fn closed(&self, n: u64, who: &Session);
+    fn stopped(&self, n: u64, who: &Session);
+    #[cfg(test)]
+    fn left(&self, item: &Value, position: f64, watched: bool);
+    fn outdate(&self, who: &Session);
+    #[cfg(test)]
+    fn settled(&self, ids: &[String]);
+    fn log(&self, words: &str);
+}
+
+fn text(v: &Value) -> &str { v.as_str().unwrap_or_default() }
+fn list(v: &Value) -> &[Value] { v.as_array().map(Vec::as_slice).unwrap_or_default() }
+
+type Reading = Shared<Option<Rc<Value>>>;
+
+struct Run {
+    n: u64,
+    viewer: u64,
+    who: Session,
+    item: Value,
+    choices: Value,
+    cap: u32,
+    watch: Reading,
+    closed: Shared<()>,
+    facts: RefCell<String>,
+    cast: RefCell<Option<Reading>>,
+    next: RefCell<Option<Value>>,
+    previous: RefCell<Option<Value>>,
+    seen: RefCell<Value>,
+    info: RefCell<phone::Info>,
+    settle: Cell<bool>,
+}
+
+impl Run {
+    fn id(&self) -> &str { text(&self.item["Id"]) }
+    fn library(&self) -> Option<&str> { self.item["LibraryId"].as_str() }
+}
+
+#[derive(Default)]
+struct Launch {
+    watch: Option<Value>,
+    remote: Option<Value>,
+    played: u64,
+    goes_on: bool,
+}
+
+pub(crate) struct Play {
+    ui: Ui,
+    host: Rc<dyn Host>,
+    count: Cell<u64>,
+    active: Cell<Option<u64>>,
+    runs: RefCell<BTreeMap<u64, Rc<Run>>>,
+}
+
+impl Play {
+    pub(crate) fn new(ui: Ui, host: Rc<dyn Host>) -> Rc<Self> {
+        Rc::new(Self { ui, host, count: Cell::new(0), active: Cell::new(None), runs: RefCell::default() })
+    }
+
+    fn on(&self) -> Option<Rc<Run>> { self.runs.borrow().get(&self.active.get()?).cloned() }
+    fn owns(&self, run: &Run) -> bool {
+        run.viewer == self.ui.viewer() && self.ui.client().check(&run.who).is_ok()
+    }
+    fn current(&self, run: &Run) -> bool { self.active.get() == Some(run.n) && self.owns(run) }
+
+    // A close wakes outstanding metadata reads immediately. Dropping their
+    // futures releases transport slots, including a pending cast fallback.
+    // Native asks live separately so delayed starts always reach Desk.
+    fn during(&self, run: &Run, job: impl Future<Output = ()> + 'static) {
+        let signal = run.closed.clone();
+        self.ui.spawn(async move {
+            let mut closed = pin!(signal.wait());
+            let mut work = pin!(job);
+            poll_fn(|cx| {
+                if closed.as_mut().poll(cx).is_ready() { Poll::Ready(()) }
+                else { work.as_mut().poll(cx) }
+            }).await;
+        });
+    }
+
+    pub(crate) fn playing(&self) -> Option<Session> {
+        self.on().filter(|run| self.owns(run)).map(|run| run.who.clone())
+    }
+
+    pub(crate) fn start(self: &Rc<Self>, who: Session, item: Value, start: Value, choices: Value) {
+        self.open(who, item, start, choices, Launch::default());
+    }
+
+    // Title pages already resolved the Watch used for the numeric position.
+    // Re-reading it here could attach that position to a different copy.
+    pub(crate) fn start_ready(self: &Rc<Self>, who: Session, item: Value, start: Value, choices: Value, watch: Value) {
+        self.open(who, item, start, choices, Launch { watch: Some(watch), ..Launch::default() });
+    }
+
+    pub(crate) fn start_remote(self: &Rc<Self>, who: Session, item: Value, start: Value, choices: Value, remote: Value) {
+        self.open(who, item, start, choices, Launch { remote: Some(remote), ..Launch::default() });
+    }
+
+    fn open(self: &Rc<Self>, who: Session, item: Value, start: Value, choices: Value, launch: Launch) {
+        let Ok(cards) = self.ui.cards(&who) else { return };
+        let Ok(heads) = self.host.account_headers(&who) else { return };
+        // Direct starts, Next and remote launches can bypass the title page.
+        if self.ui.watches().audio_blocked(&self.ui, &who, &item) { return }
+        let display = cards.borrow().for_display(&item);
+        let Some(mut title) = self.title(&who, &item, &Value::Null) else { return };
+        title["backdrop"] = match order_picture(&display, &Value::Null) {
+            Some(url) => url.into(),
+            None => backdrop_url(&who, &display).into(),
+        };
+        let mut choices = choices;
+        if choices.get("storedSubtitle").is_some() {
+            // Only a local Details start can attest the file for this choice.
+            if let Some(watch) = &launch.watch {
+                let cap = self.ui.resolution_for(&who);
+                let file = playback::select_playback_version(watch, &choices, cap);
+                let requested = text(&choices["storedSubtitle"]["fileId"]);
+                if who.temporary() || childs_app(who.fields()) || watch["content_id"] != item["Id"]
+                    || text(&item["Id"]).is_empty() || requested.is_empty()
+                    || !file.is_some_and(|f| f["file_id"] == requested
+                        || f["file_id"].as_u64().is_some_and(|n| n.to_string() == requested)) {
+                    choices.as_object_mut().unwrap().remove("storedSubtitle");
+                    choices["subtitleOff"] = true.into();
+                }
+            } else {
+                choices.as_object_mut().unwrap().remove("storedSubtitle");
+            }
+        }
+        let n = self.count.get() + 1;
+        self.count.set(n);
+        let info = phone::Info::new(&who, &item, self.ui.now());
+        let run = Rc::new(Run {
+            n, cap: self.ui.resolution_for(&who), who, item, choices, viewer: self.ui.viewer(),
+            info: RefCell::new(info), settle: Cell::new(false), watch: Reading::default(), closed: Shared::default(),
+            facts: RefCell::default(), cast: RefCell::default(), next: RefCell::default(),
+            previous: RefCell::default(), seen: RefCell::default(),
+        });
+        if let Some(old) = self.on() { self.close(&old); }
+        if self.count.get() != n || !self.owns(&run) { return }
+        // A phone or device can start while the local title is still open.
+        self.cancel_pending();
+        self.runs.borrow_mut().insert(n, run.clone());
+        self.active.set(Some(n));
+        let fields = run.who.fields();
+        let explicit = start.is_object();
+        let reduced = local::motion_reduced(&self.ui.saved().store.borrow());
+        let video = self.ui.video_settings(&run.who);
+        let mut message = json!({
+            "video":{"hdr":video.hdr,"dolbyVision":video.dolby_vision},
+            "do":"open", "n":n, "item":run.id(), "kind":run.item["Type"], "user":fields["userId"],
+            "temporary":run.who.temporary(), "server":run.who.server(), "heads":heads,
+            "app":{"version":include_str!("../../../brand/version").trim(), "agent":crate::APP.trim()},
+            "title":title, "loading":loading::words(&display, childs_app(fields)),
+            "reduce_motion":reduced, "guided":local::audio_guidance_on(), "explicit":explicit,
+            "choices":run.choices, "cap":run.cap, "count":launch.played, "goes_on":launch.goes_on,
+        });
+        if !start.is_null() { message["start"] = if explicit { start["seek"].clone() } else { start }; }
+        if let Some(remote) = launch.remote { message["remote"] = remote; }
+        for (key, value) in [("series_id", run.item.get("SeriesId")), ("profile", fields.get("profileId")),
+            ("sleep", run.choices.get("sleep")), ("wash", display.get("BackdropThumbhash"))] {
+            if let Some(value) = value { message[key] = value.clone(); }
+        }
+        self.host.film(message);
+        if !self.current(&run) { return }
+        let snapshot = self.native_snapshot(&run);
+        if !self.current(&run) { return }
+        self.host.opened(n, &run.who, run.id(), snapshot);
+        let (play, mine) = (self.clone(), run.clone());
+        self.during(&run, async move {
+            let watch = if !play.current(&mine) { None }
+                else if let Some(ready) = launch.watch { Some(ready) }
+                else { playback::get_watch_detail(&play.ui, &mine.who, &mine.item, false).await.ok() };
+            let watch = watch.filter(|_| play.current(&mine)).map(Rc::new);
+            mine.watch.finish(watch.clone());
+            if !play.current(&mine) { return }
+            if let Some(detail) = watch.as_deref() { mine.facts.replace(title::facts(detail, &mine)); }
+            play.host.film(json!({"do":"watch", "n":n, "watch":watch.as_deref()}));
+        });
+        self.extras(&run);
+    }
+
+    fn close(&self, run: &Run) {
+        if self.active.get() != Some(run.n) { return }
+        self.active.set(None);
+        run.closed.finish(());
+        // Unblock a pending choice and retire signed artwork on close.
+        // Only native cleanup and viewer-scoped settlement still need the run.
+        run.watch.finish(None);
+        run.cast.take();
+        run.seen.take();
+        run.info.borrow_mut().clear();
+        self.host.closed(run.n, &run.who);
+    }
+
+    fn cancel_pending(&self) {
+        self.ui.cancel_pick_start();
+        self.host.details().cancel_pending();
+    }
+
+    pub(crate) fn drop_play(&self, borrowed: bool) {
+        if !borrowed { self.cancel_pending(); }
+        let Some(run) = self.on() else { return };
+        if borrowed && !run.who.temporary() { return }
+        self.drop_run(&run);
+    }
+
+    // Revocation ends control immediately. The exact loan still owns the
+    // native film to be closed, even after playing() stops exposing it.
+    pub(crate) fn drop_loan(&self, who: &Session) {
+        let Some(run) = self.on() else { return };
+        if run.who.temporary() && run.who.same_login(who) { self.drop_run(&run); }
+    }
+
+    fn drop_run(&self, run: &Run) {
+        self.close(run);
+        self.host.film(json!({"do":"drop", "n":run.n}));
+        if !run.who.temporary() && self.owns(run) {
+            self.ui.watches().invalidate(Some(run.id()));
+            self.host.outdate(&run.who);
+        }
+    }
+
+    pub(crate) fn forget(&self) {
+        for run in self.runs.borrow().values() { run.settle.set(false); }
+        self.drop_play(false);
+    }
+}

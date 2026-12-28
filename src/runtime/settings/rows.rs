@@ -1,0 +1,187 @@
+//! Construct only rows the native build can act on. Rows omitted by the
+//! original visibility filter have no handlers in the input table.
+use super::*;
+
+pub(super) const LAUNCHES: [(Launch, &str, &str); 4] = [
+    (Launch::Automatic, "Automatic", "Reopen the last profile on this TV, even if it has a PIN."),
+    (Launch::EveryTime, "Every Time", "Choose a profile each time you open Silo."),
+    (Launch::AfterHour, "After 1 Hour", "Choose a profile after an hour away."),
+    (Launch::AfterTwelveHours, "After 12 Hours", "Choose a profile after 12 hours away."),
+];
+
+pub(super) fn launch(ui: &Ui) -> (Launch, &'static str, &'static str) {
+    let saved = Launch::read(&ui.saved().store.borrow());
+    LAUNCHES.into_iter().find(|row| row.0 == saved).unwrap_or(LAUNCHES[0])
+}
+
+fn local_pills(key: &'static str, label: &str, value: &str, rows: &[(&str, &str)]) -> Row {
+    let choices = rows.iter().map(|&(key, label)| Choice::new(label, key)).collect();
+    Row::pills(key, label, choices, &json!(value), |v| Action::Local(key, v))
+}
+
+impl State {
+    pub(super) fn inherit_row(&self, key: &str, keys: &[&'static str], label: &str) -> Option<Row> {
+        let keys: Vec<_> = keys.iter().copied().filter(|k| self.layered(k) && self.overridden(k)).collect();
+        (!keys.is_empty()).then(|| Row::value(key, label, "", Action::Inherit(keys)))
+    }
+
+    pub(super) fn plain(&self, key: &'static str, label: &str) -> Option<Row> {
+        let field = self.field(key)?;
+        let value = &self.values[key];
+        match text(&field["value_schema"]["type"]) {
+            "object" => None,
+            "boolean" => Some(Row::toggle(key, label, value == true, Action::Save(key, json!(value != true)))),
+            _ => Some(Row::value(key, label, &self.describe(key, value),
+                Action::Choose(key, field["label"].as_str().unwrap_or(label).into()))),
+        }
+    }
+
+    fn toggle(&self, key: &'static str, label: &str) -> Row {
+        let on = self.value(key) == true;
+        Row::toggle(key, label, on, Action::Save(key, json!(!on)))
+    }
+
+    fn chosen(&self, key: &'static str, label: &str, format: fn(&Value) -> String) -> Option<Row> {
+        self.has(key).then(|| Row::value(key, label, &format(&self.value(key)), Action::Choose(key, label.into())))
+    }
+
+    fn enums(&self, key: &'static str, label: &str) -> Vec<Row> {
+        if !self.has(key) { return vec![] }
+        let current = self.value(key);
+        let mut rows = vec![Row::pills(key, label, self.choices(key, &current, false), &current, |v| Action::Save(key, v))];
+        rows.extend(self.inherit_row(&format!("use-profile-{key}"), &[key], "Use Profile Setting"));
+        rows
+    }
+
+    fn skips(&self, title: &str, back: &'static str, forward: &'static str, missing: &str) -> Group {
+        if !self.has(back) || !self.has(forward) { return Group::new(title, vec![Row::note(missing)]) }
+        let rows = [(back, "Skip Back"), (forward, "Skip Forward")].into_iter().map(|(key, label)| {
+            let value = self.value(key);
+            let seconds = value.as_f64().map(|v| v.to_string()).unwrap_or_else(|| value.to_string());
+            Row::value(key, label, &format!("{seconds} seconds"), Action::Choose(key, format!("{title} {label}")))
+        }).collect();
+        Group::new(title, rows)
+    }
+}
+
+impl Editor {
+    pub(super) fn general(&self, s: &State) -> Vec<Group> {
+        vec![
+            Group::new("Startup", vec![Row::value("profile-launch", "Profile Selection", launch(&self.ui).1, Action::LaunchPicker)]),
+            Group::new("Languages", s.plain(META, "Metadata Language").filter(|_| s.metadata).into_iter().collect()),
+            Group::new("Features", s.plain(BOOKS, "Audiobooks").into_iter().collect()),
+        ]
+    }
+
+    pub(super) fn launch_picker(&self) {
+        let current = launch(&self.ui).0;
+        self.pick("Profile Selection", LAUNCHES.into_iter().map(|(mode, label, detail)| {
+            (Choice::new(label, Value::Null).detail(detail), current == mode, Action::SetLaunch(mode))
+        }).collect());
+    }
+
+    pub(super) fn appearance(&self, s: &State) -> Vec<Group> {
+        let reduced = local::motion_reduced(&self.ui.saved().store.borrow());
+        let mut titles = vec![];
+        if s.has(ART) {
+            let show = s.values[ART] != false;
+            let all = s.sources.get(ART).is_some_and(|s| s == "profile");
+            titles.push(Row::toggle(ART, "Show title art", show, Action::TitleArt(!show, all, all)));
+            titles.push(Row::toggle("ui.title_art.all", "Apply to all devices", all, Action::TitleArt(show, !all, all)));
+        }
+        let spoilers = [(IMAGES, "Hide unwatched episode images"), (DESCRIPTIONS, "Hide unwatched episode descriptions")]
+            .into_iter().filter(|(k,_)| s.has(k)).map(|(key, label)| {
+                Row::toggle(key, label, s.values[key] == true, Action::Spoiler(key))
+            }).collect();
+        vec![
+            Group::new("Home", vec![Row::plain(json!({"key":"home-sections","kind":"value",
+                "label":"Home Sections","open":["arrange",""]}))]),
+            Group::new("Accessibility", vec![Row::toggle("reduce-motion", "Reduce Motion", reduced,
+                Action::Local("reduce-motion", json!(!reduced)))]),
+            Group::new("Title Pages", titles),
+            Group::new("Spoilers", spoilers),
+        ]
+    }
+
+    pub(super) fn playback(&self, s: &State) -> Vec<Group> {
+        let c = &s.connection;
+        let mut quality = Vec::new();
+        quality.extend(s.chosen(QUALITY, "Resolution", resolution));
+        quality.extend(s.chosen(RATE, "Maximum Bitrate", bitrate));
+        quality.extend(s.enums(BUFFER, "Lower quality when buffering"));
+        let limited = c.data["learned_limit"].is_object();
+        let never = s.value(BUFFER) == "never";
+        if limited && (!s.has(BUFFER) || !never) {
+            quality.push(Row::value("playback-learned-limit", &c.limit(&self.ui), "Reset", Action::ResetLimit));
+        }
+        if c.reset_failed { quality.push(Row::note("The speed limit is still in effect.")); }
+        let mut connection = vec![];
+        if c.shown {
+            let action = if c.testing { "Testing..." } else if c.can_test { "Test speed" } else { "" };
+            connection.push(Row::value("playback-connection-speed", "Connection speed", action, Action::TestSpeed));
+            connection.push(Row::note(c.words(self.ui.now())));
+            if !c.message.is_empty() { connection.push(Row::note(&c.message)); }
+            if c.data["auto_budget_kbps"].as_f64().is_some_and(|n| n != 0.0) && !(limited && (!s.has(BUFFER) || never)) {
+                connection.push(Row::note(c.budget()));
+            }
+        }
+        let mut episodes = vec![];
+        if s.has(AUDIO) {
+            episodes.push(Row::value(AUDIO, "Audio Language", &s.describe(AUDIO, &s.value(AUDIO)),
+                Action::Choose(AUDIO, "Audio Language".into())));
+        }
+        let can_disable = s.has(NEXT[0]);
+        let mode = api::next_episode_mode(s.value(NEXT[0]) != false, s.value(NEXT[1]) == true, can_disable);
+        let mut modes = vec![Choice::new("Auto-play", "autoplay"), Choice::new("Ask", "ask")];
+        if can_disable { modes.push(Choice::new("Off", "off")); }
+        episodes.push(Row::pills("next-episode", "Next episode", modes, &json!(mode), |value| {
+            Action::Next(match text(&value) { "off" => "off", "ask" => "ask", _ => "autoplay" })
+        }));
+        episodes.extend(s.inherit_row("use-profile-next-episode", &NEXT, "Use Profile Setting"));
+        if mode != "off" { episodes.extend(s.chosen(PROMPT, "Show Next Up", next_label)); }
+        episodes.extend(s.enums(INTRO, "Skip Intros"));
+        if s.has(RECAP) {
+            episodes.push(s.toggle(RECAP, "Auto-skip recaps"));
+            episodes.extend(s.inherit_row("use-profile-playback.auto_skip_recap", &[RECAP], "Use Profile Setting"));
+        }
+        episodes.push(s.toggle(CREDITS, "Skip Credits"));
+        episodes.extend(s.inherit_row("use-profile-auto-skip-credits", &[CREDITS], "Use Profile Setting"));
+        for (key, label) in [(REWIND, "Rewind on Resume"), (PASSOUT, "Still Watching Prompt")] {
+            episodes.push(Row::value(key, label, &local_label(key, &s.value(key)), Action::Choose(key, label.into())));
+        }
+        let missing = catalog::show_missing_episodes(&self.ui.saved().store.borrow());
+        episodes.push(Row::toggle("missing-episodes", "Show Missing Episodes", missing,
+            Action::Local("missing-episodes", json!(!missing))));
+        let mut reset = vec![];
+        if PLAYBACK.iter().any(|key| s.layered(key) && s.overridden(key)) {
+            reset.push(Row::value("reset-playback", "Reset playback for this device", "", Action::Confirm(
+                "Reset playback for this device?", "Use the profile’s playback choices on this TV? Your subtitle and hardware settings will stay in place.",
+                "Reset", Box::new(Action::ResetPlayback))).with("danger", true));
+        }
+        if !s.reset_notice.is_empty() { reset.push(Row::note(&s.reset_notice)); }
+        vec![
+            Group::new("Video quality", quality),
+            Group::new("Connection", connection),
+            Group::new("Audio & episodes", episodes),
+            s.skips("Video", "player.video_skip_back_seconds", "player.video_skip_forward_seconds",
+                "A newer Silo server is needed to change video skips."),
+            s.skips("Audiobooks", "player.audiobook_skip_back_seconds", "player.audiobook_skip_forward_seconds",
+                "This server cannot sync audiobook skips across devices."),
+            Group::new("Advanced", vec![Row::plain(json!({"key":"playback-advanced","kind":"value","label":"Advanced","leads":"advanced"}))]),
+            Group::new("Reset", reset),
+        ]
+    }
+
+    pub(super) fn advanced(&self, s: &State) -> Vec<Group> {
+        let mut rows = vec![
+            Row::plain(json!({"key":"playback-advanced-back","kind":"value","label":"Playback","leads":"playback"})),
+        ];
+        for (key, label) in [(HDR, "HDR"), (VISION, "Dolby Vision")] {
+            if self.video_supported(s, key) { rows.push(s.toggle(key, label)); }
+        }
+        let store = self.ui.saved().store.borrow();
+        rows.push(local_pills("force-audio-passthrough", "Force Audio Passthrough", local::local_force_audio_passthrough(&store),
+            &[("off","Off"), ("auto","Auto"), ("dts","DTS"), ("dts_truehd","DTS + TrueHD")]));
+        vec![Group::new("Advanced", rows)]
+    }
+}

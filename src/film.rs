@@ -1,0 +1,624 @@
+//! A film's page, and a series' with its seasons and episodes. Places are the web app's (`web/film*.json`, `web/series*.json`);
+//! on a film's page a part that is missing closes the gap, as there.
+use crate::action::Action;
+use crate::draw::*;
+use crate::pages::{Did, Screen};
+use crate::pictures::Fit;
+use crate::view::{Data, Episode, Film, Left, Part};
+use crate::Key;
+use std::time::Instant;
+
+const LEFT: f32 = 100.0;
+const PANEL: Ink = rgb(16, 17, 19);
+const PILL: Ink = rgb(27, 28, 30);
+/// The lowest a focused part may end: the page moves up until it does.
+const LOWEST: f32 = 842.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Zone { Buttons, Seasons, Episodes, Cast, Trailers, Similar, Details }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Button { Play, Restart, List, Options, More }
+
+pub struct Page {
+    pub data: Film,
+    zone: Zone,
+    /// The button by what it does, so one that comes later doesn't take the focus.
+    button: Button,
+    /// Which part each row stands at: cast, trailers, similar.
+    at: [usize; 3],
+    slides: [Move; 3],
+    open: [Move; 5],
+    scroll: Move,
+    /// The season shown and the episode it stands at.
+    season: usize,
+    episode: usize,
+    /// The viewer went to the seasons: what the server says later moves them nowhere.
+    chosen: bool,
+    /// An episode had the focus: the page is about it.
+    met: bool,
+    tabs: Move,
+    tiles: Move,
+    /// The pointer chose what has the focus: nothing moves under it.
+    pointed: bool,
+}
+/// Where the pointer is. The three rows follow `ROW` in the order of `Page::at`.
+const BUTTON: u8 = 0;
+const SEASON: u8 = 1;
+const EPISODE: u8 = 2;
+const ROW: u8 = 3;
+/// An episode with the focus stands in the middle of the screen.
+const TILE: (f32, f32) = (784.0, 392.0);
+/// Where each part begins on the unscrolled page.
+struct Places { tagline: f32, overview: Vec<String>, over: f32, stars: f32, credit: f32, choices: f32, buttons: f32, cast: f32, trailers: f32, similar: f32, details: f32 }
+
+const STEPS: [(f32, f32); 3] = [(200.0, 244.0), (464.0, 512.0), (176.0, 216.0)];
+
+impl Page {
+    pub fn new(data: Film, now: Instant) -> Page {
+        let mut p = Page { data, season: 0, episode: 0, chosen: false, met: false, tabs: Move::at(0.0), tiles: Move::at(0.0), zone: Zone::Buttons, button: Button::Play, at: [0; 3], slides: [Move::at(0.0); 3], open: [Move::at(0.0); 5], scroll: Move::at(0.0), pointed: false };
+        p.open[0] = Move::at(1.0);
+        p.settle(None, now);
+        p
+    }
+    /// The season and episode the page stands at: the ones the viewer is on, else what the server offers.
+    fn settle(&mut self, previous: Option<&Film>, now: Instant) {
+        let Some(s) = self.data.series.as_ref().filter(|s| !s.seasons.is_empty()) else {
+            if matches!(self.zone, Zone::Seasons | Zone::Episodes) { self.zone = Zone::Buttons }
+            self.chosen = false;
+            return
+        };
+        let old = previous.and_then(|d| d.series.as_ref()).and_then(|series| series.seasons.get(self.season));
+        let same = old.filter(|_| self.chosen).and_then(|season| {
+            let on = season.episodes.get(self.episode);
+            if let Some(item) = on.filter(|e| !e.id.is_empty()) {
+                return s.seasons.iter().enumerate().find_map(|(n, row)| {
+                    row.episodes.iter().position(|e| e.id == item.id).map(|at| (n, at))
+                });
+            }
+            // An empty season and an unavailable tile have no episode ID.
+            // Keep a deliberate pick only while that same gap is present.
+            let n = s.seasons.iter().position(|row| row.label == season.label)?;
+            let rows = &s.seasons[n].episodes;
+            match on {
+                None => rows.is_empty().then_some((n, 0)),
+                Some(gap) => rows.iter().position(|e| e.id.is_empty() && e.title == gap.title && e.meta == gap.meta).map(|at| (n, at)),
+            }
+        });
+        (self.season, self.episode) = same.unwrap_or_else(|| {
+            let n = s.season.min(s.seasons.len() - 1);
+            let season = &s.seasons[n];
+            (n, season.at.min(season.episodes.len().saturating_sub(1)))
+        });
+        if self.zone == Zone::Episodes && s.seasons[self.season].episodes.is_empty() { self.zone = Zone::Seasons }
+        if !self.pointed || same.is_none() { self.tiles.go(self.episode as f32 * TILE.1, 0, now) }
+    }
+    fn on(&self) -> Option<&Episode> { self.data.series.as_ref()?.seasons.get(self.season)?.episodes.get(self.episode) }
+    /// The facts, the words and the rest of a run: the episode's or the title's own.
+    fn about(&self) -> (&[Part], &str, Option<&Left>) {
+        let d = &self.data;
+        match self.on() {
+            Some(e) if self.met || d.series.as_ref().is_some_and(|s| s.started) => (if e.parts.is_empty() { &d.parts } else { &e.parts }, if self.met && !e.overview.is_empty() { &e.overview } else { &d.overview }, e.left.as_ref()),
+            _ => (&d.parts, &d.overview, d.left.as_ref()),
+        }
+    }
+    /// The engine reads what this episode would play with.
+    fn told(&mut self) -> Did {
+        // The remote can enter a season before its first episode arrives.
+        // That blank selection needs the same recovery as a pointer pick.
+        self.chosen = true;
+        Did::Call(Action::one("seriesOn", self.on().map_or("", |e| e.id.as_str())))
+    }
+    fn take(&mut self, data: Film, now: Instant) {
+        let previous = std::mem::replace(&mut self.data, data);
+        self.settle(Some(&previous), now);
+        if !self.buttons().iter().any(|b| b.0 == self.button) { self.button = Button::Play }
+        for r in 0..3 { self.at[r] = self.at[r].min(self.count(r).saturating_sub(1)) }
+        self.follow(now);
+    }
+    fn count(&self, r: usize) -> usize { match r { 0 => self.data.cast.len(), 1 => self.data.trailers.len(), _ => self.data.similar.as_ref().map_or(0, |s| s.cards.len()) } }
+    fn buttons(&self) -> Vec<(Button, Icon, &str)> {
+        let d = &self.data;
+        let (words, resume) = self.on().filter(|e| !e.play.is_empty()).map_or((if d.resume { "Resume" } else { "Play" }, d.resume), |e| (&e.play, e.resume));
+        let mut all = vec![(Button::Play, Icon::Play, words)];
+        if resume { all.push((Button::Restart, Icon::Restart, "Start Over")) }
+        all.push(if d.listed { (Button::List, Icon::Bookmarked, "In Watchlist") } else { (Button::List, Icon::Bookmark, "Watchlist") });
+        if d.options { all.push((Button::Options, Icon::Gear, "Options")) }
+        all.push((Button::More, Icon::More, "More"));
+        all
+    }
+    fn zones(&self) -> Vec<Zone> {
+        let mut z = vec![Zone::Buttons];
+        if let Some(s) = self.data.series.as_ref().filter(|s| !s.seasons.is_empty()) { z.push(Zone::Seasons); if s.seasons.get(self.season).is_some_and(|s| !s.episodes.is_empty()) { z.push(Zone::Episodes) } }
+        for (r, zone) in [Zone::Cast, Zone::Trailers, Zone::Similar].into_iter().enumerate() { if self.count(r) > 0 { z.push(zone) } }
+        if !self.data.facts.is_empty() { z.push(Zone::Details) }
+        z
+    }
+    fn row(&self) -> Option<usize> { match self.zone { Zone::Cast => Some(0), Zone::Trailers => Some(1), Zone::Similar => Some(2), _ => None } }
+
+    fn places(&self) -> Places {
+        let d = &self.data;
+        // A series' page keeps its height: nothing under the hero moves as the focus goes from episode to episode.
+        if d.series.is_some() {
+            let cast = 1022.0;
+            let trailers = cast + if d.cast.is_empty() { 0.0 } else { 442.0 };
+            let similar = trailers + if d.trailers.is_empty() { 0.0 } else { 425.0 };
+            return Places { tagline: 0.0, overview: wrap(self.about().1, 1080.0, face(22, 400), 3), over: 259.0, stars: 381.0, credit: 429.0, choices: 472.0, buttons: 538.0, cast, trailers, similar, details: similar + if self.count(2) == 0 { 0.0 } else { 499.0 } };
+        }
+        let tagline = 336.0;
+        let over = tagline + if d.tagline.is_empty() { 0.0 } else { 42.0 };
+        let overview = wrap(&d.overview, 1080.0, face(22, 400), 3);
+        let stars = over + if overview.is_empty() { 0.0 } else { overview.len() as f32 * 30.0 + 16.0 };
+        let credit = stars + if d.rating >= 0.0 { 48.0 } else { 0.0 };
+        let choices = credit + if d.credit.is_empty() { 0.0 } else { 44.0 };
+        let buttons = choices + if d.choices.is_empty() { 0.0 } else { 74.0 };
+        let cast = buttons + 114.0;
+        let trailers = cast + if d.cast.is_empty() { 0.0 } else { 442.0 };
+        let similar = trailers + if d.trailers.is_empty() { 0.0 } else { 425.0 };
+        let details = similar + if self.count(2) == 0 { 0.0 } else { 499.0 };
+        Places { tagline, overview, over, stars, credit, choices, buttons, cast, trailers, similar, details }
+    }
+    /// Moves the page and the row to the part with the focus.
+    fn follow(&mut self, now: Instant) {
+        if self.pointed { return }
+        let p = self.places();
+        let low = match self.zone {
+            Zone::Buttons | Zone::Seasons | Zone::Episodes => 0.0,
+            Zone::Cast => {
+                let who = &self.data.cast[self.at[0]];
+                let lines = wrap(&who.name, 200.0, face(24, 600), 2).len() + wrap(&who.role, 200.0, face(24, 400), 2).len();
+                p.cast + 285.0 + lines.min(3) as f32 * 31.0
+            }
+            Zone::Trailers => p.trailers + 361.0,
+            Zone::Similar => p.similar + 430.0,
+            Zone::Details => p.details + 77.0 * self.data.facts.len() as f32 + 60.0,
+        };
+        self.scroll.go((low - LOWEST).max(0.0), 170, now);
+        if let Some(r) = self.row() {
+            let (w, step) = STEPS[r];
+            let most = (self.count(r) as f32 * step - (step - w) - 1720.0).max(0.0);
+            self.slides[r].go((self.at[r] as f32 * step + w / 2.0 - 860.0).clamp(0.0, most).round(), 110, now);
+        }
+        self.tiles.go(self.episode as f32 * TILE.1, 110, now);
+        let tabs = self.tab_places();
+        if let Some((x, w)) = tabs.get(self.season) {
+            let all = tabs.last().map_or(0.0, |t| t.0 + t.1);
+            self.tabs.go((x + w / 2.0 - 860.0).clamp(0.0, (all - 1720.0).max(0.0)).round(), 110, now);
+        }
+        // Play says which episode it starts while the focus is on one.
+        let on = match self.zone { Zone::Buttons => Some(self.button), Zone::Episodes => Some(Button::Play), _ => None };
+        for (n, b) in [Button::Play, Button::Restart, Button::List, Button::Options, Button::More].into_iter().enumerate() {
+            self.open[n].go((on == Some(b)) as u8 as f32, 160, now);
+        }
+    }
+
+    fn tab_places(&self) -> Vec<(f32, f32)> {
+        let mut x = 0.0;
+        self.data.series.iter().flat_map(|s| &s.seasons).map(|s| { let w = wide(&s.label, face(24, 600)).round() + 48.0; x += w + 14.0; (x - w - 14.0, w) }).collect()
+    }
+
+    fn step(&mut self, key: Key, now: Instant) -> Did {
+        self.pointed &= key == Key::Ok;
+        let zones = self.zones();
+        let z = zones.iter().position(|z| *z == self.zone).unwrap_or(0);
+        match (key, self.row()) {
+            (Key::Left | Key::Right, None) if self.zone == Zone::Seasons => {
+                let seasons = &self.data.series.as_ref().unwrap().seasons;
+                let n = self.season as i32 + if key == Key::Right { 1 } else { -1 };
+                let Some(season) = seasons.get(n.max(-1) as usize).filter(|_| n >= 0) else { return Did::Nothing };
+                (self.season, self.episode, self.chosen) = (n as usize, season.at.min(season.episodes.len().saturating_sub(1)), true);
+                self.tiles = Move::at(self.episode as f32 * TILE.1);
+                self.follow(now);
+                return self.told();
+            }
+            (Key::Left | Key::Right, None) if self.zone == Zone::Episodes => {
+                let most = self.data.series.as_ref().unwrap().seasons[self.season].episodes.len();
+                match key { Key::Left if self.episode > 0 => self.episode -= 1, Key::Right if self.episode + 1 < most => self.episode += 1, _ => return Did::Nothing }
+                self.chosen = true;
+                self.follow(now);
+                return self.told();
+            }
+            (Key::Ok, None) if self.zone == Zone::Seasons => { if !zones.contains(&Zone::Episodes) { return self.told() } self.zone = Zone::Episodes }
+            (Key::Ok, None) if self.zone == Zone::Episodes => return self.play(false),
+            (Key::Up, _) if z == 0 => return Did::Up,
+            (Key::Down, _) if z + 1 < zones.len() => self.zone = zones[z + 1],
+            (Key::Up, _) if z > 0 => self.zone = zones[z - 1],
+            (Key::Left, Some(r)) if self.at[r] > 0 => self.at[r] -= 1,
+            (Key::Right, Some(r)) if self.at[r] + 1 < self.count(r) => self.at[r] += 1,
+            (Key::Left | Key::Right, None) if self.zone == Zone::Buttons => {
+                let all = self.buttons();
+                let n = all.iter().position(|b| b.0 == self.button).unwrap_or(0) as i32 + if key == Key::Right { 1 } else { -1 };
+                match all.get(n.max(-1) as usize) { Some(b) if n >= 0 => self.button = b.0, _ => return Did::Nothing }
+            }
+            (Key::Ok, None) if self.zone == Zone::Buttons => return match self.button {
+                Button::List => {
+                    self.data.listed = !self.data.listed;
+                    let name = if self.data.series.is_some() { "seriesList" } else { "watchlist" };
+                    Did::Call(Action::two(name, self.data.id.as_str(), self.data.listed))
+                }
+                Button::Play => self.play(false),
+                Button::Restart => self.play(true),
+                Button::Options => Did::Call(Action::one(if self.data.series.is_some() { "seriesOptions" } else { "options" }, self.data.id.as_str())),
+                Button::More => Did::Call(Action::one(if self.data.series.is_some() { "seriesMore" } else { "more" }, self.data.id.as_str())),
+            },
+            (Key::Ok, Some(0)) => return self.data.cast.get(self.at[0]).filter(|p| !p.id.is_empty()).map_or(Did::Nothing, |p| Did::Open(("grid".into(), format!("person:{}", p.id)))),
+            (Key::Ok, Some(1)) => return Did::Call(Action::two("trailer", self.data.id.as_str(), self.at[1])),
+            (Key::Ok, Some(2)) => return self.data.similar.as_ref().and_then(|s| s.cards.get(self.at[2])).map_or(Did::Nothing, |c| Did::Open(c.open.clone())),
+            _ => return Did::Nothing,
+        }
+        if self.zone == Zone::Episodes { (self.met, self.chosen) = (true, true) }
+        self.follow(now);
+        if matches!(self.zone, Zone::Seasons | Zone::Episodes) && self.on().is_none_or(|e| e.id.is_empty()) {
+            return self.told()
+        }
+        Did::Moved
+    }
+    /// The seasons only answer a press: they are on the way from the buttons to the episodes.
+    fn at_spot(&mut self, (part, n): Spot, press: bool) -> Did {
+        let seasons = self.data.series.as_ref().map_or(&[][..], |s| &s.seasons);
+        match part {
+            BUTTON => { let Some(b) = self.buttons().get(n).map(|b| b.0) else { return Did::Nothing }; (self.zone, self.button) = (Zone::Buttons, b) }
+            SEASON if press => {
+                let Some(season) = seasons.get(n) else { return Did::Nothing };
+                if n != self.season {
+                    self.episode = season.at.min(season.episodes.len().saturating_sub(1));
+                    self.tiles = Move::at(self.episode as f32 * TILE.1);
+                }
+                (self.zone, self.season, self.chosen, self.pointed) = (Zone::Seasons, n, true, true);
+                return self.told();
+            }
+            EPISODE => {
+                if seasons.get(self.season).is_none_or(|s| n >= s.episodes.len()) { return Did::Nothing }
+                (self.zone, self.episode, self.met, self.chosen, self.pointed) = (Zone::Episodes, n, true, true, true);
+                return self.told();
+            }
+            ROW.. => {
+                let r = (part - ROW) as usize;
+                if r > 2 || n >= self.count(r) { return Did::Nothing }
+                self.at[r] = n;
+                self.zone = [Zone::Cast, Zone::Trailers, Zone::Similar][r];
+            }
+            _ => return Did::Nothing,
+        }
+        self.pointed = true;
+        Did::Moved
+    }
+    /// `again`: from the start.
+    fn play(&self, again: bool) -> Did {
+        if self.data.series.is_none() { return Did::Call(Action::two("play", self.data.id.as_str(), again)) }
+        match self.on() {
+            Some(e) if !e.id.is_empty() => Did::Call(Action::two("playEpisode", e.id.as_str(), again)),
+            Some(_) => Did::Say("The server doesn't have this episode.".into()),
+            None => Did::Nothing,
+        }
+    }
+}
+impl Screen for Page {
+    fn key(&mut self, key: Key, now: Instant) -> Did { self.step(key, now) }
+    fn point(&mut self, at: Spot, press: bool, _: Instant) -> Did { self.at_spot(at, press) }
+    fn renew(&mut self, data: Data, now: Instant) { if let Data::Film(d) = data { self.take(*d, now) } }
+    fn renew_front(&mut self, data: Data, now: Instant) -> Did {
+        let gap = self.chosen && self.on().is_none_or(|episode| episode.id.is_empty());
+        self.renew(data, now);
+        if gap && self.on().is_some_and(|episode| !episode.id.is_empty()) { self.told() }
+        else { Did::Nothing }
+    }
+    fn barred(&self) -> bool { false }
+    fn still(&self) -> Option<&str> { self.data.backdrop.as_deref().filter(|_| self.data.series.is_none()) }
+    fn moving(&self, now: Instant) -> bool { self.scroll.moving(now) || self.slides.iter().chain(&self.open).chain([&self.tabs, &self.tiles]).any(|m| m.moving(now)) }
+
+    fn draw(&mut self, ui: &mut Ui) {
+        let now = ui.now;
+        if self.data.series.is_some() {
+            let up = self.scroll.px(now);
+            if let Some(p) = self.data.backdrop.as_deref().and_then(|b| ui.art.get(b, 1920, 608, Fit::Series, now)).filter(|_| up < 608.0) { picture(p, 0.0, -up, 1920.0, 608.0, 0.0, p.shown) }
+            if up < 1000.0 { self.seasons(ui, up) }
+        } else if let Some(p) = self.data.backdrop.as_deref().and_then(|b| ui.art.get(b, 1920, 1080, Fit::Film, now)) { picture(p, 0.0, 0.0, 1920.0, 1080.0, 0.0, p.shown) }
+        let p = self.places();
+        let up = self.scroll.px(now);
+        if up < 700.0 { self.top(ui, &p, up) }
+        self.cast(ui, p.cast - up);
+        self.trailers(ui, p.trailers - up);
+        self.similar(ui, p.similar - up);
+        self.details(p.details - up);
+    }
+}
+impl Page {
+    fn seasons(&self, ui: &mut Ui, up: f32) {
+        let Some(series) = &self.data.series else { return };
+        let from = LEFT - self.tabs.px(ui.now);
+        for (n, ((x, w), season)) in self.tab_places().into_iter().zip(&series.seasons).enumerate() {
+            let (x, y, here) = (from + x, 618.0 - up, n == self.season);
+            if !(-400.0..1920.0).contains(&x) { continue }
+            spot(x, y, w, 52.0, (SEASON, n));
+            let on = here && self.zone == Zone::Seasons && !ui.away;
+            if on { glow(x, y, w, 52.0, 26.0); fill(x - 2.0, y - 2.0, w + 4.0, 56.0, 28.0, white(0.88)) }
+            fill(x, y, w, 52.0, 26.0, if on { TEXT } else if here { white(0.2) } else { PANEL });
+            put(&season.label, x + 24.0, y + 12.0, face(24, if here { 600 } else { 500 }), if on { rgb(8, 9, 10) } else if here { white(1.0) } else { GREY });
+        }
+        let Some(season) = series.seasons.get(self.season) else { return };
+        let from = TILE.0 - self.tiles.px(ui.now);
+        for (n, e) in season.episodes.iter().enumerate() {
+            let (x, y) = (from + n as f32 * TILE.1, 696.0 - up);
+            if !(-352.0 - TILE.1..1920.0 + TILE.1).contains(&x) { continue }
+            let here = n == self.episode;
+            spot(x, y, 352.0, 270.0, (EPISODE, n));
+            let on = here && self.zone == Zone::Episodes && !ui.away;
+            let b = if on { (x - 8.0, y - 5.0, 368.0, 207.0) } else { (x, y, 352.0, 198.0) };
+            if on { glow(b.0, b.1, b.2, b.3, 16.0); fill(b.0 - 3.0, b.1 - 3.0, b.2 + 6.0, b.3 + 6.0, 19.0, white(0.92)) }
+            ui.art(e.image.as_deref().unwrap_or(""), (352, 198), b, 16.0, rgb(26, 29, 39));
+            // The others step back.
+            let light = if here { 1.0 } else { 0.78 };
+            over(e.progress, e.watched, b.0, b.1, b.2, b.3);
+            if !here { fill(b.0, b.1, b.2, b.3, 16.0, [7.0 / 255.0, 8.0 / 255.0, 9.0 / 255.0, 0.42]) }
+            if !e.badge.is_empty() {
+                let w = wide(&e.badge, face(22, 600)).round() + 20.0;
+                fill(x + 10.0, y + 10.0, w, 34.0, 17.0, [0.0, 0.0, 0.0, 0.72]);
+                put(&e.badge, x + 20.0, y + 14.0, face(22, 600), TEXT);
+            }
+            put(&cut(&e.title, 352.0, face(22, 600)), x, y + 211.0, face(22, 600), white(light));
+            put(&cut(&e.meta, 352.0, face(22, 400)), x, y + 240.0, face(22, 400), faint(GREY, light));
+        }
+    }
+
+    fn top(&self, ui: &mut Ui, p: &Places, up: f32) {
+        let d = &self.data;
+        let soft = faint(TEXT, 0.88);
+        let logo = d.logo.as_deref().unwrap_or("");
+        let (parts, _, rest) = self.about();
+        // The line of facts of a series is higher up.
+        let line = if d.series.is_some() { 77.0 } else { 0.0 };
+        if d.series.is_some() {
+            if logo.is_empty() || ui.art.failed(logo, 500, 120, Fit::Whole) { put(&cut(&d.title, 1400.0, face(72, 900)), LEFT, 112.0 - up, face(72, 900), TEXT); }
+            else if let Some(p) = ui.art.get(logo, 500, 120, Fit::Whole, ui.now) { picture(p, LEFT, 195.0 - p.h - up, p.w, p.h, 0.0, p.shown) }
+        } else if logo.is_empty() || ui.art.failed(logo, 500, 156, Fit::Whole) {
+            put(&cut(&d.title, 1400.0, face(76, 900)), LEFT, 180.0 - up, face(76, 900), TEXT);
+        } else if let Some(p) = ui.art.get(logo, 500, 156, Fit::Whole, ui.now) { picture(p, LEFT, 272.0 - p.h - up, p.w, p.h, 0.0, p.shown) }
+        let mut x = LEFT;
+        if !d.chip.is_empty() {
+            let w = spaced_wide(&d.chip, face(22, 900), 1.0).round() + 1.0 + 16.0;
+            outline(x, 288.0 - line - up, w, 32.0, 3.0, 1.0, white(0.7), white(0.0));
+            spaced(&d.chip, x + 8.0, 291.0 - line - up, face(22, 900), soft, 1.0);
+            x += w + 12.0;
+        }
+        let how = Facts { plain: soft, score: white(1.0), dot: white(0.45), mark: white(0.72), before: 12.0, after: 12.0, logo: (129, 17), logo_gap: 10.0, dot_face: face(24, 600) };
+        x = facts(ui, &how, parts, x, 289.0 - line - up, 1500.0);
+        if let Some(l) = rest {
+            ui.icon(Icon::Ring((l.part * 100.0).round() as u8), x + 14.0, 290.0 - line - up, 28, 28, white(1.0));
+            put(&l.text, x + 50.0, 289.0 - line - up, face(24, 600), white(1.0));
+        }
+        put(&cut(&d.tagline, 1080.0, face(24, 400)), LEFT, p.tagline - 1.0 - up, face(24, 400), faint(TEXT, 0.72));
+        for (n, line) in p.overview.iter().enumerate() { put(line, LEFT, p.over + 2.0 + n as f32 * 30.0 - up, face(22, 400), TEXT); }
+        if d.rating >= 0.0 {
+            // The server counts halves: 1 to 10.
+            for n in 0..5 {
+                let (x, y, part) = (114.0 + n as f32 * 32.0, p.stars + 8.0 - up, d.rating / 2.0 - n as f32);
+                if part < 1.0 { ui.icon(Icon::Star, x, y, 24, 24, white(0.28)) }
+                if part <= 0.0 { continue }
+                if part < 1.0 { plx_gfx::gfx::clip_set(x, y, 12.0, 24.0) }
+                ui.icon(Icon::Star, x, y, 24, 24, rgb(245, 200, 76));
+                if part < 1.0 { plx_gfx::gfx::clip_clear() }
+            }
+            put(if d.rating > 0.0 { "Rated" } else { "Rate" }, 280.0, p.stars + 7.0 - up, face(22, 500), GREY);
+        }
+        put(&d.credit, LEFT, p.credit - 1.0 - up, face(22, 500), white(0.62));
+        let mut x = LEFT;
+        for (label, value) in &d.choices {
+            spaced(label, x, p.choices - up, face(22, 700), faint(TEXT, 0.6), 1.0);
+            let value = cut(value, 420.0, face(22, 400));
+            put(&value, x, p.choices + 28.0 - up, face(22, 400), faint(TEXT, 0.82));
+            x += wide(&value, face(22, 400)).round().max(spaced_wide(label, face(22, 700), 1.0).round() + 1.0).max(120.0) + 44.0;
+        }
+        let (mut x, y) = (LEFT, p.buttons - up);
+        for (at, (b, icon, label)) in self.buttons().into_iter().enumerate() {
+            let n = [Button::Play, Button::Restart, Button::List, Button::Options, Button::More].iter().position(|o| *o == b).unwrap();
+            let open = self.open[n].now(ui.now);
+            let main = b == Button::Play;
+            // On a series Play says more, with more room on both sides.
+            let room = if main && d.series.is_some() { 14.0 } else { 0.0 };
+            let w = (50.0 + (wide(label, face(24, 600)) + 9.0 + 2.0 * room) * open).round();
+            let on = !ui.away && self.zone == Zone::Buttons && self.button == b;
+            spot(x, y, w, 50.0, (BUTTON, at));
+            if on {
+                glow(x, y, w, 50.0, 25.0);
+                fill(x - 4.0, y - 4.0, w + 8.0, 58.0, 29.0, if main { TEXT } else { white(0.94) });
+            }
+            fill(x, y, w, 50.0, 25.0, if main { TEXT } else { PILL });
+            let ink = if main { rgb(8, 9, 10) } else { TEXT };
+            ui.icon(icon, x + 15.0, y + 15.0, 20, 20, ink);
+            if open > 0.5 { put(label, x + 44.0 + room, y + 11.0, face(24, 600), faint(ink, (open - 0.5) * 2.0)); }
+            x += w + 18.0;
+        }
+    }
+
+    fn cast(&self, ui: &mut Ui, y: f32) {
+        if self.data.cast.is_empty() || !(-420.0..1080.0).contains(&y) { return }
+        put("Cast & Crew", LEFT, y - 2.0, face(36, 600), TEXT);
+        let from = LEFT - self.slides[0].px(ui.now);
+        for (n, who) in self.data.cast.iter().enumerate() {
+            let x = from + n as f32 * 244.0;
+            if !(-444.0..2164.0).contains(&x) { continue }
+            spot(x, y + 69.0, 200.0, 280.0, (ROW, n));
+            let on = !ui.away && self.zone == Zone::Cast && self.at[0] == n;
+            if on { glow(x, y + 69.0, 200.0, 200.0, 100.0); fill(x - 2.0, y + 67.0, 204.0, 204.0, 102.0, white(0.88)) }
+            // The web app shows the upper part of a portrait: its top is the circle's top.
+            match ui.art.get(&who.photo, 200, 300, Fit::Cover, ui.now) {
+                Some(p) => { fill(x, y + 69.0, 200.0, 200.0, 100.0, PANEL); plx_gfx::gfx::draw_tex_uv(p.tex, [0.0, 0.0, 1.0, 2.0 / 3.0], x, y + 69.0, 200.0, 200.0, 100.0, white(p.shown).as_ptr()) }
+                None => fill(x, y + 69.0, 200.0, 200.0, 100.0, PANEL),
+            }
+            let mut line = y + 286.0;
+            for (words, f, ink) in [(&who.name, face(24, 600), TEXT), (&who.role, face(24, 400), GREY)] {
+                for l in wrap(words, 200.0, f, 2) { centred(&l, x + 100.0, line, f, ink); line += 31.0 }
+            }
+        }
+    }
+
+    fn trailers(&self, ui: &mut Ui, y: f32) {
+        if self.data.trailers.is_empty() || !(-420.0..1080.0).contains(&y) { return }
+        put("Trailers & More", LEFT, y - 2.0, face(36, 600), TEXT);
+        let from = LEFT - self.slides[1].px(ui.now);
+        for (n, t) in self.data.trailers.iter().enumerate() {
+            let (x, top) = (from + n as f32 * 512.0, y + 55.0);
+            if !(-976.0..2432.0).contains(&x) { continue }
+            spot(x, top, 464.0, 310.0, (ROW + 1, n));
+            if !ui.away && self.zone == Zone::Trailers && self.at[1] == n { glow(x, top, 464.0, 261.0, 18.0); fill(x - 2.0, top - 2.0, 468.0, 265.0, 20.0, white(0.88)) }
+            ui.art(&t.image, (464, 261), (x, top, 464.0, 261.0), 18.0, PANEL);
+            if !t.length.is_empty() {
+                let w = wide(&t.length, face(22, 400)).round() + 12.0;
+                fill(x + 458.0 - w, top + 227.0, w, 28.0, 4.0, [0.0, 0.0, 0.0, 0.7]);
+                put(&t.length, x + 464.0 - w, top + 228.0, face(22, 400), TEXT);
+            }
+            put(&cut(&t.title, 464.0, face(24, 600)), x, top + 276.0, face(24, 600), TEXT);
+        }
+    }
+
+    fn similar(&self, ui: &mut Ui, y: f32) {
+        let Some(row) = self.data.similar.as_ref().filter(|_| (-500.0..1080.0).contains(&y)) else { return };
+        put(&row.title, LEFT, y - 2.0, face(36, 600), TEXT);
+        let from = LEFT - self.slides[2].px(ui.now);
+        for (n, card) in row.cards.iter().enumerate() {
+            let (x, top) = (from + n as f32 * 216.0, y + 81.0);
+            if !(-392.0..2136.0).contains(&x) { continue }
+            spot(x, top, 176.0, 330.0, (ROW + 2, n));
+            let on = !ui.away && self.zone == Zone::Similar && self.at[2] == n;
+            crate::draw::card(ui, card, x, top, (176.0, 264.0), (6.0, 9.0), on);
+        }
+    }
+
+    fn details(&self, y: f32) {
+        if self.data.facts.is_empty() || y > 1080.0 { return }
+        put("Details", LEFT, y - 2.0, face(36, 600), TEXT);
+        for (n, (label, value)) in self.data.facts.iter().enumerate() {
+            let top = y + 45.0 + n as f32 * 77.0;
+            if n > 0 { fill(LEFT, top, 1400.0, 2.0, 0.0, white(0.08)) }
+            spaced(label, LEFT, top + 25.0, face(24, 700), GREY, 2.0);
+            put(&cut(value, 1056.0, face(24, 400)), 444.0, top + 25.0, face(24, 400), TEXT);
+        }
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn series(seasons: &[(&str, &[&str], usize)], season: usize) -> Film {
+        let seasons = seasons.iter().map(|(label, ids, at)| {
+            let episodes = ids.iter().map(|id| json!({
+                "id":id, "title":id, "meta":"", "progress":0, "watched":false, "badge":"",
+                "parts":[], "overview":"", "play":"", "resume":false
+            })).collect::<Vec<_>>();
+            json!({"label":label, "episodes":episodes, "at":at})
+        }).collect::<Vec<_>>();
+        serde_json::from_value(json!({
+            "id":"s", "title":"S", "chip":"", "parts":[], "tagline":"", "overview":"",
+            "rating":0, "credit":"", "choices":[], "resume":false, "listed":false, "options":false,
+            "cast":[], "trailers":[], "facts":[], "series":{"started":false, "season":season, "seasons":seasons}
+        })).unwrap()
+    }
+
+    #[test]
+    fn film_and_series_buttons_keep_ids_and_boolean_flags_distinct() {
+        let now = Instant::now();
+        let id = "a\"b,\\c\nλ";
+        let episode = "e:1";
+        for episodic in [false, true] {
+            let mut data = series(&[("One", &[episode], 0)], 0);
+            if !episodic { data.series = None; }
+            data.id = id.into();
+            data.resume = true;
+            data.options = true;
+            let mut page = Page::new(data, now);
+            let (play, target, list, options, more) = if episodic {
+                ("playEpisode", episode, "seriesList", "seriesOptions", "seriesMore")
+            } else { ("play", id, "watchlist", "options", "more") };
+            assert_eq!(page.key(Key::Ok, now), Did::Call(Action::two(play, target, false)));
+            page.key(Key::Right, now);
+            assert_eq!(page.key(Key::Ok, now), Did::Call(Action::two(play, target, true)));
+            page.key(Key::Right, now);
+            for flag in [true, false] {
+                assert_eq!(page.key(Key::Ok, now), Did::Call(Action::two(list, id, flag)));
+            }
+            for name in [options, more] {
+                page.key(Key::Right, now);
+                assert_eq!(page.key(Key::Ok, now), Did::Call(Action::one(name, id)));
+            }
+        }
+    }
+
+    #[test]
+    fn trailer_selection_keeps_the_series_id_and_numeric_position() {
+        let now = Instant::now();
+        let mut data = series(&[("One", &["e1"], 0)], 0);
+        data.trailers = vec![crate::view::Trailer { title: String::new(), image: String::new(), length: String::new() }; 2];
+        let mut page = Page::new(data, now);
+        assert_eq!(page.at_spot((ROW + 1, 1), true), Did::Moved);
+        assert_eq!(page.key(Key::Ok, now), Did::Call(Action::two("trailer", "s", 1)));
+    }
+
+    #[test]
+    fn remote_down_to_empty_season_restores_actions_when_the_episodes_arrive() {
+        let now = Instant::now();
+        let mut page = Page::new(series(&[("One", &[], 0)], 0), now);
+        assert_eq!(page.key(Key::Down, now), Did::Call(Action::one("seriesOn", "")));
+        let update = Data::Film(Box::new(series(&[("One", &["e1"], 0)], 0)));
+        assert_eq!(page.renew_front(update, now), Did::Call(Action::one("seriesOn", "e1")));
+    }
+
+    #[test]
+    fn a_removed_start_over_button_moves_focus_back_to_play() {
+        let now = Instant::now();
+        let mut data = series(&[("One", &["e1"], 0)], 0);
+        data.resume = true;
+        let mut page = Page::new(data.clone(), now);
+        page.key(Key::Right, now);
+        assert!(page.button == Button::Restart);
+        data.resume = false;
+        page.take(data, now);
+        assert!(page.button == Button::Play);
+    }
+
+    #[test]
+    fn a_gap_becoming_playable_restores_episode_actions_once() {
+        let now = Instant::now();
+        let mut page = Page::new(series(&[("One", &["e1",""], 0)], 0), now);
+        assert_eq!(page.at_spot((EPISODE, 1), true), Did::Call(Action::one("seriesOn", "")));
+        let update = || Data::Film(Box::new(series(&[("One", &["e1","e2"], 1)], 0)));
+        assert_eq!(page.renew_front(update(), now), Did::Call(Action::one("seriesOn", "e2")));
+        assert_eq!(page.renew_front(update(), now), Did::Nothing);
+    }
+
+    #[test]
+    fn removed_focus_uses_the_offer_instead_of_clamping_the_previous_index() {
+        let now = Instant::now();
+        let mut page = Page::new(series(&[("One", &["e1","e2","e3"], 0)], 0), now);
+        page.at_spot((EPISODE, 2), true);
+        page.take(series(&[("One", &["e1","e2"], 0)], 0), now);
+        assert_eq!(page.play(false), Did::Call(Action::two("playEpisode", "e1", false)));
+    }
+
+    #[test]
+    fn a_chosen_episode_follows_its_id_across_seasons_then_uses_the_offered_season() {
+        let now = Instant::now();
+        let mut page = Page::new(series(&[("One", &["e1","e2"], 0)], 0), now);
+        page.at_spot((EPISODE, 1), true);
+        page.take(series(&[("One", &["e1"], 0), ("Two", &["e2"], 0)], 0), now);
+        assert_eq!(page.on().unwrap().id, "e2");
+        page.take(series(&[("One", &["e1"], 0), ("Two", &["e3"], 0)], 0), now);
+        assert_eq!(page.on().unwrap().id, "e1");
+    }
+
+    #[test]
+    fn gaps_and_empty_seasons_clear_actions_and_stay_selected_on_refresh() {
+        let now = Instant::now();
+        let data = series(&[("One", &["e1",""], 0), ("Two", &[], 0)], 0);
+        let mut page = Page::new(data.clone(), now);
+        let clear = Did::Call(Action::one("seriesOn", ""));
+        assert_eq!(page.at_spot((EPISODE, 1), true), clear);
+        page.take(data.clone(), now);
+        assert!(matches!(page.play(false), Did::Say(_)));
+        assert_eq!(page.at_spot((SEASON, 1), true), clear);
+        page.take(data, now);
+        assert_eq!(page.season, 1);
+        assert_eq!(page.play(false), Did::Nothing);
+    }
+}

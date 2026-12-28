@@ -1,0 +1,275 @@
+//! Viewer-scoped page helpers. Check the original session even when a caller
+//! has kept an Rc to an older cache. A temporary viewer has a separate slot.
+use super::{Ui, VideoSettings};
+use crate::runtime::{
+    catalog::episodes::WatchMark,
+    client::{Client, Error, Request, Result, Session},
+    library::Library,
+    prefs::{settings, tracks::Resolution},
+    titles::{cards::Cards, Capabilities},
+};
+use serde_json::Value;
+use std::{cell::{RefCell, RefMut}, rc::{Rc, Weak}};
+
+struct Resources {
+    who: Session,
+    library: Library,
+    caps: Rc<Capabilities>,
+    cards: Rc<RefCell<Cards>>,
+}
+
+impl Resources {
+    fn new(ui: &Ui, who: &Session) -> Self {
+        Self {
+            who: who.clone(),
+            library: Library::new(ui.client().clone(), who.clone(), ui.spawner().clone()),
+            caps: Rc::new(Capabilities::new(who, ui.spawner())),
+            cards: Rc::new(RefCell::new(Cards::new(ui.client(), who))),
+        }
+    }
+    fn matches(&self, client: &Client, who: &Session) -> bool {
+        self.who.same_page_scope(who) && client.check(&self.who).is_ok()
+    }
+}
+
+type MarkListener = Box<dyn Fn(&Session, &WatchMark)>;
+type HomeMark = Box<dyn FnOnce(&Ui, &WatchMark)>;
+type PreparePoppedMark = Box<dyn Fn(&Session, &WatchMark) -> Option<HomeMark>>;
+type PrepareHomeMark = Box<dyn Fn(&Session, &WatchMark, Option<HomeMark>) -> Option<HomeMark>>;
+type PlaybackLoaded = Rc<dyn Fn(&Session)>;
+type Recent = Box<dyn Fn(&Session) -> Vec<Value>>;
+type Launch = Rc<dyn Fn()>;
+
+/// A concrete device list can supply a launch action bound to the exact
+/// target IDs the viewer saw. The TV can be used without any paired screens.
+pub(crate) trait Screens {
+    fn available(&self) -> bool;
+    fn launch(&self, item: &Value) -> Option<Launch>;
+}
+
+const HDR: &str = "player.hdr_enabled";
+const DOLBY_VISION: &str = "player.dolby_vision_enabled";
+
+// One saved viewer per Ui. A confirmed true differs from a missing switch:
+// only the latter may still be filled by the launch request.
+#[derive(Default)]
+struct Playback {
+    owner: Option<Session>,
+    quality: Resolution,
+    hdr: Option<bool>,
+    dolby_vision: Option<bool>,
+}
+
+impl Playback {
+    fn forget(&mut self) {
+        self.owner = None;
+        self.quality.forget();
+        self.hdr = None;
+        self.dolby_vision = None;
+    }
+
+    fn select(&mut self, who: &Session) {
+        // A new grant retires all pending reads. Within this Ui viewer
+        // lifetime only confirmed values for the same person survive it.
+        if let Some(owner) = &self.owner {
+            if owner.same_page_scope(who) { return }
+            if ["serverUrl", "userId", "profileId"].iter().all(|&key| owner.fields()[key] == who.fields()[key]) {
+                self.quality.retire();
+            } else {
+                self.forget();
+            }
+        }
+        self.owner = Some(who.clone());
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Services {
+    playback: RefCell<Playback>,
+    playback_loaded: RefCell<Option<PlaybackLoaded>>,
+    local: RefCell<Option<Rc<Resources>>>,
+    loan: RefCell<Option<Rc<Resources>>>,
+    profiles: RefCell<Option<(Weak<()>, Session, Vec<Value>)>>,
+    recent: RefCell<Option<Recent>>,
+    mark_listeners: RefCell<Vec<MarkListener>>,
+    home_mark: RefCell<Option<PrepareHomeMark>>,
+    popped_mark: RefCell<Option<PreparePoppedMark>>,
+    screens: RefCell<Option<Box<dyn Screens>>>,
+}
+
+impl Services {
+    pub(super) fn forget(&self) {
+        self.playback.borrow_mut().forget();
+        self.local.take();
+        self.loan.take();
+        self.profiles.take();
+    }
+}
+
+impl Ui {
+    fn resources(&self, who: &Session) -> Result<Rc<Resources>> {
+        self.client().check(who)?;
+        let services = &self.0.services;
+        let slot = if who.temporary() { &services.loan } else { &services.local };
+        let mut current = slot.borrow_mut();
+        if let Some(active) = current.as_ref().filter(|v| v.matches(self.client(), who)) {
+            return Ok(active.clone())
+        }
+        let next = Rc::new(Resources::new(self, who));
+        *current = Some(next.clone());
+        Ok(next)
+    }
+    pub fn cards(&self, who: &Session) -> Result<Rc<RefCell<Cards>>> {
+        Ok(self.resources(who)?.cards.clone())
+    }
+    pub fn library(&self, who: &Session) -> Result<Library> {
+        Ok(self.resources(who)?.library.clone())
+    }
+    pub fn caps(&self, who: &Session) -> Result<Rc<Capabilities>> {
+        Ok(self.resources(who)?.caps.clone())
+    }
+    pub fn end_loan(&self, who: &Session) {
+        let mut loan = self.0.services.loan.borrow_mut();
+        if loan.as_ref().is_some_and(|r| r.who.same_login(who)) { *loan = None }
+    }
+
+    pub fn set_profiles(&self, who: &Session, profiles: Vec<Value>) {
+        if who.temporary() || self.client().check(who).is_err() { return }
+        let Some(owner) = self.saved().edit(|reg,s| reg.selected_lifetime(s)) else { return };
+        if !profiles.is_empty() {
+            self.saved().edit(|reg,s| reg.remember_profiles(s, &owner, &profiles));
+        }
+        self.0.services.profiles.replace((!profiles.is_empty()).then(|| (owner, who.clone(), profiles)));
+    }
+    pub fn profiles_of(&self, who: &Value) -> Option<Vec<Value>> {
+        let people = self.0.services.profiles.borrow();
+        let (login, owner, profiles) = people.as_ref()?;
+        let active = self.saved().edit(|reg,s| reg.selected_lifetime(s))?;
+        (login.ptr_eq(&active) && self.client().check(owner).is_ok()
+            && who["serverUrl"] == owner.fields()["serverUrl"] && who["userId"] == owner.fields()["userId"])
+            .then(|| profiles.clone())
+    }
+
+    // Each controller registers a weak reference to its cache once. Commit
+    // all projections before a redraw can put an old item back into Cards.
+    pub fn on_watched(&self, listen: impl Fn(&Session, &WatchMark) + 'static) {
+        self.0.services.mark_listeners.borrow_mut().push(Box::new(listen));
+    }
+
+    pub fn confirmed_watched(&self, who: &Session, change: &WatchMark) -> Result<()> {
+        self.cards(who)?.borrow_mut().mark(change);
+        for listen in self.0.services.mark_listeners.borrow().iter() { listen(who, change); }
+        Ok(())
+    }
+
+    pub fn bind_popped_mark(&self, prepare: impl Fn(&Session, &WatchMark) -> Option<HomeMark> + 'static) {
+        self.0.services.popped_mark.replace(Some(Box::new(prepare)));
+    }
+
+    pub fn bind_home_mark(&self, prepare: impl Fn(&Session, &WatchMark, Option<HomeMark>) -> Option<HomeMark> + 'static) {
+        self.0.services.home_mark.replace(Some(Box::new(prepare)));
+    }
+
+    pub fn prepare_home_mark(&self, who: &Session, change: &WatchMark) -> Option<HomeMark> {
+        self.client().check(who).ok()?;
+        let handler = self.0.services.home_mark.borrow();
+        let popped = self.0.services.popped_mark.borrow();
+        handler.as_ref()?(who, change, popped.as_ref().and_then(|prepare| prepare(who, change)))
+    }
+
+    pub fn bind_recent(&self, read: impl Fn(&Session) -> Vec<Value> + 'static) {
+        self.0.services.recent.replace(Some(Box::new(read)));
+    }
+    pub fn recent_home(&self, who: &Session) -> Vec<Value> {
+        if who.temporary() || self.client().check(who).is_err() { return Vec::new() }
+        self.0.services.recent.borrow().as_ref().map(|read| read(who)).unwrap_or_default()
+    }
+
+    pub fn bind_screens(&self, screens: Box<dyn Screens>) {
+        self.0.services.screens.replace(Some(screens));
+    }
+    pub fn has_screens(&self) -> bool {
+        self.0.services.screens.borrow().as_ref().is_some_and(|s| s.available())
+    }
+    pub fn launch_line(&self, item: &Value) -> Option<Launch> {
+        self.0.services.screens.borrow().as_ref()?.launch(item)
+    }
+
+    fn playback(&self, who: &Session) -> Option<RefMut<'_, Playback>> {
+        if who.temporary() || !who.fields()["profileId"].as_str().is_some_and(|id| !id.is_empty())
+            || self.client().check(who).is_err() { return None }
+        let mut prefs = self.0.services.playback.borrow_mut();
+        prefs.select(who);
+        Some(prefs)
+    }
+
+    pub(crate) fn video_settings(&self, who: &Session) -> VideoSettings {
+        let Some(prefs) = self.playback(who) else { return VideoSettings::default() };
+        VideoSettings {
+            hdr: prefs.hdr.unwrap_or(true),
+            dolby_vision: prefs.dolby_vision.unwrap_or(true),
+        }
+    }
+
+    pub(crate) fn accept_video_settings(&self, who: &Session, values: &Value) {
+        let Some(mut prefs) = self.playback(who) else { return };
+        if let Some(value) = values[HDR].as_bool() { prefs.hdr = Some(value); }
+        if let Some(value) = values[DOLBY_VISION].as_bool() { prefs.dolby_vision = Some(value); }
+    }
+
+    pub(crate) fn bind_playback_loaded(&self, read: impl Fn(&Session) + 'static) {
+        self.0.services.playback_loaded.replace(Some(Rc::new(read)));
+    }
+
+    pub(crate) fn accept_quality(&self, who: &Session, value: &Value) {
+        if let Some(mut prefs) = self.playback(who) { prefs.quality.accept(value); }
+    }
+
+    pub(crate) fn resolution_for(&self, who: &Session) -> u32 {
+        self.playback(who).map_or(2160, |prefs| prefs.quality.cap())
+    }
+
+    pub fn resolution(&self) -> u32 { self.0.services.playback.borrow().quality.cap() }
+
+    // Only the access category changed. Pending reads under the retired
+    // grant need replacing, even when an older cap is still in use.
+    pub fn complete_resolution(&self, who: &Session) {
+        if self.0.services.playback.borrow().owner.is_none() { return }
+        let pending = self.playback(who).is_some_and(|prefs| prefs.quality.pending());
+        if pending { self.load_resolution(who); }
+    }
+
+    pub async fn effective(&self, who: &Session, keys: &[&str]) -> Result<Value> {
+        self.effective_until(who, keys, &|| false).await
+    }
+
+    async fn effective_until(&self, who: &Session, keys: &[&str], retired: &dyn Fn() -> bool) -> Result<Value> {
+        let projection = settings::effective_request(&self.client().device_id()?, keys);
+        let path = projection["path"].as_str().ok_or_else(Error::invalid)?;
+        let request = Request::get(path).television();
+        let reply = self.client().response(who, &request, retired).await?;
+        settings::effective_rows(&request.json(&reply)?).ok_or_else(Error::invalid)
+    }
+
+    pub fn load_resolution(&self, who: &Session) {
+        let Some(generation) = self.playback(who).map(|mut prefs| prefs.quality.reload()) else { return };
+        let (ui, who) = (self.clone(), who.clone());
+        self.spawn(async move {
+            let state = &ui.0.services.playback;
+            let retired = || state.borrow().quality.begin() != generation;
+            if retired() { return }
+            let keys = ["playback.preferred_quality", HDR, DOLBY_VISION];
+            let rows = ui.effective_until(&who, &keys, &retired).await;
+            if retired() || ui.client().check(&who).is_err() { return }
+            let mut prefs = state.borrow_mut();
+            prefs.quality.loaded(generation, rows.as_ref().ok());
+            if let Ok(rows) = rows {
+                prefs.hdr = prefs.hdr.or_else(|| rows[HDR]["value"].as_bool());
+                prefs.dolby_vision = prefs.dolby_vision.or_else(|| rows[DOLBY_VISION]["value"].as_bool());
+                drop(prefs);
+                let read = ui.0.services.playback_loaded.borrow().clone();
+                if let Some(read) = read { read(&who); }
+            }
+        });
+    }
+}

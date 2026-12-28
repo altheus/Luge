@@ -1,0 +1,570 @@
+//! What a browser would keep in localStorage: one file of this program's own, which only it can read (it holds the sign-in's
+//! refresh token). Written whole beside the old one and put in its place, so a power cut leaves one of the two.
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+
+#[derive(Default)]
+pub struct Store {
+    all: BTreeMap<String, String>,
+    /// Try the permitted locations until the first read or successful save.
+    /// From then on keep one authority for sign-in and phone revocations.
+    places: Vec<PathBuf>,
+    changed: bool,
+    reported_failure: bool,
+    observer: Option<fn(&str, Option<&str>)>,
+}
+
+const REGISTRY: &str = "silo-webos-servers-v1";
+// Only this disk key stays shared with older releases so Clear History
+// and sign-out work in either direction. Pages use the current name.
+const DISK_HISTORY: &str = "hopper-recent-searches-v1|";
+const HISTORY: &str = "luge-recent-searches-v1|";
+
+fn history_owner(key: &str) -> Option<(&str, &str)> {
+    let mut fields = key.strip_prefix(HISTORY)?.split('|');
+    let (server, user, profile) = (fields.next()?, fields.next()?, fields.next()?);
+    if server.is_empty() || user.is_empty() || profile.is_empty() || fields.next().is_some() { return None }
+    Some((server.trim().trim_end_matches('/'), user))
+}
+
+// Compare registry snapshots inside the same commit, including accounts
+// without a current session. A pending sign-out must not clear a survivor.
+fn forget_removed(before: &str, after: &str, values: &mut BTreeMap<String, String>) {
+    fn owners(json: &str) -> Option<std::collections::BTreeSet<(String, String)>> {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+        let mut owners = std::collections::BTreeSet::new();
+        for row in rows {
+            let Some(url) = row["url"].as_str() else { continue };
+            let Some(accounts) = row["accounts"].as_array() else { continue };
+            for account in accounts {
+                if let Some(user) = account["userId"].as_str() {
+                    owners.insert((url.trim().trim_end_matches('/').to_owned(), user.to_owned()));
+                }
+            }
+        }
+        Some(owners)
+    }
+    let (Some(old), Some(new)) = (owners(before), owners(after)) else { return };
+    let removed: Vec<_> = old.difference(&new).collect();
+    values.retain(|key, _| match history_owner(key) {
+        Some((url, user)) => !removed.iter().any(|(server, id)| server == url && id == user),
+        None => true,
+    });
+}
+
+impl Store {
+    /// The first of `places` with a file that can be read. Nothing there: empty.
+    pub fn open(mut places: Vec<PathBuf>) -> Store {
+        let found = places.iter().enumerate().find_map(|(n, p)| Some((n, serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?)));
+        let all = found.map(|(n, all)| { let first = places.remove(n); places = vec![first]; all }).unwrap_or_default();
+        let mut store = Store { all, places, ..Self::default() };
+        store.upgrade_preferences();
+        store
+    }
+    fn upgrade_preferences(&mut self) {
+        let previous = DISK_HISTORY.split_once('-').unwrap().0;
+        for field in ["accent-v1", "profile-accent-v1", "reduce-motion-v1",
+                      "screensaver-v1", "show-missing-episodes-v1"] {
+            if let Some(value) = self.all.remove(&format!("{previous}-{field}")) {
+                self.all.entry(format!("luge-{field}")).or_insert(value);
+                self.changed = true;
+            }
+        }
+        // Normalize only complete server/user/profile records. A newer
+        // value wins conflicts. Write back once if duplicate slots existed.
+        let mut histories = Vec::new();
+        for key in self.all.keys() {
+            if history_owner(key).is_some() { self.changed = true; }
+            if let Some(scope) = key.strip_prefix(DISK_HISTORY) {
+                let current = format!("{HISTORY}{scope}");
+                if history_owner(&current).is_some() { histories.push((key.clone(), current)); }
+            }
+        }
+        for (old, new) in histories {
+            if let Some(value) = self.all.remove(&old) { self.all.entry(new).or_insert(value); }
+        }
+    }
+
+    #[cfg(any(test, feature = "tv"))]
+    pub fn is_empty(&self) -> bool { self.all.is_empty() }
+    pub fn get(&self, key: &str) -> Option<String> { self.all.get(key).cloned() }
+    pub fn keys(&self) -> Vec<String> { self.all.keys().cloned().collect() }
+    pub fn observe(&mut self, update: fn(&str, Option<&str>)) { self.observer = Some(update); }
+    pub fn set(&mut self, key: String, value: String) {
+        if self.all.get(&key) == Some(&value) { return }
+        if let Some(update) = self.observer { update(&key, Some(&value)); }
+        self.all.insert(key, value);
+        self.changed = true;
+    }
+    pub fn remove(&mut self, key: &str) {
+        if self.all.remove(key).is_some() {
+            if let Some(update) = self.observer { update(key, None); }
+            self.changed = true;
+        }
+    }
+    #[cfg(feature = "tv")]
+    pub fn fill(&mut self, json: &str) { if let Ok(all) = serde_json::from_str(json) { self.all = all; self.upgrade_preferences(); self.changed = true } }
+
+    /// The page can commit only its own account keys. Never accept a whole
+    /// replacement snapshot from JS, which cannot see native phone records.
+    pub fn commit_account(&mut self, json: &str) -> bool {
+        let Ok(changes) = serde_json::from_str::<Vec<(String, Option<String>)>>(json) else { return false };
+        if changes.is_empty() { return false }
+        let mut next = self.all.clone();
+        for (key, value) in changes {
+            if !matches!(key.as_str(), "silo-webos-servers-v1" | "silo-webos-active-server-v1" |
+                "silo-webos-child-held-v1" | "silo-webos-child-pin-v1" | "silo-webos-child-pin-tries-v1") { return false }
+            if let Some(value) = value { next.insert(key, value); } else { next.remove(&key); }
+        }
+        if let Some(old) = self.all.get(REGISTRY) {
+            let new = next.get(REGISTRY).map(String::as_str).unwrap_or("[]");
+            if old != new { forget_removed(old, &new.to_owned(), &mut next); }
+        }
+        self.commit(next)
+    }
+
+    /// A phone can keep the old key until this succeeds. Commit revocation
+    /// and the new mode together to the file the next launch will read.
+    pub fn replace_phone_access(&mut self, key: &str, value: Option<&str>, approvals: &str) -> bool {
+        let mut next = self.all.clone();
+        if let Some(value) = value { next.insert(key.into(), value.into()); } else { next.remove(key); }
+        next.remove(approvals);
+        self.commit(next)
+    }
+
+    pub fn save_approvals(&mut self, key: &str, value: String) -> bool {
+        let mut next = self.all.clone();
+        next.insert(key.into(), value);
+        self.commit(next)
+    }
+
+    fn payload(&self, values: &BTreeMap<String, String>) -> serde_json::Result<String> {
+        use std::borrow::Cow;
+        let disk: BTreeMap<_, _> = values.iter().map(|(key, value)| {
+            let name = if history_owner(key).is_some() {
+                Cow::Owned(format!("{DISK_HISTORY}{}", &key[HISTORY.len()..]))
+            } else {
+                Cow::Borrowed(key.as_str())
+            };
+            (name, value)
+        }).collect();
+        serde_json::to_string(&disk)
+    }
+
+    fn commit(&mut self, next: BTreeMap<String, String>) -> bool {
+        let Some(place) = self.places.first() else { return false };
+        let Ok(payload) = self.payload(&next) else { return false };
+        if write(place, &payload).is_err() { return false }
+        self.all = next;
+        self.places.truncate(1);
+        self.changed = false;
+        self.reported_failure = false;
+        true
+    }
+
+    /// Keep failed writes dirty so the next save can retry without a new edit.
+    pub fn save(&mut self) {
+        if !self.changed || self.places.is_empty() { return }
+        let Ok(text) = self.payload(&self.all) else { return };
+        for n in 0..self.places.len() {
+            if write(&self.places[n], &text).is_ok() {
+                let there = self.places.remove(n);
+                self.places = vec![there];
+                self.changed = false;
+                self.reported_failure = false;
+                return;
+            }
+        }
+        if !self.reported_failure {
+            crate::say("store: failed to save changes, will retry");
+            self.reported_failure = true;
+        }
+    }
+}
+
+fn write(to: &PathBuf, text: &str) -> std::io::Result<()> {
+    let mut beside = to.clone().into_os_string();
+    beside.push(".new");
+    let _ = std::fs::remove_file(&beside);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&beside)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&beside, to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn unrelated_incomplete_account_does_not_prevent_history_cleanup() {
+        let row = serde_json::json!({"url":"https://other.test","accounts":[{"id":"expired"}]});
+        let old = serde_json::json!([row, {"url":"https://silo.test","accounts":[{"userId":"one"}]}]);
+        let key = "luge-recent-searches-v1|https://silo.test|one|p";
+        let other = "luge-recent-searches-v1|https://other.test|two|p";
+        let mut values = BTreeMap::from([(key.into(), "[]".into()), (other.into(), "[]".into())]);
+        forget_removed(&old.to_string(), &serde_json::json!([row]).to_string(), &mut values);
+        assert!(!values.contains_key(key));
+        assert!(values.contains_key(other));
+    }
+
+    #[test]
+    fn a_previous_release_can_clear_a_new_search_after_restart() {
+        let dir = std::env::temp_dir().join(format!("luge-new-history-rollback-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("prefs");
+        let suffix = "recent-searches-v1|https://silo.test|one|p";
+        let current = format!("luge-{suffix}");
+        let mut store = Store::open(vec![file.clone()]);
+        store.set(current.clone(), "[]".into());
+        store.save();
+        let mut older: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let disk_key = format!("{DISK_HISTORY}https://silo.test|one|p");
+        assert_eq!(older.len(), 1);
+        assert!(older.remove(&disk_key).is_some());
+        std::fs::write(&file, serde_json::to_string(&older).unwrap()).unwrap();
+        assert!(Store::open(vec![file]).get(&current).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dropping_an_expired_account_or_server_commits_search_removal_too() {
+        let dir = std::env::temp_dir().join(format!("luge-private-history-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("prefs");
+        let open = || Store::open(vec![file.clone()]);
+        let mut store = open();
+        let registry = "silo-webos-servers-v1";
+        let record = |users: &[&str]| serde_json::json!([{"url":"https://silo.test/",
+            "accounts":users.iter().map(|user| serde_json::json!({"userId":user})).collect::<Vec<_>>()}]).to_string();
+        let edit = |rows| serde_json::json!([[registry,rows]]).to_string();
+        let first = "luge-recent-searches-v1|https://silo.test|one|p";
+        let second = "luge-recent-searches-v1|https://silo.test/|two|p";
+        let other = "luge-recent-searches-v1|https://other.test|one|p";
+        store.set(registry.into(), record(&["one", "two"]));
+        for key in [first, second, other] { store.set(key.into(), "[]".into()); }
+        store.save();
+        let blocked = dir.join("prefs.new");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(!store.commit_account(&edit(record(&["two"]))));
+        assert!(store.get(first).is_some() && open().get(first).is_some());
+        std::fs::remove_dir(blocked).unwrap();
+        assert!(store.commit_account(&edit(record(&["two"]))));
+        let mut store = open();
+        assert!(store.get(first).is_none());
+        assert!(store.get(second).is_some());
+        assert!(store.commit_account(&edit("[]".to_string())));
+        let mut store = open();
+        assert!(store.get(second).is_none());
+        assert!(store.get(other).is_some());
+        assert!(store.commit_account(&edit(record(&["one", "two"]))));
+        assert!(open().get(first).is_none() && open().get(second).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_previous_release_clearing_migrated_history_cannot_leave_a_shadow_copy() {
+        let dir = std::env::temp_dir().join(format!("luge-history-rollback-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("prefs");
+        let old = DISK_HISTORY.split_once('-').unwrap().0;
+        let suffix = "recent-searches-v1|https://silo.test|one|p";
+        let former = format!("{old}-{suffix}");
+        let current = format!("luge-{suffix}");
+        let open = || Store::open(vec![file.clone()]);
+        let mut original = BTreeMap::new();
+        original.insert(former.clone(), "[]".to_string());
+        original.insert(current.clone(), "[1]".to_string());
+        std::fs::write(&file, serde_json::to_string(&original).unwrap()).unwrap();
+        let mut store = open();
+        assert_eq!(store.get(&current).as_deref(), Some("[1]"));
+        store.set(current.clone(), "[2]".into());
+        store.save();
+        let mut older: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        older.remove(&former);
+        std::fs::write(&file, serde_json::to_string(&older).unwrap()).unwrap();
+        assert!(open().get(&current).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preferences_upgrade_is_scoped_atomic_and_does_not_restore_forgotten_history() {
+        let dir = std::env::temp_dir().join(format!("luge-upgrade-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("prefs");
+        let prefix = DISK_HISTORY.split_once('-').unwrap().0;
+        let history = "recent-searches-v1|https://silo.test|one|p";
+        let other = "recent-searches-v1|https://silo.test|two|p";
+        let fields = ["accent-v1", "profile-accent-v1", "reduce-motion-v1", "screensaver-v1",
+                      "show-missing-episodes-v1", history, other];
+        let untouched = ["vendor-accent-v1", "silo-webos-servers-v1", crate::phones::SECRET, crate::phones::KEY];
+        let mut original = BTreeMap::new();
+        for key in fields { original.insert(format!("{prefix}-{key}"), key); }
+        for key in untouched { original.insert(key.to_owned(), "keep"); }
+        for key in ["accent-v1|extra", "recent-searches-v1|a||p", "recent-searches-v1|s|u|p|more", "unknown"] {
+            original.insert(format!("{prefix}-{key}"), "keep");
+        }
+        original.insert("luge-accent-v1".to_owned(), "newer");
+        std::fs::write(&file, serde_json::to_string(&original).unwrap()).unwrap();
+        let open = || Store::open(vec![file.clone()]);
+        let mut store = open();
+        for field in fields {
+            assert_eq!(store.get(&format!("luge-{field}")).as_deref(), Some(if field == "accent-v1" { "newer" } else { field }));
+            assert!(store.get(&format!("{prefix}-{field}")).is_none());
+        }
+        let blocked = dir.join("prefs.new");
+        std::fs::create_dir(&blocked).unwrap();
+        store.save();
+        assert!(store.changed);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), serde_json::to_string(&original).unwrap());
+        std::fs::remove_dir(&blocked).unwrap();
+        let mut retry = open();
+        retry.save();
+        assert!(!open().changed);
+        retry.remove(&format!("luge-{history}"));
+        retry.remove("luge-accent-v1");
+        retry.save();
+        let final_store = open();
+        assert!(final_store.get(&format!("luge-{history}")).is_none());
+        assert!(final_store.get("luge-accent-v1").is_none());
+        assert_eq!(final_store.get(&format!("luge-{other}")).as_deref(), Some(other));
+        for (key, _) in original.iter().filter(|(_, v)| **v == "keep") {
+            assert_eq!(final_store.get(key).as_deref(), Some("keep"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn renewal_commits_the_pending_036_upgrade_after_a_refused_save() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("luge-upgrade-renew-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("prefs");
+        let blocked = dir.join("prefs.new");
+        let open = || Store::open(vec![file.clone()]);
+        let url = "https://silo.test";
+        let account = |user: &str, profile: &str, child: bool| json!({
+            "id": format!("local-{user}"), "userId": user, "username": user, "lastUsedAt": 1,
+            "session": {"serverUrl": url, "userId": user, "username": user, "accessToken": "",
+                "refreshToken": format!("fixture-{user}"), "profileId": profile,
+                "profileToken": format!("proof-{user}"), "profileMetadataLoaded": true, "profileIsChild": child}
+        });
+        let mut rows = json!([{"id":"home", "url":url, "name":"Home", "lastUsedAt":1,
+            "activeAccountId":"local-one", "accounts":[account("one","p",true), account("two","q",false)]}]);
+        let mut original: BTreeMap<String, String> = BTreeMap::from([
+            ("silo-webos-servers-v1".into(), rows.to_string()),
+            ("silo-webos-active-server-v1".into(), "home".into()),
+            ("silo-webos-child-held-v1".into(), json!({"serverUrl":url,"userId":"one"}).to_string()),
+            ("silo-webos-child-pin-v1".into(), json!({"iterations":100000,"salt":"fixture","hash":"fixture"}).to_string()),
+            ("silo-webos-child-pin-tries-v1".into(), json!({"count":5,"at":1000}).to_string()),
+            (crate::phones::KEY.into(), json!([{"deviceId":"fake","name":"Phone","allowedAt":1}]).to_string()),
+            (crate::phones::SECRET.into(), "sealed-fixture".into()),
+            ("future-setting".into(), "keep".into()),
+        ]);
+        let previous = DISK_HISTORY.split_once('-').unwrap().0;
+        let settings = [
+            ("accent-v1", json!({"https://silo.test":"#abcdef"}).to_string()),
+            ("profile-accent-v1", json!({"https://silo.test|p":"none","https://silo.test|q":"#123456"}).to_string()),
+            ("reduce-motion-v1", "1".into()), ("screensaver-v1", "0".into()),
+            ("show-missing-episodes-v1", "1".into()),
+        ];
+        let histories = [("one|p", "first"), ("one|q", "sibling"), ("two|q", "second")];
+        for (field, value) in &settings { original.insert(format!("{previous}-{field}"), value.clone()); }
+        for (owner, query) in histories {
+            original.insert(format!("{previous}-recent-searches-v1|{url}|{owner}"), json!([query]).to_string());
+        }
+        let bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        let mut store = open();
+
+        // Both the first automatic save and the first renewal are refused.
+        std::fs::create_dir(&blocked).unwrap();
+        store.save();
+        rows[0]["accounts"][0]["session"]["refreshToken"] = json!("fixture-rotated");
+        let renewal = json!([["silo-webos-servers-v1", rows.to_string()]]).to_string();
+        assert!(!store.commit_account(&renewal));
+        assert!(std::fs::read(&file).unwrap() == bytes);
+        assert!(store.changed && store.all == open().all);
+        assert!(store.all.get(REGISTRY) == original.get(REGISTRY));
+        for (field, value) in &settings {
+            assert!(store.all.get(&format!("luge-{field}")) == Some(value), "missing {field}");
+        }
+
+        // A retry can win the race with the next automatic save. Inspect the
+        // actual disk names before reopening can normalize a bad write.
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(store.commit_account(&renewal));
+        let mut expected = original;
+        expected.insert("silo-webos-servers-v1".into(), rows.to_string());
+        for (field, value) in settings {
+            expected.remove(&format!("{previous}-{field}"));
+            expected.insert(format!("luge-{field}"), value);
+        }
+        let disk: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(disk == expected, "renewal changed unrelated records or wrote the wrong disk keys");
+        let restart = open();
+        assert!(!restart.changed && restart.all == store.all);
+        assert!(restart.get(REGISTRY) == Some(rows.to_string()));
+        for (owner, query) in histories {
+            assert!(restart.get(&format!("luge-recent-searches-v1|{url}|{owner}")) == Some(json!([query]).to_string()));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn child_owner_follows_the_account_transaction_even_after_restart() {
+        let dir = std::env::temp_dir().join(format!("luge-child-save-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("prefs");
+        let held = "silo-webos-child-held-v1";
+        let edit = serde_json::json!([[REGISTRY, "updated"], [held, "selected"]]).to_string();
+        let mut store = Store::open(vec![file.clone()]);
+        let blocked = dir.join("prefs.new");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(!store.commit_account(&edit));
+        assert!(store.get(held).is_none() && store.get(REGISTRY).is_none());
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(store.commit_account(&edit));
+        let again = Store::open(vec![file]);
+        assert_eq!(again.get(held).as_deref(), Some("selected"));
+        assert_eq!(again.get(REGISTRY).as_deref(), Some("updated"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn account_commit_needs_a_durable_write_and_rejects_native_keys() {
+        let dir = std::env::temp_dir().join(format!("luge-account-commit-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("prefs");
+        let blocked = dir.join("prefs.new");
+        let chosen = "silo-webos-active-server-v1";
+        let registry = "silo-webos-servers-v1";
+        let mut store = Store::open(vec![file.clone()]);
+        store.set(chosen.into(), "old".into());
+        store.set(registry.into(), "old-rows".into());
+        store.save();
+        let edits = serde_json::json!([[registry, "new-rows"], [chosen, null]]).to_string();
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(!store.commit_account(&edits));
+        assert_eq!(store.get(chosen).as_deref(), Some("old"));
+        assert_eq!(store.get(registry).as_deref(), Some("old-rows"));
+        std::fs::remove_dir(&blocked).unwrap();
+        for private in [crate::phones::SECRET, crate::phones::KEY] {
+            assert!(!store.commit_account(&serde_json::json!([[chosen, null], [private, "bad"]]).to_string()));
+        }
+        store.save();
+        let restart = Store::open(vec![file.clone()]);
+        assert_eq!(restart.get(chosen).as_deref(), Some("old"));
+        assert_eq!(restart.get(registry).as_deref(), Some("old-rows"));
+        assert!(store.commit_account(&edits));
+        let done = Store::open(vec![file]);
+        assert!(done.get(chosen).is_none());
+        assert_eq!(done.get(registry).as_deref(), Some("new-rows"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_account_change_keeps_the_last_complete_v1_store() {
+        let dir = std::env::temp_dir().join(format!("luge-account-restart-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("prefs");
+        let beside = dir.join("prefs.new");
+        let registry = "silo-webos-servers-v1";
+        let active = "silo-webos-active-server-v1";
+        let account = serde_json::json!({"id":"local","userId":"viewer","extension":true,
+            "session":{"profileId":"default","profileIsChild":true,"serverUrl":"https://silo.test",
+                       "userId":"viewer","accessToken":"","refreshToken":"fixture"}});
+        let rows = serde_json::json!([{"id":"server","url":"https://silo.test",
+            "accounts":[account],"activeAccountId":"local"}]).to_string();
+        let mut store = Store::open(vec![file.clone()]);
+        store.set(registry.into(), rows.clone());
+        store.set(active.into(), "server".into());
+        store.set("future-setting".into(), "unchanged".into());
+        store.set(crate::phones::KEY.into(), "[]".into());
+        store.set(crate::phones::SECRET.into(), "fixture".into());
+        store.save();
+        // Simulate process death before rename. Opening the app must ignore
+        // the partial replacement, even if it is independently valid JSON.
+        std::fs::write(&beside, "{}").unwrap();
+        let mut reopened = Store::open(vec![file.clone()]);
+        assert!(reopened.get(registry).as_deref() == Some(rows.as_str()));
+        assert_eq!(reopened.get(active).as_deref(), Some("server"));
+        reopened.set(registry.into(), "[]".into());
+        reopened.remove(active);
+        reopened.save();
+        let again = Store::open(vec![file]);
+        assert!(again.get(active).is_none());
+        assert!(again.get(registry).as_deref() == Some("[]"));
+        assert_eq!(again.get("future-setting").as_deref(), Some("unchanged"));
+        assert!(again.get(crate::phones::KEY).as_deref() == Some("[]"));
+        assert!(again.get(crate::phones::SECRET).as_deref() == Some("fixture"));
+        assert!(!beside.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_save_is_retried_without_another_edit() {
+        let dir = std::env::temp_dir().join(format!("luge-store-retry-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("prefs");
+        let blocked = dir.join("prefs.new");
+        let mut store = Store::open(vec![file.clone()]);
+        store.set("pref".into(), "dark".into());
+        std::fs::create_dir(&blocked).unwrap();
+        store.save();
+        assert!(!file.exists());
+        std::fs::remove_dir(&blocked).unwrap();
+        store.save();
+        assert_eq!(Store::open(vec![file]).get("pref").as_deref(), Some("dark"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_save_cannot_move_a_phone_reset_to_a_shadow_copy() {
+        let dir = std::env::temp_dir().join(format!("luge-store-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.json");
+        let other = dir.join("other.json");
+        let places = vec![first.clone(), other.clone()];
+        let mut store = Store::open(places.clone());
+        store.set("allowed".into(), "one".into());
+        store.save();
+        // A directory in the temporary file's place blocks writing even as root.
+        let blocked = dir.join("first.json.new");
+        std::fs::create_dir(&blocked).unwrap();
+        store.set("pref".into(), "a".into());
+        store.save();
+        assert!(!store.replace_phone_access("pair", Some("new"), "allowed"));
+        assert!(!other.exists());
+        assert_eq!(store.get("allowed").as_deref(), Some("one"));
+        let mut again = Store::open(places.clone());
+        again.set("pref".into(), "b".into());
+        again.save();
+        assert!(!again.replace_phone_access("pair", Some("new"), "allowed"));
+        assert!(!other.exists());
+        std::fs::remove_dir(blocked).unwrap();
+        assert!(again.replace_phone_access("pair", Some("new"), "allowed"));
+        assert!(Store::open(places).get("allowed").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn it_is_there_again_next_time_and_nobody_else_can_read_it() {
+        let dir = std::env::temp_dir().join(format!("spool-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let places = vec![dir.join("not/there.json"), dir.join("a.json")];
+        let mut s = Store::open(places.clone());
+        assert!(s.is_empty());
+        s.set("k".into(), "v".into());
+        s.save();
+        assert_eq!(std::fs::metadata(&places[1]).unwrap().permissions().mode() & 0o777, 0o600);
+        let mut s = Store::open(places.clone());
+        assert_eq!(s.get("k").as_deref(), Some("v"));
+        s.remove("k");
+        s.save();
+        assert!(Store::open(places).is_empty() && !dir.join("a.json.new").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

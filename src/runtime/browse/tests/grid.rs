@@ -1,0 +1,567 @@
+use super::*;
+use crate::runtime::catalog::browse::{browse_prefs_key,read_browse_prefs,recent_searches};
+
+fn search(tv: &mut Tv, query: &str, first: bool) -> u64 {
+    tv.act("gridType",&[json!(query)]);
+    tv.elapse(350);
+    let people = tv.native("searchPeople");
+    tv.answer("/catalog/search/capabilities",json!({}));
+    if first { tv.answer("/images/capabilities",json!({})); }
+    tv.answer("/catalog/box-sets?",json!({"items":[]}));
+    people
+}
+
+fn movies() -> Value {
+    json!({"items":[{"content_id":"hd","title":"Same","type":"movie"},{"content_id":"uhd","title":"Same","type":"movie"},
+        {"content_id":"hd","title":"Same","type":"movie"}]})
+}
+
+#[test]
+fn failed_search_refresh_releases_script_rest_and_keeps_the_grid() {
+    use crate::{core::Core, pages::App, view::Message};
+    let mut tv = Tv::new();
+    let now = std::time::Instant::now();
+    let mut app = App::new(Core::fixture());
+    let search = ("grid".to_owned(), "search".to_owned());
+    tv.show("grid","search");
+    app.take(Message::Go(search.clone()), now);
+    tv.act("gridType",&[json!("First")]);
+    let page = Message::read("grid","search".into(),&tv.last("grid").to_string()).unwrap();
+    app.take(page, now);
+    assert!(app.waiting());
+    app.take(Message::Failed(("grid".into(), "other".into()), "Failed".into()), now);
+    assert!(app.waiting());
+    app.take(Message::Failed(search, "Failed".into()), now);
+    assert!(!app.waiting());
+    assert!(app.there());
+}
+
+#[test]
+fn script_rest_waits_from_typing_until_replacement_results_arrive() {
+    use crate::{core::Core, pages::App, view::Message};
+    let mut tv = Tv::new();
+    let now = std::time::Instant::now();
+    let mut app = App::new(Core::fixture());
+    let paint = |app: &mut App, tv: &Tv| {
+        app.take(Message::read("grid","search".into(),&tv.last("grid").to_string()).unwrap(), now);
+    };
+    tv.show("grid","search");
+    app.take(Message::Go(("grid".into(),"search".into())), now);
+    let people = search(&mut tv,"Same",true);
+    tv.f.reply(people,json!({"ok":[]}));
+    tv.answer("/catalog?",movies());
+    paint(&mut app, &tv);
+    assert!(!app.waiting());
+    tv.act("gridType",&[json!("Another")]);
+    paint(&mut app, &tv);
+    assert!(app.waiting(), "debounce is still pending");
+    tv.elapse(350);
+    let people = tv.native("searchPeople");
+    paint(&mut app, &tv);
+    assert!(app.waiting(), "old cards remain while the next request is in flight");
+    tv.answer("/catalog/search/capabilities",json!({}));
+    tv.f.reply(people,json!({"ok":[]}));
+    tv.answer("/catalog/box-sets?",json!({"items":[]}));
+    tv.answer("/catalog?",json!({"items":[]}));
+    paint(&mut app, &tv);
+    assert!(!app.waiting());
+}
+
+#[test]
+fn global_search_shows_distinct_ids_before_people_and_preserves_people_ids() {
+    let mut tv = Tv::new();
+    tv.show("grid","search");
+    let people = search(&mut tv,"Same",true);
+    tv.answer("/catalog?",movies());
+    let first = tv.last("grid");
+    assert_eq!(list(&first["cards"]).len(),2);
+    assert_eq!(first["cards"][1]["open"],json!(["film","uhd"]));
+    assert!(first["cards"][0].get("hero").is_none());
+    tv.f.reply(people,json!({"ok":[{"id":"p:3","name":"Sam"}]}));
+    let titles = tv.last("grid");
+    assert_eq!(titles["tabs"][0][1]["label"],"People  1");
+    assert_eq!(titles["cards"][0]["id"],"hd");
+    tv.act("gridTab",&[json!("people")]);
+    let people = tv.last("grid");
+    assert_eq!(people["cards"][0]["open"],json!(["grid","person:p:3"]));
+    assert!(people["cards"][0].get("hold").is_none());
+    tv.act("gridTab",&[json!("titles")]);
+    assert_eq!(tv.last("grid")["cards"][0]["id"],"hd");
+    tv.elapse(5000);
+    assert_eq!(recent_searches(&tv.f.saved.store.borrow(),&viewer()),["Same"]);
+}
+
+#[test]
+fn people_only_search_waits_for_names_and_drops_the_old_reply() {
+    let mut tv = Tv::new();
+    tv.show("grid","search");
+    let late = search(&mut tv,"First",true);
+    tv.answer("/catalog?",movies());
+    let current = search(&mut tv,"Second",false);
+    tv.answer("/catalog?",json!({"items":[]}));
+    tv.f.reply(current,json!({"ok":[{"id":"2","name":"Second"}]}));
+    tv.f.reply(late,json!({"ok":[{"id":"1","name":"First"}]}));
+    let found = tv.last("grid");
+    assert_eq!(found["cards"][0]["id"],"person:2");
+    assert_eq!(found["note"],"People");
+    assert_eq!(found["tabs"],json!([]));
+    assert_eq!(found["empty"],json!(["",""]));
+}
+
+#[test]
+fn stale_search_cannot_draw_and_a_waiting_write_cannot_repopulate_cleared_history() {
+    let mut tv = Tv::new();
+    tv.show("grid","search");
+    let people = search(&mut tv,"Same",true);
+    tv.f.reply(people,json!({"error":{"status":404}}));
+    tv.answer("/catalog?",movies());
+    tv.act("gridClearWords",&[]);
+    tv.elapse(5000);
+    assert!(recent_searches(&tv.f.saved.store.borrow(),&viewer()).is_empty());
+    let _ = search(&mut tv,"New",false);
+    let old = tv.fetch("/catalog?");
+    tv.switch();
+    tv.show("grid","search");
+    tv.f.answer(old,200,movies());
+    assert_eq!(tv.last("grid")["query"],"");
+    tv.drain();
+    assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Timer(d) if d.as_secs() == 5)));
+}
+
+#[test]
+fn same_id_in_a_library_and_search_keeps_the_selected_copy_on_back() {
+    let mut tv = Tv::new();
+    tv.show("grid","browse:movies:4");
+    tv.reply("libraries",json!([{"id":4,"type":"mixed"}]));
+    tv.answer("/images/capabilities",json!({}));
+    let mut page = movies();
+    page["page"] = json!({"has_more":true,"next_cursor":"opaque"});
+    tv.answer("/catalog?",page);
+    tv.show("grid","search");
+    tv.act("gridType",&[json!("Same")]);
+    tv.elapse(350);
+    tv.reply("searchPeople",json!([]));
+    tv.answer("/catalog/search/capabilities",json!({}));
+    tv.answer("/catalog/box-sets?",json!({"items":[]}));
+    tv.answer("/catalog?",movies());
+    let cards = tv.app.ui.cards(&tv.app.ui.session().unwrap()).unwrap();
+    assert!(cards.borrow().latest("hd").unwrap().unwrap().get("LibraryId").is_none());
+    tv.show("grid","browse:movies:4");
+    assert_eq!(cards.borrow().latest("hd").unwrap().unwrap()["LibraryId"],"4");
+    tv.act("gridMore",&[]);
+    tv.answer("/catalog?",json!({"items":[{"content_id":"uhd"},{"content_id":"third"}]}));
+    let frame = tv.last("grid");
+    assert_eq!(list(&frame["cards"]).len(),3);
+    assert_eq!(frame["more"],false);
+}
+
+#[test]
+fn library_sort_filter_and_letter_keep_wire_types_and_only_save_scoped_choices() {
+    let mut tv = Tv::new();
+    tv.show("grid","browse:movies:4");
+    tv.reply("libraries",json!([{"id":4,"type":"mixed"}]));
+    tv.answer("/images/capabilities",json!({}));
+    tv.answer("/catalog?",movies());
+    tv.answer("/catalog/filters",json!({}));
+    tv.answer("/capabilities/ratings",json!({"sources":[]}));
+    tv.act("gridPill",&[json!("sort")]);
+    tv.choose(0);
+    tv.answer("/catalog?",movies());
+    tv.act("gridPill",&[json!("filter")]);
+    tv.choose(1); // Watch Status, after Decade
+    tv.choose(0); // Unwatched
+    tv.back();
+    tv.back();
+    let (_,Work::Fetch { method,body,.. }) = tv.work(|w| matches!(w,Work::Fetch { url,.. } if url.ends_with("/catalog/query")))
+        else { panic!("expected query") };
+    assert_eq!(method,"POST");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["groups"][0]["rules"][0]["value"],false);
+    assert_eq!(body["order"],"desc");
+    tv.act("gridLetter",&[json!("2")]);
+    let frame = tv.last("grid");
+    assert_eq!(frame["letter"],2);
+    assert_eq!(frame["letters"][2],"A");
+    let key = browse_prefs_key(&viewer(),"4",Some("Movie"));
+    let saved = read_browse_prefs(&tv.f.saved.store.borrow(),key.as_deref()).unwrap();
+    assert_eq!(saved["filters"]["watch_status"],json!(["unwatched"]));
+    assert!(saved.get("letter").is_none());
+}
+
+#[test]
+fn filmography_failed_overlapping_tabs_restore_the_displayed_cursor() {
+    let mut tv = Tv::new();
+    tv.show("grid","person:p:9");
+    tv.reply("person",json!({"name":"A Person","bio":"  Short bio  ","birthplace":"Here"}));
+    tv.reply("filmography",json!({"items":[{"type":"movie","content_id":"a","year":1991}],"nextCursor":"keep"}));
+    for n in [12,7,5] { tv.reply("filmographyCount",json!(n)); }
+    let frame = tv.last("grid");
+    assert_eq!(frame["person"]["bio"],"Short bio");
+    assert_eq!(frame["cards"][0]["meta"],"1991");
+    assert_eq!(frame["tabs"][0][2]["what"],"series");
+    tv.act("gridTab",&[json!("movie")]);
+    let late = tv.native("filmography");
+    tv.act("gridTab",&[json!("title")]);
+    let failed = tv.native("filmography");
+    tv.f.reply(failed,json!({"error":{"status":503}}));
+    tv.f.reply(late,json!({"ok":{"items":[]}}));
+    let frame = tv.last("grid");
+    assert_eq!(frame["tabs"][0][0]["on"],true);
+    assert_eq!(frame["tabs"][1][0]["on"],true);
+    assert_eq!(frame["cards"][0]["id"],"a");
+    tv.act("gridMore",&[]);
+    let (_,Work::Silo { command,.. }) = tv.work(|w| matches!(w,Work::Silo { .. })) else { panic!("expected filmography") };
+    assert_eq!(command["cursor"],"keep");
+    assert_eq!(command["id"],"p:9");
+}
+
+#[test]
+fn section_keeps_the_card_library_and_colons_in_titles() {
+    let mut tv = Tv::new();
+    tv.show("grid","section::latest:7:West: New");
+    tv.answer("/images/capabilities",json!({}));
+    tv.answer("/catalog?source=section",movies());
+    let grid = tv.last("grid");
+    assert_eq!(grid["title"],"West: New");
+    assert_eq!(grid["note"],"2 items");
+    let cards = tv.app.ui.cards(&tv.app.ui.session().unwrap()).unwrap();
+    assert_eq!(cards.borrow().latest("uhd").unwrap().unwrap()["LibraryId"],"7");
+}
+
+#[test]
+fn personal_filters_use_all_pages_and_watch_status() {
+    let mut tv = Tv::new();
+    tv.show("grid","favorites");
+    tv.reply("personalPage",json!({"items":[{"content_id":"x","type":"movie","user_data":{"played":true}}],"nextCursor":"next"}));
+    tv.reply("personalPage",json!({"items":[{"content_id":"y","type":"series","position_seconds":30}]}));
+    tv.act("gridPill",&[json!("filter")]);
+    tv.choose(5);
+    let grid = tv.last("grid");
+    assert_eq!(grid["pills"][1]["label"],"Filter · In progress");
+    assert_eq!(list(&grid["cards"]).len(),1);
+    assert_eq!(grid["cards"][0]["id"],"y");
+}
+
+#[test]
+fn clear_history_matches_only_the_current_mount_user_and_profile_across_trailing_slashes() {
+    let mut tv = Tv::new();
+    let remove = [
+        format!("luge-recent-searches-v1|{HOME}|reader|one"),
+        format!("luge-recent-searches-v1|{HOME}/|reader|one"),
+        format!("luge-recent-searches-v1|  {HOME}///  |reader|one"),
+    ];
+    let keep = [
+        format!("luge-recent-searches-v1|{HOME}|reader|two"),
+        format!("luge-recent-searches-v1|{HOME}/|other|one"),
+        format!("luge-recent-searches-v1|{HOME}/kids|reader|one"),
+        format!("luge-recent-searches-v1|{}|reader|one",HOME.to_lowercase()),
+        format!("luge-recent-searches-v1|{HOME}|reader|one|extra"),
+        format!("luge-recent-searches-v1|{HOME}|reader|"),
+        format!("luge-recent-searches-v2|{HOME}|reader|one"),
+    ];
+    for key in remove.iter().chain(&keep) {
+        tv.f.saved.store.borrow_mut().set(key.clone(),json!(["Example"]).to_string());
+    }
+    tv.show("grid","search");
+    assert_eq!(tv.last("grid")["words"],json!(["Example"]));
+    tv.act("gridClearWords",&[]);
+    assert_eq!(tv.last("grid")["words"],json!([]));
+    let store = tv.f.saved.store.borrow();
+    assert!(remove.iter().all(|key| store.get(key).is_none()));
+    assert!(keep.iter().all(|key| store.get(key).is_some()));
+}
+
+#[test]
+fn account_history_cleanup_skips_malformed_keys_and_removes_all_known_profile_variants() {
+    use crate::runtime::catalog::browse::forget_recent_searches;
+    let mut store = crate::store::Store::default();
+    let key = |suffix: &str| format!("luge-recent-searches-v1|{HOME}{suffix}");
+    for suffix in ["|reader|one","/|reader|two","///|reader|","///|reader|one|extra","///|reader|three"] {
+        store.set(key(suffix),"[]".into());
+    }
+    forget_recent_searches(&mut store,&format!("{HOME}///"),"reader",None);
+    assert!(store.get(&key("///|reader|")).is_some());
+    assert!(store.get(&key("///|reader|one|extra")).is_some());
+    assert_eq!(store.keys().len(),2);
+}
+
+fn open_film(tv: &mut Tv) {
+    tv.app.on_show("film");
+    tv.app.ui.begin_page("film","hd");
+    tv.pages("");
+}
+
+#[test]
+fn search_keeps_optional_people_when_the_reply_arrives_away_or_after_back() {
+    for away in [true,false] {
+        let mut tv = Tv::new();
+        tv.show("grid","search");
+        let people = search(&mut tv,"Same",true);
+        tv.answer("/catalog?",movies());
+        open_film(&mut tv);
+        if !away { tv.show("grid","search"); }
+        tv.f.reply(people,json!({"ok":[{"id":"p","name":"Sam"}]}));
+        if away {
+            assert!(tv.pages("grid").is_empty());
+            tv.show("grid","search");
+        }
+        let frame = tv.last("grid");
+        assert_eq!(frame["tabs"][0][1]["label"],"People  1");
+        tv.act("gridTab",&[json!("people")]);
+        assert_eq!(tv.last("grid")["cards"][0]["id"],"person:p");
+    }
+}
+
+#[test]
+fn filmography_counts_survive_a_round_trip_without_reloading_the_paged_list() {
+    for away in [true,false] {
+        let mut tv = Tv::new();
+        tv.show("grid","person:p");
+        tv.reply("person",json!({"name":"Person"}));
+        tv.reply("filmography",json!({"items":[{"type":"movie","content_id":"hd"}],"nextCursor":"keep"}));
+        open_film(&mut tv);
+        if !away { tv.show("grid","person:p"); }
+        for n in [12,7,5] { tv.reply("filmographyCount",json!(n)); }
+        if away {
+            assert!(tv.pages("grid").is_empty());
+            tv.show("grid","person:p");
+        }
+        let frame = tv.last("grid");
+        assert_eq!(frame["tabs"][0][2]["what"],"series");
+        assert_eq!(frame["more"],true);
+        assert_eq!(frame["cards"][0]["id"],"hd");
+    }
+}
+
+#[test]
+fn global_search_keeps_wire_order_and_old_results_cannot_replace_the_latest_query() {
+    for ids in [["hd","uhd"], ["uhd","hd"], ["same","same"]] {
+        let mut tv = Tv::new();
+        tv.show("grid", "search");
+        let old_people = search(&mut tv, "Before", true);
+        let old_titles = tv.fetch("/catalog?");
+        let current = search(&mut tv, "Meridian", false);
+        tv.f.reply(current, json!({"ok":[]}));
+        let (id, Work::Fetch { url, .. }) = tv.work(|work| matches!(work,
+            Work::Fetch { url, .. } if url.contains("/catalog?"))) else { unreachable!() };
+        assert!(!url.contains("library_id"));
+        let items = ids.map(|id| json!({"content_id":id,"title":"Meridian","type":"movie","year":1998}));
+        tv.f.answer(id, 200, json!({"items":items}));
+        let frame = tv.last("grid");
+        let expected = if ids[0] == ids[1] { &ids[..1] } else { &ids[..] };
+        let open: Vec<_> = list(&frame["cards"]).iter().map(|card| card["open"].clone()).collect();
+        assert_eq!(open, expected.iter().map(|id| json!(["film",id])).collect::<Vec<_>>());
+        tv.f.answer(old_titles, 200, json!({"items":[{"content_id":"stale","title":"Old","type":"movie"}]}));
+        tv.f.reply(old_people, json!({"ok":[{"id":"stale","name":"Old"}]}));
+        assert!(tv.pages("grid").is_empty());
+        let cache = tv.app.ui.cards(&tv.app.ui.session().unwrap()).unwrap();
+        assert!(cache.borrow().latest("stale").unwrap().is_none());
+        for id in ids {
+            assert!(cache.borrow().latest(id).unwrap().unwrap().get("LibraryId").is_none());
+        }
+        tv.elapse(5000);
+        assert_eq!(recent_searches(&tv.f.saved.store.borrow(), &viewer()), ["Meridian"]);
+    }
+}
+
+fn open_copy(tv: &mut Tv, details: &crate::runtime::details::Details, library: Option<&str>, first: bool) -> u64 {
+    let grid = tv.last("grid");
+    assert_eq!(grid["cards"][0]["open"], json!(["film","same"]));
+    tv.app.on_show("film");
+    tv.app.ui.begin_level("film", "same", 2, false);
+    details.on_show("film");
+    assert!(details.show("film", "same"));
+    if first { tv.reply("photoWidths", json!(false)) }
+    let mut watch = None;
+    for op in ["watch", "titleDetails"] {
+        let (id, Work::Silo { command, .. }) = tv.work(|w| matches!(w,
+            Work::Silo { command, .. } if command["op"] == op)) else { unreachable!() };
+        assert_eq!(command["id"], "same");
+        assert_eq!(command.get("library"), library.map(Value::from).as_ref());
+        if op == "watch" {
+            assert_eq!(command["device"], "synthetic-device");
+            watch = Some(id);
+        } else {
+            tv.f.reply(id, json!({"ok":{"item":{"type":"movie","content_id":"same","title":"Meridian"}}}));
+        }
+    }
+    watch.unwrap()
+}
+
+fn copy_lines(tv: &mut Tv, details: &crate::runtime::details::Details) -> Vec<(usize, u64)> {
+    assert!(details.action("options", &[json!("same")]));
+    let panel = tv.last("panel");
+    list(&panel["lines"]).iter().enumerate().filter(|(_, row)| row["label"] == "4K")
+        .map(|(index, row)| (index, row["tick"].as_u64().unwrap())).collect()
+}
+
+#[test]
+fn back_reopens_the_pinned_4k_file_only_in_its_original_grid_even_after_late_watch() {
+    use crate::runtime::details::Details;
+    let mut tv = Tv::new();
+    let details = Details::new(tv.app.ui.clone());
+    let first_page = json!({"items":[{"content_id":"same","type":"movie","title":"Meridian"}],
+        "page":{"has_more":true,"next_cursor":"more"}});
+    let files = |a: i32, b: i32| json!({"ok":{"content_id":"same","versions":[
+        {"file_id":a,"resolution":"2160p","file_size":5000000000_i64},
+        {"file_id":b,"resolution":"2160p","file_size":5000000000_i64}
+    ]}});
+    for (library, grid, first, chosen) in [
+        (Some("4"), "browse:movies:4", 41, 42),
+        (None, "search", 42, 41),
+        (Some("1"), "browse:movies:1", 11, 12),
+    ] {
+        tv.show("grid", grid);
+        details.on_show("grid");
+        if library == Some("4") {
+            tv.reply("libraries", json!([{"id":4,"type":"mixed"},{"id":1,"type":"mixed"}]));
+            tv.answer("/images/capabilities", json!({}));
+        }
+        if library.is_none() {
+            let people = search(&mut tv, "Meridian", false);
+            tv.f.reply(people, json!({"ok":[]}));
+        }
+        tv.answer("/catalog?", first_page.clone());
+        let initial = open_copy(&mut tv, &details, library, library == Some("4"));
+        assert!(details.film("same").unwrap().choices.get("fileId").is_none());
+        tv.f.reply(initial, files(first, chosen));
+        let choices = copy_lines(&mut tv, &details);
+        assert_eq!(choices.len(), 2);
+        tv.choose(choices[1].0);
+        assert_eq!(details.film("same").unwrap().choices["fileId"], chosen);
+        tv.app.ui.close();
+
+        let reopen = |tv: &mut Tv| {
+            tv.app.on_show("grid");
+            tv.app.ui.begin_level("grid", grid, 1, true);
+            details.on_show("grid");
+            assert!(tv.app.show("grid", grid));
+            tv.f.tasks.drain();
+            open_copy(tv, &details, library, false)
+        };
+        let old = reopen(&mut tv);
+        let fresh = reopen(&mut tv);
+        tv.f.reply(fresh, files(chosen, first));
+        let current = details.film("same").unwrap().watch.unwrap();
+        assert_eq!(current["versions"][0]["file_id"], chosen);
+        assert_eq!(current["versions"][1]["file_id"], first);
+        tv.f.reply(old, files(first, chosen));
+        let film = details.film("same").unwrap();
+        assert_eq!(film.watch.as_ref(), Some(&current));
+        assert_eq!(film.detail.get("LibraryId"), library.map(Value::from).as_ref());
+        assert_eq!(film.choices["fileId"], chosen);
+        let ticks: Vec<_> = copy_lines(&mut tv, &details).into_iter().map(|(_,tick)| tick).collect();
+        assert_eq!(ticks, [2, 1]);
+        tv.app.ui.close();
+    }
+}
+
+#[test]
+fn undated_air_date_specials_use_a_trimmed_title_or_the_full_episode_range() {
+    use crate::runtime::details::Details;
+    let mut tv = Tv::new();
+    let details = Details::new(tv.app.ui.clone());
+    tv.app.ui.begin_page("series", "s");
+    details.on_show("series");
+    assert!(details.show("series", "s"));
+    tv.reply("photoWidths", json!(false));
+    tv.reply("titleDetails", json!({"item":{"content_id":"s","title":"Series","type":"series"}}));
+    tv.reply("seasons", json!([{"content_id":"specials","season_number":0}]));
+    tv.reply("episodes", json!([
+        {"content_id":"e8","season_number":0,"episode_number":8,"episode_number_end":10,
+         "title":"Untitled","episode_labels":"air_date"},
+        {"content_id":"e11","season_number":0,"episode_number":11,
+         "title":" Special ","episode_labels":"air_date"}
+    ]));
+    let frame = tv.last("series");
+    let rows = &frame["series"]["seasons"][0]["episodes"];
+    assert_eq!(rows[0]["title"], "S00E08–E10");
+    assert_eq!(rows[1]["title"], "Special");
+}
+
+#[test]
+fn unwatch_grid_resets_progress_across_copies_and_accepts_new_watch_progress() {
+    let mut tv = Tv::new();
+    let movie = |id: &str, seconds: i32| json!({"type":"movie","content_id":id,"title":id,
+        "user_state":{"is_favorite":true,"in_watchlist":true},
+        "user_data":{"played":true,"position_seconds":seconds,"duration_seconds":900}});
+    tv.show("grid", "history");
+    tv.answer("/images/capabilities", json!({}));
+    tv.answer("/history?", json!({"items":[movie("same",91),movie("other",105)]}));
+    tv.show("grid", "browse:movies:5");
+    tv.reply("libraries", json!([{"id":4,"type":"mixed"},{"id":5,"type":"mixed"}]));
+    tv.answer("/catalog?", json!({"items":[movie("same",72)]}));
+    tv.show("grid", "browse:movies:4");
+    tv.answer("/catalog?", json!({"items":[movie("same",64)],"page":{"has_more":true,"next_cursor":"more"}}));
+    assert_eq!(tv.last("grid")["cards"][0]["watched"], true);
+
+    let cards = tv.app.ui.cards(&tv.app.ui.session().unwrap()).unwrap();
+    let get = |id: &str, library: Option<&str>| cards.borrow().item(id, library).unwrap().unwrap().clone();
+    let others = || [get("same", None), get("same", Some("5")), get("other", None)];
+    let untouched = others();
+    let before = get("same", Some("4"));
+    assert_eq!(before["UserData"]["PlaybackPositionTicks"], 640000000);
+    let refused = tv.request_unwatch("same");
+    tv.f.reply(refused, json!({"error":{"status":403}}));
+    assert!(matches!(tv.app.ui.take(), Some(Effect::Notice(_))));
+    assert!(tv.app.ui.take().is_none());
+    assert_eq!(get("same", Some("4")), before);
+    assert_eq!(others(), untouched);
+
+    let request = tv.request_unwatch("same");
+    assert_eq!(get("same", Some("4")), before);
+    tv.f.reply(request, json!({"ok":null}));
+    tv.redraw_after_unwatch();
+    let frame = tv.last("grid");
+    assert_eq!(frame["cards"][0]["watched"], false);
+    assert_eq!(frame["cards"][0]["progress"].as_f64(), Some(0.0));
+    let active = cards.borrow().latest("same").unwrap().unwrap().clone();
+    assert_eq!(active["LibraryId"], "4");
+    assert_eq!(active["UserData"], json!({"Played":false,"PlayedPercentage":0,
+        "PlaybackPositionTicks":0,"IsFavorite":true,"InWatchlist":true}));
+    // The profile shares watched state for this content ID. No title,
+    // artwork or library data should be copied between these cards.
+    let [global, other_copy, unrelated] = others();
+    for (after, original) in [(global, &untouched[0]), (other_copy, &untouched[1])] {
+        let mut expected = original.clone();
+        expected["UserData"]["Played"] = false.into();
+        expected["UserData"]["PlaybackPositionTicks"] = 0.into();
+        expected["UserData"]["PlayedPercentage"] = 0.into();
+        assert_eq!(after, expected);
+    }
+    assert_eq!(unrelated, untouched[2]);
+
+    // Watch may omit zero. A later explicit position still wins over the reset.
+    for (data, expected) in [(json!({"played":false}), 0.0), (json!({"position_seconds":82}), 82.0)] {
+        let app = tv.app.clone();
+        let card = active.clone();
+        let result = tv.f.launch(move |client| async move {
+            let who = client.session().unwrap();
+            app.resolve_card_play(&who, &card).await
+        });
+        tv.reply("watch", json!({"versions":[{"file_id":1}],"user_data":data}));
+        tv.reply("catalogItem", json!({"content_id":"same","title":"Fresh","type":"movie"}));
+        let (item, start, ..) = result.take().unwrap().unwrap();
+        assert_eq!(item["LibraryId"], "4");
+        assert_eq!(start.as_f64(), Some(expected));
+    }
+}
+
+#[test]
+fn unwatch_search_redraw_cannot_restore_the_original_result() {
+    let mut tv = Tv::new();
+    tv.show("grid", "search");
+    let people = search(&mut tv, "Same", true);
+    tv.f.reply(people, json!({"ok":[]}));
+    tv.answer("/catalog?", json!({"items":[{"content_id":"same","type":"movie","title":"Same",
+        "user_data":{"played":true,"duration_seconds":900,"position_seconds":64}}]}));
+    assert_eq!(tv.last("grid")["cards"][0]["watched"], true);
+    let request = tv.request_unwatch("same");
+    tv.f.reply(request, json!({"ok":null}));
+    tv.redraw_after_unwatch();
+    assert_eq!(tv.last("grid")["cards"][0]["watched"], false);
+    let cards = tv.app.ui.cards(&tv.app.ui.session().unwrap()).unwrap();
+    let cards = cards.borrow();
+    let current = cards.item("same", None).unwrap().unwrap();
+    assert_eq!(current["UserData"]["PlaybackPositionTicks"], 0);
+}

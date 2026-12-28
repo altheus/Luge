@@ -1,0 +1,616 @@
+use super::*;
+use crate::runtime::{
+    client::fixture::{viewer, Fixture},
+    transport::{Reply, Work},
+    ui::Effect,
+};
+
+struct Bridge {
+    details_reads: Cell<usize>,
+    details: Details,
+    calls: RefCell<Vec<Value>>,
+    snapshot: RefCell<Value>,
+}
+
+impl Bridge {
+    fn record(&self, value: Value) { self.calls.borrow_mut().push(value); }
+    fn all(&self, name: &str) -> Vec<Value> {
+        self.calls.borrow().iter().filter(|v| v["do"] == name).cloned().collect()
+    }
+    fn last(&self, name: &str) -> Value { self.all(name).pop().expect("expected host call") }
+}
+
+impl Host for Bridge {
+    fn film(&self, message: Value) -> Value {
+        let snapshot = message["do"] == "snapshot";
+        self.record(message);
+        if snapshot { self.snapshot.borrow().clone() } else { Value::Null }
+    }
+    fn account_headers(&self, who: &Session) -> client::Result<Value> {
+        Ok(json!({"X-Profile-Id":who.fields()["profileId"]}))
+    }
+    fn details(&self) -> Details {
+        self.details_reads.set(self.details_reads.get() + 1);
+        self.details.clone()
+    }
+    fn opened(&self, n: u64, _: &Session, item_id: &str, snapshot: Value) {
+        self.record(json!({"do":"opened","n":n,"item":item_id,"film":snapshot}));
+    }
+    fn closed(&self, n: u64, _: &Session) { self.record(json!({"do":"closed","n":n})); }
+    fn stopped(&self, n: u64, _: &Session) { self.record(json!({"do":"stopped","n":n})); }
+    fn left(&self, item: &Value, position: f64, watched: bool) {
+        self.record(json!({"do":"left","id":item["Id"],"position":position,"watched":watched}));
+    }
+    fn outdate(&self, _: &Session) { self.record(json!({"do":"outdate"})); }
+    fn settled(&self, ids: &[String]) { self.record(json!({"do":"settled","ids":ids})); }
+    fn log(&self, words: &str) { self.record(json!({"do":"log","words":words})); }
+}
+
+fn setup() -> (Fixture, Rc<Play>, Rc<Bridge>, Session) {
+    let f = Fixture::new(viewer());
+    f.saved.store.borrow_mut().set("silo-webos-device-id".into(), "fixture".into());
+    let ui = Ui::fixture(&f);
+    let who = ui.session().unwrap();
+    let host = Rc::new(Bridge {
+        details_reads: Cell::new(0),
+        details: Details::new(ui.clone()), calls: RefCell::default(),
+        snapshot: RefCell::new(json!({"sessionId":"first","isLoading":true})),
+    });
+    let play = Play::new(ui, host.clone());
+    (f, play, host, who)
+}
+
+fn movie() -> Value { json!({"Id":"m","Name":"Title","Type":"Movie","ProductionYear":2020}) }
+fn episode() -> Value {
+    json!({"Id":"e","Type":"Episode","Name":"Opening","SeriesName":"Series","LibraryId":"library",
+        "ParentIndexNumber":2,"IndexNumber":3,"SeriesId":"s","Overview":"Ending",
+        "PosterUrl":"/still","BackdropUrl":"/scene","BackdropThumbhash":"still"})
+}
+fn watch() -> Value {
+    json!({"content_id":"m","user_data":{"position_seconds":90},"versions":[{
+        "file_id":8,"codec_video":"hevc","container":"mkv","video_tracks":[{"dv_profile":7}],
+        "resolution":"2160p","marker_segments":[],"audio_tracks":[
+            {"index":4,"language":"en","codec":"truehd","channels":8},{"index":6,"codec":"dts"}]}]})
+}
+
+fn queued(f: &mut Fixture) -> Vec<(u64, Work)> {
+    f.tasks.drain();
+    std::iter::from_fn(|| f.io.take()).collect()
+}
+
+fn operation(queue: &[(u64, Work)], name: &str) -> u64 {
+    queue.iter().find_map(|(id, work)| match work {
+        Work::Silo { command, .. } if command["op"] == name => Some(*id),
+        _ => None,
+    }).expect("expected operation")
+}
+
+#[test]
+fn ready_watch_is_the_one_opened_with_manual_original_audio_and_restart_zero() {
+    let (mut f, play, host, who) = setup();
+    play.ui.begin_page("film", "m");
+    let choices = json!({"fileId":"8","pinsVersion":true,"audioIndex":4,"sleep":"end"});
+    play.start_ready(who, movie(), json!(0), choices.clone(), watch());
+    let calls = host.calls.borrow();
+    assert_eq!(calls[0]["do"], "open");
+    assert_eq!(calls[1]["do"], "snapshot");
+    assert_eq!(calls[2]["do"], "opened");
+    assert_eq!(calls[2]["film"]["isLoading"], true);
+    assert_eq!(calls[0]["choices"], choices);
+    assert_eq!(calls[0]["sleep"], "end");
+    assert_eq!(calls[0]["start"], 0);
+    assert_eq!(calls[0]["explicit"], false);
+    assert_eq!(calls[0]["title"]["sub"], "2020");
+    drop(calls);
+    let mut keys = vec![];
+    for (id, work) in queued(&mut f) {
+        let Work::Fetch { url, .. } = work else { panic!("ready Watch and file markers must not be re-read") };
+        let key = url.split_once("keys=").unwrap().1;
+        keys.push(key.to_owned());
+        match key {
+            "playback.auto_play_next" => f.answer(id, 200, json!({"items":[{"key":key,"value":false}]})),
+            "playback.next_up_prompt_seconds" => f.answer(id, 200, json!({"items":[{"key":key,"value":20}]})),
+            _ => f.answer(id, 404, json!({})),
+        }
+    }
+    assert_eq!(keys.len(), 10);
+    assert_eq!(host.last("watch")["watch"], watch());
+    let extras = host.all("extras");
+    assert!(extras.iter().any(|e| e["extras"]["plays_on"] == false));
+    assert!(extras.iter().any(|e| e["extras"]["prompt"] == 20));
+    assert_eq!(extras.last().unwrap()["extras"], json!({"all":true}));
+    assert!(play.ui.at("film", "m"));
+}
+
+#[test]
+fn phone_controls_follow_the_current_native_session_and_keep_the_last_sample() {
+    let (_f, play, host, who) = setup();
+    let remote = json!({"id":"destination","attempt":"one","paused":true});
+    play.start_remote(who, movie(), json!({"seek":8.5}), json!({"fileId":8}), remote.clone());
+    let open = host.last("open");
+    assert_eq!(open["remote"], remote);
+    assert_eq!(open["explicit"], true);
+    assert_eq!(open["start"], 8.5);
+    host.snapshot.replace(Value::Null);
+    assert_eq!(play.snapshot().unwrap()["sessionId"], "first");
+    assert_eq!(play.command(&json!({"sessionId":"old","name":"stop"})).unwrap_err(), "Playback changed.");
+    assert!(host.all("command").is_empty());
+    play.command(&json!({"sessionId":"first","name":"pause","n":999,"do":"drop"})).unwrap();
+    assert_eq!(host.last("command")["n"], 1);
+    play.drop_play(true);
+    assert!(play.playing().is_some());
+    play.drop_play(false);
+    play.drop_play(false);
+    assert!(play.command(&json!({"name":"pause"})).is_err());
+    assert_eq!(host.all("drop").len(), 1);
+    assert_eq!(host.all("closed").len(), 1);
+}
+
+#[test]
+fn close_cancels_pending_watch_extras_and_cast_without_launching_another_read() {
+    let (mut f, play, host, who) = setup();
+    play.start(who.clone(), movie(), Value::Null, json!({}));
+    assert!(host.last("open").get("start").is_none());
+    play.event(&json!({"is":"cast","order":"first","n":1}));
+    let pending = queued(&mut f);
+    let reading = operation(&pending, "watch");
+    play.drop_play(false);
+    play.start(who, movie(), json!(0), json!({}));
+    play.drop_play(false);
+    f.reply(reading, json!({"ok":watch()}));
+    for (id, work) in pending {
+        if matches!(work, Work::Fetch { .. }) { f.answer(id, 200, json!({"items":[]})); }
+    }
+    assert!(f.io.take().is_none());
+    for name in ["watch", "extras", "cast"] { assert!(host.all(name).is_empty()); }
+    assert_eq!(host.all("open").len(), 2);
+}
+
+#[test]
+fn stale_viewer_cannot_open_or_publish_settlement_to_a_replacement() {
+    let (mut f, play, host, who) = setup();
+    play.start(who.clone(), episode(), json!(0), json!({}));
+    play.event(&json!({"is":"over","how":"back","n":1,"at":85.5}));
+    assert_eq!(host.last("left")["position"], 85.5);
+    assert!(host.all("settled").is_empty());
+    play.ui.forget();
+    play.forget();
+    play.start(who, movie(), json!(0), json!({}));
+    play.event(&json!({"is":"stopped","n":1}));
+    assert!(queued(&mut f).is_empty());
+    assert_eq!(host.all("open").len(), 1);
+    assert!(host.all("settled").is_empty());
+    assert_eq!(host.all("stopped").len(), 1);
+}
+
+#[test]
+fn neighbouring_season_is_warm_and_uses_its_own_choices_then_settles_once() {
+    let (mut f, play, host, who) = setup();
+    play.start_ready(who, episode(), json!(55), json!({"sleep":15,"fileId":8}), watch());
+    let open = host.last("open");
+    assert_eq!(open["title"]["sub"], "S2 E3 · Opening");
+    assert_eq!(open["title"]["code"], "S2:E3");
+    for key in ["overview", "poster", "backdrop"] { assert_eq!(open["title"][key], ""); }
+    assert!(open.get("wash").is_none());
+    for (id, work) in queued(&mut f) {
+        if let Work::Silo { command, .. } = work {
+            assert_eq!(command["op"], "episodes");
+            assert_eq!(command["library"], "library");
+            f.reply(id, json!({"ok":[{"season_number":2,"episode_number":2,"content_id":"previous"}]}));
+        }
+    }
+    let (id, _) = f.operation("seasons");
+    f.reply(id, json!({"ok":[{"season_number":5},{"season_number":3}]}));
+    let (id, command) = f.operation("episodes");
+    assert_eq!(command["season"], 3);
+    f.reply(id, json!({"ok":[{"season_number":3,"episode_number":1,"content_id":"next","title":"Next"}]}));
+    assert!(host.all("extras").iter().any(|e| e["extras"]["next"]["name"] == "Next"));
+    play.event(&json!({"is":"over","how":"next","n":1,"count":3}));
+    let next = host.last("open");
+    assert_eq!(next["item"], "next");
+    assert_eq!(next["count"], 3);
+    assert_eq!(next["start"], 0);
+    assert_eq!(next["choices"], json!({}));
+    assert_eq!(next["goes_on"], true);
+    assert!(host.all("left").is_empty());
+    play.event(&json!({"is":"over","how":"back","n":1,"at":90}));
+    play.event(&json!({"is":"stopped","n":1}));
+    assert!(play.playing().is_some());
+    assert!(play.action("__film", &[json!(r#"{"is":"over","how":"ended","n":2,"at":77}"#)]));
+    assert_eq!(host.last("left")["watched"], true);
+    play.event(&json!({"is":"stopped","n":2}));
+    play.event(&json!({"is":"stopped","n":2}));
+    assert_eq!(host.all("settled"), [json!({"do":"settled","ids":["next","s"]})]);
+}
+
+#[test]
+fn loan_can_only_finish_its_own_late_start_after_return() {
+    let (mut f, play, host, who) = setup();
+    let mut guest = viewer();
+    guest["profileId"] = "guest".into();
+    guest["accessToken"] = "synthetic-guest".into();
+    let loan = f.client.loan(crate::runtime::client::fixture::as_loan(guest), Rc::new(|| {})).unwrap();
+    play.start(loan.clone(), movie(), json!(0), json!({}));
+    play.event(&json!({"is":"ask","id":9,"n":1,"method":"POST","path":"/playback/start","body":"{}"}));
+    let pending = queued(&mut f);
+    let id = pending.iter().find_map(|(id, work)| match work {
+        Work::Fetch { url, heads, .. } if url.ends_with("/playback/start") => {
+            assert!(heads.contains("Bearer synthetic-guest"));
+            Some(*id)
+        }
+        _ => None,
+    }).unwrap();
+    play.drop_play(true);
+    loan.end_loan();
+    play.start(who, movie(), json!(0), json!({}));
+    play.event(&json!({"is":"over","n":1,"how":"back","at":27,"notice":"old"}));
+    f.answer(id, 200, json!({"outcome":"playable","playback_plan":{"session_id":"late","url":"private"}}));
+    let answer = host.last("answer");
+    assert_eq!(answer["id"], 9);
+    assert_eq!(answer["heads"], json!({}));
+    let body: Value = serde_json::from_str(text(&answer["body"])).unwrap();
+    assert_eq!(body["playback_plan"], json!({"session_id":"late"}));
+    assert!(host.all("stopped").is_empty());
+    assert!(host.all("left").is_empty());
+    assert!(play.ui.take().is_none());
+    queued(&mut f);
+    let stop = json!({"is":"ask","n":1,"id":10,"method":"DELETE","path":"/playback/late",
+        "body":json!({"stop_id":"receipt"}).to_string()});
+    play.event(&stop);
+    f.tasks.drain();
+    let (id, Work::Fetch { heads, method, body, .. }) = f.fetch() else { panic!("expected stop") };
+    assert_eq!(method, "DELETE");
+    assert_eq!(body, text(&stop["body"]));
+    assert!(heads.contains("x-profile-id: guest") && heads.contains("Bearer synthetic-guest"));
+    f.answer(id, 204, Value::Null);
+    assert_eq!(host.last("answer")["status"], 204);
+    play.event(&json!({"is":"stopped","n":1}));
+    play.event(&stop);
+    assert!(queued(&mut f).is_empty());
+    assert_eq!(host.all("stopped").len(), 1);
+    assert!(!play.playing().unwrap().temporary());
+}
+
+#[test]
+fn loan_exit_and_failed_open_never_write_local_progress() {
+    let (mut f, play, host, who) = setup();
+    let loan = f.client.loan(crate::runtime::client::fixture::as_loan(viewer()), Rc::new(|| {})).unwrap();
+    play.start(loan, movie(), json!(0), json!({}));
+    play.event(&json!({"is":"over","n":1,"how":"ended","at":95,"notice":"Stopped"}));
+    play.event(&json!({"is":"stopped","n":1}));
+    assert!(matches!(play.ui.take(), Some(Effect::Notice(words)) if words == "Stopped"));
+    play.start_ready(who, movie(), json!(0), json!({"fileId":8,"pinsVersion":true}), watch());
+    f.tasks.drain();
+    play.event(&json!({"is":"over","n":2,"how":"cannot"}));
+    assert!(matches!(play.ui.take(), Some(Effect::Notice(words)) if words.contains("mkv, hevc, truehd 8 channels")));
+    for name in ["left","outdate","settled"] { assert!(host.all(name).is_empty()); }
+}
+
+#[test]
+fn native_answer_preserves_backoff_and_queued_starts_are_cancelled_before_dispatch() {
+    let (mut f, play, host, who) = setup();
+    play.start_ready(who, movie(), json!(0), json!({}), watch());
+    queued(&mut f);
+    let ask = json!({"is":"ask","n":1,"id":1,"method":"POST","path":"/playback/start","body":"{}"});
+    play.event(&ask);
+    f.tasks.drain();
+    let (id, _) = f.fetch();
+    f.io.deliver(id, Reply::Http(Some(Rc::new(crate::http::Answer {
+        status:429, heads:vec![("rETRY-After".into()," 3 ".into())], body:b"busy".to_vec(),
+    }))));
+    f.tasks.drain();
+    assert_eq!(host.last("answer"), json!({"do":"answer","id":1,"status":429,"wait":"3","body":"busy",
+        "heads":{"X-Profile-Id":"one"}}));
+    let mut later = ask;
+    later["id"] = 2.into();
+    play.event(&later);
+    play.drop_play(false);
+    assert!(queued(&mut f).is_empty());
+    assert_eq!(host.last("answer")["status"], 0);
+}
+
+#[test]
+fn series_poster_is_lazy_and_never_uses_an_episode_still_or_a_retired_snapshot() {
+    let (mut f, play, host, who) = setup();
+    play.start_ready(who.clone(), episode(), json!(0), json!({}), watch());
+    queued(&mut f);
+    assert!(play.snapshot().unwrap().get("posterUrl").is_none());
+    assert!(play.snapshot().unwrap().get("overview").is_none());
+    f.tasks.drain();
+    let (id, command) = f.operation("catalogItem");
+    assert_eq!(command["id"], "s");
+    assert_eq!(command["library"], "library");
+    assert!(f.io.take().is_none());
+    f.reply(id, json!({"ok":{"type":"series","content_id":"s","poster_url":"https://art.test/a","overview":" Show "}}));
+    let snapshot = play.snapshot().unwrap();
+    assert_eq!(snapshot["posterUrl"], "https://art.test/a");
+    assert_eq!(snapshot["overview"], "Show");
+    play.ui.cards(&who).unwrap().borrow_mut().protect_episodes(true, false);
+    assert_eq!(play.snapshot().unwrap()["overview"], "Ending");
+    let before = host.all("snapshot").len();
+    play.ui.forget();
+    assert!(play.snapshot().is_none());
+    assert_eq!(host.all("snapshot").len(), before);
+}
+
+#[test]
+fn cast_shares_reads_per_play_falls_back_to_series_and_rejects_late_answers() {
+    let (mut f, play, host, who) = setup();
+    play.start_ready(who.clone(), episode(), json!(0), json!({}), watch());
+    queued(&mut f);
+    for order in ["a","b"] { play.event(&json!({"is":"cast","n":1,"order":order})); }
+    f.tasks.drain();
+    let (id, _) = f.operation("photoWidths");
+    f.reply(id, json!({"ok":true}));
+    let (id, own) = f.operation("titleDetails");
+    assert_eq!(own["photo"], "player");
+    assert_eq!(own["id"], "e");
+    assert_eq!(own["library"], "library");
+    assert!(f.io.take().is_none());
+    f.reply(id, json!({"ok":{"item":{"type":"episode","content_id":"e","logo_url":"https://art.test/logo"}}}));
+    let (id, series) = f.operation("titleDetails");
+    assert_eq!(series["id"], "s");
+    assert_eq!(series["library"], "library");
+    assert_eq!(series["photo"], "player");
+    let people = (0..60).map(|i| json!({"name":i.to_string(),"role":"B","photoUrl":"https://art.test/c"}))
+        .collect::<Vec<_>>();
+    f.reply(id, json!({"ok":{"item":{"type":"series","content_id":"s"},"extras":{"cast":people}}}));
+    let cast = host.all("cast");
+    assert_eq!(cast.len(), 2);
+    assert_ne!(cast[0]["order"], cast[1]["order"]);
+    assert_eq!(cast[0]["logo"], "https://art.test/logo");
+    assert_eq!(list(&cast[0]["people"]).len(), 30);
+    assert_eq!(cast[0]["people"][0]["photo"], "https://art.test/c");
+    for (i, person) in list(&cast[0]["people"]).iter().enumerate() {
+        assert_eq!(person["name"], i.to_string());
+    }
+    play.start_ready(who, movie(), json!(0), json!({}), watch());
+    play.event(&json!({"is":"cast","n":2,"order":"new"}));
+    let id = operation(&queued(&mut f), "titleDetails");
+    f.reply(id, json!({"error":{"network":true}}));
+    play.event(&json!({"is":"cast","n":2,"order":"retry"}));
+    let id = operation(&queued(&mut f), "titleDetails");
+    play.drop_play(false);
+    f.reply(id, json!({"ok":{"item":{"type":"movie","content_id":"m"},"extras":{"cast":people}}}));
+    assert_eq!(host.all("cast").len(), 2);
+}
+
+#[test]
+fn dress_waits_for_preferences_and_keeps_native_inventory_indices() {
+    let (mut f, play, host, who) = setup();
+    play.start_ready(who, movie(), json!(0), json!({}), watch());
+    queued(&mut f);
+    play.event(&json!({"is":"dress","n":1,"file":"8","sound":4,
+        "inventory":[{"combined_index":42,"codec":"subrip","language":"en","hearing_impaired":true}]}));
+    let pending = queued(&mut f);
+    assert!(host.all("dress").is_empty());
+    let timer = pending.iter().find_map(|(id, work)| match work {
+        Work::Timer(wait) if wait.as_millis() == 1000 => Some(*id),
+        _ => None,
+    }).unwrap();
+    f.io.deliver(timer, Reply::Elapsed);
+    f.tasks.drain();
+    let message = host.last("dress");
+    let dress = &message["dress"];
+    assert_eq!(list(&dress["sounds"]).len(), 2);
+    assert!(!text(&dress["files"]["8"]).is_empty());
+    assert!(text(&dress["subtitles"]["42"]["detail"]).contains("SDH"));
+    assert!(dress["subtitles"]["42"].get("flags").is_none());
+}
+
+#[test]
+fn previous_reports_the_current_place_and_keeps_the_episode_page_in_focus() {
+    let (mut f, play, host, who) = setup();
+    play.ui.begin_page("series", "s");
+    play.start_ready(who, episode(), json!(0), json!({}), watch());
+    for (id, work) in queued(&mut f) {
+        if let Work::Silo { command, .. } = work {
+            assert_eq!(command["op"], "episodes");
+            f.reply(id, json!({"ok":[{"season_number":2,"episode_number":1,"content_id":"e1"},
+                {"season_number":2,"episode_number":2,"content_id":"e2"},
+                {"season_number":2,"episode_number":4,"content_id":"e4"}]}));
+        }
+    }
+    play.event(&json!({"is":"over","n":1,"how":"previous","count":8,"at":71}));
+    assert_eq!(host.last("left")["position"].as_f64(), Some(71.0));
+    assert_eq!(host.last("open")["item"], "e2");
+    assert_eq!(host.last("open")["count"], 0);
+    assert_eq!(host.last("open")["goes_on"], true);
+    assert!(matches!(play.ui.take(), Some(Effect::Show(kind,id)) if kind == "series" && id == "s"));
+    play.event(&json!({"is":"stopped","n":1}));
+    assert_eq!(host.last("settled")["ids"], json!(["e","s"]));
+    assert!(play.playing().is_some());
+}
+
+#[test]
+fn legacy_markers_and_explicit_track_picks_use_the_current_watch_series() {
+    let (mut f, play, host, who) = setup();
+    let mut detail = watch();
+    detail["series_id"] = "show".into();
+    detail["versions"][0].as_object_mut().unwrap().remove("marker_segments");
+    let item = json!({"Id":"m","Type":"Episode","SeriesId":"show","Name":"Opening"});
+    play.start_ready(who, item, json!(0), json!({}), detail);
+    let id = operation(&queued(&mut f), "markers");
+    f.reply(id, json!({"ok":[{"start":1}]}));
+    assert_eq!(host.last("extras")["extras"]["markers"], json!([{"start":1}]));
+    play.event(&json!({"is":"sound","n":1,"track":{"language":"en","codec":"truehd"},"index":4}));
+    play.event(&json!({"is":"subtitle","n":1,"track":null}));
+    let writes = queued(&mut f);
+    assert_eq!(writes.len(), 2);
+    for (id, work) in writes {
+        match work {
+            Work::Silo { command, .. } => {
+                assert_eq!(command["op"], "seriesAudio");
+                assert_eq!(command["id"], "show");
+                assert_eq!(command["index"], 4);
+                assert_eq!(command["track"]["codec"], "truehd");
+                f.reply(id, json!({"ok":{}}));
+            }
+            Work::Fetch { method, url, body, .. } => {
+                assert_eq!(method, "PUT");
+                assert!(url.ends_with("/subtitle-prefs/show"));
+                let pick: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(pick["subtitle_mode"], "off");
+                f.answer(id, 204, Value::Null);
+            }
+            _ => panic!("unexpected write"),
+        }
+    }
+    play.drop_play(false);
+    play.event(&json!({"is":"sound","n":1,"track":{},"index":6}));
+    assert!(queued(&mut f).is_empty());
+}
+
+mod review;
+
+mod parity;
+
+mod pick;
+
+#[test]
+fn audio_review_live_pick_rejects_another_series_or_movie_watch() {
+    for (item, content, series) in [
+        (movie(), "m", "s"), (episode(), "e", "other"), (episode(), "wrong", "s"),
+    ] {
+        let (mut f, play, _, who) = setup();
+        let mut detail = watch();
+        detail["content_id"] = content.into();
+        detail["series_id"] = series.into();
+        play.start_ready(who, item, json!(0), json!({}), detail);
+        queued(&mut f);
+        play.event(&json!({"is":"sound","n":1,"track":{"codec":"dts"},"index":6}));
+        assert!(queued(&mut f).is_empty(), "saved audio from a different title");
+    }
+}
+
+// Route the real Phone command and its receipt through the live Play
+// controller. The fake native host records any command that got through.
+struct NextControl(Rc<Play>, Rc<Bridge>);
+
+impl crate::runtime::phone::Host for NextControl {
+    fn phones(&self, order: Value) { self.1.record(order); }
+    fn playing(&self) -> Option<Session> { self.0.playing() }
+    fn snapshot(&self) -> Option<Value> { self.0.snapshot() }
+    fn command(&self, command: &Value) -> Result<(), String> { self.0.command(command) }
+    fn phone_ready(&self, _: u64) -> bool { unreachable!() }
+    fn film(&self, _: Value) -> Value { unreachable!() }
+    fn request_pin(&self, _: &str, _: Rc<dyn Fn(bool)>) -> Option<u64> { unreachable!() }
+    fn withdraw_pin(&self, _: u64) { unreachable!() }
+    fn start(&self, _: Session, _: Value, _: Value, _: Value) { unreachable!() }
+    fn start_remote(&self, _: Session, _: Value, _: Value, _: Value, _: Value) { unreachable!() }
+    fn drop_play(&self, _: bool) { unreachable!() }
+    fn end_loan(&self, _: &Session) { unreachable!() }
+    fn drop_loan(&self, _: &Session) { unreachable!() }
+}
+
+fn next_with_audio_change(failed: bool, contextual: bool) {
+    let (mut f, play, host, who) = setup();
+    let mut detail = watch();
+    detail["content_id"] = "e".into();
+    detail["series_id"] = "s".into();
+    play.start_ready(who.clone(), episode(), json!(0), json!({}), detail);
+    for (id, work) in queued(&mut f) {
+        if let Work::Silo { command, .. } = work {
+            assert_eq!(command["op"], "episodes");
+            f.reply(id, json!({"ok":[{"season_number":2,"episode_number":2,"content_id":"before"},
+                {"season_number":2,"episode_number":4,"content_id":"after","title":"Next"}]}));
+        }
+    }
+    assert!(host.all("extras").iter().any(|e| e["extras"]["next"]["name"] == "Next"));
+    let phone = crate::runtime::phone::Phone::new(play.ui.clone(), Rc::new(NextControl(play.clone(), host.clone())));
+    let snapshot = json!({"sessionId":"first","isPlaying":true,"hasNextEpisode":true,
+        "contextActions":[{"id":"7","name":"play_next"}]});
+    host.snapshot.replace(snapshot.clone());
+    phone.opened(1, &who, "e", snapshot);
+    play.event(&json!({"is":"sound","n":1,"track":{"codec":"dts"},"index":6}));
+    let put = operation(&queued(&mut f), "seriesAudio");
+    if failed { f.reply(put, json!({"error":{"status":503}})); }
+    let next = if contextual { json!({"name":"context_action","value":"7","sessionId":"first"}) }
+        else { json!({"name":"play_next","sessionId":"first"}) };
+    phone.wire(&json!({"do":"command","n":41,"command":next}));
+    let receipt = host.last("did");
+    assert_eq!(receipt["n"], 41);
+    assert_eq!(receipt["code"], "command_failed");
+    assert!(text(&receipt["message"]).to_lowercase().contains("audio"));
+    assert!(host.all("command").is_empty() && host.all("closed").is_empty());
+    assert_eq!(play.snapshot().unwrap()["sessionId"], "first");
+    host.snapshot.borrow_mut()["contextActions"] = json!([{"id":"8","name":"skip_intro"}]);
+    play.command(&json!({"name":"context_action","value":"8"})).unwrap();
+    play.command(&json!({"name":"pause"})).unwrap();
+    assert_eq!(host.all("command").len(), 2);
+    if !failed {
+        f.reply(put, json!({"ok":null}));
+        phone.wire(&json!({"do":"command","n":42,"command":{"name":"play_next","sessionId":"first"}}));
+        assert_eq!(host.last("did"), json!({"do":"did","n":42}));
+        assert_eq!(host.last("command")["name"], "play_next");
+    }
+}
+
+#[test]
+fn audio_blocker_phone_next_declines_pending_and_failed_saves_before_native_advance() {
+    for failed in [false, true] { next_with_audio_change(failed, false); }
+}
+
+#[test]
+fn audio_blocker_phone_context_next_refuses_without_disabling_skip_or_pause() {
+    for failed in [false, true] { next_with_audio_change(failed, true); }
+}
+
+mod captions;
+
+#[test]
+fn stored_pick_is_local_to_a_verified_watch() {
+    for route in ["ordinary","remote","wrong","local"] {
+        let (_f, play, host, who) = setup();
+        let choices = json!({"fileId":"8","subtitleIndex":3,"storedSubtitle":{
+            "fileId":"8","id":"40","language":"fr","hearingImpaired":false}});
+        match route {
+            "ordinary" => play.start(who, movie(), json!(0), choices),
+            "remote" => play.start_remote(who, movie(), json!({"seek":8.5}), choices, json!({"attempt":"x"})),
+            _ => {
+                let mut detail = watch();
+                if route=="wrong" { detail["content_id"]="another".into(); }
+                play.start_ready(who, movie(), json!(0), choices, detail);
+            }
+        }
+        let sent = host.last("open");
+        assert_eq!(sent["choices"].get("storedSubtitle").is_some(), route=="local", "{route}");
+        assert_eq!(sent["choices"]["subtitleIndex"],3);
+        if route=="wrong" { assert_eq!(sent["choices"]["subtitleOff"],true); }
+    }
+}
+
+#[test]
+fn stored_pick_loss_reaches_details_only_for_the_current_run_viewer_and_choice() {
+    let (_f, play, host, who) = setup();
+    let pick = json!({"fileId":"8","id":"40","language":"fr","hearingImpaired":false});
+    for _ in 0..2 {
+        play.start_ready(who.clone(), movie(), json!(0), json!({"storedSubtitle":pick}), watch());
+    }
+    let before = host.details_reads.get();
+    play.event(&json!({"is":"storedLost","n":1,"pick":pick}));
+    play.event(&json!({"is":"storedLost","n":2,"pick":{"id":"99"}}));
+    assert_eq!(host.details_reads.get(), before);
+    play.event(&json!({"is":"storedLost","n":2,"pick":pick}));
+    assert_eq!(host.details_reads.get(), before + 1);
+    play.ui.forget();
+    let after = host.details_reads.get();
+    play.event(&json!({"is":"storedLost","n":2,"pick":pick}));
+    assert_eq!(host.details_reads.get(), after);
+}
+
+#[test]
+fn subtitle_identity_live_never_saves_to_another_series() {
+    for (item, content, series) in [
+        (movie(), "m", "s"), (episode(), "e", "other"), (episode(), "wrong", "s"),
+    ] {
+        let (mut f, play, _, who) = setup();
+        let mut detail = watch();
+        detail["content_id"] = content.into();
+        detail["series_id"] = series.into();
+        play.start_ready(who, item, json!(0), json!({}), detail);
+        queued(&mut f);
+        play.event(&json!({"is":"subtitle","n":1,"track":null}));
+        assert!(queued(&mut f).is_empty(), "saved subtitles from a different title");
+    }
+}

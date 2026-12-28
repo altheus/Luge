@@ -1,0 +1,380 @@
+//! Starting a Spool order: [`super::request_play_with_queue`] without a request, a server or a
+//! worker, because the whole plan is there already.
+use super::*;
+use crate::route::resolve_mailbox::{MailboxFx, MailboxInput, PlayLanding};
+use plx_os::tv::sound::{self, ReceiverOffer};
+use plx_plex::plex::session::{PlaybackQuality, ReceiverAudio, UriEngine};
+use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The viewer's setting for sound that goes out as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Passthrough {
+    Off,
+    /// What the television and the receiver report.
+    #[default]
+    Auto,
+    /// DTS, unchecked.
+    Dts,
+    /// DTS and TrueHD, unchecked.
+    DtsTrueHd,
+}
+
+/// What a receiver takes whole. Empty: nothing, and the television plays what it can.
+#[derive(Default)]
+struct Sound {
+    admission: plx_os::devcaps::ReceiverAdmission,
+    pref: ReceiverAudio,
+    output: String,
+    offer: ReceiverOffer,
+    hbr_ready: bool,
+    // Keep late device results tied to this output watch. Dropping the watch
+    // or changing the preference discards any outstanding answer.
+    pending_hbr: Option<Receiver<bool>>,
+    /// The viewer's word, not the television's.
+    forced: bool,
+    /// The watch on the television's sound output. It ends with this answer, not with a film.
+    watch: Option<Watch>,
+}
+
+/// The television tells of every change of its sound output until this is dropped.
+struct Watch(u64);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        sound::stop_watch(self.0);
+    }
+}
+
+impl Sound {
+    /// Asks the television. Blocks: for a worker. Every check of an ordinary play stands, only the
+    /// profile's setting doesn't count. `None`: it didn't answer.
+    fn ask(offer: ReceiverOffer, token: u64) -> Option<Sound> {
+        let mut asked = Sound { pref: ReceiverAudio::Hbr, offer, ..Sound::default() };
+        if !offer.supports_dts_core() {
+            return Some(asked);
+        }
+        asked.watch = Some(Watch(token));
+        let sound::WatchStart::Active(output) = sound::start_watch(token) else { return None };
+        // Not only for the output of now: the amp may be switched on later.
+        asked.hbr_ready = offer.supports_hbr() && sound::probe_earc_route_logged() && sound::kadp_feed_available();
+        asked.hear(output);
+        Some(asked)
+    }
+
+    /// The viewer's word for it. The high-bitrate way over eARC is the only one that takes these whole.
+    fn forced(truehd: bool) -> Sound {
+        Sound {
+            admission: plx_os::devcaps::ReceiverAdmission { dts_core: false, hbr: true, truehd },
+            pref: if truehd { ReceiverAudio::Hbr } else { ReceiverAudio::HbrDts },
+            output: "external_arc".into(),
+            offer: ReceiverOffer::DtsCoreAndHbr,
+            hbr_ready: true,
+            pending_hbr: None,
+            forced: true,
+            watch: None,
+        }
+    }
+
+    /// The sound goes to `output` now.
+    fn hear(&mut self, output: String) {
+        use crate::route::receiver::{admit_from_watch, AdmissionGates};
+        let gates = AdmissionGates {
+            pref: self.pref,
+            offer: self.offer,
+            uri_engine: UriEngine::Off,
+            feed_original_eligible: true,
+            is_live: false,
+            is_preview: false,
+            direct_play_mode: receiver_mode(DirectPlayMode::Forced),
+            quality: PlaybackQuality::Original,
+            rate_permille: plx_playback_contract::RATE_NORMAL,
+            hbr_ready: self.hbr_ready,
+        };
+        (self.admission, _) = admit_from_watch(gates, &sound::WatchStart::Active(output.clone()));
+        self.output = output;
+        crate::player::log(&format!("spool: receiver takes {:?} on {}", self.admission, self.output));
+    }
+
+    /// The film's own copy, for as long as it plays.
+    fn receiver(&self, plan: &Plan) -> crate::route::receiver::ReceiverState {
+        use crate::route::receiver::{plan as receiver_plan, PlanInput, ReceiverState};
+        if self.admission == plx_os::devcaps::ReceiverAdmission::NONE || plan.url.is_empty() {
+            return ReceiverState::Off;
+        }
+        let (codec, channels, sample_rate, dts_extension) = plan.audio.as_ref()
+            .map_or((plan.acodec.as_str(), 0, 0, false), |a| (a.codec.as_str(), a.channels, a.sample_rate, a.dts_extension));
+        let plan = receiver_plan(PlanInput {
+            pref: self.pref,
+            offer: self.offer,
+            hbr_admitted: self.admission.hbr,
+            output: Some(&self.output),
+            feed_engine: true,
+            direct_play: true,
+            direct_play_mode: receiver_mode(plan.direct_play_mode),
+            rate_permille: plx_playback_contract::RATE_NORMAL,
+            codec,
+            channels,
+            sample_rate,
+            dts_extension,
+        });
+        ReceiverState::Planned { plan, output: self.output.clone(), pref: self.pref, offer: self.offer, hbr_admitted: self.admission.hbr, watch_token: None }
+    }
+}
+
+/// What the keeper heard of the sound output since the film was ordered, for that film.
+static NEWS: Mutex<Vec<sound::WatchStatus>> = Mutex::new(Vec::new());
+
+fn news() -> std::sync::MutexGuard<'static, Vec<sound::WatchStatus>> {
+    NEWS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What became of the sound output, for the film that plays. A Spool film has no watch of its own.
+pub fn receiver_news() -> sound::WatchStatus {
+    if !crate::spool::on() {
+        return sound::poll_watch();
+    }
+    let mut news = news();
+    if news.is_empty() { sound::WatchStatus::Unchanged } else { news.remove(0) }
+}
+
+#[cfg(test)]
+pub fn set_receiver_news_for_test(heard: sound::WatchStatus) {
+    *news() = vec![heard];
+}
+
+/// The answer to what the television and the receiver take. It is worked out while no film plays and
+/// kept for every film: a play only reads it.
+pub struct SoundKeeper {
+    setting: Option<Passthrough>,
+    sound: Sound,
+    asked: Option<Receiver<Option<Sound>>>,
+    offer: fn() -> ReceiverOffer,
+    retry: Option<(Instant, u8)>,
+}
+
+impl Default for SoundKeeper {
+    fn default() -> SoundKeeper {
+        SoundKeeper { setting: None, sound: Sound::default(), asked: None, offer: sound::current_offer, retry: None }
+    }
+}
+
+impl SoundKeeper {
+    // The sound service and device can appear after the first Auto probe.
+    // Retry only from the menus, without blocking Play or replacing a live
+    // output subscription. No permission changes or forced admission.
+    fn retry_startup(&mut self, now: Instant) {
+        let Some((due, left)) = self.retry else { return };
+        if self.asked.is_some() { return; }
+        if let Some(rx) = &self.sound.pending_hbr {
+            let ready = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                result => result.unwrap_or(false),
+            };
+            self.sound.pending_hbr = None;
+            if ready {
+                self.sound.hbr_ready = true;
+                self.sound.hear(self.sound.output.clone());
+            }
+        }
+        if self.sound.hbr_ready || left == 0 || (self.sound.watch.is_some() && !self.sound.offer.supports_hbr()) {
+            self.retry = None;
+            return;
+        }
+        if now < due { return; }
+        self.retry = Some((now + Duration::from_secs(3), left - 1));
+        if self.sound.watch.is_none() {
+            self.refresh();
+            return;
+        }
+        let (tell, answer) = sync_channel(1);
+        if plx_base::task::spawn_small("spool-hbr", move || {
+            let _ = tell.send(sound::probe_earc_route_logged() && sound::kadp_feed_available());
+        }) {
+            self.sound.pending_hbr = Some(answer);
+        }
+    }
+
+    /// Follow the viewer's setting while the menus are in front.
+    pub fn follow(&mut self, setting: Passthrough) {
+        if self.setting.replace(setting) == Some(setting) {
+            if self.retry.is_some() { self.retry_startup(Instant::now()); }
+            return;
+        }
+        crate::player::log(&format!("spool: passthrough {setting:?}"));
+        self.asked = None;
+        self.retry = None;
+        match setting {
+            Passthrough::Off => self.sound = Sound::default(),
+            Passthrough::Auto => {
+                self.sound = Sound::default();
+                self.retry = Some((Instant::now() + Duration::from_secs(1), 4));
+                self.refresh();
+            }
+            Passthrough::Dts => self.sound = Sound::forced(false),
+            Passthrough::DtsTrueHd => self.sound = Sound::forced(true),
+        }
+    }
+
+    /// Asks the television again, on a worker. The answer before it counts until the new one is there.
+    pub fn refresh(&mut self) {
+        if self.setting != Some(Passthrough::Auto) || self.asked.is_some() {
+            return;
+        }
+        let (tell, answer) = sync_channel(1);
+        // Taken here: of two askers the later one's watch stays.
+        let (offer, token) = (self.offer, sound::next_watch_token());
+        // An answer nobody waits for ends its watch by itself.
+        if plx_base::task::spawn_small("spool-sound", move || drop(tell.send(Sound::ask(offer(), token)))) {
+            self.asked = Some(answer);
+        }
+    }
+
+    /// Once a frame. Never waits.
+    pub fn frame(&mut self) {
+        use sound::WatchStatus;
+        let heard = if let Some(asked) = &self.asked {
+            let answer = match asked.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                answer => answer.ok().flatten(),
+            };
+            self.asked = None;
+            // Without one the last answer stands.
+            let Some(sound) = answer else { return };
+            if !sound.offer.supports_hbr() { self.retry = None; }
+            self.sound = sound;
+            WatchStatus::Active(self.sound.output.clone())
+        } else if self.sound.watch.is_some() {
+            let heard = sound::poll_watch();
+            match &heard {
+                WatchStatus::Unchanged => return,
+                WatchStatus::Active(output) => self.sound.hear(output.clone()),
+                WatchStatus::Refused | WatchStatus::Disconnected => self.sound = Sound::default(),
+            }
+            heard
+        } else {
+            return;
+        };
+        news().push(heard);
+    }
+
+    /// What an order is planned with: `caps`, and the receiver.
+    pub fn caps(&self, caps: &plx_os::devcaps::Caps) -> plx_os::devcaps::Caps {
+        caps.clone().with_receiver_admission(self.sound.admission)
+    }
+
+    /// `codec`'s name, when the viewer wants it sent as it is, unchecked.
+    fn forces(&self, codec: &str, dts_extension: bool) -> Option<&'static str> {
+        match plx_os::devcaps::audio_codec_id(codec).as_ref() {
+            _ if !self.sound.forced => None,
+            "dts" if dts_extension => Some("DTS-HD"),
+            "dts" => Some("DTS"),
+            "truehd" if self.sound.admission.truehd => Some("TrueHD"),
+            _ => None,
+        }
+    }
+}
+
+/// What to say when a sound the viewer forces isn't sent as it is after all. `start`: the film has just
+/// begun, so a track other than the order's is not the viewer's choice.
+pub fn not_taken(ps: &PlaybackSession, order: &spool_handoff::Order, keeper: &SoundKeeper, start: bool) -> Option<String> {
+    let playing = ps.cur_audio.as_ref()?;
+    if let Some(name) = keeper.forces(&playing.codec, playing.dts_extension) {
+        // At another speed the player decodes it, and that is no refusal.
+        let refused = !ps.receiver.plan().is_passthrough() && stream_pcm_is_lossy(ps);
+        return refused.then(|| format!("Your TV didn't take {name}. You hear it in stereo."));
+    }
+    let wanted = super::super::silo::ordered_sound(order).filter(|wanted| start && wanted.id != playing.sid)?;
+    let name = keeper.forces(&wanted.codec, wanted.has_dts_extension())?;
+    Some(format!("Your TV didn't take {name}. Another sound track plays."))
+}
+
+fn begin_resolve(resume_ns: Option<i64>) -> u32 {
+    let mut gen = 0;
+    for fx in step_mailbox(MailboxInput::BeginResolve { is_preview: false, resume_ns }) {
+        match fx {
+            MailboxFx::RetirePlan(plan) => retire_abandoned_plan(plan),
+            MailboxFx::Accepted { gen: accepted, .. } => gen = accepted,
+            MailboxFx::DeliverLanding { .. } | MailboxFx::ResumeArmed(_) => {}
+        }
+    }
+    gen
+}
+
+/// Shows the player connecting until an order comes.
+pub fn await_order(ps: &mut PlaybackSession) {
+    clear_play_verdict(ps);
+    ps.resolve_failed = false;
+    begin_resolve(None);
+}
+
+/// Starts the film of `plan` at `start_ns`. The engine of the film before it has been stopped.
+/// `caps` are the television's own, without the receiver. False while a change of route is still
+/// under way: ask again on a later frame.
+pub fn play_order(
+    ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>, sound: &SoundKeeper, mut plan: Plan, title: &str, sub: &str, start_ns: i64,
+) -> bool {
+    let Some(contract_revision) = begin_playback_request() else { return false };
+    ps.finished = false;
+    let request = crate::player::backend::LogicalRequestId::new(contract_revision);
+    let origin = crate::player::report::AttemptOrigin::Fresh;
+    ps.pending_metric_lifecycle.push(crate::player::backend::RequestLifecycle::Begin { request, origin: local_attempt_origin(origin) });
+    ps.metric_request = Some(request);
+    let trace_generation = crate::player::report::requested(ps, ServerId::UNSET, origin);
+    ps.begin_attempt(caps.clone());
+    ps.attempt_origin = local_attempt_origin(origin);
+    // The picture, place and tracks of the film before would pass for this one's until it is open.
+    ps.attempt_view = crate::player::attempt_view::AttemptView::EMPTY;
+    // Nothing can be asked again on a server's account: a new order is the only retry there is.
+    ps.request = None;
+    ps.backend_policy = None;
+    ps.requested_resume_ns = start_ns.max(0);
+    // SAFETY: both are fixed C buffers, and the lengths are their own.
+    unsafe {
+        set_c(ps.title.as_mut_ptr(), ps.title.len(), title);
+        set_c(ps.ctxline.as_mut_ptr(), ps.ctxline.len(), sub);
+    }
+    begin_track_selection(ps, None);
+    ps.cur_enhancement = EnhancementOutcome::Off;
+    ps.up_next = None;
+    ps.queue = Vec::new();
+    ps.pending_queue = None;
+    ps.play_verdict = None;
+    ps.pms_decline = None;
+    ps.uri_recovery_pending = None;
+    ps.jail_load_blocked = false;
+    ps.native_start_refused = None;
+    ps.engine_failure = None;
+    ps.failure = None;
+    ps.resolve_failed = false;
+    ps.resolved_as_preview = false;
+    meta.run(plx_data::stores::metadata::MetadataCmd::RetirePlayingItem);
+    ps.requested_rate_permille = plx_playback_contract::RATE_NORMAL;
+    crate::player::route_fx::reset_play_rate(ps);
+    crate::player::route_fx::reset_audio_track(ps);
+    crate::player::reset_subtitle();
+    let rk = plan.playing.as_ref().map(|p| p.rk.clone()).unwrap_or_default();
+    let gen = begin_resolve((start_ns > 0).then_some(start_ns));
+    // What was heard before this is in the answer already.
+    news().clear();
+    plan.receiver_state = sound.sound.receiver(&plan);
+    let landing = PlayLanding { gen, trace_generation, contract_revision, candidate_purpose: CandidatePurpose::NewCandidate, plan, rk };
+    for fx in step_mailbox(MailboxInput::Publish { landing }) {
+        if let MailboxFx::RetirePlan(plan) = fx {
+            retire_abandoned_plan(plan);
+        }
+    }
+    true
+}
+
+/// Says `message` on the screen in place of a film.
+pub fn show_refusal(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore, message: &str) -> bool {
+    let caps = ps.attempt_caps();
+    play_order(ps, meta, caps, &SoundKeeper::default(), crate::route::silo::message(message), "", "", 0)
+}
+
+#[cfg(test)]
+#[path = "decision_spool_tests.rs"]
+mod tests;

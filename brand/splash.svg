@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080">
+<rect width="1920" height="1080" fill="#0B0C10"/><svg x="820" y="350" width="280" height="280" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bale" x1="0.1" y1="0.1" x2="0.9" y2="0.9"><stop offset="0" stop-color="#8ccb76"/><stop offset="1" stop-color="#4fa85a"/></linearGradient>
+    <linearGradient id="pale" x1="0" y1="0.6" x2="1" y2="0"><stop offset="0" stop-color="#cfe3ab"/><stop offset="1" stop-color="#a9d189"/></linearGradient>
+    <linearGradient id="cool" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#8cc98a"/><stop offset="1" stop-color="#9dd6a2"/></linearGradient>
+    <linearGradient id="deep" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6fbd68"/><stop offset="1" stop-color="#3f9a4c"/></linearGradient>
+    <radialGradient id="disc"><stop offset="0" stop-color="#5fdc4c"/><stop offset="0.45" stop-color="#43ab45"/><stop offset="1" stop-color="#297637"/></radialGradient>
+    <radialGradient id="glow"><stop offset="0.35" stop-color="#7dff5a" stop-opacity="0.75"/><stop offset="1" stop-color="#4fe04f" stop-opacity="0"/></radialGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0.7" y2="1"><stop offset="0" stop-color="#b9f02a"/><stop offset="0.55" stop-color="#3fe86a"/><stop offset="1" stop-color="#1fe27a"/></linearGradient>
+  </defs>
+  <!-- the bale: four wraps round a disc -->
+  <circle cx="256" cy="256" r="246" fill="url(#bale)"/>
+  <path d="M350 29A246 246 0 0 1 497 304C468 196 400 92 262 62Z" fill="url(#deep)"/>
+  <path d="M162 483A246 246 0 0 1 15 208C44 316 112 420 250 450Z" fill="url(#deep)"/>
+  <path d="M29 350A246 246 0 0 1 358 32C214 42 62 152 29 350Z" fill="url(#pale)"/>
+  <path d="M483 162A246 246 0 0 1 154 480C298 470 450 360 483 162Z" fill="url(#cool)"/>
+  <g fill="none" stroke="#2f7d3f" stroke-opacity="0.35" stroke-width="4" stroke-linecap="round">
+    <path d="M52 246C74 162 122 100 190 62M78 214C96 170 122 134 156 106M460 266C438 350 390 412 322 450M434 298C416 342 390 378 356 406"/>
+  </g>
+  <circle cx="256" cy="256" r="184" fill="url(#disc)" stroke="#22672f" stroke-width="11"/>
+  <g fill="none" stroke="#c4ecae" stroke-opacity="0.8" stroke-width="7" stroke-linecap="round">
+    <path d="M126.7 165.5A158 158 0 0 0 126.7 346.5M147.2 179.8A133 133 0 0 0 147.2 332.2M167.7 194.2A108 108 0 0 0 167.7 317.8"/>
+    <path d="M126.7 165.5A158 158 0 0 0 126.7 346.5M147.2 179.8A133 133 0 0 0 147.2 332.2M167.7 194.2A108 108 0 0 0 167.7 317.8" transform="rotate(133 256 256)"/>
+    <path d="M126.7 165.5A158 158 0 0 0 126.7 346.5M147.2 179.8A133 133 0 0 0 147.2 332.2M167.7 194.2A108 108 0 0 0 167.7 317.8" transform="rotate(227 256 256)"/>
+  </g>
+  <circle cx="262" cy="256" r="150" fill="url(#glow)"/>
+  <g stroke-linejoin="round">
+    <path d="M216 186V326L334 256Z" fill="url(#edge)" stroke="url(#edge)" stroke-width="60"/>
+    <path d="M216 186V326L334 256Z" fill="#fff" stroke="#fff" stroke-width="40"/>
+  </g>
+</svg><path fill="#fff" d="M875.7 725V669.7H887V715.5H911.2V725ZM931.3 725.6Q927 725.6 923.8 723.7Q920.6 721.9 918.9 718.4Q917.2 714.9 917.2 710V684H928.2V708Q928.2 711.9 930.2 714.1Q932.2 716.2 935.7 716.2Q938 716.2 939.8 715.2Q941.6 714.2 942.6 712.3Q943.6 710.3 943.6 707.6V684H954.7V725H944.2L944 714.7H944.9Q943.2 719.9 939.9 722.7Q936.5 725.6 931.3 725.6ZM981.1 741.3Q975.9 741.3 972 740Q968.2 738.6 965.8 736.2Q963.4 733.7 962.6 730.6L972.3 728.5Q972.9 729.8 973.9 730.8Q975 731.9 976.8 732.6Q978.5 733.2 981.1 733.2Q985.3 733.2 987.7 731.2Q990 729.2 990 725.1V717.8H989.4Q988.5 719.6 987 721.2Q985.6 722.7 983.3 723.6Q981 724.6 977.8 724.6Q973.1 724.6 969.3 722.3Q965.4 720 963.2 715.5Q961 711 961 704.4Q961 697.6 963.2 692.9Q965.5 688.3 969.3 685.8Q973.2 683.4 977.8 683.4Q981.1 683.4 983.5 684.5Q985.8 685.6 987.3 687.3Q988.9 688.9 989.7 690.7H990.1V684H1001V724.4Q1001 730.1 998.5 733.9Q995.9 737.7 991.4 739.5Q987 741.3 981.1 741.3ZM981.2 716Q984 716 986 714.6Q988 713.2 989.1 710.6Q990.2 708 990.2 704.3Q990.2 700.7 989.1 698Q988 695.3 986 693.8Q984 692.3 981.2 692.3Q978.3 692.3 976.3 693.8Q974.3 695.3 973.3 698Q972.3 700.7 972.3 704.3Q972.3 707.9 973.3 710.6Q974.3 713.2 976.4 714.6Q978.4 716 981.2 716ZM1027.5 725.8Q1021.3 725.8 1016.7 723.2Q1012.2 720.6 1009.7 715.9Q1007.2 711.1 1007.2 704.7Q1007.2 698.4 1009.7 693.6Q1012.1 688.8 1016.6 686.1Q1021 683.4 1027 683.4Q1031.1 683.4 1034.7 684.8Q1038.2 686.1 1040.8 688.7Q1043.5 691.3 1045 695.3Q1046.4 699.2 1046.4 704.3V707.4H1011.7V700.4H1041L1035.9 702.2Q1035.9 699 1034.9 696.7Q1033.9 694.3 1031.9 693.1Q1030 691.8 1027.1 691.8Q1024.3 691.8 1022.3 693.1Q1020.3 694.4 1019.2 696.6Q1018.1 698.9 1018.1 701.8V706.7Q1018.1 710.2 1019.3 712.6Q1020.5 715 1022.7 716.3Q1024.9 717.5 1027.8 717.5Q1029.7 717.5 1031.3 716.9Q1033 716.4 1034.1 715.3Q1035.2 714.2 1035.8 712.6L1045.9 714Q1044.9 717.6 1042.4 720.2Q1039.9 722.9 1036.1 724.4Q1032.4 725.8 1027.5 725.8Z"/>
+</svg>

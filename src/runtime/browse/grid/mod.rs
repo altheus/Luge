@@ -1,0 +1,332 @@
+use super::*;
+use crate::runtime::catalog::{browse::*, metadata};
+mod filters;
+mod read;
+mod render;
+
+pub(super) type Handle = Rc<RefCell<Grid>>;
+
+#[derive(Default)]
+pub(super) struct Search {
+    serial: u64,
+    pause: Option<String>,
+}
+
+#[derive(Clone)]
+enum Source {
+    Catalog(i64),
+    Collections(u64),
+    Collection(Value),
+    Section(Value),
+    BoxSet(String, String),
+    Personal(bool),
+    History,
+    Person(String),
+    Search,
+    Requests,
+}
+
+pub(super) struct Grid {
+    id: String,
+    source: Source,
+    look: &'static str,
+    eyebrow: &'static str,
+    title: String,
+    items: Vec<Value>,
+    cursor: Option<String>,
+    here: bool,
+    busy: bool,
+    ticket: u64,
+    error: String,
+    empty: [&'static str; 2],
+    sort: String,
+    order: String,
+    filters: Value,
+    all: bool,
+    letter: String,
+    query: String,
+    words: Vec<String>,
+    person: Option<Value>,
+    view: Value,
+    shown: Value,
+    rest: Option<String>,
+    counts: Option<Value>,
+    people: Vec<Value>,
+    people_ticket: Option<u64>,
+    showing_people: bool,
+    library: Value,
+    kind: Option<&'static str>,
+    options: Option<Value>,
+    ratings: Value,
+    scope: Value,
+    keep: Option<String>,
+    pending_search: bool,
+}
+
+impl Grid {
+    pub(super) fn mark(&mut self, change: &WatchMark) {
+        for item in &mut self.items { change.apply(item); }
+    }
+
+    pub(super) fn interrupt(&mut self) {
+        self.ticket += 1;
+        if self.busy && self.person.is_some() {
+            self.view = self.shown.clone();
+            self.cursor = self.rest.clone();
+        }
+        self.busy = false;
+    }
+
+    fn new(id: &str) -> Self {
+        Self {
+            id:id.into(), source:Source::Search, look:"collection", eyebrow:"", title:String::new(),
+            items:vec![], cursor:None, here:false, busy:false, ticket:0, error:String::new(),
+            empty:["Nothing here yet","Titles show here once the server has some."],
+            sort:String::new(), order:"asc".into(), filters:json!({}), all:true, letter:String::new(),
+            query:String::new(), words:vec![], person:None, view:json!({"sort":"newest"}),
+            shown:json!({"sort":"newest"}), rest:None, counts:None, people:vec![], people_ticket:None, showing_people:false,
+            library:Value::Null, kind:None, options:None, ratings:Value::Null, scope:Value::Null, keep:None,
+            pending_search:false,
+        }
+    }
+
+    fn catalog_options(&self, cursor: Option<&str>) -> Value {
+        let letter = (!self.letter.is_empty()).then_some(&self.letter);
+        json!({"type":self.kind,"sort":self.sort,"order":self.order,"limit":100,
+            "groups":query_groups(&self.filters),"match":if self.all { "all" } else { "any" },
+            "scope":self.scope,"cursor":cursor,"letter":letter})
+    }
+}
+
+fn today(ms: u64) -> time::Date {
+    let second = (ms / 1000) as libc::time_t;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: localtime_r writes one tm on success. Both addresses are valid
+    // through the call and no pointer to the local result escapes.
+    unsafe {
+        if !libc::localtime_r(&second, local.as_mut_ptr()).is_null() {
+            let time = local.assume_init();
+            if let Ok(date) = time::Date::from_ordinal_date(time.tm_year + 1900, (time.tm_yday + 1) as u16) {
+                return date
+            }
+        }
+    }
+    time::OffsetDateTime::from_unix_timestamp(second as i64).unwrap_or(time::OffsetDateTime::UNIX_EPOCH).date()
+}
+
+impl Browse {
+    async fn make_grid(&self, p: &Page, id: &str) -> Result<Grid> {
+        let mut parts = id.splitn(4, ':');
+        let kind = parts.next().unwrap_or_default();
+        let a = parts.next().unwrap_or_default();
+        let b = parts.next().unwrap_or_default();
+        let name = parts.next().unwrap_or_default();
+        let (first,rest) = name.split_once(':').unwrap_or((name,""));
+        let mut grid = Grid::new(id);
+        grid.source = match kind {
+            "browse" | "collections" => {
+                let library = self.selected_library(p,a,b).await?.ok_or_else(Error::invalid)?;
+                if !self.current(p) { return Err(Error::Changed) }
+                let number = library["id"].as_i64().ok_or_else(Error::invalid)?;
+                grid.library = library;
+                if kind == "collections" {
+                    grid.look = "collections";
+                    grid.empty = ["No collections yet","Collections of this library show here."];
+                    Source::Collections(number.try_into().map_err(|_| Error::invalid())?)
+                } else {
+                    grid.look = "browse";
+                    grid.kind = match a { "movies" => Some("Movie"), "series" => Some("Series"), _ => None };
+                    grid.sort = "title".into();
+                    grid.empty = ["No matching titles","Try another letter or fewer filters."];
+                    grid.keep = browse_prefs_key(p.who.fields(), &number.to_string(), grid.kind);
+                    let kept = read_browse_prefs(&self.ui.saved().store.borrow(), grid.keep.as_deref());
+                    if let Some(state) = kept.filter(|s| SORT_FIELDS.iter().any(|field| s["sort"] == field.0)) {
+                        grid.sort = key(&state["sort"]);
+                        grid.order = key(&state["order"]);
+                        grid.filters = state["filters"].clone();
+                        grid.all = state["matchAll"] == true;
+                    }
+                    Source::Catalog(number)
+                }
+            }
+            "collection" => {
+                grid.title = rest.into();
+                grid.sort = "collection".into();
+                grid.scope = json!({"source":a,"collectionId":first});
+                if !b.is_empty() {
+                    let libraries = self.libraries(p).await?;
+                    if let Some(row) = list(&libraries).iter().find(|row| key(&row["id"]) == b) {
+                        grid.library = row.clone();
+                    }
+                }
+                if let Some(n) = grid.library["id"].as_i64() { Source::Catalog(n) }
+                else { Source::Collection(json!({"id":first,"name":rest,"kind":"user_collection"})) }
+            }
+            "section" => {
+                grid.title = rest.into();
+                Source::Section(json!({"libraryId":a.parse::<i64>().ok(),"sectionId":b,"cardLibraryId":first}))
+            }
+            "boxset" => { grid.title = name.into(); Source::BoxSet(a.into(),b.into()) }
+            "favorites" | "watchlist" => {
+                let favorites = kind == "favorites";
+                grid.look = "personal";
+                grid.eyebrow = "Your Silo";
+                grid.title = if favorites { "Favorites" } else { "Watchlist" }.into();
+                grid.sort = "added".into();
+                grid.empty = [if favorites { "No favorites yet" } else { "No watchlist yet" },
+                    "Save titles from their page and they’ll be ready for you here."];
+                Source::Personal(favorites)
+            }
+            "history" => {
+                grid.look = "personal";
+                grid.eyebrow = "Your Silo";
+                grid.title = "History".into();
+                grid.empty = ["Nothing watched yet","What you watch shows here."];
+                Source::History
+            }
+            "person" => {
+                let person_id = id.strip_prefix("person:").unwrap_or_default();
+                let person = titles::get_person(self.ui.client(),&p.who,person_id).await?;
+                grid.look = "person";
+                grid.title = text(&person["name"]).into();
+                grid.empty = ["No titles found.",""];
+                grid.person = Some(json!({"photo":text(&person["photoUrl"]),
+                    "initial":titles::cards::cut(&grid.title,1).to_uppercase(),
+                    "facts":metadata::person_facts(&person,today(self.ui.now())).join(" · "),
+                    "bio":text(&person["bio"]).trim()}));
+                Source::Person(person_id.into())
+            }
+            "requestsearch" => {
+                if childs_app(p.who.fields()) { return Err(Error::Plain("This profile can’t make requests here.")) }
+                grid.look = "search";
+                grid.title = "Search to request".into();
+                grid.empty = ["No matches","Try a different title."];
+                Source::Requests
+            }
+            _ => {
+                grid.look = "search";
+                grid.title = "Search".into();
+                grid.empty = ["No matches","Try another title or name."];
+                Source::Search
+            }
+        };
+        Ok(grid)
+    }
+
+    pub(super) async fn grid_page(&self, p: &Page, id: &str) -> Result<()> {
+        let cached = self.state.borrow().grids.get(id).cloned();
+        let handle = if let Some(grid) = cached { grid } else {
+            let grid = self.make_grid(p,id).await?;
+            if !self.current(p) { return Err(Error::Changed) }
+            let handle = Rc::new(RefCell::new(grid));
+            self.state.borrow_mut().grids.insert(id.into(),handle.clone());
+            handle
+        };
+        if handle.borrow().look == "search" {
+            if id == "search" {
+                let words = recent_searches(&self.ui.saved().store.borrow(),p.who.fields());
+                handle.borrow_mut().words = words;
+            }
+            self.draw_grid(p,&handle);
+            if handle.borrow().pending_search { self.read_grid(p,&handle,read::Mode::First); }
+            return Ok(())
+        }
+        if handle.borrow().here {
+            let cards = self.ui.cards(&p.who)?;
+            let cards = cards.borrow();
+            for item in &mut handle.borrow_mut().items {
+                if let Some(cached) = cards.item(text(&item["Id"]), item["LibraryId"].as_str())? {
+                    if same_library(cached,item) { *item = cached.clone(); }
+                }
+            }
+            drop(cards);
+            self.draw_grid(p,&handle);
+            let grid = handle.borrow();
+            if grid.cursor.is_some() || grid.items.len() > 100 {
+                drop(grid);
+                self.grid_options(p,&handle);
+                return Ok(())
+            }
+        }
+        self.read_grid(p,&handle,read::Mode::First);
+        Ok(())
+    }
+
+    pub(super) fn grid_action(&self, name: &str, arg: &Value) {
+        let (kind,id) = self.ui.open();
+        if kind != "grid" { return }
+        let Ok(p) = self.page() else { return };
+        let Some(grid) = self.state.borrow().grids.get(&id).cloned() else {
+            if name == "gridRetry" { self.ui.again(); }
+            return
+        };
+        match name {
+            "gridMore" => self.read_grid(&p,&grid,read::Mode::More),
+            "gridRetry" => self.read_grid(&p,&grid,read::Mode::First),
+            "gridLetter" => {
+                let Some(n) = index(arg) else { return };
+                let Some(letter) = render::LETTERS.get(n) else { return };
+                grid.borrow_mut().letter = if n == 0 { String::new() } else { (*letter).into() };
+                self.anew(&p,&grid);
+            }
+            "gridPill" => self.pill(&p,&grid,text(arg)),
+            "gridTab" => self.tab(&p,&grid,text(arg)),
+            "gridType" if grid.borrow().look == "search" => self.typing(&p,&grid,text(arg)),
+            "gridClearWords" if id == "search" => {
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.search.serial += 1;
+                    state.search.pause = None;
+                }
+                let who = p.who.fields();
+                if let Some(profile) = who["profileId"].as_str().filter(|s| !s.is_empty()) {
+                    forget_recent_searches(&mut self.ui.saved().store.borrow_mut(),p.who.server(),
+                        text(&who["userId"]),Some(profile));
+                }
+                {
+                    let mut grid = grid.borrow_mut();
+                    grid.words.clear();
+                    grid.pending_search = false;
+                }
+                self.draw_grid(&p,&grid);
+            }
+            _ => {}
+        }
+    }
+
+    fn anew(&self, p: &Page, handle: &Handle) {
+        {
+            let mut grid = handle.borrow_mut();
+            if let Some(key) = &grid.keep {
+                let prefs = json!({"sort":grid.sort,"order":grid.order,"filters":grid.filters,"matchAll":grid.all});
+                write_browse_prefs(&mut self.ui.saved().store.borrow_mut(),Some(key),&prefs);
+            }
+            grid.items.clear();
+            grid.cursor = None;
+            grid.here = false;
+        }
+        self.read_grid(p,handle,read::Mode::First);
+    }
+
+    fn tab(&self, p: &Page, handle: &Handle, what: &str) {
+        let mut grid = handle.borrow_mut();
+        if grid.id == "search" && !grid.people.is_empty() && !grid.items.is_empty() {
+            grid.showing_people = what == "people";
+            drop(grid);
+            return self.draw_grid(p,handle)
+        }
+        if grid.person.is_none() { return }
+        let mut view = grid.view.clone();
+        match what {
+            "title" | "newest" => view["sort"] = what.into(),
+            "all" => { view.as_object_mut().unwrap().remove("type"); }
+            "movie" | "series" => view["type"] = what.into(),
+            _ => return,
+        }
+        if view == grid.view { return }
+        grid.view = view;
+        grid.cursor = None;
+        drop(grid);
+        self.read_grid(p,handle,read::Mode::Tab);
+    }
+}

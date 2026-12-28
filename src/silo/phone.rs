@@ -1,0 +1,83 @@
+//! The film for a phone that controls this television: what plays, and what it may ask for.
+use super::{desk::Desk, id, index, list, num, order, play::{Play, SWITCHING}, text, yes};
+use serde_json::{json, Value};
+use spool_handoff::{Command, State};
+
+impl Play {
+    pub fn snapshot(&self, desk: &Desk, now: u64) -> Value {
+        let (watch, files) = (&self.watch, self.files());
+        let title = |v: &Value, own: &str| if text(v).is_empty() { self.open["title"][own].clone() } else { v.clone() };
+        let shown = |t: &Value| self.order.as_ref().is_some_and(|o| o.subtitles.iter().any(|s| s.id == order::subtitle_id(num(&t["combined_index"]).unwrap_or(-1.0) as i64)));
+        let sounds: Vec<Value> = if self.order.is_none() { Vec::new() } else { list(&self.file["audio_tracks"]).iter().enumerate().map(|(n, t)| json!({ "trackId": index(t, n), "title": self.dress["sounds"][n] })).collect() };
+        let subtitles: Vec<Value> = self.inventory().iter().filter(|t| shown(t)).map(|t| {
+            let said = &self.dress["subtitles"][id(&t["combined_index"])];
+            let detail: Vec<&str> = [text(&said["second"]), if yes(&t["hearing_impaired"]) { "SDH" } else { "" }, if yes(&t["forced"]) { "Forced" } else { "" }].into_iter().filter(|w| !w.is_empty()).collect();
+            json!({ "trackId": t["combined_index"], "title": said["name"], "detail": detail.join(" · ") })
+        }).collect();
+        let qualities: Vec<Value> = files.iter().map(|f| json!({ "id": quality(f), "label": self.dress["files"][id(&f["file_id"])] })).collect();
+        let duration = self.active.as_ref().and_then(|a| num(&a.plan["source"]["duration_seconds"])).or_else(|| num(&self.file["duration"])).unwrap_or(0.0);
+        let at = self.seconds(now);
+        let (at, duration) = super::parts::Parts::of(watch, &self.file).and_then(|p| p.clock(at)).unwrap_or((at, duration));
+        json!({
+            "contentId": self.open["item"], "sessionId": self.active.as_ref().map(|a| a.session()), "title": title(&watch["title"], "name"), "subtitle": title(&watch["series_title"], "series"),
+            "currentTime": at, "duration": duration, "isPlaying": self.started && self.state == State::Playing, "isLoading": !self.started, "isBuffering": self.started && self.state == State::Buffering,
+            "contextActions": if self.started && !self.busy() { desk.prompt.actions(&self.order_id) } else { Vec::new() },
+            "audioTracks": sounds, "selectedAudioTrackId": self.sound, "subtitleTracks": subtitles, "selectedSubtitleTrackId": self.subtitle,
+            "qualityOptions": qualities, "activeQualityId": if files.is_empty() { "original".into() } else { quality(&self.file) }, "isQualitySwitching": self.switching(), "playbackSpeed": 1, "isMuted": false,
+            "hasNextEpisode": self.extras["next"].is_object(), "nextEpisodeTitle": self.extras["next"]["name"],
+        })
+    }
+    /// What a phone asks for. The answer: null, or why not.
+    pub fn command(&mut self, desk: &mut Desk, now: u64, asked: &Value) -> Value {
+        match self.obey(desk, now, asked) { Ok(()) => Value::Null, Err(why) => why.into() }
+    }
+    fn obey(&mut self, desk: &mut Desk, now: u64, asked: &Value) -> Result<(), &'static str> {
+        let (what, track) = (text(&asked["name"]), num(&asked["trackId"]).map(|n| n as i64));
+        if matches!(what, "select_audio_track" | "select_subtitle_track" | "set_quality") && (self.order.is_none() || self.active.is_none() || self.busy()) { return Err(SWITCHING) }
+        match what {
+            "play" => self.pause(desk, false),
+            "pause" => self.pause(desk, true),
+            "play_pause" => self.pause(desk, !self.wants_pause()),
+            "seek" => self.seek(desk, now, (num(&asked["seconds"]).ok_or("No position given.")?.max(0.0) * 1000.0).round() as u64)?,
+            "stop" => self.leave(desk, now, None),
+            "context_action" => {
+                if !self.started || self.busy() || !desk.prompt.press(&self.order_id, text(&asked["value"])) {
+                    return Err("This action is no longer available.");
+                }
+            }
+            "play_next" => if !self.next() { return Err("There's no next episode.") },
+            "select_audio_track" => {
+                let at = track.filter(|at| super::sound(&self.file, *at).is_some()).ok_or("That audio track isn't available.")?;
+                if Some(at) != self.sound { self.pick(desk, now, Some(at), self.subtitle) }
+            }
+            "select_subtitle_track" => {
+                let at = track.filter(|at| *at >= 0);
+                if let Some(at) = at {
+                    let there = self.inventory().iter().find(|t| num(&t["combined_index"]) == Some(at as f64)).ok_or("That subtitle track isn't available.")?;
+                    if order::unplayable(there) { return Err("The TV can't show that subtitle format.") }
+                    if !self.order.as_ref().is_some_and(|o| o.subtitles.iter().any(|s| s.id == order::subtitle_id(at))) { return Err("That subtitle track isn't available.") }
+                }
+                if at != self.subtitle { self.pick(desk, now, self.sound, at) }
+                else if at.is_none() { self.subtitles_off() }
+            }
+            "set_quality" => {
+                let wanted = text(&asked["value"]);
+                if wanted.is_empty() { return Err("No quality given.") }
+                if wanted.eq_ignore_ascii_case("auto") || wanted.eq_ignore_ascii_case("original") { return Ok(()) }
+                // A lower step would be a conversion, which is never asked for.
+                let file = self.files().into_iter().find(|f| quality(f) == wanted).cloned().ok_or("Only original files play here.")?;
+                if id(&file["file_id"]) != id(&self.file["file_id"]) { self.switch(desk, now, file) }
+            }
+            _ => return Err("Not available in this player."),
+        }
+        Ok(())
+    }
+    /// Other tracks. A film without a picture yet is ordered again with them.
+    fn pick(&mut self, desk: &mut Desk, now: u64, sound: Option<i64>, subtitle: Option<i64>) {
+        let (audio, subtitle) = (sound.map(order::sound_id), subtitle.map(order::subtitle_id));
+        self.tracks(desk, audio.as_deref(), subtitle.as_deref());
+        if self.started { desk.player(Command::Tracks { order_id: self.order_id.clone(), audio, subtitle }) } else { self.order_again(desk, now) }
+    }
+}
+/// A file of the title, as a phone names a quality.
+fn quality(file: &Value) -> String { format!("file-{}", id(&file["file_id"])) }

@@ -1,0 +1,49 @@
+{
+  "genres": {
+    "horror": ["Summoning", "Lurking", "Creeping", "Haunting", "Exorcising buffers", "Checking the basement", "Dreading"],
+    "science fiction": ["Warping", "Calibrating the flux", "Terraforming", "Entering hyperspace", "Opening the pod bay doors", "Defragmenting the timeline"],
+    "fantasy": ["Conjuring", "Enchanting", "Questing", "Forging", "Consulting the elders"],
+    "adventure": ["Unrolling the map", "Setting sail", "Following the compass", "Dodging boulders"],
+    "western": ["Saddling up", "Tumbleweeding", "Squinting", "Waiting for high noon"],
+    "crime": ["Staking out", "Interrogating", "Casing the joint", "Dusting for prints"],
+    "thriller": ["Tailing", "Decoding", "Sweating", "Double-crossing", "Unraveling"],
+    "comedy": ["Fumbling", "Pratfalling", "Warming up the crowd", "Timing the punchline"],
+    "romance": ["Yearning", "Swooning", "Meet-cuting", "Pining", "Running to the airport"],
+    "drama": ["Monologuing", "Brooding", "Reconciling", "Staring out of windows"],
+    "action": ["Revving", "Rappelling", "Kicking down doors", "Walking away from explosions"],
+    "animation": ["Doodling", "Inking", "Tweening", "Bouncing"],
+    "family": ["Building a blanket fort", "Passing the popcorn", "Saving you a seat"],
+    "documentary": ["Narrating", "Surveying", "Researching", "Interviewing", "Observing"],
+    "music": ["Harmonizing", "Tuning up", "Belting", "Checking the mic"],
+    "sport": ["Warming up", "Stretching", "Huddling", "Reviewing the tape"],
+    "mystery": ["Sleuthing", "Deducing", "Gathering the suspects", "Planting red herrings"],
+    "reality": ["Confessing to camera", "Voting someone off", "Gossiping"],
+    "default": ["Dimming the lights", "Rolling the reel", "Finding your seat", "Raising the curtain"]
+  },
+  "genre_names": {
+    "sci-fi": ["science fiction"],
+    "sci-fi & fantasy": ["science fiction", "fantasy"],
+    "action & adventure": ["action", "adventure"],
+    "musical": ["music"],
+    "sports": ["sport"],
+    "suspense": ["thriller"],
+    "kids": ["family"],
+    "children": ["family"]
+  },
+  "quiet_genres": ["war", "war & politics", "history"],
+  "eras": [
+    { "from": 0,    "to": 1929, "verbs": ["Hand-cranking", "Flickering", "Lettering the title cards"] },
+    { "from": 1930, "to": 1959, "verbs": ["Rolling the newsreel", "Catching the matinee", "Cueing the overture"] },
+    { "from": 1960, "to": 1979, "verbs": ["Zooming in dramatically", "Dollying", "Pulling into the drive-in"] },
+    { "from": 1980, "to": 1989, "verbs": ["Rewinding", "Adjusting the tracking", "Synth-waving"] },
+    { "from": 1990, "to": 1999, "verbs": ["Dialing up", "Browsing the video store", "Being kind, rewinding"] },
+    { "from": 2000, "to": 2009, "verbs": ["Looping the DVD menu", "Finding disc two"] },
+    { "from": 2010, "to": 9999, "verbs": ["Silencing phones", "Hiding the spoilers"] }
+  ],
+  "other": {
+    "runtime_over_180": ["Planning the intermission", "Packing snacks"],
+    "runtime_under_40": ["Quick-cutting"],
+    "series": ["Recapping", "Previously-on-ing"]
+  },
+  "weights": { "genre": 0.7, "era": 0.2, "other": 0.1 }
+}

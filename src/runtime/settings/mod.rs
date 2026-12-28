@@ -1,0 +1,343 @@
+//! Settings edits one signed-in viewer. A visit owns the visible document.
+//! Writes may finish after Back, but never after a change of viewer.
+mod accounts;
+mod appearance;
+mod connection;
+mod data;
+mod document;
+mod manifest;
+mod pending;
+mod rows;
+mod help;
+mod support;
+mod writes;
+#[cfg(test)]
+mod tests;
+
+use super::{
+    account::{avatars, child, profile::Launch},
+    browse::Browse,
+    catalog::browse as catalog,
+    client::{Error, Request, Result, Session},
+    details::Details,
+    entry::{Departure, Entry, LoginMarker},
+    prefs::{language, local, settings as api, style, subtitles},
+    ui::Ui,
+};
+use serde_json::{json, Value};
+use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}, future::Future, rc::{Rc, Weak}};
+use accounts::Account;
+use document::{Choice, Group, Row, Sheet};
+use manifest::*;
+use pending::Snapshot;
+
+/// Borrow the existing screen owners. Phone access is always decided by
+/// the TV service. IDs are private and must never be row keys.
+pub(crate) trait Host {
+    fn entry(&self) -> &Entry;
+    fn browse(&self) -> &Browse;
+    fn details(&self) -> &Details;
+    fn allowed_phones(&self) -> Vec<(String, String)>;
+    fn phone_security(&self) -> &'static str;
+    fn phone_code(&self) -> Vec<String>;
+    fn phone_encryption(&self, action: &str) -> bool;
+    fn forget_phone(&self, id: &str) -> bool;
+}
+
+pub(crate) struct Settings {
+    ui: Ui,
+    host: Rc<dyn Host>,
+    state: RefCell<State>,
+    owner: RefCell<Option<Session>>,
+    login: RefCell<Option<Weak<()>>>,
+    epoch: Cell<u64>,
+    visit: Cell<u64>,
+    next_phone: Cell<u64>,
+    sheet_revision: Cell<u64>,
+    log_timer: Cell<bool>,
+}
+
+#[derive(Default)]
+struct State {
+    contract: Option<Value>,
+    values: Value,
+    sources: HashMap<String, String>,
+    suggested: HashMap<String, Vec<Value>>,
+    writes: HashMap<String, u64>,
+    saving: HashSet<String>,
+    pending: HashMap<&'static str, pending::Pending>,
+    error: String,
+    load_error: String,
+    retrying: bool,
+    role: String,
+    metadata: bool,
+    badges: bool,
+    adult: bool,
+    look: Value,
+    look_here: bool,
+    brightness: Option<Value>,
+    connection: connection::Connection,
+    reset_notice: String,
+    phone_keys: HashMap<String, String>,
+    runs: HashMap<String, Action>,
+    listed: String,
+    over: Option<Sheet>,
+}
+
+impl State {
+    fn fresh() -> Self {
+        Self { values: json!({}), badges: true, look: style::default_appearance(), ..Self::default() }
+    }
+
+    fn bump(&mut self, key: &str) -> u64 {
+        // A scope change or reset supersedes any ordinary edits.
+        self.pending.remove(key);
+        let version = self.writes.entry(key.to_owned()).or_default();
+        *version += 1;
+        *version
+    }
+
+    fn revision(&self, key: &str) -> u64 { self.writes.get(key).copied().unwrap_or_default() }
+}
+
+#[derive(Clone)]
+struct Editor {
+    settings: Rc<Settings>,
+    who: Session,
+    login: Weak<()>,
+    epoch: u64,
+    visit: u64,
+}
+
+impl std::ops::Deref for Editor {
+    type Target = Settings;
+    fn deref(&self) -> &Settings { &self.settings }
+}
+
+// Only actions in the last document may run. Private values stay with the
+// command, never in the JSON sent to the renderer or the input queue.
+#[derive(Clone)]
+enum Action {
+    Close,
+    Retry,
+    Choose(&'static str, String),
+    Save(&'static str, Value),
+    Inherit(Vec<&'static str>),
+    Local(&'static str, Value),
+    Next(&'static str),
+    ResetPlayback,
+    Confirm(&'static str, &'static str, &'static str, Box<Action>),
+    TitleArt(bool, bool, bool),
+    Spoiler(&'static str),
+    Style(&'static str, Value),
+    ChooseStyle(&'static str, &'static str),
+    Brightness(&'static str),
+    SetBrightness(&'static str, u8),
+    ResetStyle,
+    CaptionScope(bool),
+    TestSpeed,
+    ResetLimit,
+    LaunchPicker,
+    SetLaunch(Launch),
+    Navigate(&'static str),
+    Pin(&'static str),
+    SignOut(Account),
+    Remove(Account, Departure),
+    PhoneCode,
+    ConfigurePhone(&'static str),
+    ForgetPhone(String),
+    Report(bool, usize),
+    Privacy,
+    Source,
+    Thanks(usize),
+    Licenses,
+    Logging(bool),
+    Logs,
+    ClearLogs,
+}
+
+fn text(v: &Value) -> &str { v.as_str().unwrap_or_default() }
+fn list(v: &Value) -> &[Value] { v.as_array().map(Vec::as_slice).unwrap_or_default() }
+fn app() -> &'static str { crate::APP.trim() }
+fn version() -> &'static str { include_str!("../../../brand/version").trim() }
+
+impl Settings {
+    pub(crate) fn new(ui: Ui, host: Rc<dyn Host>) -> Rc<Self> {
+        let settings = Rc::new(Self {
+            ui, host, state: RefCell::new(State::fresh()), owner: RefCell::default(),
+            login: RefCell::default(), epoch: Cell::default(), visit: Cell::default(), next_phone: Cell::default(),
+            sheet_revision: Cell::default(), log_timer: Cell::default(),
+        });
+        let weak = Rc::downgrade(&settings);
+        settings.ui.bind_playback_loaded(move |who| {
+            let Some(editor) = weak.upgrade().and_then(|settings| settings.editor()) else { return };
+            if editor.who.same_page_scope(who) { editor.playback_loaded(); }
+        });
+        settings
+    }
+
+    pub(crate) fn forget(&self) {
+        self.owner.take();
+        self.login.take();
+        self.epoch.set(self.epoch.get() + 1);
+        self.log_timer.set(false);
+        self.state.replace(State::fresh());
+        self.host.entry().retire_child_pin_edit();
+    }
+
+    fn selected_login(&self) -> Option<Weak<()>> {
+        self.ui.saved().edit(|registry, store| registry.selected_lifetime(store))
+    }
+
+    pub(crate) fn on_show(&self, kind: &str) {
+        if kind == "settings" {
+            // An install can reuse every session field, including both tokens.
+            // A normal grant rotation keeps this registry marker.
+            let login = self.selected_login();
+            let replaced = self.login.borrow().as_ref().is_some_and(|old|
+                login.as_ref().is_none_or(|active| !active.ptr_eq(old)));
+            if replaced { self.forget(); }
+            self.login.replace(login);
+        }
+        {
+            let mut s = self.state.borrow_mut();
+            s.adult = false;
+            s.over = None;
+            s.runs.clear();
+        }
+        self.sheet_revision.set(self.sheet_revision.get() + 1);
+        self.host.entry().retire_child_pin_edit();
+    }
+
+    fn editor(self: &Rc<Self>) -> Option<Editor> {
+        let who = self.owner.borrow().clone()?;
+        let login = self.login.borrow().clone()?;
+        let editor = Editor { settings: self.clone(), who, login, epoch: self.epoch.get(), visit: self.visit.get() };
+        editor.visible().then_some(editor)
+    }
+
+    pub(crate) fn show(self: &Rc<Self>) {
+        self.show_with_sign_out(None);
+    }
+
+    fn show_with_sign_out(self: &Rc<Self>, pending: Option<Account>) {
+        if self.ui.open().0 != "settings" { return }
+        let Ok(who) = self.ui.session() else { self.forget(); return };
+        if self.owner.borrow().as_ref().is_some_and(|old| !old.same_login(&who) || self.ui.client().check(old).is_err()) {
+            self.forget();
+        }
+        self.on_show("settings");
+        self.owner.replace(Some(who));
+        self.visit.set(self.ui.visit());
+        let Some(editor) = self.editor() else { return };
+        self.state.borrow_mut().retrying = false;
+        if let Some(account) = pending { editor.sign_out(account); } else { editor.draw(); }
+        editor.discover();
+        editor.load();
+    }
+
+    pub(crate) fn action(self: &Rc<Self>, name: &str, args: &[Value]) -> bool {
+        if !matches!(name, "settingsOk" | "settingsPick" | "settingsClose" | "settingsSignOut" | "phoneAccessChanged") {
+            return false
+        }
+        let Some(editor) = self.editor() else { return true };
+        let action = {
+            let s = self.state.borrow();
+            match name {
+                "settingsOk" if s.over.is_none() => args.first().and_then(Value::as_str)
+                    .and_then(|key| s.runs.get(key)).cloned(),
+                "settingsSignOut" if s.over.is_none() => editor.current_account().map(Action::SignOut),
+                "settingsPick" => args.first().and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())
+                    .and_then(|n| s.over.as_ref()?.actions.get(n).cloned()),
+                "settingsClose" => s.over.as_ref().map(|sheet| sheet.back.clone()),
+                "phoneAccessChanged" if s.over.as_ref().is_some_and(|sheet| sheet.phone) => Some(Action::Close),
+                _ => None,
+            }
+        };
+        if let Some(action) = action {
+            self.state.borrow_mut().over = None;
+            self.sheet_revision.set(self.sheet_revision.get() + 1);
+            editor.run(action);
+        } else if name == "phoneAccessChanged" { editor.draw(); }
+        true
+    }
+}
+
+impl Editor {
+    fn live(&self) -> bool {
+        self.epoch == self.settings.epoch.get() && self.ui.client().check(&self.who).is_ok()
+            && self.selected_login().is_some_and(|active| active.ptr_eq(&self.login))
+    }
+    fn visible(&self) -> bool {
+        self.visit == self.ui.visit() && self.ui.open().0 == "settings" && self.live()
+    }
+    fn current(&self, key: &str, number: u64) -> bool {
+        self.live() && self.state.borrow().revision(key) == number
+    }
+    fn spawn<F: Future<Output = ()> + 'static>(&self, work: impl FnOnce(Editor) -> F + 'static) {
+        let editor = self.clone();
+        self.ui.spawn(async move { if editor.live() { work(editor).await } });
+    }
+    fn run(&self, action: Action) {
+        if !self.visible() { return }
+        use Action::*;
+        match action {
+            Close => self.draw(),
+            Retry => {
+                if self.state.borrow().retrying { return }
+                self.state.borrow_mut().retrying = true;
+                self.draw();
+                self.load();
+            }
+            Confirm(title, words, yes, run) => self.ask(title, words, yes, *run),
+            Choose(key, title) => self.choose(key, &title),
+            Save(key, value) => self.save(key, value),
+            Inherit(keys) => self.inherit(keys),
+            Next(mode) => self.next_episode(mode),
+            ResetPlayback => self.reset_playback(),
+            TitleArt(show, all, was_all) => self.title_art(show, all, was_all),
+            Spoiler(key) => self.spoiler(key),
+            Local(key, value) => {
+                {
+                    let mut store = self.ui.saved().store.borrow_mut();
+                    match key {
+                        "reduce-motion" => local::set_reduce_motion(&mut store, value == true),
+                        "missing-episodes" => catalog::set_show_missing_episodes(&mut store, value == true),
+                        "force-audio-passthrough" => local::set_local_force_audio_passthrough(&mut store, text(&value)),
+                        "subtitles-after-skip-back" => local::set_local_subtitles_after_skip_back(&mut store, value == true),
+                        _ => return,
+                    }
+                }
+                self.draw();
+            }
+            Style(key, value) => self.change_style(key, value),
+            ChooseStyle(key, title) => self.choose_style(key, title),
+            Brightness(range) => self.choose_brightness(range),
+            SetBrightness(range, n) => self.set_brightness(range, n),
+            ResetStyle => self.reset_style(),
+            CaptionScope(here) => self.caption_scope(here),
+            TestSpeed => self.test_speed(),
+            ResetLimit => self.reset_limit(),
+            LaunchPicker => self.launch_picker(),
+            SetLaunch(launch) => {
+                launch.write(&mut self.ui.saved().store.borrow_mut());
+                self.draw();
+            }
+            Navigate(name) => self.ui.action(name, vec![]),
+            Pin(mode) => self.pin(mode),
+            SignOut(account) => self.sign_out(account),
+            Remove(account, owner) => self.remove(account, owner),
+            PhoneCode => self.phone_code(),
+            ConfigurePhone(mode) => self.configure(mode),
+            ForgetPhone(id) => self.forget_phone(&id),
+            Report(details, at) => self.report(details, at),
+            Privacy => self.privacy(),
+            Source => self.source(),
+            Thanks(at) => self.thanks(at),
+            Licenses => self.licenses(),
+            Logging(on) => self.logging(on),
+            Logs => self.logs(false),
+            ClearLogs => self.logs(true),
+        }
+    }
+}

@@ -1,0 +1,294 @@
+//! Small words over the player's drawing library: text by the web app's places, wrapping, icons, movement.
+use crate::pictures::{Fit, Picture, Pictures};
+use plx_gfx::{gfx::{self, Zoom}, svg, text};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::time::{Duration, Instant};
+
+pub type Ink = [f32; 4];
+pub const fn white(a: f32) -> Ink { [1.0, 1.0, 1.0, a] }
+pub const fn rgb(r: u8, g: u8, b: u8) -> Ink { [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0] }
+pub const fn faint(c: Ink, a: f32) -> Ink { [c[0], c[1], c[2], a] }
+pub const TEXT: Ink = rgb(244, 244, 242);
+pub const GREY: Ink = rgb(146, 147, 152);
+
+/// A fitted face: weight and pixels (`app/fit/`).
+pub const fn face(px: i32, weight: i32) -> i32 { text::fit::face(px, weight) }
+pub const fn clock(px: i32, weight: i32) -> i32 { text::fit::clock(px, weight) }
+
+fn c(s: &str) -> CString { CString::new(s.replace('\0', "")).unwrap_or_default() }
+pub fn wide(s: &str, f: i32) -> f32 { text::text_width(c(s).as_ptr(), f, 0) }
+/// Faces under 32 px stand a pixel lower in their box here than in the web app (measured by `place.py`).
+fn top(y: f32, f: i32) -> f32 { y.round() - (text::fit::px(f) < 32) as i32 as f32 }
+/// `y`: the top of the line's box, as the web app measures it.
+pub fn put(s: &str, x: f32, y: f32, f: i32, ink: Ink) -> f32 { if s.is_empty() { 0.0 } else { text::draw_text(c(s).as_ptr(), x.round(), top(y, f), f, ink.as_ptr(), 0, 0, Zoom::NONE) } }
+pub fn spaced(s: &str, x: f32, y: f32, f: i32, ink: Ink, gap: f32) { text::draw_text_tracked(c(s).as_ptr(), x.round(), top(y, f), f, ink.as_ptr(), 0, 0, Zoom::NONE, gap); }
+pub fn spaced_wide(s: &str, f: i32, gap: f32) -> f32 { text::text_width_tracked(c(s).as_ptr(), f, 0, gap) }
+pub fn centred(s: &str, mid: f32, y: f32, f: i32, ink: Ink) { put(s, (mid - (wide(s, f) + 1.0) / 2.0).floor(), y, f, ink); }
+
+/// Cut as a browser does it: a space before the dots stays.
+pub fn cut(s: &str, room: f32, f: i32) -> String {
+    if wide(s, f) <= room { return s.to_string() }
+    let ends: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+    let fits = ends.partition_point(|&i| wide(&format!("{}…", &s[..i]), f) <= room);
+    format!("{}…", &s[..ends[fits.saturating_sub(1)]])
+}
+/// At most `most` lines; the last one ends in "…" where there was more. A word breaks after its hyphens too.
+pub fn wrap(s: &str, room: f32, f: i32, most: usize) -> Vec<String> {
+    let mut words: Vec<&str> = Vec::new();
+    for word in s.split_inclusive([' ', '\n']) { words.extend(word.split_inclusive('-')) }
+    let (mut lines, mut line) = (Vec::new(), String::new());
+    for word in words {
+        if !line.is_empty() && wide(format!("{line}{word}").trim_end(), f) > room {
+            if lines.len() + 1 == most {
+                // The line keeps the words it had, as in a browser, and gives letters only where the dots don't fit after them.
+                let line = line.trim_end();
+                let whole = format!("{line}…");
+                lines.push(if wide(&whole, f) <= room { whole } else { cut(&whole, room, f) });
+                return lines;
+            }
+            lines.push(std::mem::take(&mut line).trim_end().to_string());
+        }
+        line += word;
+    }
+    if !line.trim().is_empty() { lines.push(cut(line.trim_end(), room, f)) }
+    lines
+}
+
+pub fn fill(x: f32, y: f32, w: f32, h: f32, r: f32, ink: Ink) { gfx::draw_rrect(x, y, w, h, r, r, ink.as_ptr()) }
+/// A box with a line of `line` px inside its edge.
+pub fn outline(x: f32, y: f32, w: f32, h: f32, r: f32, line: f32, ink: Ink, inside: Ink) { gfx::draw_rrect_sheened(x, y, w, h, r, r, inside.as_ptr(), line, ink.as_ptr(), 0.0, 1.0) }
+/// White over white, as the web app's borders lie on their own ground: `edge` over `ground`.
+pub fn framed(x: f32, y: f32, w: f32, h: f32, r: f32, line: f32, edge: f32, ground: f32) { outline(x, y, w, h, r, line, white(edge + ground - edge * ground), white(ground)) }
+/// A box that goes from one colour at its top to another at its foot, with a line of white at its edge.
+pub fn slope(x: f32, y: f32, w: f32, h: f32, r: f32, top: Ink, foot: Ink, line: f32) { gfx::draw_rect_sheened(x, y, w, h, r, top.as_ptr(), foot.as_ptr(), 1.0, white(line).as_ptr(), 0.0, 1.0) }
+/// The ring of what has the focus, with its light.
+pub fn ring(x: f32, y: f32, w: f32, h: f32, r: f32) {
+    gfx::draw_shadow(x, y, w, h, r, 24.0, 0.0, r, white(0.28).as_ptr());
+    outline(x - 4.0, y - 4.0, w + 8.0, h + 8.0, r + 4.0, 4.0, white(0.94), white(0.0));
+}
+/// The thinner ring of a row or a key.
+pub fn thin_ring(x: f32, y: f32, w: f32, h: f32, r: f32) {
+    gfx::draw_shadow(x, y, w, h, r, 24.0, 0.0, r, white(0.28).as_ptr());
+    outline(x - 2.0, y - 2.0, w + 4.0, h + 4.0, r + 2.0, 2.0, white(0.88), white(0.0));
+}
+/// A row of choices in one rounded box, as wide as its words: the chosen one is grey, the one with the focus white.
+pub fn capsule(tabs: &[crate::view::Tab], x: f32, y: f32, on: Option<usize>, first: Spot) -> f32 {
+    let wides: Vec<f32> = tabs.iter().map(|t| wide(&t.label, face(22, 500)).ceil() + 38.0).collect();
+    let all = wides.iter().sum::<f32>() + 6.0 * (tabs.len() as f32 + 1.0);
+    fill(x, y, all, 58.0, 29.0, white(0.06));
+    let mut at = x + 6.0;
+    for (n, (tab, w)) in tabs.iter().zip(wides).enumerate() {
+        let on = on == Some(n);
+        spot(at, y, w, 58.0, (first.0, first.1 + n));
+        if on { thin_ring(at, y + 6.0, w, 46.0, 23.0) }
+        if on || tab.on { fill(at, y + 6.0, w, 46.0, 23.0, if on { TEXT } else { white(0.2) }) }
+        put(&tab.label, at + 19.0, y + 16.0, face(22, 500), if on { rgb(8, 9, 10) } else if tab.on { white(1.0) } else { GREY });
+        at += w + 6.0;
+    }
+    all
+}
+pub fn glow(x: f32, y: f32, w: f32, h: f32, r: f32) { gfx::draw_shadow(x, y, w, h, r, 24.0, 0.0, r, white(0.16).as_ptr()) }
+pub fn picture(p: Picture, x: f32, y: f32, w: f32, h: f32, r: f32, a: f32) { gfx::draw_tex(p.tex, x, y, w, h, r, white(a).as_ptr()) }
+
+pub fn ease(t: f32) -> f32 { 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3) }
+/// A value on its way somewhere; asked anew it goes on from where it is.
+#[derive(Clone, Copy)]
+pub struct Move { from: f32, pub to: f32, since: Option<Instant>, took: Duration }
+/// Reduce Motion: everything is where it goes at once.
+pub static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+impl Move {
+    pub const fn at(v: f32) -> Move { Move { from: v, to: v, since: None, took: Duration::ZERO } }
+    pub fn go(&mut self, to: f32, ms: u64, now: Instant) {
+        let ms = if STILL.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { ms };
+        if to != self.to { *self = Move { from: self.now(now), to, since: Some(now), took: Duration::from_millis(ms) } }
+    }
+    pub fn moving(&self, now: Instant) -> bool { self.since.is_some_and(|s| now - s < self.took) }
+    /// Whole pixels at rest and on the way.
+    pub fn px(&self, now: Instant) -> f32 { self.now(now).round() }
+    pub fn now(&self, now: Instant) -> f32 {
+        match self.since { Some(s) if now - s < self.took => self.from + (self.to - self.from) * ease((now - s).as_secs_f32() / self.took.as_secs_f32()), _ => self.to }
+    }
+}
+
+/// Luge controls on a 24-unit grid. White masks take the caller's focus colour.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Icon { Requests, Mark, Tmdb, Search, Mic, Arrow, Play, Restart, Bookmark, Bookmarked, Gear, More, Star, Erase, Sparkles, Grid, Collections, Heart, Shelf, Series, Film, Chevron, History, Switch, Server, Out, Sort, Filter, Check, Dusk, Settings, General, Playback, Subtitles, Servers, Appearance, Support, Leave, Ticked, Next, Eye, EyeOff, Up, Down, Undo, Ring(u8) }
+impl Icon {
+    /// By the name the engine's messages use.
+    pub fn named(name: &str) -> Option<Icon> {
+        Some(match name { "search" => Icon::Search, "requests" => Icon::Requests, "sparkles" => Icon::Sparkles, "grid" => Icon::Grid, "collections" => Icon::Collections, "heart" => Icon::Heart, "bookmark" => Icon::Shelf, "series" => Icon::Series, "film" => Icon::Film, "history" => Icon::History, "switch" => Icon::Switch, "server" => Icon::Server, "out" => Icon::Out, "sort" => Icon::Sort, "filter" => Icon::Filter, "settings" => Icon::Settings, "screens" => Icon::Playback, _ => return None })
+    }
+    fn svg(self) -> String {
+        let outline = |d: &str| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{d}" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##);
+        let fill = |d: &str| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{d}" fill="#fff"/></svg>"##);
+        match self {
+            Icon::Mark => include_str!("../brand/mark.svg").into(),
+            Icon::Tmdb => include_str!("../brand/tmdb.svg").into(),
+            Icon::General | Icon::Settings | Icon::Gear => outline("M9 5L10 2H14L15 5L18 5L21 9L19 12L21 15L18 19L15 19L14 22H10L9 19L6 19L3 15L5 12L3 9L6 5Z M9 12A3 3 0 1 0 15 12A3 3 0 1 0 9 12Z"),
+            Icon::Playback => outline("M3 4H21V17H3Z M9 21H15 M10 8V13L15 10Z"),
+            Icon::Subtitles => outline("M2 5H22V19H2Z M6 11H9M13 11H18M6 15H13M17 15H18"),
+            Icon::Servers | Icon::Server => outline("M3 4H21V20H3Z M3 12H21M7 8H8M7 16H8M14 8H17M14 16H17"),
+            Icon::Appearance => fill("M12 2A10 10 0 1 0 12 22A10 10 0 1 0 12 2Z M12 4A8 8 0 0 1 12 20Z"),
+            Icon::Support => outline("M12 2A10 10 0 1 1 12 22A10 10 0 1 1 12 2Z M12 7V8M10 12H12V17H14"),
+            Icon::Leave | Icon::Out => outline("M12 8V3H4V21H12V16M9 12H22M18 8L22 12L18 16"),
+            Icon::Ticked => outline("M12 2A10 10 0 1 0 12 22A10 10 0 1 0 12 2Z M7 12L11 16L17 9"),
+            Icon::Next | Icon::Chevron => outline("M9 5L16 12L9 19"),
+            Icon::Eye => outline("M2 12Q12 -1 22 12Q12 25 2 12Z M9 12A3 3 0 1 0 15 12A3 3 0 1 0 9 12"),
+            Icon::EyeOff => outline("M3 3L21 21M6 8L2 12Q8 20 15 18M10 6Q16 4 22 12L19 15"),
+            Icon::Up => outline("M5 15L12 8L19 15"),
+            Icon::Down => outline("M5 9L12 16L19 9"),
+            Icon::Undo => outline("M8 4L3 9L8 14M3 9H15A5 5 0 0 1 15 19H11"),
+            Icon::Sparkles => fill("M10 2Q11 10 19 11Q11 12 10 21Q9 12 1 11Q9 10 10 2Z M19 13L20 17L23 18L20 19L19 23L18 19L15 18L18 17Z"),
+            Icon::Requests => outline("M3 12H8L10 15H14L16 12H21V20H3Z M12 2V10M8 6L12 10L16 6"),
+            Icon::Grid => outline("M3 3H10V10H3Z M14 3H21V10H14Z M3 14H10V21H3Z M14 14H21V21H14Z"),
+            Icon::Collections => outline("M2 7H22V20H2Z M5 3H19M7 11H17"),
+            Icon::Heart => fill("M12 22C8 18 2 14 2 9C2 3 8 1 12 6C16 1 22 3 22 9C22 14 16 18 12 22Z"),
+            Icon::Shelf | Icon::Bookmarked => fill("M5 2H19V22L12 17L5 22Z"),
+            Icon::Bookmark => outline("M5 3H19V21L12 16L5 21Z"),
+            Icon::Series => outline("M2 5H22V18H2Z M7 21H17M17 5V18M20 9V10"),
+            Icon::Film => outline("M2 4H22V20H2Z M2 8H22M2 16H22M7 4V8M12 4V8M17 4V8M7 16V20M12 16V20M17 16V20"),
+            Icon::History => outline("M3 12A9 9 0 1 1 6 19M3 6V12H8M12 7V12L16 14"),
+            Icon::Switch => outline("M3 7H21L17 3M21 17H3L7 21"),
+            Icon::Sort => outline("M3 5H14M3 11H11M3 17H8M17 8V21M13 17L17 21L21 17"),
+            Icon::Filter => outline("M2 4H22L14 13V19L10 21V13Z"),
+            Icon::Check => outline("M3 12L9 18L21 6"),
+            Icon::Search => outline("M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10Z M15 15L22 22"),
+            Icon::Mic => outline("M8 6A4 4 0 0 1 16 6V10A4 4 0 0 1 8 10Z M4 10A8 8 0 0 0 20 10M12 18V22M9 22H15"),
+            Icon::Arrow => outline("M2 12H21L14 5M21 12L14 19"),
+            Icon::Play => fill("M6 3L21 12L6 21Z"),
+            Icon::Restart => outline("M4 10A9 9 0 1 1 5 17M4 4V10H10"),
+            Icon::More => fill("M2 10H6V14H2Z M10 10H14V14H10Z M18 10H22V14H18Z"),
+            Icon::Erase => outline("M2 12L8 4H22V20H8Z M11 9L17 15M11 15L17 9"),
+            Icon::Star => fill("M12 1L15 8L23 9L17 14L19 22L12 18L5 22L7 14L1 9L9 8Z"),
+            Icon::Dusk => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 362 198"><defs><linearGradient id="shade" x2="1" y2="1"><stop stop-color="#3e4452" offset="0"/><stop stop-color="#14161d" offset=".55"/><stop stop-color="#0a0b0f" offset="1"/></linearGradient></defs><rect width="362" height="198" rx="14" fill="url(#shade)"/></svg>"##.into(),
+            Icon::Ring(part) => {
+                let angle = std::f32::consts::TAU * (part as f32 / 100.0).min(0.9999);
+                let end = (10.0 + 8.0 * angle.sin(), 10.0 - 8.0 * angle.cos());
+                format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8" fill="none" stroke="#fff" stroke-opacity="0.22" stroke-width="2.6"/><path d="M10 2A8 8 0 {} 1 {:.3} {:.3}" fill="none" stroke="#2F54FF" stroke-width="2.6" stroke-linecap="round"/></svg>"##, (part > 50) as u8, end.0, end.1)
+            }
+        }
+    }
+}
+
+/// What the pointer can be on: a part of a page, and which of it.
+pub type Spot = (u8, usize);
+/// The ground of what lies over a page: the pointer doesn't reach through it.
+pub const WALL: Spot = (u8::MAX, 0);
+type Edges = [f32; 4];
+const ALL: Edges = [0.0, 0.0, 1920.0, 1080.0];
+/// Every drawing says anew where its spots are, so they are always where the eye sees them.
+struct Spots { list: Vec<(Edges, Spot)>, cut: Edges }
+thread_local! { static SPOTS: RefCell<Spots> = const { RefCell::new(Spots { list: vec![], cut: ALL }) } }
+pub fn spot(x: f32, y: f32, w: f32, h: f32, what: Spot) {
+    SPOTS.with_borrow_mut(|s| {
+        let c = s.cut;
+        let e = [x.max(c[0]), y.max(c[1]), (x + w).min(c[2]), (y + h).min(c[3])];
+        if e[0] < e[2] && e[1] < e[3] { s.list.push((e, what)) }
+    })
+}
+/// Whatever was drawn before is out of the pointer's reach.
+pub fn no_spots() { SPOTS.with_borrow_mut(|s| s.list.clear()) }
+/// The last one drawn is on top.
+pub fn spot_at(x: f32, y: f32) -> Option<Spot> {
+    SPOTS.with_borrow(|s| s.list.iter().rev().find(|(e, _)| x >= e[0] && x < e[2] && y >= e[1] && y < e[3]).map(|s| s.1))
+}
+/// Nothing outside is drawn, or found by the pointer.
+pub fn clip(x: f32, y: f32, w: f32, h: f32) { gfx::clip_set(x, y, w, h); SPOTS.with_borrow_mut(|s| s.cut = [x, y, x + w, y + h]) }
+pub fn unclip() { gfx::clip_clear(); SPOTS.with_borrow_mut(|s| s.cut = ALL) }
+
+/// What a page draws with.
+pub struct Ui {
+    pub now: Instant,
+    /// The focus is on something over the page: nothing on the page shows it.
+    pub away: bool,
+    /// A temporary notice occupies the bottom of the screen.
+    pub notice: bool,
+    pub art: Pictures,
+    icons: HashMap<(Icon, i32, i32), u32>,
+}
+impl Ui {
+    pub fn new() -> Ui { Ui { now: Instant::now(), away: false, notice: false, art: Pictures::start(), icons: HashMap::new() } }
+    pub fn icon(&mut self, icon: Icon, x: f32, y: f32, w: i32, h: i32, ink: Ink) {
+        let tex = *self.icons.entry((icon, w, h)).or_insert_with(|| svg::rasterize(&icon.svg(), w, h).map_or(0, |px| gfx::upload_rgba(0, w, h, px.as_ptr())));
+        gfx::draw_tex(tex, x.round(), y.round(), w as f32, h as f32, 0.0, ink.as_ptr());
+    }
+    /// Art in its box: the card's ground until the picture is there. `grown`: the box it is drawn in now.
+    pub fn art(&mut self, url: &str, size: (u32, u32), grown: (f32, f32, f32, f32), r: f32, ground: Ink) {
+        let (x, y, w, h) = grown;
+        let got = self.art.get(url, size.0, size.1, Fit::Cover, self.now);
+        if got.is_none_or(|p| p.shown < 1.0) { fill(x, y, w, h, r, ground) }
+        if let Some(p) = got { picture(p, x, y, w, h, r, p.shown) }
+    }
+}
+
+/// How a card with the focus stands out: how far it grows on each side.
+pub type Grow = (f32, f32);
+/// A card's art, its marks and its two lines. A line without words takes no room of its own.
+pub fn card(ui: &mut Ui, card: &crate::view::Card, x: f32, top: f32, size: (f32, f32), grow: Grow, on: bool) {
+    // Keep a portrait and its initial at the same size as focus moves.
+    let portrait = card.open.0 == "grid" && card.open.1.starts_with("person:");
+    let ((w, h), (gx, gy)) = (size, if on && !portrait { grow } else { (0.0, 0.0) });
+    let (ax, ay, aw, ah) = (x - gx, top - gy, w + 2.0 * gx, h + if w > h { 1.8 * gy } else { 2.0 * gy });
+    if on { fill(ax - 3.0, ay - 3.0, aw + 6.0, ah + 6.0, 16.0, white(0.92)) }
+    ui.art(card.image.as_deref().unwrap_or(""), (w as u32, h as u32), (ax, ay, aw, ah), 13.0, rgb(26, 29, 39));
+    if portrait {
+        let photo = card.image.as_deref().unwrap_or("");
+        if photo.is_empty() || ui.art.failed(photo, w as u32, h as u32, Fit::Cover) {
+            let initial = card.title.chars().next().unwrap_or('?').to_uppercase().to_string();
+            centred(&initial, x + w / 2.0, top + (h / 2.0).floor() - 24.0, face(40, 600), GREY);
+        }
+        put(&cut(&card.title, w, face(27, 600)), x, top + h + 21.0, face(27, 600), white(if on { 1.0 } else { 0.78 }));
+        return;
+    }
+    if let Some(label) = card.media_badge.as_deref() {
+        let font = face(22, 700);
+        let width = wide(label, font).ceil() + 16.0;
+        // Reserve the watched corner even during focus growth. Never shrink text.
+        if !label.is_empty() && width + 52.0 <= w && h >= 56.0 {
+            let (left, top) = (ax.round() + 8.0, ay.round() + 8.0);
+            fill(left, top, width, 32.0, 6.0, faint(rgb(8, 9, 10), 0.90));
+            put(label, left + 8.0, top + 3.0, font, TEXT);
+        }
+    }
+    over(card.progress, card.watched, ax, ay, aw, ah);
+    if card.meta.is_empty() { put(&cut(&card.title, w, face(22, 600)), x, top + h + 22.0, face(22, 600), TEXT); return }
+    put(&cut(&card.title, w, face(27, 600)), x, top + h + 21.0, face(27, 600), white(if on { 1.0 } else { 0.78 }));
+    put(&cut(&card.meta, w, face(24, 400)), x, top + h + 55.0, face(24, 400), white(0.7));
+}
+/// What lies on a card's art: the line of what is seen, or the mark that all is.
+pub fn over(progress: f32, watched: bool, x: f32, y: f32, w: f32, h: f32) {
+    if progress > 0.0 && !watched {
+        // Cut to the art's round corners: the line lies on its lowest 5 px.
+        gfx::rclip_set(Some(gfx::RClip { x0: x, y0: y, x1: x + w, y1: y + h, radius: 13.0 }));
+        fill(x, y + h - 5.0, w, 5.0, 0.0, white(0.34));
+        fill(x, y + h - 5.0, w * progress.min(1.0), 5.0, 0.0, TEXT);
+        gfx::rclip_set(None);
+    }
+    if watched {
+        fill(x + w - 36.0, y + 8.0, 28.0, 28.0, 14.0, white(1.0));
+        centred("✓", x + w - 22.0, y + 9.0, face(22, 900), [0.0, 0.0, 0.0, 1.0]);
+    }
+}
+
+/// A facts line from `x`; gives where it ended. `dot`: room on each side of a dot.
+pub struct Facts { pub plain: Ink, pub score: Ink, pub dot: Ink, pub mark: Ink, pub before: f32, pub after: f32, pub logo: (i32, i32), pub logo_gap: f32, pub dot_face: i32 }
+pub fn facts(ui: &mut Ui, how: &Facts, parts: &[crate::view::Part], mut x: f32, y: f32, end: f32) -> f32 {
+    for (n, p) in parts.iter().enumerate() {
+        if n > 0 {
+            x += how.before;
+            x += put("·", x, y, how.dot_face, how.dot) + how.after;
+        }
+        let rated = p.tmdb || p.mark.is_some();
+        if p.tmdb {
+            ui.icon(Icon::Tmdb, x, y + (29.0 - how.logo.1 as f32) / 2.0, how.logo.0, how.logo.1, white(1.0));
+            x += how.logo.0 as f32 + how.logo_gap;
+        } else if let Some(mark) = &p.mark {
+            x += put(mark, x, y, face(24, 600), how.mark) + 8.0;
+        }
+        let words = cut(&p.text, end - x, if rated { clock(24, 500) } else { face(24, 500) });
+        x += put(&words, x, y, if rated { clock(24, 500) } else { face(24, 500) }, if rated { how.score } else { how.plain });
+    }
+    x
+}

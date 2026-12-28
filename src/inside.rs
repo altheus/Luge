@@ -1,0 +1,211 @@
+//! The pages in the player's program: it has the window, the loop and the films, and asks this for the rest.
+//! Luge's code orders a film as it does from a browser, only without a launch, an address or another app.
+use crate::{core::{self, Core}, draw::Ui, say, pages::App, view::Message, voice, Key};
+use crate::store::Store;
+use plx_ui::consts::Key as Pressed;
+use plxnative_modules::host::{Edge, Pages, Passthrough, PointerEdge, set_pages};
+use spool_handoff::{Command, Event, Peer};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// The way to Luge's code.
+struct Line { commands: Receiver<Command>, core: Core, asked: Arc<Mutex<Option<Instant>>> }
+impl Peer for Line {
+    fn next_command(&mut self) -> Option<Command> { self.commands.try_recv().ok() }
+    fn emit(&mut self, event: Event) {
+        if let Event::Started { took, .. } = &event {
+            match self.asked.lock().unwrap().take() {
+                Some(at) => say(&format!("first picture {:.0} ms after the key; the player's part {took:?}", at.elapsed().as_secs_f64() * 1e3)),
+                None => say(&format!("first picture without a key; the player's part {took:?}")),
+            }
+        }
+        self.core.event(&event)
+    }
+}
+
+struct Inside {
+    app: App,
+    /// From the first drawing on: it needs the window.
+    ui: Option<Ui>,
+    messages: Receiver<Message>,
+    commands: Option<Receiver<Command>>,
+    dirty: bool,
+    minute: i64,
+    front: bool,
+    visible: bool,
+    availability: Option<(bool, bool)>,
+    began: Instant,
+    home_drawn: bool,
+    /// The last frame: a long one during a start is said.
+    last: Instant,
+    /// How long each frame of the movement on the screen took, for the trial's log.
+    moved: Vec<f64>,
+    /// When Play was pressed.
+    asked: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Pages for Inside {
+    fn peer(&mut self) -> Box<dyn Peer> {
+        Box::new(Line { commands: self.commands.take().expect("one line to the player"), core: self.app.core.clone(), asked: self.asked.clone() })
+    }
+    fn key(&mut self, key: Pressed, edge: Edge) {
+        let key = match key { Pressed::Up => Key::Up, Pressed::Down => Key::Down, Pressed::Left { .. } => Key::Left, Pressed::Right { .. } => Key::Right, Pressed::Ok => Key::Ok, Pressed::Back => Key::Back, _ => return self.app.forget() };
+        let now = Instant::now();
+        if edge == Edge::Up { self.dirty |= key == Key::Ok && self.app.release(now); return }
+        if edge == Edge::Repeat && self.app.spent(key) { return }
+        if key == Key::Ok { *self.asked.lock().unwrap() = Some(now) }
+        self.dirty |= self.app.key(key, now);
+        // Only a press begins a hold: this one's was for what was here before.
+        if edge == Edge::Repeat { self.app.forget() }
+        // The program stays: the television's own Home comes over it.
+        if std::mem::take(&mut self.app.leave) && plx_os::tv::home::take_root_press() { say("back at the first page"); plx_os::tv::home::go_home() }
+    }
+    fn point(&mut self, x: f32, y: f32, edge: PointerEdge) {
+        let (now, press) = (Instant::now(), edge == PointerEdge::Down);
+        if edge == PointerEdge::Up { self.dirty |= self.app.release(now); return }
+        if press { *self.asked.lock().unwrap() = Some(now); say(&format!("pressed at {x:.0},{y:.0}")) }
+        self.dirty |= self.app.point(x, y, press, now);
+    }
+    fn wheel(&mut self, down: bool) { self.dirty |= self.app.wheel(down, Instant::now()) }
+    fn keyboard(&self) -> bool { voice::keyboard() }
+    fn foreground(&mut self, visible: bool) { self.visible = visible }
+    fn text(&mut self, text: Option<&str>) { self.dirty |= self.app.write(text, Instant::now()) }
+    fn tick(&mut self, front: bool) -> bool {
+        let now = Instant::now();
+        let gap = now - std::mem::replace(&mut self.last, now);
+        if gap.as_millis() >= 40 {
+            if let Some(at) = *self.asked.lock().unwrap() { say(&format!("a frame of {} ms, {} ms after the key", gap.as_millis(), at.elapsed().as_millis())) }
+        }
+        if front != std::mem::replace(&mut self.front, front) {
+            self.dirty = true;
+            match *self.asked.lock().unwrap() {
+                Some(at) if !front => say(&format!("the player has the screen {:.1} ms after the key", at.elapsed().as_secs_f64() * 1e3)),
+                _ => say(if front { "the pages have the screen" } else { "the player has the screen" }),
+            }
+        }
+        for m in self.messages.try_iter() { self.app.take(m, now); self.dirty = true }
+        if front { self.dirty |= self.app.held(now) | self.app.hear(now) } else { self.app.covered(); voice::stop(); voice::no_keyboard(); }
+        let availability = (self.visible, front && self.app.free_for_playback());
+        if self.availability.replace(availability) != Some(availability) {
+            self.app.core.foreground(availability.0, availability.1);
+        }
+        // The clock on Home.
+        let minute = unsafe { libc::time(std::ptr::null_mut()) } as i64 / 60;
+        self.dirty |= minute != std::mem::replace(&mut self.minute, minute);
+        let moving = front && self.app.moving(now);
+        if moving { self.moved.push(gap.as_secs_f64() * 1e3) } else if self.moved.len() > 1 { pace(&mut self.moved) }
+        front && (self.dirty || moving || self.ui.as_ref().is_none_or(|ui| ui.art.busy))
+    }
+    fn draw(&mut self) {
+        let now = Instant::now();
+        let ui = self.ui.get_or_insert_with(|| { say(&format!("first drawing after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3)); Ui::new() });
+        ui.now = now;
+        ui.art.begin(now);
+        self.dirty = false;
+        self.app.draw(ui);
+        if self.visible && self.front && self.app.mark_home(&mut self.home_drawn) {
+            say(&format!("Home drawn after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3));
+        }
+    }
+    fn still(&self) -> Option<(u32, f32, f32)> {
+        self.ui.as_ref()?.art.there(self.app.still()?, 1920, 1080, crate::pictures::Fit::Film)
+    }
+    fn player_offer(&mut self, order: &str, offer: Option<(&'static str, i64, i64)>, seconds: Option<u32>) -> bool {
+        self.app.core.prompt.frame(order, offer, seconds)
+    }
+    fn recovery(&self, order: &str) -> Option<&Recovery> {
+        self.app.recovery.as_ref().filter(|r| r.order == order)
+    }
+    fn retry(&self, offer: &Recovery) {
+        if offer.exhausted && self.app.recovery.as_ref() == Some(offer) {
+            self.app.core.retry(offer);
+        }
+    }
+    fn retry_hit(&self, x: f32, y: f32) -> bool {
+        (832.0..1088.0).contains(&x) && (546.0..612.0).contains(&y)
+    }
+    fn draw_recovery(&self, offer: &Recovery) {
+        use crate::draw::{centred, face, fill, rgb, white};
+        let dark = rgb(20, 22, 26);
+        if offer.exhausted {
+            fill(716., 424., 488., 220., 24., dark);
+            centred("Connection lost", 960., 466., face(34, 600), white(1.));
+            fill(832., 546., 256., 66., 33., white(1.));
+            centred("Try again", 960., 561., face(28, 600), dark);
+        } else {
+            fill(770., 492., 380., 96., 48., dark);
+            centred("Reconnecting…", 960., 521., face(30, 600), white(1.));
+        }
+    }
+    fn grouped(&self, order: &str) -> bool { self.app.group.as_deref() == Some(order) }
+    fn group_press(&self, order: &str, press: Command) { self.app.core.group_press(order, press) }
+    fn passthrough(&self) -> Passthrough { core::passthrough() }
+    fn settled(&self) -> bool { core::settled() }
+}
+
+/// One movement's frames. The first one includes the rest before it.
+fn pace(frames: &mut Vec<f64>) {
+    let rest = &frames[1..];
+    say(&format!("moved: {} frames, {:.1} ms each, longest {:.1}, over 20 ms {}", rest.len(), rest.iter().sum::<f64>() / rest.len() as f64, rest.iter().cloned().fold(0.0, f64::max), rest.iter().filter(|&&ms| ms > 20.0).count()));
+    frames.clear();
+}
+
+/// Luge's code started, and its pages handed to the player. Call it before the player starts.
+pub fn begin(store: Store) {
+    let began = Instant::now();
+    let (tx, messages) = channel();
+    let (orders, commands) = channel();
+    // Luge's code starts first and asks for Home while the window opens.
+    crate::http::ready();
+    let core = Core::start(store, tx, orders);
+    core.begin();
+    set_pages(Box::new(Inside { app: App::new(core), ui: None, messages, commands: Some(commands), dirty: true, minute: 0, front: true, visible: false, availability: None, began, home_drawn: false, last: began, moved: Vec::new(), asked: Arc::default() }));
+}
+
+#[cfg(feature = "sim")]
+pub fn run(store: Store) -> ! {
+    begin(store);
+    let root = plxnative_modules::sim_runtime_dir();
+    plx_base::paths::ensure_sim_runtime_dir(&root).expect("the runtime folder");
+    plx_platform_desktop::reset_event_log(&plxnative_modules::sim_events_log(), "Luge trial: the pages and the player in one program.\n").expect("the log");
+    plx_base::process::exit_now(plx_platform_desktop::run(c"", 32400))
+}
+
+use plxnative_modules::host::Recovery;
+
+// The core can retire a failed order while its successor is already visible.
+// A delayed clear must never dismiss the successor's offer.
+pub(crate) fn update_offer(current: &mut Option<Recovery>, message: &serde_json::Value) {
+    let (Some(run), Some(order), Some(generation), Some(state)) = (
+        message["n"].as_u64(), message["order"].as_str(),
+        message["generation"].as_str(), message["state"].as_str(),
+    ) else { return };
+    if order.is_empty() || generation.is_empty() { return }
+    match state {
+        "clear" if current.as_ref().is_some_and(|r|
+            r.run == run && r.order == order && r.generation == generation) => *current = None,
+        "reconnecting" | "exhausted" => *current = Some(Recovery {
+            run, order: order.into(), generation: generation.into(), exhausted: state == "exhausted",
+        }),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retry_offer_clear_is_scoped_to_run_order_and_generation() {
+    use serde_json::json;
+    let mut offer = None;
+    let mut event = json!({"n":1, "order":"film", "generation":"new", "state":"exhausted"});
+    update_offer(&mut offer, &event);
+    event["state"] = "clear".into();
+    for (field, stale) in [("n", json!(2)), ("order", json!("old")), ("generation", json!("old"))] {
+        let mut late = event.clone();
+        late[field] = stale;
+        update_offer(&mut offer, &late);
+        assert!(offer.as_ref().unwrap().exhausted);
+    }
+    update_offer(&mut offer, &event);
+    assert!(offer.is_none());
+}

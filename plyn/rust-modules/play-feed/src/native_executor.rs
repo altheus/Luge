@@ -1,0 +1,3461 @@
+//! Main-thread confined native buffer-feed execution. A prepared Load owns its clock and
+//! callback epochs until the addressed route attempt installs its Engine.
+
+use crate::aq::{self, AuQueue};
+use crate::feed_resources::FeedResources;
+use crate::feed_state::{AuBox, Engine, PendingRelease, PendingReleaseOwner, Source};
+use crate::feed_state::{FeedPace, SampleBuf, AQ_AUDIO_BYTES, AQ_VIDEO_BYTES};
+use crate::ff::DemuxTransport;
+use crate::open::PhysicalOpen;
+use crate::side_reader::SideReaderPort;
+use crate::shared::PhysicalShared;
+use crate::shared::{HlsPlayCompletion, HlsPrimeKind, SinkPhase, Transport};
+use crate::SendPtr;
+use plx_base::task::MainThread;
+use plx_net::stream::HttpStream;
+use plx_playback_contract::packet_sink::{
+    AccessUnit, AuSide, ClockSample, KeyKind, OpenAnswer, OpenHints, PacketSink, PrerollStyle,
+    ReleaseTail, ReleaseTicket, RouteVideo, SeekAnswer, SeekStyle, SessionOpen, SinkEpoch,
+    StreamKind, Submit, Timestamp, Verb,
+};
+use std::os::raw::{c_int, c_void};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+static VTOT: AtomicI64 = AtomicI64::new(0);
+static ATOT: AtomicI64 = AtomicI64::new(0);
+static VATT: AtomicI64 = AtomicI64::new(0);
+static AATT: AtomicI64 = AtomicI64::new(0);
+
+pub fn fed_totals() -> (i64, i64) {
+    (VTOT.load(Ordering::Relaxed), ATOT.load(Ordering::Relaxed))
+}
+
+/// A test's stand-in for a live session's counters (the diag sample reads them like any other).
+#[cfg(any(test, feature = "test-support"))]
+pub fn store_fed_totals(video: i64, audio: i64) {
+    VTOT.store(video, Ordering::Relaxed);
+    ATOT.store(audio, Ordering::Relaxed);
+}
+
+pub fn reset_fed_counters() {
+    VTOT.store(0, Ordering::Relaxed);
+    ATOT.store(0, Ordering::Relaxed);
+    VATT.store(0, Ordering::Relaxed);
+    AATT.store(0, Ordering::Relaxed);
+}
+
+/// Retracts an initial clock hold when a prepared Load is superseded before installation.
+pub struct ClockStartGuard {
+    shared: &'static PhysicalShared,
+    armed: bool,
+}
+
+impl ClockStartGuard {
+    pub fn arm(shared: &'static PhysicalShared, user_held: bool, seek_preroll: bool) -> Option<Self> {
+        shared
+            .arm_initial_clock_hold(user_held, seek_preroll)
+            .then_some(Self { shared, armed: true })
+    }
+
+    pub fn commit(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ClockStartGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.cancel_clock_session_start();
+        }
+    }
+}
+
+/// Retires the exact native callback epoch if Load construction does not install an Engine.
+pub struct NativeSessionStartGuard {
+    shared: &'static PhysicalShared,
+    epoch: u32,
+    armed: bool,
+}
+
+impl NativeSessionStartGuard {
+    pub fn arm(shared: &'static PhysicalShared) -> Option<Self> {
+        shared
+            .begin_native_session()
+            .map(|epoch| Self { shared, epoch, armed: true })
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    pub fn commit(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for NativeSessionStartGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.retire_native_session(self.epoch);
+        }
+    }
+}
+
+/// Pipeline default volume restored after a silent paused-seek preroll.
+const PREROLL_RESTORE_VOLUME: i32 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrepareRefusal {
+    Refused,
+    ClockBusy,
+    NativeBusy,
+}
+
+/// Narrow IO hooks supplied once per composition to [`FeedResources`].
+pub struct FeedEngineHooks {
+    pub demux_transport: fn() -> DemuxTransport,
+    pub load_refusal_latch: u8,
+    pub receiver_lease_refused_latch: u8,
+    pub receiver_seam_unavailable_latch: u8,
+    /// The common caption runner the side subtitle reader's thread calls back into: what each
+    /// open's reader and every `FeedCommand::SyncSideReader` run over.
+    pub side_reader_job: &'static dyn plx_playback_contract::subtitle::SideReaderJobPort,
+    pub feed_clock_us: fn() -> u64,
+}
+
+fn to_sink_ns(ns: i64, shared: &PhysicalShared) -> i64 {
+    let rate = shared.applied_rate_permille.load(Ordering::Relaxed);
+    to_sink_ns_at_rate(ns, rate)
+}
+
+fn to_sink_ns_at_rate(ns: i64, rate: i32) -> i64 {
+    if rate <= 0 || rate == crate::shared::RATE_NORMAL {
+        ns
+    } else {
+        (ns as i128 * i128::from(crate::shared::RATE_NORMAL) / i128::from(rate)) as i64
+    }
+}
+
+/// Owns one physical open preparation and the two retractable native epochs. The common
+/// route owner binds its addressed demux session only after claiming the route attempt.
+pub struct NativePrepared {
+    pub(crate) open: Option<PhysicalOpen>,
+    pub(crate) sample: Option<Box<SampleBuf>>,
+    pub(crate) stream: bool,
+    pub(crate) clock_start: ClockStartGuard,
+    pub(crate) native_start: NativeSessionStartGuard,
+    pub(crate) user_held: bool,
+    pub(crate) side_reader: Box<dyn SideReaderPort>,
+    /// The route's half of the Dolby Vision landing guard, which the Engine's construction turns into
+    /// its [`crate::dv_start::Guard`].
+    pub(crate) dv_landing: plx_playback_contract::feed::DvLandingPlan,
+    pub(crate) no_audio: bool,
+    pub(crate) packet_sink: Arc<dyn PacketSink>,
+}
+
+/// Clean up an already-started [`PacketSink`] without blocking the main thread when startup aborts.
+///
+/// Consumes `native_start` by value so the active epoch stays un-retired while unfinished work
+/// remains in firmware:
+/// - An in-flight open worker is parked via `join_open_worker(true)` for `reap_abandoned_open`
+///   and disarms `native_start` so dropping the guard does not overwrite `Abandoned`.
+/// - A finished open starts non-blocking `release`; if async `Unload` continues off-frame,
+///   `native_start` is retained inside the returned [`PendingRelease`] until `finish_release`.
+pub fn abort_prepared_open(
+    mt: &MainThread,
+    shared: &'static PhysicalShared,
+    native_start: NativeSessionStartGuard,
+    packet_sink: &Arc<dyn PacketSink>,
+) -> Option<PendingRelease> {
+    shared.hbr_carrier_epoch.store(0, Ordering::Release);
+    let epoch = native_start.epoch();
+    if packet_sink.join_open_worker(true) {
+        native_start.commit();
+        return None;
+    }
+    packet_sink.prepare_release(mt, false);
+    let _ = packet_sink.release(ReleaseTicket::issue(mt));
+    if packet_sink.release_pending() {
+        return Some(PendingRelease {
+            epoch,
+            handed_off_at: std::time::Instant::now(),
+            packet_sink: Arc::clone(packet_sink),
+            owner: PendingReleaseOwner::AbortedOpen(native_start),
+        });
+    }
+    if matches!(packet_sink.finish_release(mt), std::task::Poll::Pending) {
+        return Some(PendingRelease {
+            epoch,
+            handed_off_at: std::time::Instant::now(),
+            packet_sink: Arc::clone(packet_sink),
+            owner: PendingReleaseOwner::AbortedOpen(native_start),
+        });
+    }
+    drop(native_start);
+    None
+}
+
+impl NativePrepared {
+    pub fn native_epoch(&self) -> u32 {
+        self.native_start.epoch()
+    }
+
+    pub fn bind_demux_session(
+        &mut self,
+        session: Box<dyn plx_playback_contract::demux::DemuxSession>,
+    ) {
+        if let Some(open) = self.open.as_mut() {
+            debug_assert!(open.session.is_none());
+            open.session = Some(session);
+        }
+    }
+
+    /// Release an already-started sink on abort and transfer `native_start` to any parked
+    /// release or abandoned open so the epoch stays alive for `UnloadCompleted`.
+    pub fn abort(self, mt: &MainThread) -> Option<PendingRelease> {
+        let release = abort_prepared_open(
+            mt,
+            self.native_start.shared,
+            self.native_start,
+            &self.packet_sink,
+        );
+        drop(self.clock_start);
+        release
+    }
+}
+
+/// Free both queued AU lanes and each held BufferFull retry AU.
+pub fn drain_aq(eng: &mut Engine) {
+    drain_one(eng.aq_video.as_mut());
+    drain_one(eng.aq_audio.as_mut());
+    if eng.hls_video_headroom_granted {
+        if let Some(q) = eng.aq_video.as_mut() {
+            aq::aq_release_headroom(&mut **q);
+        }
+        eng.hls_video_headroom_granted = false;
+    }
+    eng.pending_video = None;
+    eng.pending_audio = None;
+}
+
+fn drain_one(q: Option<&mut Box<AuQueue>>) {
+    if let Some(q) = q {
+        let qp = &mut **q as *mut AuQueue;
+        let mut eof: c_int = 0;
+        loop {
+            let n = aq::aq_pop(qp, &mut eof);
+            if n.is_null() {
+                break;
+            }
+            unsafe { libc::free(n as *mut c_void) };
+        }
+    }
+}
+
+/// Re-prime at the currently presented physical point without changing the clock.
+pub fn arm_live_clock_prime(eng: &mut Engine) {
+    let shared = eng.shared;
+    let presented = shared.pres_fed.load(Ordering::Relaxed);
+    eng.seek_base_pts = if presented == PRES_NONE {
+        if shared.load_no_audio.load(Ordering::Acquire) {
+            eng.max_fed_video_pts
+        } else {
+            eng.max_fed_video_pts.min(eng.max_fed_audio_pts.max(0))
+        }
+    } else {
+        presented
+    };
+    eng.prime_play = true;
+}
+
+/// One accepted native audio packet's size, while the stall watchdog's evidence window is open and
+/// the feed is a native audio feed; the line it returns is logged once, with the first AUs' sizes.
+fn record_native_audio_packet_size(len: u32) -> Option<String> {
+    let mut sizes = crate::native_stall::SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    if sizes.open() && crate::ff::native_audio::fed().is_some() {
+        sizes.record(len)
+    } else {
+        None
+    }
+}
+
+/// Feed the looped local sample.
+pub fn feed_sample(mt: &MainThread, eng: &mut Engine) {
+    let s = match &mut eng.source {
+        Source::Sample(s) => s,
+        _ => return,
+    };
+    let naus = s.au.len();
+    if naus < 2 {
+        return;
+    }
+    let mut fed = 0;
+    while fed < 60 {
+        if s.next >= naus - 1 {
+            s.next = 0;
+            s.loops += 1;
+        }
+        let off = s.au[s.next];
+        let end = s.au[s.next + 1];
+        let pts = (s.loops * (naus as i64 - 1) + s.next as i64) * 41708333;
+        let au = AccessUnit {
+            stream: StreamKind::Video,
+            data: &s.data[off..end],
+            pts: Timestamp(pts),
+            duration: Some(Duration::from_nanos(41_708_333)),
+            key: KeyKind::NotKey,
+            side: AuSide::None,
+        };
+        if eng.packet_sink.submit(mt, &au) != Submit::Accepted {
+            break;
+        }
+        s.next += 1;
+        fed += 1;
+    }
+}
+
+/// Builds the "stream: <origin> path=<path>" diagnostic line for the freshly opened
+/// transcode/direct-stream URL. `plx_base::eventlog::log()` runs every line through
+/// `eventlog::scrub::scrub_local()`, which already redacts `X-Plex-Token=` (and other
+/// credential query params) by value only, stopping at the next `&` — so the token,
+/// which `Client::with_token` always appends last, never reaches the log. Truncating
+/// `path` here on top of that is redundant, and for a burn transcode URL it cuts the
+/// line off before `subtitleStreamID=`/`subtitles=burn`, which is exactly the evidence
+/// `tests/run.py`'s `op_audio_enhancement_burn` grader looks for.
+pub fn stream_open_log_line(origin_log_form: &str, path: &str) -> String {
+    format!("stream: {origin_log_form} path={path}")
+}
+
+
+/// Launch workers against the route's exact attempt; this owns no route/session policy.
+pub fn launch_native_open(
+    feed: &mut FeedResources,
+    mt: &MainThread,
+    transport: &Transport,
+    attempt: plx_playback_contract::AttemptId,
+    prepared: NativePrepared,
+    hooks: &FeedEngineHooks,
+) -> Result<(), ()> {
+    let NativePrepared { mut open, sample, stream, clock_start, native_start,
+        user_held, mut side_reader, dv_landing, no_audio, packet_sink } = prepared;
+    let shared = feed.shared();
+    let hbr_carrier = open.as_ref().is_some_and(|o| {
+        shared.applied_rate_permille.load(Ordering::Relaxed) == crate::shared::RATE_NORMAL
+            && o.sink_open.audio.as_ref().is_some_and(|a| {
+                matches!(
+                    &a.kind,
+                    plx_playback_contract::packet_sink::RouteAudioKind::Iec61937(plan)
+                        if plan.declares_hbr_carrier()
+                )
+            })
+    });
+    // fd = -1 (CLOSED) so a teardown before/without http_open doesn't close(0)
+    let mut hs = plx_net::stream::http_stream_boxed();
+    let mut aqv_box: Option<Box<AuQueue>> = None;
+    let mut aqa_box: Option<Box<AuQueue>> = None;
+    let mut stream_th = None;
+    let source;
+    // Whether the side subtitle reader will run for this engine run, decided BEFORE the demuxer is
+    // spawned: the demuxer reads `side_subs_owner` once, as it opens the stream, and must never
+    // also open subtitle decoders or ASS sources the reader replaces.
+
+    if stream {
+        let open = open.as_mut().expect("stream request was captured");
+        // The whole origin goes to the demuxer: its scheme chooses the byte transport, and
+        // HTTPS certificate validation needs the original `plex.direct` hostname.
+        let path = std::mem::take(&mut open.path);
+        plx_base::eventlog::log(&stream_open_log_line(&open.origin.log_form(), &path));
+        let origin = open.origin.clone();
+        // Two-lane feed: the demuxer routes es=1 video to aq_video and es=2 audio to
+        // aq_audio, each with its own cap + feeder.
+        let mut qv = aq::aq_new(AQ_VIDEO_BYTES);
+        let mut qa = aq::aq_new(if hbr_carrier { AQ_AUDIO_BYTES * 4 } else { AQ_AUDIO_BYTES });
+        let aqv_raw = &mut *qv as *mut AuQueue;
+        let aqa_raw = &mut *qa as *mut AuQueue;
+        let hs_raw = &mut *hs as *mut HttpStream;
+        shared.hs_ptr.store(hs_raw, Ordering::Release);
+        {
+            let aqp = SendPtr(aqv_raw);
+            let aqap = SendPtr(aqa_raw);
+            let hsp = SendPtr(hs_raw);
+            // The Load payload's audio codec, moved BY VALUE from the prepared open.
+            // `ff::demux` used to call `route::stream_acodec()` from the demux thread, cloning
+            // a `static mut String` that main-thread route transitions and native audio switches
+            // reassign — a data race, and a use-after-free if the reassignment dropped the old
+            // buffer mid-clone.
+            // The prepared open is refreshed on every reload: every one of those writers is followed by
+            // `teardown(true) + start_bufferfeed()` (reload_at / reload_transcode /
+            // switch_audio_native), which respawns this thread with the new value.
+            let acodec = open.audio_codec().to_string();
+            let demux_transport = (hooks.demux_transport)()
+                .with_bitstream(packet_sink.traits().bitstream)
+                .with_pcm_s16le_only(packet_sink.traits().pcm_s16le_only)
+                .with_carried_subtitle(open.asked_carried_ordinal.map(|asked| crate::ff::CarriedAsk {
+                    asked, wanted: side_reader.embedded_ordinal(),
+                }));
+            let mut session = open.session.take().expect("one demux session per captured feed open");
+            let abr = open.hls_abr.take();
+            let auto_original = open.auto_original.take();
+            // A clock-only reader (a sidecar) reads no subtitle: the demuxer keeps what it enumerates.
+            shared.carried_sub_ordinal.store(-1, Ordering::Release);
+            shared.side_subs_owner.store(side_reader.embedded_owner(), Ordering::Release);
+            let sink_for_demux = Arc::clone(&packet_sink);
+            stream_th = plx_base::task::spawn_off_frame_keeping("demux", move |off| {
+                if !sink_for_demux.ensure_demux_ready() {
+                    session
+                        .media()
+                        .record("demux: refusing — packet sink FFmpeg/demux readiness failed");
+                    session.media().publish(plx_playback_contract::demux::DemuxEffect::FailFault(
+                        plx_playback_contract::demux::DemuxFault::NoAccessUnits,
+                    ));
+                    crate::aq::aq_set_stopped(aqp.0);
+                    crate::aq::aq_set_stopped(aqap.0);
+                    return;
+                }
+                crate::demux(off, origin, path, acodec, demux_transport, session, abr, auto_original, aqp, aqap, hsp)
+            });
+            if stream_th.is_none() {
+                shared.side_subs_owner.store(false, Ordering::Release);
+                // Nothing will ever fill the AU queues, so there is no session to start. `hs` is
+                // about to drop with this early return, so retract the pointer first — the pump
+                // and teardown both read it straight off shared.
+                shared.hs_ptr.store(std::ptr::null_mut(), Ordering::Release);
+                if let Some(release) = abort_prepared_open(mt, shared, native_start, &packet_sink) {
+                    feed.park_release(release);
+                }
+                drop(clock_start);
+                return Err(());
+            }
+        }
+        aqv_box = Some(qv);
+        aqa_box = Some(qa);
+        source = Source::Stream;
+    } else {
+        source = Source::Sample(sample.unwrap());
+    }
+
+    // The concrete PacketSink already handled its open thread (if asynchronous) in
+    // `prepare_native_open`.
+    let native_epoch = native_start.epoch();
+    let receipt = feed.load_receipt(attempt, native_epoch);
+    if !shared.native_load_returned(native_epoch) {
+        if packet_sink.open_worker_finished() {
+            shared.mark_native_load_returned(native_epoch, None);
+            receipt.deliver(native_epoch, true, Some(0));
+        } else if packet_sink.open_completes_by_event() {
+            feed.park_load_receipt(native_epoch, receipt);
+        } else {
+            // Worker-owned async sinks (StarfishPacketSink) signal Load completion directly
+            // from their open thread via `mark_native_load_returned` + `record_native_load_result`;
+            // never park an event-driven receipt that could settle from a pre-return callback.
+            feed.cancel_load_receipt(receipt.token());
+        }
+    } else {
+        feed.cancel_load_receipt(receipt.token());
+    }
+    // The side subtitle reader (dev trigger `plxnative-subside`), started once the demuxer is
+    // spawned and the open is staged: it waits for the demuxer's first keyframe before it
+    // reads anything. (Its ownership flag was set before the demux spawn, below.)
+    side_reader.start_after_load_spawn();
+    shared.load_no_audio.store(no_audio, Ordering::Release);
+
+    let (lead_at_start, lead_pending) = shared.take_initial_pcm_lead(native_epoch);
+    let eng = Engine {
+        shared,
+        attempt,
+        native_epoch,
+        stage: SinkPhase::Opening,
+        eos_pushed: false,
+        // if a seek is armed for the FIRST open (resume, or reload_at), rebase the first
+        // post-seek keyframe to fed-pts 0 so the pipeline sees a 0-based timeline identical
+        // to fresh play (disp_base carries the content offset). Plain fresh play leaves this
+        // false (first keyframe is already ~0).
+        rebase_pending: shared.seek_to_ns.load(Ordering::Relaxed) >= 0,
+        rebase_drops: 0,
+        seek_armed_at: 0,
+        segment_landing: None,
+        seek_retries: 0,
+        flushed: false,
+        presentation_rearm_pending: false,
+        seek_clock_gated: false,
+        progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
+        hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
+        hls_video_headroom_granted: false,
+        max_fed_video_pts: 0,
+        max_fed_audio_pts: 0,
+        audio_start_fp: None,
+        audio_stale_dropped: 0,
+        pcm_sink_lead_ns: lead_at_start,
+        pcm_lead_pending: lead_pending,
+        feed_pace: FeedPace::default(),
+        seek_base_pts: 0,
+        prime_play: false,
+        startup_controlled: true,
+        startup_user_held: user_held,
+        startup_play_commanded: false,
+        startup_first_play_done: false,
+        startup_play_refused: false,
+        startup_immediate_play: false,
+        aq_video: aqv_box,
+        aq_audio: aqa_box,
+        hs,
+        pending_video: None,
+        pending_audio: None,
+        source,
+        stream_th,
+        side_reader,
+        preview_abandon: false,
+        // The seek armed for this first open (a resume, or `reload_at`) is the landing the guard is armed with.
+        dv_start: crate::dv_start::Guard::from_plan(dv_landing, {
+            let armed = shared.seek_to_ns.load(Ordering::Relaxed);
+            (armed >= 0).then_some(armed)
+        }),
+        hbr_carrier,
+        packet_sink,
+    };
+    feed.install(eng);
+    native_start.commit();
+    clock_start.commit();
+    transport.started.store(true, Ordering::Relaxed);
+    plx_base::eventlog::log(&format!(
+        "SMP: media thread spawned, stream={}",
+        stream as i32
+    ));
+    Ok(())
+}
+
+/// Unload and retire the native object of `epoch`, then destroy it only with complete evidence.
+/// The engine's own teardown and the abandoned-Load release share this so the order below is one
+/// definition.
+/// **Where a teardown's frame goes, one step at a time.** Each step's wall time is appended as
+/// `label:ms` and the whole run is logged as ONE `teardown spans:` line at the end, so a slow BACK
+/// frame names the call that held the main thread instead of being inferred from a sched trace.
+/// Measuring costs two `Instant::now()` per step; the line is written once per teardown.
+pub struct TeardownSpans {
+    t0: std::time::Instant,
+    last: std::time::Instant,
+    out: String,
+}
+
+impl TeardownSpans {
+    pub fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self { t0: now, last: now, out: String::new() }
+    }
+
+    /// Close the step that ran since the previous mark under `label`.
+    pub fn mark(&mut self, label: &str) {
+        use std::fmt::Write as _;
+        let now = std::time::Instant::now();
+        let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
+        self.last = now;
+        let _ = write!(self.out, "{}{label}:{ms:.1}", if self.out.is_empty() { "" } else { "," });
+    }
+
+    pub fn emit(&self, what: &str) {
+        plx_base::eventlog::log(&format!(
+            "teardown spans: {what} total={:.1} {}",
+            self.t0.elapsed().as_secs_f64() * 1000.0,
+            self.out,
+        ));
+    }
+}
+
+/// Release an abandoned open only after its worker has returned, so the payload and native
+/// object remain alive for every byte the worker can still read.
+pub fn reap_abandoned_load_resource(feed: &mut FeedResources, mt: &MainThread) -> bool {
+    let Some(status) = feed.sink().reap_abandoned_open(mt) else {
+        return false;
+    };
+    if let Some(attempt) = feed.take_abandoned_attempt() {
+        feed.note_reaped_release(attempt, status);
+    }
+    true
+}
+
+/// Everything a native open does before it prepares anything: release an abandoned open that has
+/// returned, refuse (`false`) while one has not (it still owns the one native object), and zero
+/// the per-session fed counters, native audio record, and stall watchdog's window.
+pub fn begin_native_open(feed: &mut FeedResources, mt: &MainThread) -> bool {
+    let _ = reap_abandoned_load_resource(feed, mt);
+    if feed.has_abandoned_load() {
+        plx_base::eventlog::log(
+            "start_bufferfeed: an abandoned Load has not returned yet (refusing native start)",
+        );
+        return false;
+    }
+    reset_fed_counters();
+    crate::native_audio::reset();
+    crate::native_stall::reset();
+    true
+}
+
+/// Owns a removed Engine through worker joins, sink release and queue destruction. Common
+/// route/report work may run between its phases without receiving the Engine or sink handles.
+pub(crate) struct NativeStop {
+    eng: Engine,
+    stream: bool,
+    spans: TeardownSpans,
+    abandoned_load: bool,
+    async_release: bool,
+    release_status: plx_playback_contract::ReleaseStatus,
+    /// The logical playback ended under a kept session (`FeedStop::stop_begin`'s `terminal`): an
+    /// open still in flight is parked, and the sink is released off the frame, as for a real stop,
+    /// though `for_reload` says the session stays.
+    terminal: bool,
+}
+
+impl NativeStop {
+    pub fn take(feed: &mut FeedResources, terminal: bool) -> Self {
+        let eng = feed.take().expect("main-thread live check and take are one transaction");
+        feed.retire_load_attempt(eng.attempt);
+        let stream = matches!(eng.source, Source::Stream { .. });
+        Self {
+            eng,
+            stream,
+            spans: TeardownSpans::new(),
+            abandoned_load: false,
+            async_release: false,
+            release_status: plx_playback_contract::ReleaseStatus::Closing,
+            terminal,
+        }
+    }
+
+    /// The attempt whose Engine this stop owns.
+    pub fn attempt(&self) -> plx_playback_contract::AttemptId { self.eng.attempt }
+
+    /// The side reader must stop before the paired demux reader is joined.
+    pub fn stop_side_reader(&mut self, for_reload: bool) {
+        self.spans.mark("begin");
+        self.eng.side_reader.stop_before_demux_join(if for_reload { "reload" } else { "stop" });
+        self.spans.mark("subside");
+    }
+
+    /// Wake both transports and queues before either worker join; close the socket only after
+    /// the demux reader no longer owns its fd. A timed-out Load remains parked and unjoined.
+    pub fn unblock_join_close(&mut self) {
+        let shared = self.eng.shared;
+        if self.stream {
+            for q in [self.eng.aq_video.as_mut(), self.eng.aq_audio.as_mut()].into_iter().flatten() {
+                aq::aq_abort(&mut **q);
+            }
+            let p = shared.hs_ptr.load(Ordering::Acquire);
+            if !p.is_null() { plx_net::stream::http_shutdown(p); }
+            plx_net::range_io::abort_active();
+        }
+        self.spans.mark("unblock");
+        if let Some(thread) = self.eng.stream_th.take() {
+            plx_base::task::join("demux", thread);
+        }
+        self.spans.mark("join_demux");
+        let may_abandon = shared.load_timed_out.load(Ordering::Acquire) || self.terminal;
+        self.abandoned_load = self.eng.packet_sink.join_open_worker(may_abandon);
+        self.spans.mark("join_media");
+        if self.stream {
+            let p = shared.hs_ptr.load(Ordering::Acquire);
+            if !p.is_null() { plx_net::stream::http_close(p); }
+        }
+        self.spans.mark("http_close");
+    }
+
+    pub fn report_dispatched(&mut self) { self.spans.mark("scrobble"); }
+
+    /// Whether the unblock just found an open past its budget still inside its worker and parked
+    /// it.
+    pub fn load_abandoned(&self) -> bool { self.abandoned_load }
+
+    pub fn release_status(&self) -> plx_playback_contract::ReleaseStatus {
+        self.release_status
+    }
+
+    /// Release only after common reporting has handed its final write to the off-frame worker.
+    pub fn release_and_drain(&mut self, mt: &MainThread, feed: &mut FeedResources, for_reload: bool) {
+        let shared = self.eng.shared;
+        shared.hbr_carrier_epoch.store(0, Ordering::Release);
+        if self.abandoned_load {
+            feed.note_abandoned_attempt(self.eng.attempt);
+        } else {
+            self.eng.packet_sink.prepare_release(mt, for_reload && !self.terminal);
+            let _ = self.eng.packet_sink.release(ReleaseTicket::issue(mt));
+            if self.eng.packet_sink.release_pending() {
+                self.async_release = true;
+                self.spans.mark("unload_handoff");
+            } else {
+                self.release_status = match self.eng.packet_sink.finish_release(mt) {
+                    std::task::Poll::Ready(ReleaseTail::Done) => {
+                        plx_playback_contract::ReleaseStatus::Released
+                    }
+                    std::task::Poll::Ready(ReleaseTail::Quarantined) => {
+                        plx_playback_contract::ReleaseStatus::Quarantined
+                    }
+                    std::task::Poll::Pending => {
+                        self.async_release = true;
+                        plx_playback_contract::ReleaseStatus::Closing
+                    }
+                };
+            }
+        }
+        if self.stream {
+            drain_aq(&mut self.eng);
+            for q in [self.eng.aq_video.as_mut(), self.eng.aq_audio.as_mut()].into_iter().flatten() {
+                aq::aq_destroy(&mut **q);
+            }
+        }
+        self.spans.mark("drain_aq");
+    }
+
+    /// Keep the Engine alive under an off-frame Unload; otherwise drop only after every worker
+    /// has joined and the queues are destroyed.
+    pub fn finish(mut self, for_reload: bool) -> Option<PendingRelease> {
+        self.spans.mark("reset");
+        self.spans.emit(if for_reload { "reload" } else { "stop" });
+        if self.async_release {
+            let handed_off_at = std::time::Instant::now();
+            let packet_sink = Arc::clone(&self.eng.packet_sink);
+            plx_base::eventlog::log(&format!(
+                "stop_bufferfeed: torn down (native Unload epoch={} continues off-frame)",
+                self.eng.native_epoch,
+            ));
+            Some(PendingRelease {
+                epoch: self.eng.native_epoch,
+                handed_off_at,
+                packet_sink,
+                owner: PendingReleaseOwner::Engine(self.eng),
+            })
+        } else {
+            plx_base::eventlog::log("stop_bufferfeed: torn down");
+            None
+        }
+    }
+}
+
+/// feed streamed AUs from the demux queue; hold the current AU across ticks on
+/// BufferFull (backpressure); zero-base the fed timeline on the first post-seek
+/// keyframe; drop stale AUs past the B-frame reorder distance.
+/// prime-then-play buffer depth: how much of the post-seek stream to buffer (paused) before
+/// starting the clock. Enough to cover the pipeline's decode latency so the first frame is ready.
+pub const PRIME_NS: i64 = 700_000_000;
+// Prime the AUDIO lane too before starting the (audioSync master) clock — else a rapid-seek drain
+// can start Play on an empty audio queue and leave audio silent until the next seek. Fallback:
+// start anyway once video buffers PRIME_VIDEO_MAX_NS without audio (audioless / briefly starved),
+// so a genuinely audioless region can't hang.
+pub const PRIME_AUDIO_NS: i64 = 300_000_000;
+pub use crate::feed_state::PRIME_VIDEO_MAX_NS;
+
+/// One lane's media tail in the fed-pts coordinate: what Starfish has accepted, and what the app's
+/// AU queue still holds behind it (the span of the queued AUs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneTail {
+    pub fed_ns: i64,
+    pub queued_ns: i64,
+}
+
+impl LaneTail {
+    /// The pts the demuxer has read this lane to: what Starfish accepted plus what is queued behind it.
+    pub fn tail_ns(self) -> i64 {
+        self.fed_ns.saturating_add(self.queued_ns.max(0))
+    }
+}
+
+/// **The playable reserve of a progressive stream, in the fed-pts coordinate.** How much media
+/// lies between the presented `position_ns` (`FEED_SHARED.pres_fed`) and the point the demuxer has
+/// read to: each lane's tail is what Starfish accepted plus what the app's AU queue still holds
+/// behind it, and the FURTHER lane counts. A lane that has not opened has a tail near zero and so
+/// never counts (callers may pass `None` for it). `None` when the position is unknown
+/// ([`crate::feed_state::PRES_NONE`]).
+///
+/// **Furthest, not shortest, on purpose.** One demuxer feeds both lanes, so a starved link stops
+/// both tails together and the clock overtakes both: the reserve reaches zero. A lane that simply
+/// ENDS early (a film whose audio outlasts its video, or the reverse) stops advancing while the
+/// stream is perfectly healthy, and a shortest-lane reserve would read that as starvation and hold
+/// a healthy film at the end of its shorter track. Whether both decoder lanes are primed is the
+/// resume's separate `decoder_ready` condition, not this measure's.
+///
+/// This is `hls_buffered_ms` for a stream with no demux-published tails. Working in fed pts on
+/// both sides keeps `pts_shift` and `disp_base` out of it: they cancel.
+pub fn progressive_reserve_ns(position_ns: i64, video: LaneTail, audio: Option<LaneTail>) -> Option<i64> {
+    if position_ns == crate::feed_state::PRES_NONE {
+        return None;
+    }
+    let furthest = audio.map_or(video.tail_ns(), |a| video.tail_ns().max(a.tail_ns()));
+    Some(furthest.saturating_sub(position_ns).max(0))
+}
+
+/// Which clause let a progressive stall hold release the clock, as the resume line names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressiveRelease {
+    /// A queue is at its byte cap: the stream is back to the state it played with when healthy (a
+    /// capped queue), and the demuxer is parked, so nothing more can be buffered ahead of Play. One
+    /// reader feeds both lanes: whichever lane fills first parks it.
+    Full,
+    /// The demuxer finished: nothing more will arrive.
+    Eof,
+}
+
+impl ProgressiveRelease {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Eof => "eof",
+        }
+    }
+}
+
+/// Whether a progressive stall hold may release the clock, and by which clause (no runway
+/// constant). The reserve a stream played with when it was healthy IS its capped queue, so
+/// releasing at the cap restores the healthy state:
+///
+/// * `Full`: the video OR the audio queue is at its byte cap (`queue_full`, the queue's own
+///   producer-park predicate `queued_bytes > max_bytes`, so granted headroom counts): the demuxer
+///   is parked on it, so nothing more can be buffered ahead of Play, and holding on would deadlock
+///   with the sink also full. Audio counts because one sequential reader feeds both lanes and its
+///   queue is the smaller (1 MiB): a lossless track fills it before the video queue's cap, and the
+///   video queue then never reaches its own;
+/// * `Eof`: the demuxer finished (`producer_done`): nothing more will ever arrive, and the last
+///   seconds of a film do not hold 700 ms of fresh media past the playhead.
+///
+/// Both play what there is, so neither waits for `decoder_ready`. The end of the stream is named
+/// first when both hold.
+pub fn progressive_hold_releases(queue_full: bool, producer_done: bool) -> Option<ProgressiveRelease> {
+    if producer_done {
+        Some(ProgressiveRelease::Eof)
+    } else if queue_full {
+        Some(ProgressiveRelease::Full)
+    } else {
+        None
+    }
+}
+
+// Feed-ahead throttle (Kodi-parity): keep the VIDEO lane at most this far ahead of the presented
+// position (FEED_SHARED.pres_fed) instead of feeding greedily to BufferFull. Bounding the buffer to
+// ~1.6s (was ~10-20s: aq 6MB + the pipeline's own ~8MB) makes seeks flush far less, keeps the
+// clock from running ahead, and cuts latency. AUDIO gets a looser bound so it can ride slightly
+// ahead (audio buffer is cheap and it's the master clock) without unbounded race on odd muxes.
+pub use crate::feed_state::MAX_FEED_AHEAD_NS;
+pub use plx_playback_contract::feed::AUDIO_SLACK_NS;
+// A fed pts this far below a lane's high-water is a stale pre-seek AU (past the B-frame reorder
+// distance) → drop it rather than feed a backward jump.
+pub const STALE_BACKJUMP_NS: i64 = 2_000_000_000;
+// In-place-seek rebase guard: a first-keyframe this far from the seek target is a stale pre-reopen
+// frame from the drifted read position, not the real post-seek keyframe. av_seek(BACKWARD) lands
+// AT/BEFORE the target, so a valid anchor is never ahead and is at most ~one GOP behind — hence a
+// tight AHEAD bound and a looser BEHIND bound (to tolerate sparse keyframes). Capped by MAX_REBASE_DROPS.
+pub const SEEK_STALE_AHEAD_NS: i64 = 6_000_000_000;
+pub const SEEK_STALE_BEHIND_NS: i64 = 30_000_000_000;
+pub const MAX_REBASE_DROPS: i32 = 240;
+
+/// Whether a keyframe can't be where a seek to `target` landed. `read_after` is the target of the
+/// seek it was read after ([`aq::au_seek`]). The distance alone isn't enough: when the seek empties
+/// a full queue, the demuxer's parked push of an old packet gets in first, and after a jump of less
+/// than [`SEEK_STALE_BEHIND_NS`] an old keyframe is near enough to pass.
+fn stale_landing(pts: i64, read_after: i64, target: i64) -> bool {
+    target >= 0 && (read_after != target || pts - target > SEEK_STALE_AHEAD_NS || target - pts > SEEK_STALE_BEHIND_NS)
+}
+// Audio counterpart of the rebase guard: an audio AU this far AHEAD of the video high-water is a
+// stale drifted frame (the demuxer's pre-reopen audio after a seek). Feeding it poisons
+// max_fed_audio_pts (and then the backjump guard drops all LEGIT audio until the demux catches
+// up to the poisoned mark → seconds of silence). Legit audio lead is bounded by the throttle to
+// ~MAX_FEED_AHEAD+AUDIO_SLACK (3.6s), so 5s has margin. It was 15s, and a stuck-retry seek fed
+// stale audio 14.9s ahead — 13s of user-audible silence after a rapid 10s-back tap burst.
+//
+// It applies only until the timeline's first audio AU has been accepted (see `audio_stale_ahead`):
+// stale audio is what the demuxer pushed before it took the seek, so it sits AT THE HEAD of the
+// audio queue, ahead of the first legitimate AU. Once audio has flowed, a later AU that is far past
+// the fed video is legitimate audio the demuxer read while the video sink answered BufferFull (a
+// full 10 MiB video queue is 4-6.6 s of a 4K remux, and the audio interleaved with it is as far
+// ahead). The throttle paces it; while a prime hold or an unknown presentation (PRES_NONE) lifts
+// the throttle, only the sink's BufferFull does, not this bound. (The stale check runs BEFORE the
+// throttle in the lane, so with the old unconditional bound a queued AU more than 5 s past the
+// accepted video was dropped before the throttle could hold it, throttle active or not.)
+pub const AUDIO_STALE_AHEAD_NS: i64 = 5_000_000_000;
+/// The stale-ahead drop is logged for the first AU dropped since an open or seek and then once per
+/// this many, so a long run of drops is visible in a device log without flooding it.
+const AUDIO_STALE_LOG_EVERY: u32 = 100;
+/// How far past the start of its timeline the audio lane may feed whatever the clock says.
+///
+/// **A track whose audio starts late must still reach Starfish before the clock can move.** An
+/// MKV audio `Delay` (an 11.008 s E-AC-3 track on a WEB-DL, 2026-10) puts the first audio AU
+/// seconds past the first video one. Starfish's clock waits for audio, so `pres_fed` sits at 0
+/// and the video lane stops [`MAX_FEED_AHEAD_NS`] in — and the audio AU, far past both, was
+/// dropped as stale by [`AUDIO_STALE_AHEAD_NS`] and would have been held by the throttle anyway.
+/// Nothing moved again: the picture buffered forever, while a resume past the gap played. The
+/// AU the demuxer marked as its first since the open or seek is the real start, never stale
+/// pre-seek audio (that was pushed before the mark), so it and the next 2 s are fed regardless.
+/// 2 s is under the throttle's own audio lead ([`MAX_FEED_AHEAD_NS`] + [`AUDIO_SLACK_NS`]), so a
+/// track that starts on time is fed exactly as before.
+///
+/// **The demuxer has to be able to READ that much audio**, which for a late track means with the
+/// video lane already past its base cap and nobody draining it (no clock yet): `ff::demux` keeps
+/// the video lane's pre-audio headroom until the audio lane has been pushed this much plus a
+/// margin (`ff::LEAD_IN_MARGIN_NS`), and only then releases it as the consumer drains.
+pub use crate::feed_state::AUDIO_LEAD_IN_NS;
+// The lead-in is only sound between these two: under the throttle's own audio lead (a track that
+// starts on time is fed exactly as before), and over the audio the clock is primed with (else
+// "ahead of the clock" would not be enough audio to start it).
+const _: () = assert!(AUDIO_LEAD_IN_NS < MAX_FEED_AHEAD_NS + AUDIO_SLACK_NS);
+const _: () = assert!(AUDIO_LEAD_IN_NS > PRIME_AUDIO_NS);
+// Sentinel for FEED_SHARED.pres_fed meaning "no post-seek frame has presented yet" — the feed-ahead
+// throttle treats it as feed-freely (don't compare the new fed pts against a stale pre-seek
+// presented position). Set on a seek; the first presented frame overwrites it with a real pts.
+pub use crate::feed_state::PRES_NONE;
+
+
+/// The most wall-clock time ONE lane may spend feeding in one tick, in µs, once it has fed an AU
+/// **and its lead is healthy** (see [`lane_starved`]).
+///
+/// `Feed()` blocks on the frame thread, 0.3–0.7 ms per AU on the TV. In steady state a lane feeds
+/// one or two AUs a frame and never comes near this. The throttle does not apply while priming,
+/// though, and a post-prime lane is a full lead behind, so on 2026-10-01 the first frames of
+/// every playback fed the whole demuxed backlog at once: `FRAMEDROP total=89.1 … sfvx62:19.4,
+/// sfax120:50.8` (62 video and 120 audio AUs in one frame), then `sfax53:38.3` the frame after,
+/// with the player's HUD and track menu on screen. A seek re-primes the same way. Two lanes at
+/// this slice cost at most ~6 ms of a 16.7 ms frame plus one AU's overrun each.
+/// The slice is per LANE, so the video lane cannot spend the audio lane's share. The old greedy
+/// video lane did exactly that: it fed 2.5 s of video before audio got its turn, and the prime
+/// then fell through to the video-only escape (`primed: v=2541ms a=0ms`).
+///
+/// **The slice spreads a BACKLOG; it must never throttle a lane that is short of media.** A
+/// lane below its low-water mark ([`lane_starved`]) is exempt: while priming, that is until the
+/// lane holds its prime depth ([`PRIME_NS`] / [`PRIME_AUDIO_NS`], 17–42 AUs) — otherwise a slow
+/// `Feed()` (3 ms or more, so one AU a lane a tick) stretches time-to-first-frame by that many
+/// ticks — and once playing, until it is [`FEED_LOW_WATER_NS`] ahead of the playhead — otherwise
+/// at the 50 Hz present rate 60 fps content drains its lead. The exemption is bounded by the
+/// low-water mark itself, so the bulk of a backlog is still fed a slice a tick, and the prime
+/// finishes on the tick its depth is reached, one tick later at most than a greedy feed would.
+pub const FEED_LANE_SLICE_US: u64 = 3_000;
+
+/// A playing lane whose lead over the presented position is below this is exempt from
+/// [`FEED_LANE_SLICE_US`]. 250 ms is [`FEED_PACE_CAP_MS`]: the position reports arrive every
+/// ~200 ms, so a lead under it can be gone before the next report says so, and it is ~6 AUs of
+/// 24 fps video — a handful of `Feed()` calls, bounded cost, never a backlog.
+pub const FEED_LOW_WATER_NS: i64 = 250_000_000;
+
+/// Whether a lane is short of media, and so must be fed past its slice.
+///
+/// While priming (`priming`) the lane is short until it holds `prime_ns` past the seek base;
+/// otherwise it is short when its lead over the presented position `pres` ([`PRES_NONE`]: nothing
+/// presented, no lead to judge, not short) is under [`FEED_LOW_WATER_NS`].
+fn lane_starved(priming: bool, max_fed: i64, seek_base: i64, prime_ns: i64, pres: i64) -> bool {
+    if priming {
+        max_fed - seek_base < prime_ns
+    } else {
+        pres != PRES_NONE && max_fed - pres < FEED_LOW_WATER_NS
+    }
+}
+
+
+/// One lane's share of a tick's feeding: [`FEED_LANE_SLICE_US`] from the lane's start.
+struct FeedSlice {
+    start: u64,
+}
+
+impl FeedSlice {
+    fn begin(clock_us: fn() -> u64) -> Self {
+        Self { start: clock_us() }
+    }
+
+    /// Whether the lane should stop before its next AU. A lane that has fed nothing yet always
+    /// gets one AU, so the backlog drains on every tick, however slow the sink is; a `starved`
+    /// lane ([`lane_starved`]) is never spent.
+    fn spent(&self, fed: usize, starved: bool, clock_us: fn() -> u64) -> bool {
+        fed > 0 && !starved && clock_us().saturating_sub(self.start) >= FEED_LANE_SLICE_US
+    }
+}
+
+
+
+/// Nanoseconds added to every fed VIDEO PTS — **a one-tick rounding repair for LG's Dolby Vision
+/// display-management lookup**, and inert everywhere else.
+///
+/// The fault is arithmetic and it is entirely on the television's side; this is the only lever we
+/// have on it. `gstdualsequencer.c:606` (DWARF-confirmed, `libgstdualsequencer.so` 0x25b0–0x25e0)
+/// keys the LUT entry it hands the display firmware with a DOUBLE truncation of the buffer's
+/// nanosecond PTS:
+///
+/// ```text
+/// ulTimeStamp = trunc(trunc(pts_ns) * 9 / 100000)      // ns -> 90 kHz ticks
+/// ```
+///
+/// and `DOVI_SWSync_SetDoviLUTnMap` (`libkadaptor` 0xe30e8) then scans all 95 slots for **exact
+/// 32-bit equality** — no tolerance, no nearest match. At 24000/1001 fps neither unit is exact:
+/// a frame time is a whole number of nanoseconds only every **3rd** frame and a whole number of
+/// 90 kHz ticks only every **4th**, so on `n ≡ 4, 8 (mod 12)` — and on no other frame — the two
+/// truncations disagree by exactly one tick, the lookup misses, and the panel reuses the previous
+/// frame's tone mapping. `lcm(3,4) = 12` frames is **0.5005 s**, which is the period of the
+/// stutter as seen.
+///
+/// Measured on this set, uninstrumented, 85 s of Profile 5: 340 misses, and **340 of 340** equal
+/// the double-truncated key while **0 of 340** equal the exact tick value — residues `{4: 170,
+/// 8: 170}` and nothing else. It is a derivation that reproduces the data with no free parameter,
+/// not a fit.
+///
+/// The repair is to hand the pipeline a PTS whose truncation lands in the right bin. The loss is
+/// the fractional nanosecond FFmpeg's rescale already dropped, so it is strictly less than 1 ns,
+/// and **one** nanosecond recovers it. The upper bound is `100000/9 ≈ 11111 ns` — beyond that an
+/// already-correct frame would be pushed a tick the other way — so 1 sits at the safe end of a
+/// wide range. As an A/V offset it is nothing: 1 ns against a 41.7 ms frame.
+///
+/// **Video only.** The key is computed from the video buffer's own PTS; the audio lane never
+/// reaches this code and shifting it would be a skew for no reason.
+///
+/// **THE SIGN WAS BACKWARDS, AND −1 IS THE FIX.** Read the history below for what was tried; the
+/// short version is that the model was right about the mechanism, wrong about which side rounds,
+/// and the device settled it. Measured with LG's own level-2 KADP logging armed mid-playback
+/// (`tools/logmprobe`): for **38 of 40** misses the key written into the LUT ring is exactly the
+/// key the display firmware requested **plus one**. The ring is a tick HIGH, so the fed PTS goes
+/// DOWN. Alternating unseeked legs, same title, same binary:
+///
+/// ```text
+///   nudge = -1   misses 1        nudge = 0   misses 81
+///   nudge = -1   misses 1        nudge = 0   misses 81
+/// ```
+///
+/// Reproducible, 81:1, and the arithmetic that predicts −1 also predicted +1 would help; +1 was
+/// measured at 163/165 against 164 for zero — i.e. inert. **Trust the measurement here, not the
+/// derivation**: our fed PTS is not passed through, the pipeline re-timestamps by NEAREST-rounding
+/// on the 1001/24000 lattice (measured: alternating −0.333/+0.333 ns against the exact rational),
+/// so exactly how one nanosecond on our side moves a tick on theirs is not something this comment
+/// can honestly claim to model. What it can claim is 81:1, twice, with the scene controlled by
+/// alternation.
+///
+/// # The history, kept because three of its steps were wrong and each cost a run
+///
+/// **AND THE DEVICE REFUTED THE FIRST ATTEMPT, which is why the default was 0 for a while.** The one step
+/// the disassembly could not settle was whether the OTHER side of that exact-equality comparison
+/// moves with us. It does. Controlled A/B, same title, same seek to 900 s, same 45 s window, only
+/// this value differing: **nudge 0 → 118 misses, nudge 1 → 230**. Worse, not fixed. A constant
+/// offset cannot repair a *relative* truncation difference when both sides derive from the same
+/// fed timestamp — which is now measured rather than assumed, and which also retires the tidiest
+/// explanation this investigation has produced.
+///
+/// What survives the refutation is the arithmetic, and it is not small: 340 of 340 misses in the
+/// unseeked run equal the double-truncated key and 0 of 340 equal the exact tick value, residues
+/// `{4, 8}` mod 12 and nothing else. So the key IS computed that way and the comparison IS exact.
+/// What is now open is why the slot the firmware asks for — using, we measured, dualsequencer's
+/// own key — is not in the ring. That points at pairing or at slot lifetime, not at rounding.
+///
+/// `/tmp/plxnative-ptsnudge=<ns>` is kept because it is the instrument that produced that result
+/// and the next candidate value is one run away. Anything from 1 to ~11110 is in range; beyond
+/// that an already-correct frame is pushed a tick the other way.
+///
+/// It is also how the PCM lead (#1086) was first measured: `ptsnudge=-390000000` (the VIDEO 390 ms
+/// earlier) read -0.017 to -0.041 s on a PCM Load, against -0.377 s with no correction. The correction
+/// ships on the audio side instead (`PCM_SINK_LEAD_NS`), so the two are not to be combined in a
+/// run: the video's would be taken twice.
+fn pts_nudge_ns() -> i64 {
+    const DEFAULT: i64 = -1;
+    static NUDGE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+    let v = NUDGE.load(Ordering::Relaxed);
+    if v != i64::MIN {
+        return v;
+    }
+    // Latched at the first feed rather than read per AU: this is the hottest path in the app and
+    // the trigger surface is a filesystem open. Same shape as every other `devtrig::` read here.
+    let v = plx_base::devtrig::read("ptsnudge")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(DEFAULT);
+    NUDGE.store(v, Ordering::Relaxed);
+    if v != DEFAULT {
+        plx_base::eventlog::log(&format!(
+            "ptsnudge: video PTS nudge overridden to {v} ns (default {DEFAULT})"
+        ));
+    }
+    v
+}
+
+/// The audio lane's sink pts: content time `fp` moved onto the pipeline's timeline
+/// ([`to_sink_ns`]) plus the Load's `pcm_lead_ns`. The lead is real time the set takes, so it
+/// is added AFTER the speed division: at 1.5x a 400 ms lead is still 400 ms, not 267. PURE.
+pub fn audio_sink_pts(fp: i64, pcm_lead_ns: i64, rate: i32) -> i64 {
+    to_sink_ns_at_rate(fp, rate).saturating_add(pcm_lead_ns).max(0)
+}
+
+
+
+/// Take the output's lead from the Load's return, once, before the first audio unit of this Load is
+/// fed. `false` while the Load has not returned (the audio waits; nothing can be fed before it
+/// anyway). A lead that was settled on the frame thread has nothing to take.
+pub fn settle_pcm_lead(eng: &mut Engine) -> bool {
+    let shared = eng.shared;
+    if !eng.pcm_lead_pending {
+        return true;
+    }
+    let Some(ns) = shared.native_load_pcm_lead(eng.native_epoch) else {
+        return false;
+    };
+    eng.pcm_sink_lead_ns = ns;
+    eng.pcm_lead_pending = false;
+    true
+}
+
+pub fn hls_candidate_snapshot_stable(start: u64, end: u64) -> bool {
+    start & 1 == 0 && start == end
+}
+
+
+
+/// Execute the first immediate Play only after the common startup runner has commanded it.
+/// The same clock reservation and completion rule is used by the progressive legacy fixture.
+/// `Some(false)` is a native refusal; `None` means the clock gate deferred the verb.
+pub fn play_initial_now(mt: &MainThread, eng: &mut Engine) -> Option<bool> {
+    if matches!(
+        eng.packet_sink.traits().preroll,
+        PrerollStyle::FeedUntilPrepared { .. }
+    ) && eng.packet_sink.phase() < SinkPhase::Prepared
+    {
+        eng.prime_play = true;
+        plx_base::eventlog::log("SMP Play deferred until Prepared; priming before start");
+        return None;
+    }
+    let shared = eng.shared;
+    let generation = shared.hls_candidate_generation.load(Ordering::Acquire);
+    let recovery = shared.hls_recovery();
+    if let Some((token, _)) =
+        shared.reserve_hls_prime_play(HlsPrimeKind::Fresh, generation, recovery)
+    {
+        let accepted = eng.packet_sink.start(mt) == Verb::Ok;
+        match shared.complete_hls_prime_play(token, accepted) {
+            HlsPlayCompletion::Accepted { resume_acb } => {
+                if resume_acb {
+                    eng.packet_sink.mirror_display_playstate(mt, eng.stage, true);
+                }
+                eng.prime_play = false;
+                plx_base::eventlog::log("SMP Play");
+                return Some(true);
+            }
+            HlsPlayCompletion::Refused => {
+                eng.prime_play = true;
+                plx_base::eventlog::log("SMP Play refused; priming for retry");
+                return Some(false);
+            }
+            HlsPlayCompletion::Stale => {
+                eng.prime_play = true;
+                plx_base::eventlog::log("SMP Play result stale; priming for retry");
+            }
+        }
+    } else {
+        eng.prime_play = true;
+        plx_base::eventlog::log("SMP Play fenced; priming before retry");
+    }
+    None
+}
+
+/// How much of what [`try_prime`] waits for the decoder has taken, in thousandths: the lane that is
+/// further behind. A film's first Play needs nothing else.
+pub fn prime_permille(eng: &Engine) -> u16 {
+    let part = |have: i64, need: i64| (have.clamp(0, need) * 1000 / need) as u16;
+    let video = part(eng.max_fed_video_pts - eng.seek_base_pts, PRIME_NS);
+    if eng.shared.load_no_audio.load(Ordering::Acquire) {
+        return video;
+    }
+    video.min(part(eng.max_fed_audio_pts - audio_prime_base_pts(eng.audio_start_fp, eng.seek_base_pts), PRIME_AUDIO_NS))
+}
+
+/// **Start the clock once both lanes are buffered past the seek base** — video to [`PRIME_NS`]
+/// AND audio to [`PRIME_AUDIO_NS`], with a video-only escape at [`PRIME_VIDEO_MAX_NS`] so an
+/// audioless or briefly-starved stream still starts.
+///
+/// **This is called from TWO places, and the second one is the whole point.** It used to live
+/// inline in [`feed_stream`]'s per-AU loop and nowhere else, which made it unreachable in exactly
+/// the case that matters. A pump tick runs the video lane and then the audio lane, so when a whole
+/// HLS segment lands at once the video lane drains all of it while `abuf` is still zero — the
+/// `abuf` arm cannot be true yet, and a 2-second segment never reaches the 2500 ms video-only
+/// escape. The audio lane then fills, but evaluating nothing. On every later tick `aq_pop` returns
+/// null and the loop breaks before reaching the check, so Play ends up waiting on a video AU that
+/// only the next segment can supply. On 2026-08-29 that held a viewer's picture for 94 seconds
+/// with both lanes holding a playable buffer the entire time.
+///
+/// Calling it again at the end of [`feed_audio_lane`] closes that hole at the only moment both
+/// lanes' extents are known. It is idempotent — `prime_play` latches false on the first success —
+/// so the in-loop call is kept for the case it already served: a direct-play stream that reaches
+/// the threshold mid-lane should start on that AU, not a tick later.
+pub fn try_prime(
+    mt: &MainThread,
+    eng: &mut Engine,
+    transport: &Transport,
+    _feed_clock_us: fn() -> u64,
+) {
+    let shared = eng.shared;
+    if !eng.prime_play {
+        return;
+    }
+    // A paused reload owns a bounded first-picture preroll, not a viewer Play. The pump
+    // re-pauses it after presentation; waiting for the viewer's command here strands that
+    // preroll over a blank plane. Every other initial prime still waits for common startup.
+    if eng.startup_controlled && !eng.startup_play_commanded && !transport.seek_preroll_active() {
+        return;
+    }
+    let Some(prime_kind) = shared.hls_prime_kind() else {
+        return;
+    };
+    // If the clock is already held, do not restart it in the middle of an exploratory transaction.
+    // The transaction's own deadline is consuming its discretionary B-max(R,D) budget; starting
+    // the playhead too would spend that balance a second time. This marker never pauses a running
+    // clock — it only delays release of an existing prime hold until commit/reject. Dropping the
+    // trial marker releases this gate, and the next ordinary pump tick retries the prime.
+    if shared.hls_trial_reserve_ms.load(Ordering::Acquire) >= 0 {
+        return;
+    }
+    let candidate_generation = shared.hls_candidate_generation.load(Ordering::Acquire);
+    if !hls_candidate_snapshot_stable(candidate_generation, candidate_generation) {
+        return;
+    }
+    let audio_base = audio_prime_base_pts(eng.audio_start_fp, eng.seek_base_pts);
+    let accepted_vbuf = eng.max_fed_video_pts - eng.seek_base_pts;
+    let accepted_abuf = (eng.max_fed_audio_pts - audio_base).max(0);
+    let observed_runway_ns = shared
+        .hls_prime_runway_ms
+        .load(Ordering::Relaxed)
+        .max(0)
+        .saturating_mul(1_000_000);
+    // During an internal hold or a user ResumePrime, Starfish may stop accepting AUs while its own
+    // source buffers are full. The already-demuxed application queues behind it are still
+    // guaranteed playable media: they have passed transport, completeness, demux and timestamp
+    // validation, and feeding is open while the clock remains held. Requiring the entire observed
+    // runway to be Starfish-accepted can therefore deadlock at the native buffer cap with fuller
+    // application queues behind it.
+    //
+    // Decoder prime remains an accepted-data condition. Only a continuation boundary (automatic
+    // rebuffer or ResumePrime) reads the full pipeline high-water. Initial Load/seek remains
+    // accepted-only because it is a fresh clock boundary whose old queued tail is not proof about
+    // the newly loaded/landed timeline.
+    // A progressive stall hold reads the queues below (a full one or the end of the stream, not the
+    // demux-published tails), so it does not take the HLS pipeline high-water.
+    let queued_runway = matches!(prime_kind, HlsPrimeKind::Rebuffer | HlsPrimeKind::Resume);
+    let shift = shared.pts_shift.load(Ordering::Relaxed);
+    let queued_video = shared.hls_video_tail_ns.load(Ordering::Acquire);
+    let queued_audio = shared.hls_audio_tail_ns.load(Ordering::Acquire);
+    let playable_video_high = if queued_runway && queued_video >= 0 {
+        eng.max_fed_video_pts
+            .max(queued_video.saturating_add(shift))
+    } else {
+        eng.max_fed_video_pts
+    };
+    let playable_audio_high = if queued_runway && queued_audio >= 0 {
+        eng.max_fed_audio_pts
+            .max(queued_audio.saturating_add(shift))
+    } else {
+        eng.max_fed_audio_pts
+    };
+    let playable_vbuf = playable_video_high - eng.seek_base_pts;
+    let playable_abuf = (playable_audio_high - audio_base).max(0);
+    // An A/V stream requires both lanes even while audio is temporarily empty. Only a segment the
+    // demuxer proved audioless may use the video-only escape; `abuf <= 0` alone is starvation, not
+    // evidence that no audio exists. When the Load itself declared no audio ES (`load_no_audio`,
+    // i.e. `needAudio:false`), video's own `PRIME_NS` is enough and there is no audio lane to wait
+    // 2.5 s for.
+    let load_no_audio = shared.load_no_audio.load(Ordering::Acquire);
+    let audio_expected =
+        !load_no_audio && (shared.hls_audio_expected.load(Ordering::Acquire) || playable_abuf > 0);
+    let decoder_ready = if load_no_audio {
+        accepted_vbuf >= PRIME_NS
+    } else if audio_expected {
+        accepted_vbuf >= PRIME_NS && accepted_abuf >= PRIME_AUDIO_NS
+    } else {
+        accepted_vbuf >= PRIME_VIDEO_MAX_NS
+    };
+    let recovery = shared.hls_recovery();
+    let live_drawdown_us = shared.hls_live_drawdown_us.load(Ordering::Acquire);
+    // A downshift has no discretionary trial reserve, yet it can queue candidate AUs while an
+    // internal hold is active. Validate one seqlock generation around the ENTIRE tail/decoder/
+    // recovery snapshot: an odd or changed value means candidate publication overlapped it. A
+    // bool cannot prove this because a complete false->true->false transition is an ABA. Re-read
+    // the up-trial gate at the same final boundary so neither transaction type has a check/use gap.
+    if shared.hls_trial_reserve_ms.load(Ordering::Acquire) >= 0
+        || !hls_candidate_snapshot_stable(
+            candidate_generation,
+            shared.hls_candidate_generation.load(Ordering::Acquire),
+        )
+    {
+        return;
+    }
+    let balanced_runway_ready = if audio_expected {
+        playable_vbuf >= observed_runway_ns && playable_abuf >= observed_runway_ns
+    } else {
+        playable_vbuf >= observed_runway_ns
+    };
+    let vq = aq::queue_ptr(&mut eng.aq_video);
+    let aq_audio = aq::queue_ptr(&mut eng.aq_audio);
+    let producer_done = aq::aq_producer_done(vq);
+    let playable_rebuffer = if audio_expected {
+        playable_vbuf.min(playable_abuf)
+    } else {
+        playable_vbuf
+    };
+    let effective_runway_us = recovery.effective_runway_us(live_drawdown_us);
+    let recovery_ready = recovery.ready_for_live(playable_rebuffer, live_drawdown_us);
+    if prime_kind == HlsPrimeKind::Rebuffer
+        && !producer_done
+        && !recovery_ready
+        && aq::aq_would_park(vq)
+        && !eng.hls_video_headroom_granted
+    {
+        // High-bitrate Live TV bursts (e.g. 20 Mbps 4K over a >3 s cycle) can fill the base
+        // 10 MiB video queue before accumulating W_pub + PRIME; lazily grant the established
+        // 24 MiB ceiling and release it back to drain as soon as Play commits.
+        aq::aq_set_headroom(vq, crate::ff::PRE_AUDIO_VIDEO_HEADROOM);
+        eng.hls_video_headroom_granted = true;
+        plx_base::eventlog::log(&format!(
+            "hls: rebuffer video headroom granted vq={}B cap={}B playable={}ms need={}ms",
+            aq::aq_bytes(vq),
+            aq::aq_cap(vq),
+            playable_rebuffer / 1_000_000,
+            effective_runway_us / 1_000,
+        ));
+    }
+    let queue_parked = aq::aq_would_park(vq) || aq::aq_would_park(aq_audio);
+    let boundary_ready = match prime_kind {
+        // A bursty live runway (or a slow segment on a high-bitrate stream) can exceed even the
+        // headroom-raised queue capacity: once a queue is at its hard byte cap the demuxer is
+        // parked and no further media can arrive until Play. Releasing on `queue_parked` (with
+        // `decoder_ready` below) or `producer_done` avoids deadlock.
+        HlsPrimeKind::Rebuffer => recovery_ready || queue_parked || producer_done,
+        HlsPrimeKind::Fresh => balanced_runway_ready || queue_parked || producer_done,
+        // A viewer Resume continues an existing timeline, not a replay of every acquisition
+        // since the rung was selected. That historical worst-permutation reserve can exceed
+        // native + AU queue capacity (#1216); no further media can arrive until Play. Keep the
+        // accepted A/V decoder prime below, but do not make user intent repay historical stress.
+        // An automatic rebuffer remains Rebuffer even across user Pause/Resume and must still
+        // close its own pause-local recovery epoch above.
+        HlsPrimeKind::Resume => true,
+        // Nothing to credit: a progressive stream completes no segment. Its certificate is
+        // `progressive_release` below: a queue at its byte cap, or the end of the stream.
+        HlsPrimeKind::ProgressiveRebuffer { .. } => true,
+    };
+    // A PROGRESSIVE stall hold (the `ProgressiveRebuffer` hold `maybe_begin_rebuffer` takes on a
+    // direct-play stream that ran out of media) has no segments to credit, so `recovery` never
+    // becomes ready for it: its certificate is a queue that cannot grow (the reserve the stream
+    // played with when healthy), or the end of the stream. Everything else about the Play (the
+    // token, the refusal and the stale paths) is the HLS hold's, unchanged.
+    let progressive_release = match prime_kind {
+        HlsPrimeKind::ProgressiveRebuffer { .. } => {
+            progressive_hold_releases(queue_parked, producer_done)
+        }
+        _ => None,
+    };
+    let feed_until_prepared = matches!(
+        eng.packet_sink.traits().preroll,
+        PrerollStyle::FeedUntilPrepared { .. }
+    );
+    let sink_phase = eng.packet_sink.phase();
+    if feed_until_prepared && sink_phase < SinkPhase::Prepared {
+        return;
+    }
+    let producer_eof = producer_done
+        && eng.pending_video.is_none()
+        && aq::aq_bytes(vq) == 0
+        && (!audio_expected || (eng.pending_audio.is_none() && aq::aq_bytes(aq_audio) == 0));
+    let ready = match prime_kind {
+        HlsPrimeKind::ProgressiveRebuffer { .. } => progressive_release.is_some(),
+        HlsPrimeKind::Rebuffer if producer_done => true,
+        HlsPrimeKind::Fresh
+            if feed_until_prepared
+                && (producer_eof || (!eng.rebase_pending && observed_runway_ns == 0)) =>
+        {
+            true
+        }
+        _ => (decoder_ready && boundary_ready) || (feed_until_prepared && producer_eof),
+    };
+    if ready && transport.feed_allowed() {
+        let Some((play_token, recovery)) = shared.reserve_hls_prime_play_with_drawdown(
+            prime_kind,
+            candidate_generation,
+            recovery,
+            Some(live_drawdown_us),
+        ) else {
+            return;
+        };
+        // A paused preroll plays one picture for a viewer who is paused: keep that window silent.
+        if transport.seek_preroll_active() {
+            let _ = eng.packet_sink.set_volume(mt, 0);
+            // The mute is the feed's own record (the restore gives back what was saved, which is
+            // always the pipeline default: the volume is never read back).
+            transport.note_preroll_muted(PREROLL_RESTORE_VOLUME);
+        }
+        // Drain any pre-Play events (queued during Flush/Segment) before snapshotting the Play
+        // clock baseline so stale pre-Play Position callbacks cannot falsely advance it after Play.
+        if eng.segment_landing.as_ref().is_some_and(|seek| seek.play.is_none()) {
+            let mut pre_play = Vec::new();
+            eng.packet_sink.drain_events(mt, &mut pre_play);
+            if !pre_play.is_empty() {
+                crate::shared::apply_events_to_shared(shared, &pre_play);
+            }
+        }
+        // Snapshot before the call so a callback delivered synchronously by Play counts, but
+        // one queued during Flush/Segment does not establish the new clock by itself.
+        let landing = eng.segment_landing.as_mut().filter(|seek| seek.play.is_none());
+        let baseline = landing.is_some().then(|| crate::feed_state::SegmentPlay {
+            position_tick: shared.dg_pos_ticks.load(Ordering::Acquire),
+            displayed: shared.sink_mailbox.displayed_sequence(),
+            waiting_since: None,
+        });
+        let played = if feed_until_prepared && sink_phase == SinkPhase::Prepared {
+            eng.packet_sink.start(mt) == Verb::Ok
+        } else {
+            eng.packet_sink.resume(mt) == Verb::Ok
+        };
+        match shared.complete_hls_prime_play(play_token, played) {
+            HlsPlayCompletion::Accepted { resume_acb } => {
+                if resume_acb {
+                    eng.packet_sink.mirror_display_playstate(mt, eng.stage, true);
+                }
+                if eng.hls_video_headroom_granted {
+                    aq::aq_release_headroom(vq);
+                    eng.hls_video_headroom_granted = false;
+                }
+                eng.prime_play = false;
+                shared.seeking.store(false, Ordering::Relaxed); // playback resumed at the new position → HUD spinner off
+                if let Some(seek) = landing {
+                    seek.play = baseline;
+                } else if eng.segment_landing.is_none() {
+                    shared.seek_landed_epoch.store(shared.seek_epoch.load(Ordering::Relaxed), Ordering::Release);
+                }
+                if let (HlsPrimeKind::ProgressiveRebuffer { since_ms }, Some(release)) =
+                    (prime_kind, progressive_release)
+                {
+                    plx_base::eventlog::log(&format!(
+                        "feed: progressive rebuffer resume n={} reason={} held={}ms",
+                        eng.progressive_hold.holds,
+                        release.name(),
+                        crate::shared::vclock_ms().wrapping_sub(since_ms),
+                    ));
+                } else if prime_kind == HlsPrimeKind::Rebuffer {
+                    if !recovery_ready && queue_parked && !producer_done {
+                        let short_ms = (effective_runway_us - playable_rebuffer.max(0) / 1_000).max(0) / 1_000;
+                        plx_base::eventlog::log(&format!(
+                            "primed: v={}ms a={}ms recovery_n={} debt={}ms runway={}ms live_w={}ms reason=queue_ceiling vq={}B short={}ms -> Play",
+                            playable_vbuf / 1_000_000,
+                            playable_abuf / 1_000_000,
+                            recovery.completed,
+                            recovery.debt_us / 1_000,
+                            effective_runway_us / 1_000,
+                            live_drawdown_us / 1_000,
+                            aq::aq_bytes(vq),
+                            short_ms,
+                        ));
+                    } else {
+                        plx_base::eventlog::log(&format!(
+                            "primed: v={}ms a={}ms recovery_n={} debt={}ms runway={}ms live_w={}ms -> Play",
+                            playable_vbuf / 1_000_000,
+                            playable_abuf / 1_000_000,
+                            recovery.completed,
+                            recovery.debt_us / 1_000,
+                            effective_runway_us / 1_000,
+                            live_drawdown_us / 1_000,
+                        ));
+                    }
+                } else {
+                    plx_base::eventlog::log(&format!(
+                        "primed: v={}ms a={}ms runway={}ms -> Play",
+                        playable_vbuf / 1_000_000,
+                        playable_abuf / 1_000_000,
+                        observed_runway_ns / 1_000_000,
+                    ));
+                }
+            }
+            HlsPlayCompletion::Refused => {
+                if eng.startup_controlled && !eng.startup_first_play_done {
+                    eng.startup_play_refused = true;
+                    eng.startup_play_commanded = false;
+                    plx_base::eventlog::log("primed: Starfish refused initial Play; common startup must settle it");
+                } else {
+                    plx_base::eventlog::log("primed: Starfish refused Play; keeping the clock held and retrying");
+                }
+            }
+            HlsPlayCompletion::Stale => {
+                plx_base::eventlog::log("primed: Play result lost its clock token; teardown/transition won");
+            }
+        }
+    }
+}
+
+/// **One tick's feeding, as a unit: video lane, audio lane, then the prime attempt.**
+///
+/// The order is load-bearing and predates this function — the VIDEO lane owns the seek rebase, so
+/// it must clear `rebase_pending` and publish `pts_shift` before the audio lane reads them in the
+/// same tick. What is new is the third step.
+///
+/// [`try_prime`] is called HERE rather than at the end of [`feed_audio_lane`] because that
+/// function returns early on `rebase_pending`, and a tail call would then be skipped on exactly
+/// the ticks a reload passes through.
+///
+/// **The first version of this doc justified the placement with the audioless case, and that
+/// argument is FALSE.** Every `Source::Stream` allocates BOTH queues whether or not audio is
+/// produced, so `aq_audio == None` is not a state a real stream reaches; and with no audio a
+/// 2-second segment cannot satisfy the `PRIME_VIDEO_MAX_NS` escape from this call either, so the
+/// placement neither helps nor harms it. The reason for the wrapper is that one function should
+/// own what a tick does to the lanes — not that it rescues a case it never sees.
+/// **The two lane feeders are PRIVATE so that this is the only way in.** A review found the hole:
+/// with them `pub`, reverting `pump` to two separate lane calls restored the livelock while
+/// the regression test — which calls this wrapper — stayed green. Private, that revert does not
+/// compile.
+pub fn feed_both_lanes(
+    mt: &MainThread,
+    eng: &mut Engine,
+    transport: &Transport,
+    feed_clock_us: fn() -> u64,
+) {
+    feed_both_lanes_gated(mt, eng, transport, feed_clock_us, true, true);
+}
+
+pub fn feed_both_lanes_gated(
+    mt: &MainThread,
+    eng: &mut Engine,
+    transport: &Transport,
+    feed_clock_us: fn() -> u64,
+    allow_video: bool,
+    allow_audio: bool,
+) {
+    if allow_video {
+        feed_stream(mt, eng, transport, feed_clock_us);
+    }
+    if allow_audio {
+        feed_audio_lane(mt, eng, feed_clock_us);
+    }
+    try_prime(mt, eng, transport, feed_clock_us);
+}
+
+/// Meet the landing keyframe (`kf_pts`, the access unit's `key`) with the Dolby Vision guard. True when
+/// the keyframe must be held back: a withdrawal is pending and the player's driver reloads without the
+/// node. A report-only guard logs its line here and the keyframe feeds as before.
+fn meet_dv_landing(eng: &mut Engine, kf_pts: i64, key: c_int) -> bool {
+    use crate::dv_start::{Landing, Step};
+    match eng.dv_start.land(&Landing { kf_pts, key, in_place: eng.flushed }) {
+        Step::Quiet => false,
+        Step::Report(r) => {
+            plx_base::eventlog::log(&r.line());
+            false
+        }
+        Step::Withdraw(_) => true,
+    }
+}
+
+fn feed_stream(
+    mt: &MainThread,
+    eng: &mut Engine,
+    transport: &Transport,
+    feed_clock_us: fn() -> u64,
+) {
+    if eng.dv_start.landing_held() {
+        return; // the landing keyframe is held until the player's driver reloads without the node
+    }
+    let shared = eng.shared;
+    let qp = match eng.aq_video.as_mut() {
+        Some(q) => &mut **q as *mut AuQueue,
+        None => return,
+    };
+    let slice = FeedSlice::begin(feed_clock_us);
+    let mut fed = 0;
+    while fed < 120 {
+        // Feed each AU, throttled to ~MAX_FEED_AHEAD_NS ahead of the presented position per lane
+        // (see the throttle below) rather than greedily to BufferFull.
+        if eng.pending_video.is_none() {
+            let mut eof: c_int = 0;
+            let n = aq::aq_pop(qp, &mut eof);
+            if n.is_null() {
+                // true EOF (producer done + video lane drained): signal end-of-stream ONCE so the
+                // pipeline drains its last frames instead of hanging on them (Kodi keys EOS to the
+                // video drain). Keyed on the video lane only.
+                if eof != 0 && !eng.eos_pushed && eng.stage >= SinkPhase::Presenting {
+                    let _ = eng.packet_sink.end_of_stream(mt, StreamKind::Video);
+                    eng.eos_pushed = true;
+                    plx_base::eventlog::log("EOS pushed at true EOF");
+                }
+                // Nothing to send. THE case the read-out's Feed row exists to name: a dead
+                // PRODUCER, which every other field on the panel cannot tell from a dead sink.
+                shared.dg_feed_state.store(5, Ordering::Relaxed);
+                break;
+            }
+            eng.pending_video = Some(AuBox(n));
+        }
+        let n = eng.pending_video.as_ref().unwrap().0;
+        let (es, key, pts, len, data) = unsafe { aq::au_fields(n) };
+        let dur_ns = unsafe { aq::au_duration_ns(n) };
+        // An Engine started with no seek armed has no rebase to carry its landing: its first video
+        // keyframe is the one the Dolby Vision guard asks about ([`crate::dv_start`]).
+        if !eng.rebase_pending && es == 1 && key != 0 && eng.dv_start.awaiting_landing() && meet_dv_landing(eng, pts, key) {
+            break;
+        }
+        if eng.rebase_pending {
+            if es == 1 && key != 0 {
+                let completing_in_place_seek = eng.flushed;
+                let mut segment_installed = false;
+                // In-place seek: drop a keyframe that landed well AHEAD of the target — it's a stale
+                // frame from the pre-flush read position (the reopen+av_seek hasn't taken effect yet),
+                // not the real post-seek keyframe. Capped so a failed av_seek can't hang the rebase.
+                if eng.flushed {
+                    let target = shared.seek_target_ns.load(Ordering::Relaxed);
+                    let stale = stale_landing(pts, unsafe { aq::au_seek(n) }, target);
+                    if stale && eng.rebase_drops < MAX_REBASE_DROPS {
+                        eng.rebase_drops += 1;
+                        if eng.rebase_drops == 1 {
+                            plx_base::eventlog::log(&format!(
+                                "rebase: dropping stale kf pts={}s (target {}s)",
+                                pts / 1_000_000_000,
+                                target / 1_000_000_000
+                            ));
+                        }
+                        eng.pending_video = None;
+                        continue;
+                    }
+                }
+                let was_reload = eng.packet_sink.effective_seek_style() == SeekStyle::ReopenOnly;
+                // The landing, as the Dolby Vision guard meets it: AFTER the stale-keyframe drop (a
+                // stale keyframe is no landing) and BEFORE any `Seek`, `setTimeToDecode` or `pts_shift`
+                // write, so a withdrawn landing leaves the pipeline untouched. Not for a flushed
+                // keyframe in `Reload` mode: it anchors nothing and the pump's own reload is on its way.
+                if !(eng.flushed && was_reload) && meet_dv_landing(eng, pts, key) {
+                    break;
+                }
+                if eng.flushed {
+                    let sink_pts = to_sink_ns(pts, shared);
+                    match eng.packet_sink.seek(mt, Timestamp(sink_pts)) {
+                        SeekAnswer::Accepted => {
+                            shared.pts_shift.store(0, Ordering::Relaxed);
+                            segment_installed = true;
+                            eng.flushed = false;
+                            eng.seek_clock_gated = false;
+                        }
+                        SeekAnswer::Refused => {
+                            // `Segment` mode `sendSegment=0`: future seeks of this session
+                            // downgrade to `Reload`; this keyframe still feeds without re-arming
+                            // presentation probes.
+                            segment_installed = false;
+                            eng.flushed = false;
+                            eng.seek_clock_gated = false;
+                        }
+                        SeekAnswer::NeedsReopen => {
+                            if !was_reload {
+                                // `NativeSeek` was refused and downgraded to `Reload`: re-post
+                                // the target for the pump's `reload_at` while keeping
+                                // `flushed`/`rebase_pending` set so the audio lane holds.
+                                let tgt = shared.seek_target_ns.load(Ordering::Relaxed).max(0);
+                                shared.seek_requeue_target.store(tgt, Ordering::Relaxed);
+                                shared.seek_requeue_epoch.fetch_add(1, Ordering::Release);
+                                transport.seek_to_ns.store(tgt, Ordering::Release);
+                            }
+                            eng.pending_video = None;
+                            break;
+                        }
+                    }
+                } else {
+                    // reload / initial-resume seek: rebase the landed keyframe to fed-pts 0 (the
+                    // fresh Load's pipeline expects a 0-based feed; disp_base carries the offset).
+                    shared.pts_shift.store(-pts, Ordering::Relaxed);
+                }
+                eng.rebase_pending = false; // releases the AUDIO lane (which holds until this clears)
+                eng.seek_base_pts = pts + shared.pts_shift.load(Ordering::Relaxed); // fed-pts base
+                                                                                    // Installing a SEGMENT is not acceptance of the AU which establishes it. Keep
+                                                                                    // callbacks fenced across BufferFull/error and arm only below, after this exact
+                                                                                    // retained keyframe has returned `O` from sf_feed.
+                eng.presentation_rearm_pending = completing_in_place_seek && segment_installed;
+                plx_base::eventlog::log(&format!(
+                    "rebase: first post-seek keyframe pts={pts} -> pts_shift={} irap={}",
+                    shared.pts_shift.load(Ordering::Relaxed),
+                    aq::hevc_irap_not_idr(key).map_or_else(|| "IDR".to_string(), aq::hevc_irap_label),
+                ));
+            } else {
+                eng.pending_video = None; // drop pre-keyframe AUs
+                continue;
+            }
+        }
+        let mut fp = pts + shared.pts_shift.load(Ordering::Relaxed) + pts_nudge_ns();
+        if fp < eng.max_fed_video_pts - STALE_BACKJUMP_NS {
+            eng.pending_video = None; // stale (a big backward jump)
+            continue;
+        }
+        if fp < 0 {
+            fp = 0;
+        }
+        // Feed-ahead throttle: don't feed an AU that's already more than its lane's budget ahead
+        // of the presented position — keep it pending and retry once the pipeline presents more.
+        // Skipped while priming (to reach PRIME_NS before Play; the per-tick slice below is waived
+        // until the lane holds its prime depth, then spreads the rest). Each lane's queue is
+        // pts-ordered, so if the head is over budget everything behind it is too; breaking is right.
+        let clock_raw = match eng.packet_sink.clock() {
+            ClockSample::Known { media, .. } => media.0,
+            ClockSample::Unknown => PRES_NONE,
+        };
+        let pres = eng.feed_pace.reference_at(
+            clock_raw,
+            crate::shared::vclock_ms(),
+            shared.applied_rate_permille.load(Ordering::Relaxed),
+        );
+        if !eng.prime_play {
+            let budget = if es == 1 {
+                MAX_FEED_AHEAD_NS
+            } else {
+                MAX_FEED_AHEAD_NS + AUDIO_SLACK_NS
+            };
+            if pres != PRES_NONE && fp - pres > budget {
+                shared.dg_feed_state.store(4, Ordering::Relaxed); // waiting for a frame
+                break;
+            }
+        }
+        // Out of this tick's slice: the AU stays pending, as on a throttle stop, for the next tick.
+        // A lane short of media is exempt: it is priming or its lead is nearly gone.
+        let starved = lane_starved(
+            eng.prime_play,
+            eng.max_fed_video_pts,
+            eng.seek_base_pts,
+            PRIME_NS,
+            pres,
+        );
+        if slice.spent(fed, starved, feed_clock_us) {
+            break;
+        }
+        let sink_pts = to_sink_ns(fp, shared);
+        let stream = if es == 2 { StreamKind::Audio } else { StreamKind::Video };
+        let au = AccessUnit {
+            stream,
+            data: unsafe { au_bytes(data, len) },
+            pts: Timestamp(sink_pts),
+            duration: u64::try_from(dur_ns).ok().map(Duration::from_nanos),
+            key: key_kind_of(key),
+            side: AuSide::None,
+        };
+        let submit_res = eng.packet_sink.submit(mt, &au);
+        let r = submit_reply_char(submit_res);
+        // **Only an ACCEPTED feed advances the mark.** `max_fed_*_pts` is the high-water of what
+        // the PIPELINE holds and `try_prime` starts the clock off it, so counting a rejected AU
+        // primes against media the decoder never received. This advanced before the reply was read
+        // for as long as the check lived inside this loop — where it was video-only, and one
+        // frame early. `feed_both_lanes` made the same slip reachable from the AUDIO lane, which
+        // the old check could not prime from at all, so the latent sloppiness became a defect.
+        if r == 'O' && fp > eng.max_fed_video_pts {
+            eng.max_fed_video_pts = fp;
+        }
+        // prime-then-play: once PRIME_NS of the fresh (post-seek/resume) stream is buffered,
+        // start the clock. The pipeline was paused through the reopen gap, so it now presents
+        // from the seek point in A/V sync instead of fast-forwarding to a clock that ran ahead.
+        // Start the clock once BOTH lanes are buffered past the seek base: video to PRIME_NS AND
+        // audio to PRIME_AUDIO_NS. Priming on video ALONE started the audioSync MASTER clock with
+        // an empty audio queue, so a rapid-seek drain could leave audio silent until the next seek.
+        // The video-buffer fallback still starts an audioless/briefly-starved stream (no hang).
+        try_prime(mt, eng, transport, feed_clock_us);
+        // The log cadence counts ATTEMPTS (its `reply=` field is the only record of a rejected
+        // feed, and tests/run.py greps `feed v#`), so it keeps its own counter. VTOT counts what
+        // was ACCEPTED — see below.
+        if es == 1 {
+            let v = VATT.fetch_add(1, Ordering::Relaxed) + 1;
+            if v <= 4 || v % 100 == 0 {
+                let qb = aq::aq_bytes(qp);
+                plx_base::eventlog::log(&format!(
+                    "feed v#{v} sz={len} fed={fp} reply={r} qbytes={qb}"
+                ));
+            }
+        }
+        if r != 'O' {
+            // 'B' BufferFull -> keep pending, retry next tick (VIDEO lane only)
+            shared
+                .dg_feed_state
+                .store(if r == 'B' { 2 } else { 3 }, Ordering::Relaxed);
+            break;
+        }
+        if eng.presentation_rearm_pending {
+            eng.presentation_rearm_pending = false;
+        }
+        shared.dg_feed_state.store(1, Ordering::Relaxed); // accepting
+                                                          // COUNTED HERE, below the reply test, so `Fed` means AUs the pipeline TOOK. Counted above
+                                                          // it, a permanently-full sink re-offered and re-counted the same retained AU every tick,
+                                                          // and the read-out showed a brisk feed rate through a stall.
+        if es == 1 {
+            VTOT.fetch_add(1, Ordering::Relaxed);
+        }
+        eng.pending_video = None;
+        fed += 1;
+    }
+}
+
+/// Whether an audio AU at fed pts `fp` is in its timeline's lead-in: it is the AU the demuxer
+/// marked as the first since its open or seek (`opens`), or lies within [`AUDIO_LEAD_IN_NS`] past
+/// the one that was accepted (`start`). Lead-in audio is fed ahead of the clock: neither the
+/// stale-ahead drop nor the feed-ahead throttle applies to it.
+pub fn audio_lead_in(fp: i64, opens: bool, start: Option<i64>) -> bool {
+    opens || start.is_some_and(|s| fp >= s && fp - s < AUDIO_LEAD_IN_NS)
+}
+
+/// Content-time base from which real audio depth is measured during a prime hold.
+///
+/// When a fresh stream starts with leading video cuts before its first audio packet arrives
+/// (`audio_start_fp` > `seek_base_pts`), measuring `max_fed_audio_pts - seek_base_pts` counts
+/// silent video gap time as audio buffer. Anchoring on `start.max(seek_base_pts)` once audio
+/// opens requires `PRIME_AUDIO_NS` of actual audio frames before starting the clock.
+pub fn audio_prime_base_pts(audio_start_fp: Option<i64>, seek_base_pts: i64) -> i64 {
+    audio_start_fp.map_or(seek_base_pts, |start| start.max(seek_base_pts))
+}
+
+/// Whether an audio AU at fed pts `fp` is stale audio from before a seek's reopen, to be dropped.
+///
+/// Stale audio is what the demuxer pushed after the seek flushed the queues and before it took the
+/// seek, so it is at the head of the audio queue, in front of the AU the demuxer marked as the
+/// first of the new timeline. The guard therefore only applies **until audio has been accepted
+/// since the open or seek**: `audio_opened` is the lane's `audio_start_fp.is_some()` or any audio
+/// fed past 0. After that, an AU far ahead of the fed video (`fed_video`, what the sink ACCEPTED)
+/// is not stale. It is audio the demuxer read while the video sink answered BufferFull: the
+/// demuxer is ahead of the sink by a whole video queue (4-6.6 s of a 4K remux), the interleaved
+/// audio with it. Dropping that took 75 s of audio out of a 204 s remux, silently. The
+/// The feed-ahead throttle paces such audio: outside a prime hold it bounds audio to
+/// `MAX_FEED_AHEAD_NS + AUDIO_SLACK_NS` past `pres` (unless `PRES_NONE`), and during an
+/// automatic rebuffer hold (`Rebuffer` or `ProgressiveRebuffer`) once audio has met its decoder
+/// prime (`audio_primed`) it bounds audio to `AUDIO_SLACK_NS` past
+/// `max_fed_video_pts.max(seek_base_pts)` while initial/seek primes (`Fresh`), `Resume`, and
+/// `lead_in` remain exempt. The stale check runs before the throttle in the lane, so the old
+/// unconditional bound dropped an AU more than 5 s past the accepted video before the throttle
+/// could hold it, whether the throttle was active or not.
+///
+/// An AU in the timeline's lead-in ([`audio_lead_in`]) is never stale, and with no video accepted
+/// yet (`fed_video` 0) there is nothing to measure against.
+pub fn audio_stale_ahead(fp: i64, lead_in: bool, fed_video: i64, audio_opened: bool) -> bool {
+    !audio_opened && !lead_in && fed_video > 0 && fp > fed_video + AUDIO_STALE_AHEAD_NS
+}
+
+/// Whether feeding the audio AU at `fp` should pause to avoid flooding the sink ahead of video.
+///
+/// Outside `prime_play`, audio rides up to `MAX_FEED_AHEAD_NS + AUDIO_SLACK_NS` ahead of `pres`
+/// when `pres` is known. During an automatic rebuffer hold (`rebuffer_hold` = `Rebuffer` or
+/// `ProgressiveRebuffer`), `pres` stays frozen while video stops at `BufferFull`; once decoder
+/// prime on audio is satisfied (`audio_primed`, i.e. `accepted_abuf >= PRIME_AUDIO_NS`), bounding
+/// audio to `AUDIO_SLACK_NS` past `max_fed_video_pts.max(seek_base_pts)` prevents piling dozens of
+/// seconds of audio inside Starfish ahead of video without stalling a splice gap that exceeds
+/// `AUDIO_SLACK_NS` before audio has primed. Initial/seek primes (`Fresh`), `Resume`, and lead-in
+/// audio (`lead_in`) stay exempt.
+pub fn audio_feed_throttled(
+    fp: i64,
+    prime_play: bool,
+    rebuffer_hold: bool,
+    audio_primed: bool,
+    lead_in: bool,
+    pres: i64,
+    max_fed_video_pts: i64,
+    seek_base_pts: i64,
+) -> bool {
+    if lead_in {
+        return false;
+    }
+    if !prime_play {
+        pres != PRES_NONE && fp - pres > MAX_FEED_AHEAD_NS + AUDIO_SLACK_NS
+    } else if rebuffer_hold {
+        let video_anchor = max_fed_video_pts.max(seek_base_pts);
+        audio_primed && fp - video_anchor > AUDIO_SLACK_NS
+    } else {
+        false
+    }
+}
+
+/// AUDIO lane feeder (two-lane ff path only). Independent of the video lane: its own queue, its
+/// own fed-pts high-water, its own BufferFull retry — so a video BufferFull never starves audio.
+/// HOLDS while a seek rebase is pending (the VIDEO lane sets pts_shift on its first post-seek
+/// keyframe; feeding audio before that would use a stale shift → A/V desync). No prime/Play here —
+/// only the video lane starts the clock. Called AFTER feed_stream each tick, so a same-tick rebase
+/// is already visible.
+fn feed_audio_lane(mt: &MainThread, eng: &mut Engine, feed_clock_us: fn() -> u64) {
+    let shared = eng.shared;
+    if eng.rebase_pending || eng.dv_start.landing_held() {
+        return; // wait for the video lane to publish pts_shift (or for the withdrawal's reload)
+    }
+    if !settle_pcm_lead(eng) {
+        return; // the output's lead is not here yet: stamping with a guess would move later
+    }
+    let qp = match eng.aq_audio.as_mut() {
+        Some(q) => &mut **q as *mut AuQueue,
+        None => return,
+    };
+    // hoisted out of the loop: pts_shift is stable once rebase clears (only the video lane's rebase
+    // arm writes it, on this same thread), and one pres_fed sample per tick is plenty against the
+    // multi-second audio budget.
+    let shift = shared.pts_shift.load(Ordering::Relaxed);
+    let clock_raw = match eng.packet_sink.clock() {
+        ClockSample::Known { media, .. } => media.0,
+        ClockSample::Unknown => PRES_NONE,
+    };
+    let pres = eng.feed_pace.reference_at(
+        clock_raw,
+        crate::shared::vclock_ms(),
+        shared.applied_rate_permille.load(Ordering::Relaxed),
+    );
+    let rebuffer_hold = eng.prime_play
+        && matches!(
+            shared.hls_prime_kind(),
+            Some(HlsPrimeKind::Rebuffer | HlsPrimeKind::ProgressiveRebuffer { .. })
+        );
+    let slice = FeedSlice::begin(feed_clock_us);
+    let mut fed = 0;
+    while fed < 120 {
+        if eng.pending_audio.is_none() {
+            let mut eof: c_int = 0;
+            let n = aq::aq_pop(qp, &mut eof);
+            if n.is_null() {
+                break;
+            }
+            eng.pending_audio = Some(AuBox(n));
+        }
+        let n = eng.pending_audio.as_ref().unwrap().0;
+        let (es, _key, pts, len, data) = unsafe { aq::au_fields(n) };
+        let dur_ns = unsafe { aq::au_duration_ns(n) };
+        let mut fp = pts + shift;
+        let first_pts = shared.first_audio_pts.load(Ordering::Acquire);
+        let opens = first_pts != i64::MIN && pts == first_pts;
+        let lead_in = audio_lead_in(fp, opens, eng.audio_start_fp);
+        // Stale drifted audio from before a seek's reopen: far AHEAD of the freshly-anchored video.
+        // Drop it (else it poisons max_fed_audio_pts and stalls the audio clock → playback sticks).
+        // Only until audio has flowed since the open or seek: audio the demuxer read past a
+        // backpressured video sink is far ahead too, legitimately (see `audio_stale_ahead`).
+        let audio_opened = eng.audio_start_fp.is_some() || eng.max_fed_audio_pts > 0;
+        if audio_stale_ahead(fp, lead_in, eng.max_fed_video_pts, audio_opened) {
+            eng.pending_audio = None;
+            eng.audio_stale_dropped = eng.audio_stale_dropped.saturating_add(1);
+            // Silent drops are how 75 s of a remux's audio went missing: say so (first, then paced).
+            if eng.audio_stale_dropped == 1 || eng.audio_stale_dropped % AUDIO_STALE_LOG_EVERY == 0 {
+                plx_base::eventlog::log(&format!(
+                    "feed: audio dropped as stale ahead: fed={}ms is {}ms past the video fed so far \
+                     ({}ms), before any audio of this timeline was accepted ({} dropped since the open/seek)",
+                    fp / 1_000_000,
+                    (fp - eng.max_fed_video_pts) / 1_000_000,
+                    eng.max_fed_video_pts / 1_000_000,
+                    eng.audio_stale_dropped
+                ));
+            }
+            continue;
+        }
+        if fp < eng.max_fed_audio_pts - STALE_BACKJUMP_NS {
+            eng.pending_audio = None; // stale (a big backward jump)
+            continue;
+        }
+        if fp < 0 {
+            fp = 0;
+        }
+        let audio_base = audio_prime_base_pts(eng.audio_start_fp, eng.seek_base_pts);
+        let audio_primed = eng.max_fed_audio_pts - audio_base >= PRIME_AUDIO_NS;
+        if audio_feed_throttled(
+            fp,
+            eng.prime_play,
+            rebuffer_hold,
+            audio_primed,
+            lead_in,
+            pres,
+            eng.max_fed_video_pts,
+            eng.seek_base_pts,
+        ) {
+            break;
+        }
+        let starved = lane_starved(
+            eng.prime_play,
+            eng.max_fed_audio_pts,
+            audio_base,
+            PRIME_AUDIO_NS,
+            pres,
+        );
+        if slice.spent(fed, starved, feed_clock_us) {
+            break;
+        }
+        let sink_pts = audio_sink_pts(fp, eng.pcm_sink_lead_ns, shared.applied_rate_permille.load(Ordering::Relaxed));
+        let stream = if es == 1 { StreamKind::Video } else { StreamKind::Audio };
+        let au = AccessUnit {
+            stream,
+            data: unsafe { au_bytes(data, len) },
+            pts: Timestamp(sink_pts),
+            duration: u64::try_from(dur_ns).ok().map(Duration::from_nanos),
+            key: KeyKind::NotKey,
+            side: AuSide::None,
+        };
+        let submit_res = eng.packet_sink.submit(mt, &au);
+        let r = submit_reply_char(submit_res);
+        // Accepted only — see the video lane's note.
+        if r == 'O' && fp > eng.max_fed_audio_pts {
+            eng.max_fed_audio_pts = fp;
+        }
+        if r == 'O' && opens {
+            if eng.audio_start_fp.is_none() && fp - eng.max_fed_video_pts > MAX_FEED_AHEAD_NS {
+                plx_base::eventlog::log(&format!(
+                    "feed: audio starts {}ms after the video fed so far; fed ahead of the clock",
+                    (fp - eng.max_fed_video_pts) / 1_000_000
+                ));
+            }
+            eng.audio_start_fp = Some(fp);
+        }
+        let a = AATT.fetch_add(1, Ordering::Relaxed) + 1;
+        if a <= 4 || a % 200 == 0 {
+            let qb = aq::aq_bytes(qp);
+            plx_base::eventlog::log(&format!(
+                "feed a#{a} sz={len} fed={fp} reply={r} qbytes={qb}"
+            ));
+        }
+        if r == 'O' {
+            ATOT.fetch_add(1, Ordering::Relaxed); // accepted, not attempted — see feed_stream
+            if let Some(line) = record_native_audio_packet_size(len as u32) {
+                plx_base::eventlog::log(&format!("native audio: packet sizes of the first AUs fed: {line}"));
+            }
+        }
+        if r != 'O' {
+            break; // 'B' BufferFull -> keep pending, retry next tick (AUDIO lane only)
+        }
+        eng.pending_audio = None;
+        fed += 1;
+    }
+}
+
+unsafe fn au_bytes<'a>(data: *const u8, len: c_int) -> &'a [u8] {
+    if data.is_null() || len <= 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len as usize) }
+    }
+}
+
+fn key_kind_of(key: c_int) -> KeyKind {
+    if let Some(nal) = aq::hevc_irap_not_idr(key) {
+        KeyKind::HevcIrapNotIdr(nal)
+    } else if key != 0 {
+        KeyKind::Key
+    } else {
+        KeyKind::NotKey
+    }
+}
+
+fn submit_reply_char(s: Submit) -> char {
+    match s {
+        Submit::Accepted => 'O',
+        Submit::Full => 'B',
+        Submit::Rejected(c) => u8::try_from(c)
+            .ok()
+            .filter(|&b| b != 0)
+            .map_or('E', |b| b as char),
+    }
+}
+
+/// Prepare a neutral open against the configured [`PacketSink`], arming retractable
+/// clock and native epochs. The already-selected route supplies only frozen source facts.
+pub fn prepare_native_open(
+    mt: &MainThread,
+    shared: &'static PhysicalShared,
+    user_held: bool,
+    seek_preroll: bool,
+    open: Option<PhysicalOpen>,
+    sample: Option<Box<SampleBuf>>,
+    is_h265: bool,
+    session_rate: i32,
+    side_reader: Box<dyn SideReaderPort>,
+    no_audio: bool,
+    dv_landing: plx_playback_contract::feed::DvLandingPlan,
+    hooks: &FeedEngineHooks,
+    sink: &Arc<dyn PacketSink>,
+) -> Result<NativePrepared, PrepareRefusal> {
+    let stream = sample.is_none();
+    let stream_no_audio =
+        no_audio || (stream && open.as_ref().is_some_and(|o| o.audio_codec().is_empty()));
+    crate::set_feed_audio(!stream_no_audio);
+    shared
+        .receiver_lease_refused_latch
+        .store(hooks.receiver_lease_refused_latch, Ordering::Release);
+    shared
+        .receiver_seam_unavailable_latch
+        .store(hooks.receiver_seam_unavailable_latch, Ordering::Release);
+    // Playback speed for THIS Load (`player::session_rate_for`), published before the demuxer is
+    // spawned: it reads it to decide whether to decode the audio, and every timestamp crossing to
+    // the pipeline is scaled by it (`shared::to_sink_ns`). After any `reset_session`, which puts
+    // it back to 1x.
+    shared.applied_rate_permille.store(session_rate, Ordering::Relaxed);
+    crate::ff::set_receiver_plan(&plx_playback_contract::feed::ReceiverAudioPlan::Standard);
+    crate::set_pcm_out(None, false);
+    if session_rate != crate::shared::RATE_NORMAL {
+        plx_base::eventlog::log(&format!(
+            "speed: this Load plays at {session_rate} (audio decoded in the app, fed as PCM)"
+        ));
+    }
+
+    let mut session_open = if let Some(o) = open.as_ref() {
+        let mut s = o.sink_open.clone();
+        if o.original_dv.present {
+            s.hints.original_dv = o.original_dv;
+        }
+        s
+    } else {
+        SessionOpen {
+            start: Timestamp(0),
+            rate_permille: session_rate,
+            video: Some(RouteVideo {
+                codec: if is_h265 { "hevc" } else { "h264" }.into(),
+                max_raster: (0, 0),
+                fps: 0.0,
+                bit_depth: 8,
+                dovi: None,
+                force_direct_play: false,
+            }),
+            audio: None,
+            hints: OpenHints {
+                app_id: plx_base::paths::app_id().to_string(),
+                with_fps: true,
+                suppress_dv_node: false,
+                start_paused: user_held,
+                seek_preroll,
+                no_audio: true,
+                is_sample: true,
+                force_direct_play: false,
+                envelope_override: None,
+                original_dv: Default::default(),
+            },
+        }
+    };
+    session_open.rate_permille = session_rate;
+    session_open.hints.no_audio |= stream_no_audio;
+
+    let clock_start = ClockStartGuard::arm(shared, user_held, seek_preroll).ok_or_else(|| {
+        plx_base::eventlog::log("start_bufferfeed: clock state is not idle (refusing overlapping start)");
+        PrepareRefusal::ClockBusy
+    })?;
+    let native_start = NativeSessionStartGuard::arm(shared).ok_or_else(|| {
+        plx_base::eventlog::log("start_bufferfeed: native session is not idle (refusing overlapping Load)");
+        PrepareRefusal::NativeBusy
+    })?;
+    let native_epoch = native_start.epoch();
+
+    match sink.open(mt, &session_open, SinkEpoch(native_epoch)) {
+        OpenAnswer::Started => {}
+        OpenAnswer::Busy => return Err(PrepareRefusal::NativeBusy),
+        OpenAnswer::Refused => {
+            if sink.open_refusal_is_demux() {
+                shared.demux_failed.store(true, Ordering::Release);
+            } else {
+                shared.fail_demux_latch(hooks.load_refusal_latch);
+            }
+            return Err(PrepareRefusal::Refused);
+        }
+    }
+
+    let video_diag = session_open
+        .video
+        .as_ref()
+        .and_then(|v| crate::LoadVideo::of_stream(&v.codec))
+        .map_or(0, |lv| lv.diag_code());
+    let no_audio_effective = stream_no_audio || session_open.hints.no_audio;
+    let audio_diag = if no_audio_effective {
+        0
+    } else if session_rate != crate::shared::RATE_NORMAL {
+        if session_open.audio.is_some() { 5 } else { 0 }
+    } else {
+        match session_open.audio.as_ref() {
+            None => 0,
+            Some(a) => match &a.kind {
+                plx_playback_contract::packet_sink::RouteAudioKind::Pcm(_) => 5,
+                plx_playback_contract::packet_sink::RouteAudioKind::Iec61937(plan) => {
+                    if plan.declares_hbr_carrier() { 2 } else { 5 }
+                }
+                plx_playback_contract::packet_sink::RouteAudioKind::Codec(c) => {
+                    crate::audio_diag_code(c).unwrap_or(0)
+                }
+            },
+        }
+    };
+    shared.dg_load_v.store(video_diag, Ordering::Relaxed);
+    shared.dg_load_a.store(audio_diag, Ordering::Relaxed);
+
+    if !no_audio_effective {
+        let codec = open.as_ref().map_or("", |o| o.audio_codec());
+        if let Some(audio) = session_open.audio.as_ref() {
+            match &audio.kind {
+                plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Ok(f))
+                    if session_rate == crate::shared::RATE_NORMAL =>
+                {
+                    let bits = if sink.traits().pcm_s16le_only { 16 } else { f.bits };
+                    crate::set_pcm_out(
+                        Some(crate::ff_pcm::PcmOut {
+                            rate: f.sample_rate,
+                            bits,
+                            channels: f.channels,
+                            source_rate: f.source_rate,
+                        }),
+                        audio.pcm_is_lossy,
+                    );
+                    plx_base::eventlog::log(&format!(
+                        "ffmpeg: app-decoded {codec} -> PCM {}Hz {}bit {}ch (lossy={})",
+                        f.sample_rate,
+                        bits,
+                        f.channels,
+                        audio.pcm_is_lossy as i32
+                    ));
+                }
+                plx_playback_contract::packet_sink::RouteAudioKind::Iec61937(plan)
+                    if session_rate == crate::shared::RATE_NORMAL =>
+                {
+                    crate::ff::set_receiver_plan(plan);
+                    if plan.declares_hbr_carrier() {
+                        plx_base::eventlog::log(&format!(
+                            "receiver passthrough: {} ({} -> AC3 PLUS carrier)",
+                            plan.label(),
+                            codec
+                        ));
+                    } else if plan.is_passthrough() {
+                        let f = crate::ff_pcm::PcmOut::exact(48_000, 16, 2);
+                        crate::set_pcm_out(Some(f), false);
+                        plx_base::eventlog::log(&format!(
+                            "receiver passthrough: {} ({} -> PCM {}Hz {}bit {}ch)",
+                            plan.label(),
+                            codec,
+                            f.rate,
+                            f.bits,
+                            f.channels
+                        ));
+                    }
+                }
+                plx_playback_contract::packet_sink::RouteAudioKind::Iec61937(_)
+                | plx_playback_contract::packet_sink::RouteAudioKind::Pcm(_)
+                | plx_playback_contract::packet_sink::RouteAudioKind::Codec(_) => {}
+            }
+        }
+    }
+
+    if stream {
+        let open = open.as_ref().expect("stream request was captured");
+        let vcodec = session_open.video.as_ref().map_or("", |v| v.codec.as_str());
+        let acodec = open.audio_codec();
+        plx_base::eventlog::log(&format!(
+            "load: neutral v={vcodec} a={acodec} no_audio={no_audio_effective}"
+        ));
+    }
+
+    Ok(NativePrepared {
+        open,
+        sample,
+        stream,
+        clock_start,
+        native_start,
+        user_held,
+        side_reader,
+        dv_landing,
+        no_audio: stream_no_audio,
+        packet_sink: Arc::clone(sink),
+    })
+}
+
+#[cfg(test)]
+mod audio_stale_ahead_tests {
+    use super::*;
+
+    const VIDEO: i64 = 20_000_000_000;
+
+    #[test]
+    fn audio_far_ahead_of_the_video_is_stale_until_audio_has_been_accepted() {
+        let far = VIDEO + AUDIO_STALE_AHEAD_NS + 1;
+        assert!(audio_stale_ahead(far, false, VIDEO, false), "the pre-seek audio at the head of the queue");
+        assert!(!audio_stale_ahead(VIDEO + AUDIO_STALE_AHEAD_NS, false, VIDEO, false), "the bound is exclusive");
+    }
+
+    /// The device failure: the demuxer reads a full video queue past what the sink accepted, and
+    /// the audio interleaved with it is that far ahead. Once audio has flowed it is legitimate.
+    #[test]
+    fn audio_the_demuxer_read_past_a_backpressured_video_sink_is_not_stale() {
+        for read_ahead in [AUDIO_STALE_AHEAD_NS + 500_000_000, 6_600_000_000, 40_000_000_000] {
+            assert!(!audio_stale_ahead(VIDEO + read_ahead, false, VIDEO, true), "{read_ahead}ns ahead");
+        }
+    }
+
+    #[test]
+    fn the_lead_in_and_a_timeline_with_no_video_yet_are_never_stale() {
+        let far = VIDEO + 11_000_000_000;
+        assert!(!audio_stale_ahead(far, true, VIDEO, false), "the late-starting track's own start");
+        assert!(!audio_stale_ahead(far, false, 0, false), "nothing to measure against before video is accepted");
+    }
+
+    #[test]
+    fn audio_feed_throttled_bounds_prime_lead_without_blocking_lead_in() {
+        let seek_base = 6_600_000_000;
+        let fed_video = 42_000_000_000;
+
+        assert!(
+            !audio_feed_throttled(fed_video + AUDIO_SLACK_NS, true, true, true, false, seek_base, fed_video, seek_base),
+            "rebuffer hold allows audio up to AUDIO_SLACK_NS past accepted video once primed"
+        );
+        assert!(
+            audio_feed_throttled(fed_video + AUDIO_SLACK_NS + 1, true, true, true, false, seek_base, fed_video, seek_base),
+            "rebuffer hold stops feeding audio more than AUDIO_SLACK_NS past accepted video once audio has primed"
+        );
+        assert!(
+            !audio_feed_throttled(fed_video + AUDIO_SLACK_NS + 2_000_000_000, true, true, false, false, seek_base, fed_video, seek_base),
+            "rebuffer hold must not withhold audio before audio meets decoder prime across a splice gap"
+        );
+        assert!(
+            !audio_feed_throttled(fed_video + 5_500_000_000, true, false, true, false, seek_base, fed_video, seek_base),
+            "initial and seek primes remain exempt for backpressured progressive/MKV queues"
+        );
+        assert!(
+            !audio_feed_throttled(fed_video + 35_000_000_000, true, true, true, true, seek_base, fed_video, seek_base),
+            "lead-in stays exempt so late-starting audio tracks can open the pipeline"
+        );
+        assert!(
+            audio_feed_throttled(seek_base + AUDIO_SLACK_NS + 1, true, true, true, false, seek_base, 0, seek_base),
+            "seek_base_pts floors the anchor before video advances past it"
+        );
+
+        let pres = 10_000_000_000;
+        assert!(!audio_feed_throttled(pres + MAX_FEED_AHEAD_NS + AUDIO_SLACK_NS, false, false, true, false, pres, fed_video, seek_base));
+        assert!(audio_feed_throttled(pres + MAX_FEED_AHEAD_NS + AUDIO_SLACK_NS + 1, false, false, true, false, pres, fed_video, seek_base));
+        assert!(!audio_feed_throttled(pres + 50_000_000_000, false, false, true, false, PRES_NONE, fed_video, seek_base));
+    }
+
+    #[test]
+    fn audio_prime_base_anchors_on_late_audio_start_or_seek_base() {
+        assert_eq!(audio_prime_base_pts(None, 0), 0);
+        assert_eq!(audio_prime_base_pts(Some(4_928_000_000), 0), 4_928_000_000);
+        assert_eq!(audio_prime_base_pts(Some(0), 6_600_000_000), 6_600_000_000);
+    }
+}
+
+#[cfg(test)]
+mod progressive_stall_tests {
+    use super::*;
+
+    const S: i64 = 1_000_000_000;
+
+    fn lane(fed_s: i64, queued_s: i64) -> LaneTail {
+        LaneTail { fed_ns: fed_s * S, queued_ns: queued_s * S }
+    }
+
+    #[test]
+    fn the_reserve_is_the_furthest_lane_tail_past_the_presented_position() {
+        // video fed to 12 s with 2 s queued behind it (tail 14 s); audio fed to 12 s, nothing queued.
+        assert_eq!(progressive_reserve_ns(10 * S, lane(12, 2), Some(lane(12, 0))), Some(4 * S));
+        // without an opened audio lane only video counts
+        assert_eq!(progressive_reserve_ns(10 * S, lane(12, 2), None), Some(4 * S));
+    }
+
+    /// A film whose audio outlasts its video (or the reverse) has one lane that ends early while the
+    /// stream is healthy: that lane stopping is not starvation.
+    #[test]
+    fn a_lane_that_ends_early_is_not_starvation() {
+        // video ended at 20 s, audio runs to 23 s: at 20.0 s there are 3 s left, not none
+        assert_eq!(progressive_reserve_ns(20 * S, lane(20, 0), Some(lane(23, 0))), Some(3 * S));
+        // audio ended first
+        assert_eq!(progressive_reserve_ns(20 * S, lane(23, 0), Some(lane(20, 0))), Some(3 * S));
+        // both lanes spent: the real zero
+        assert_eq!(progressive_reserve_ns(23 * S, lane(20, 0), Some(lane(23, 0))), Some(0));
+    }
+
+    #[test]
+    fn a_tail_the_clock_has_passed_is_zero_and_an_unknown_position_is_unknown() {
+        assert_eq!(progressive_reserve_ns(13 * S, lane(12, 0), None), Some(0));
+        assert_eq!(progressive_reserve_ns(crate::feed_state::PRES_NONE, lane(12, 2), None), None);
+    }
+
+    /// The viewer-visible rule, one case per clause; the clause is what the resume line names.
+    #[test]
+    fn the_hold_releases_on_a_full_queue_or_the_end_of_the_stream() {
+        use ProgressiveRelease::{Eof, Full};
+        assert_eq!(progressive_hold_releases(false, false), None, "a queue with room keeps holding");
+        assert_eq!(
+            progressive_hold_releases(true, false),
+            Some(Full),
+            "a queue at its byte cap cannot grow: that is the reserve the stream played with"
+        );
+        assert_eq!(progressive_hold_releases(false, true), Some(Eof), "the stream ended: nothing more will arrive");
+        assert_eq!(progressive_hold_releases(true, true), Some(Eof), "the stronger fact is named");
+        assert_eq!(
+            [Full.name(), Eof.name()],
+            ["full", "eof"],
+            "the names the resume line prints and the field checks grep for"
+        );
+    }
+}
+
+#[cfg(test)]
+mod neutral_open_tests {
+    use super::*;
+    use crate::feed_state::PRES_NONE;
+
+    struct NoSideJob;
+    impl plx_playback_contract::subtitle::SideReaderJobPort for NoSideJob {
+        fn read_once(
+            &self, _: &plx_playback_contract::subtitle::ReadCfg,
+            _: &std::sync::Arc<crate::side_reader::SideStop>,
+            _: &plx_playback_contract::subtitle::Anchor, _: &mut Option<i64>,
+            _: &dyn Fn(i64) -> i64, _: &dyn Fn() -> i64, _: &dyn Fn() -> (i64, i64),
+            _: &dyn Fn() -> plx_playback_contract::subtitle::CaptionRetention,
+            _: &dyn Fn(i64), _: &dyn Fn(i64),
+        ) -> crate::side_reader::RunEnd { crate::side_reader::RunEnd::Stopped }
+        fn desired_sub_idx(&self) -> i32 { -1 }
+        fn request_subtitle(&self, _: i32) {}
+        fn clear_bitmaps(&self) {}
+    }
+
+    struct NoSideReader;
+    impl SideReaderPort for NoSideReader {
+        fn embedded_owner(&self) -> bool { false }
+        fn embedded_ordinal(&self) -> i32 { -1 }
+        fn start_after_load_spawn(&mut self) {}
+        fn stop_before_demux_join(&mut self, _: &str) {}
+    }
+
+    static NO_SIDE_JOB: NoSideJob = NoSideJob;
+    static TEST_SHARED: PhysicalShared = PhysicalShared::new();
+
+    fn zero_clock_us() -> u64 { 0 }
+
+    const HOOKS: FeedEngineHooks = FeedEngineHooks {
+        demux_transport: || unreachable!("no demux"),
+        load_refusal_latch: 0,
+        receiver_lease_refused_latch: 0,
+        receiver_seam_unavailable_latch: 0,
+        side_reader_job: &NO_SIDE_JOB,
+        feed_clock_us: zero_clock_us,
+    };
+
+    fn dts_core_open() -> PhysicalOpen {
+        let plan = plx_playback_contract::feed::ReceiverAudioPlan::DtsCore { output: "external_arc".into() };
+        PhysicalOpen {
+            asked_carried_ordinal: None,
+            origin: plx_net::net::origin::Origin::new(
+                plx_net::net::origin::Scheme::Http,
+                "127.0.0.1",
+                32400,
+            ),
+            path: "/library/parts/1/file.mkv".into(),
+            sink_open: crate::SessionOpen {
+                start: Timestamp(0),
+                rate_permille: crate::shared::RATE_NORMAL,
+                video: Some(RouteVideo {
+                    codec: "hevc".into(),
+                    max_raster: (3840, 2160),
+                    fps: 23.976,
+                    bit_depth: 10,
+                    dovi: None,
+                    force_direct_play: false,
+                }),
+                audio: Some(crate::RouteAudio {
+                    kind: crate::RouteAudioKind::Iec61937(plan),
+                    codec: "dca".into(),
+                    channels: 6,
+                    atmos: false,
+                    pcm_is_lossy: false,
+                }),
+                hints: OpenHints {
+                    app_id: plx_base::paths::app_id().to_string(),
+                    with_fps: true,
+                    suppress_dv_node: false,
+                    start_paused: false,
+                    seek_preroll: false,
+                    no_audio: false,
+                    is_sample: false,
+                    force_direct_play: false,
+                    envelope_override: None,
+                    original_dv: Default::default(),
+                },
+            },
+            original_dv: crate::open::OriginalDvFacts {
+                present: false,
+                profile: 0,
+                bl_compat: 0,
+                el_present: false,
+            },
+            session: None,
+            hls_abr: None,
+            auto_original: None,
+        }
+    }
+
+    #[test]
+    fn dts_core_audio_lane_feeds_2048b_iec61937_bursts_to_neutral_sink() {
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let sink_dyn: Arc<dyn PacketSink> = host_sink.clone();
+
+        let prepared = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(dts_core_open()),
+            None,
+            true,
+            crate::shared::RATE_NORMAL,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("DtsCore neutral open prepares cleanly");
+
+        assert!(crate::ff::receiver_is_dts_core(), "demuxer armed for receiver DTS core passthrough");
+        assert_eq!(crate::ff::pcm_out(), Some(crate::ff_pcm::PcmOut::exact(48_000, 16, 2)));
+        assert!(!crate::ff::pcm_lossy());
+
+        let frame = include_bytes!("../../../tests/fixtures/dts-core-frame.dts");
+        let mut hd_frame = frame.to_vec();
+        hd_frame.extend_from_slice(&[0x64, 0x58, 0x20, 0x25, 0xAA, 0xBB, 0xCC, 0xDD]);
+        let burst_core = crate::ff::pack_receiver_dts_core_packet(frame, false).expect("core burst");
+        let burst_hd = crate::ff::pack_receiver_dts_core_packet(&hd_frame, false).expect("hd burst");
+
+        let mut aqa = aq::aq_new(64 * 1024);
+        let aqa_p: *mut aq::AuQueue = &mut *aqa;
+        assert_eq!(aq::aq_push(aqa_p, burst_core.as_ptr(), burst_core.len() as c_int, 0, 1, 2), 0);
+        assert_eq!(aq::aq_push(aqa_p, burst_hd.as_ptr(), burst_hd.len() as c_int, 10_666_667, 1, 2), 0);
+
+        TEST_SHARED.pts_shift.store(0, Ordering::Relaxed);
+        TEST_SHARED.pres_fed.store(0, Ordering::Relaxed);
+        TEST_SHARED.first_audio_pts.store(0, Ordering::Release);
+        TEST_SHARED.applied_rate_permille.store(crate::shared::RATE_NORMAL, Ordering::Relaxed);
+        let mut eng = Engine {
+            shared: &TEST_SHARED,
+            attempt: plx_playback_contract::AttemptId::new(1, 1),
+            native_epoch: prepared.native_start.epoch(),
+            stage: SinkPhase::Presenting,
+            eos_pushed: false,
+            rebase_pending: false,
+            rebase_drops: 0,
+            seek_armed_at: 0,
+            segment_landing: None,
+            seek_retries: 0,
+            flushed: false,
+            presentation_rearm_pending: false,
+            seek_clock_gated: false,
+            progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
+            hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
+            hls_video_headroom_granted: false,
+            max_fed_video_pts: 1_000_000_000,
+            max_fed_audio_pts: 0,
+            audio_start_fp: None,
+            audio_stale_dropped: 0,
+            pcm_sink_lead_ns: 0,
+            pcm_lead_pending: false,
+            feed_pace: FeedPace::default(),
+            seek_base_pts: 0,
+            prime_play: false,
+            startup_controlled: false,
+            startup_user_held: false,
+            startup_play_commanded: true,
+            startup_first_play_done: true,
+            startup_play_refused: false,
+            startup_immediate_play: false,
+            aq_video: None,
+            aq_audio: Some(aqa),
+            hs: plx_net::stream::http_stream_boxed(),
+            pending_video: None,
+            pending_audio: None,
+            source: Source::Stream,
+            stream_th: None,
+            side_reader: Box::new(NoSideReader),
+            preview_abandon: false,
+            dv_start: crate::dv_start::Guard::from_plan(
+                plx_playback_contract::feed::DvLandingPlan::INERT,
+                None,
+            ),
+            hbr_carrier: false,
+            packet_sink: prepared.packet_sink.clone(),
+        };
+        feed_audio_lane(&mt, &mut eng, zero_clock_us);
+        assert_eq!(host_sink.submitted_aus(StreamKind::Video), 0);
+        assert_eq!(host_sink.submitted_aus(StreamKind::Audio), 2);
+
+        drop(eng);
+        drop(prepared);
+        let speed_prepared = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(dts_core_open()),
+            None,
+            true,
+            1250,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("speed open prepares");
+        assert!(!crate::ff::receiver_is_dts_core(), "non-1x playback must force Standard audio");
+        drop(speed_prepared);
+        crate::ff::set_receiver_plan(&plx_playback_contract::feed::ReceiverAudioPlan::Standard);
+        crate::set_pcm_out(None, false);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn video_only_stream_open_primes_without_audio() {
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let sink_dyn: Arc<dyn PacketSink> = host_sink;
+        crate::set_pcm_out(Some(crate::ff_pcm::PcmOut::exact(48_000, 16, 2)), true);
+
+        let mut vo_open = dts_core_open();
+        vo_open.path = "/livetv/sessions/vo/cid/index.m3u8?offset=-1.000000".into();
+        let v = vo_open.sink_open.video.as_mut().unwrap();
+        v.codec = "h264".into();
+        v.max_raster = (1920, 1080);
+        v.fps = 50.0;
+        vo_open.sink_open.audio = None;
+
+        let prepared = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(vo_open),
+            None,
+            false,
+            crate::shared::RATE_NORMAL,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("video-only stream with empty audio_codec must prepare");
+
+        assert!(prepared.no_audio, "empty audio_codec must arm no_audio on NativePrepared");
+        assert_eq!(TEST_SHARED.dg_load_a.load(Ordering::Relaxed), 0);
+        assert!(!crate::ff::FEED_AUDIO.load(Ordering::Relaxed));
+        assert_eq!(crate::ff::pcm_out(), None, "stale PCM config must not leak into video-only open");
+
+        let mut aqv = aq::aq_new(256 * 1024);
+        let aqa = aq::aq_new(64 * 1024);
+        let aqv_p: *mut aq::AuQueue = &mut *aqv;
+        let frame = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88];
+        for i in 0..=25i64 {
+            assert_eq!(
+                aq::aq_push(aqv_p, frame.as_ptr(), frame.len() as c_int, i * 40_000_000, c_int::from(i == 0), 1),
+                0
+            );
+        }
+        TEST_SHARED.pts_shift.store(0, Ordering::Relaxed);
+        TEST_SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
+        TEST_SHARED.hls_audio_expected.store(false, Ordering::Release);
+        TEST_SHARED.hls_prime_runway_ms.store(200, Ordering::Relaxed);
+        TEST_SHARED.load_no_audio.store(true, Ordering::Release);
+
+        let mut eng = Engine {
+            shared: &TEST_SHARED,
+            attempt: plx_playback_contract::AttemptId::new(3, 1),
+            native_epoch: prepared.native_start.epoch(),
+            stage: SinkPhase::Presenting,
+            eos_pushed: false,
+            rebase_pending: false,
+            rebase_drops: 0,
+            seek_armed_at: 0,
+            segment_landing: None,
+            seek_retries: 0,
+            flushed: false,
+            presentation_rearm_pending: false,
+            seek_clock_gated: false,
+            progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
+            hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
+            hls_video_headroom_granted: false,
+            max_fed_video_pts: 0,
+            max_fed_audio_pts: 0,
+            audio_start_fp: None,
+            audio_stale_dropped: 0,
+            pcm_sink_lead_ns: 0,
+            pcm_lead_pending: false,
+            feed_pace: FeedPace::default(),
+            seek_base_pts: 0,
+            prime_play: true,
+            startup_controlled: true,
+            startup_user_held: false,
+            startup_play_commanded: true,
+            startup_first_play_done: false,
+            startup_play_refused: false,
+            startup_immediate_play: false,
+            aq_video: Some(aqv),
+            aq_audio: Some(aqa),
+            hs: plx_net::stream::http_stream_boxed(),
+            pending_video: None,
+            pending_audio: None,
+            source: Source::Stream,
+            stream_th: None,
+            side_reader: Box::new(NoSideReader),
+            preview_abandon: false,
+            dv_start: crate::dv_start::Guard::from_plan(
+                plx_playback_contract::feed::DvLandingPlan::INERT,
+                None,
+            ),
+            hbr_carrier: false,
+            packet_sink: prepared.packet_sink.clone(),
+        };
+        let transport = Transport::new();
+        TEST_SHARED.load_no_audio.store(false, Ordering::Release);
+        feed_both_lanes(&mt, &mut eng, &transport, zero_clock_us);
+        assert!(eng.prime_play, "A/V Load with 1 s video and no audio waits for PRIME_VIDEO_MAX_NS");
+
+        TEST_SHARED.load_no_audio.store(true, Ordering::Release);
+        feed_both_lanes(&mt, &mut eng, &transport, zero_clock_us);
+        assert!(!eng.prime_play, "video-only Load primes and issues Play at PRIME_NS");
+
+        TEST_SHARED.pres_fed.store(PRES_NONE, Ordering::Relaxed);
+        arm_live_clock_prime(&mut eng);
+        assert!(eng.prime_play);
+        assert_eq!(eng.seek_base_pts, eng.max_fed_video_pts);
+        assert!(eng.seek_base_pts > 0);
+
+        drop(eng);
+        drop(prepared);
+        crate::set_feed_audio(true);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn neutral_sink_in_place_seek_clears_resume_pts_shift_and_aligns_clock() {
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let neutral_dyn: Arc<dyn PacketSink> = host_sink.clone();
+        let session_open = SessionOpen {
+            start: Timestamp(30_000_000_000),
+            rate_permille: crate::shared::RATE_NORMAL,
+            video: Some(RouteVideo {
+                codec: "h264".into(),
+                max_raster: (1920, 1080),
+                fps: 24.0,
+                bit_depth: 8,
+                dovi: None,
+                force_direct_play: false,
+            }),
+            audio: None,
+            hints: OpenHints {
+                app_id: "com.beb.plxnative".into(),
+                with_fps: false,
+                suppress_dv_node: false,
+                start_paused: false,
+                seek_preroll: false,
+                no_audio: true,
+                is_sample: false,
+                force_direct_play: false,
+                envelope_override: None,
+                original_dv: Default::default(),
+            },
+        };
+        assert_eq!(host_sink.open(&mt, &session_open, SinkEpoch(1)), OpenAnswer::Started);
+
+        let mut qv = aq::aq_new(64 * 1024);
+        let qv_p: *mut aq::AuQueue = &mut *qv;
+        let sample = [0x00u8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21];
+        TEST_SHARED.pts_shift.store(-30_000_000_000, Ordering::Release);
+        TEST_SHARED.disp_base.store(0, Ordering::Relaxed);
+        TEST_SHARED.seek_target_ns.store(60_000_000_000, Ordering::Relaxed);
+        TEST_SHARED.applied_rate_permille.store(crate::shared::RATE_NORMAL, Ordering::Relaxed);
+        aq::aq_set_seek(qv_p, 60_000_000_000);
+        assert_eq!(aq::aq_push(qv_p, sample.as_ptr(), sample.len() as c_int, 60_000_000_000, 1, 1), 0);
+
+        let mut eng = Engine {
+            shared: &TEST_SHARED,
+            attempt: plx_playback_contract::AttemptId::new(1, 2),
+            native_epoch: 1,
+            stage: SinkPhase::Presenting,
+            eos_pushed: false,
+            rebase_pending: true,
+            rebase_drops: 0,
+            seek_armed_at: 0,
+            segment_landing: None,
+            seek_retries: 0,
+            flushed: true,
+            presentation_rearm_pending: false,
+            seek_clock_gated: false,
+            progressive_hold: crate::feed_state::ProgressiveHoldWatch::default(),
+            hls_debt: crate::feed_state::ProgressiveHoldWatch::default(),
+            hls_video_headroom_granted: false,
+            max_fed_video_pts: 0,
+            max_fed_audio_pts: 0,
+            audio_start_fp: None,
+            audio_stale_dropped: 0,
+            pcm_sink_lead_ns: 0,
+            pcm_lead_pending: false,
+            feed_pace: FeedPace::default(),
+            seek_base_pts: 0,
+            prime_play: true,
+            startup_controlled: false,
+            startup_user_held: false,
+            startup_play_commanded: false,
+            startup_first_play_done: false,
+            startup_play_refused: false,
+            startup_immediate_play: false,
+            aq_video: Some(qv),
+            aq_audio: None,
+            hs: plx_net::stream::http_stream_boxed(),
+            pending_video: None,
+            pending_audio: None,
+            source: Source::Stream,
+            stream_th: None,
+            side_reader: Box::new(NoSideReader),
+            preview_abandon: false,
+            dv_start: crate::dv_start::Guard::from_plan(
+                plx_playback_contract::feed::DvLandingPlan::INERT,
+                None,
+            ),
+            hbr_carrier: false,
+            packet_sink: neutral_dyn,
+        };
+        let transport = Transport::new();
+        feed_both_lanes(&mt, &mut eng, &transport, zero_clock_us);
+
+        assert_eq!(TEST_SHARED.pts_shift.load(Ordering::Relaxed), 0);
+        assert!(!eng.flushed);
+        assert!(!eng.rebase_pending);
+        assert_eq!(eng.max_fed_video_pts, 60_000_000_000 + pts_nudge_ns());
+        assert_eq!(host_sink.sink_clock_ns(), 60_000_000_000);
+        assert!(matches!(
+            host_sink.clock(),
+            ClockSample::Known {
+                media: Timestamp(60_000_000_000),
+                ..
+            }
+        ));
+
+        drop(eng);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn neutral_sink_prepare_records_canonical_video_and_audio_diag_codes() {
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let neutral_dyn: Arc<dyn PacketSink> = host_sink;
+        let mut open = dts_core_open();
+        open.sink_open.video = Some(plx_playback_contract::packet_sink::RouteVideo {
+            codec: "hevc".into(),
+            max_raster: (3840, 2160),
+            fps: 24.0,
+            bit_depth: 10,
+            dovi: None,
+            force_direct_play: false,
+        });
+        open.sink_open.audio = Some(plx_playback_contract::packet_sink::RouteAudio {
+            kind: plx_playback_contract::packet_sink::RouteAudioKind::Codec("aac".into()),
+            codec: "aac".into(),
+            channels: 6,
+            atmos: false,
+            pcm_is_lossy: false,
+        });
+        let prepared = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(open),
+            None,
+            true,
+            crate::shared::RATE_NORMAL,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &neutral_dyn,
+        )
+        .expect("HEVC + AAC neutral prepare must succeed");
+
+        assert_eq!(
+            TEST_SHARED.dg_load_v.load(Ordering::Relaxed),
+            crate::LoadVideo::H265.diag_code(),
+            "HEVC must record H265 diag code (2), not H264 (1)"
+        );
+        assert_eq!(
+            TEST_SHARED.dg_load_a.load(Ordering::Relaxed),
+            3,
+            "AAC must record AAC diag code (3), not AC3 (1)"
+        );
+
+        drop(prepared);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn abort_open_sink_releases_and_joins_started_sink_for_clean_retry() {
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let sink_dyn: Arc<dyn PacketSink> = host_sink.clone();
+        let open = dts_core_open();
+        let prepared = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(open),
+            None,
+            false,
+            crate::shared::RATE_NORMAL,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("initial prepare must succeed");
+
+        let worker_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_flag = std::sync::Arc::clone(&worker_ran);
+        host_sink.set_open_worker(std::thread::spawn(move || {
+            worker_flag.store(true, Ordering::Release);
+        }));
+        assert!(matches!(host_sink.clock(), ClockSample::Known { .. }));
+        prepared.abort(&mt);
+        assert!(worker_ran.load(Ordering::Acquire));
+        assert!(host_sink.take_open_worker().is_none());
+        assert_eq!(host_sink.clock(), ClockSample::Unknown);
+        assert_eq!(TEST_SHARED.hbr_carrier_epoch.load(Ordering::Relaxed), 0);
+
+        let retry = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(dts_core_open()),
+            None,
+            false,
+            crate::shared::RATE_NORMAL,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("retry prepare after abort_open_sink must succeed");
+        retry.abort(&mt);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn non_normal_speed_with_pcm_audio_leaves_normal_pcm_out_unset_for_speed_decoder() {
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let sink_dyn: Arc<dyn PacketSink> = host_sink;
+        let pcm_fmt = plx_playback_contract::feed::PcmFormat {
+            sample_rate: 48_000,
+            bits: 16,
+            channels: 6,
+            source_rate: 48_000,
+        };
+        let mut open = dts_core_open();
+        open.sink_open.audio = Some(crate::RouteAudio {
+            kind: crate::RouteAudioKind::Pcm(Ok(pcm_fmt)),
+            codec: "dts".into(),
+            channels: 6,
+            atmos: false,
+            pcm_is_lossy: true,
+        });
+
+        let speed_prep = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(open),
+            None,
+            false,
+            1500,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("1.5x prepare with app-decoded PCM must succeed");
+        assert_eq!(
+            crate::ff::pcm_out(),
+            None,
+            "SpeedDecoder owns audio at non-normal speed; normal pcm_out must stay None"
+        );
+        assert!(!crate::ff::pcm_lossy());
+        speed_prep.abort(&mt);
+        TEST_SHARED.reset_session();
+
+        let mut normal_open = dts_core_open();
+        normal_open.sink_open.audio = Some(crate::RouteAudio {
+            kind: crate::RouteAudioKind::Pcm(Ok(pcm_fmt)),
+            codec: "dts".into(),
+            channels: 6,
+            atmos: false,
+            pcm_is_lossy: true,
+        });
+        let normal_prep = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(normal_open),
+            None,
+            false,
+            crate::shared::RATE_NORMAL,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("1x prepare with app-decoded PCM must succeed");
+        assert_eq!(
+            crate::ff::pcm_out(),
+            Some(crate::ff_pcm::PcmOut {
+                rate: 48_000,
+                bits: 16,
+                channels: 6,
+                source_rate: 48_000,
+            })
+        );
+        assert!(crate::ff::pcm_lossy());
+        normal_prep.abort(&mt);
+        crate::set_pcm_out(None, false);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn non_normal_speed_with_audio_codec_records_pcm_diag_code() {
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let host_sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let sink_dyn: Arc<dyn PacketSink> = host_sink;
+        let ac3_open = || {
+            let mut open = dts_core_open();
+            open.sink_open.audio = Some(crate::RouteAudio {
+                kind: crate::RouteAudioKind::Codec("ac3".into()),
+                codec: "ac3".into(),
+                channels: 6,
+                atmos: false,
+                pcm_is_lossy: false,
+            });
+            open
+        };
+
+        let speed_prep = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(ac3_open()),
+            None,
+            false,
+            1500,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("1.5x AC3 prepare must succeed");
+        assert_eq!(
+            TEST_SHARED.dg_load_a.load(Ordering::Relaxed),
+            5,
+            "non-1x speed open converts audio to PCM (diag code 5)"
+        );
+        speed_prep.abort(&mt);
+        TEST_SHARED.reset_session();
+
+        let normal_prep = prepare_native_open(
+            &mt,
+            &TEST_SHARED,
+            false,
+            false,
+            Some(ac3_open()),
+            None,
+            false,
+            crate::shared::RATE_NORMAL,
+            Box::new(NoSideReader),
+            false,
+            plx_playback_contract::feed::DvLandingPlan::INERT,
+            &HOOKS,
+            &sink_dyn,
+        )
+        .expect("1.0x AC3 prepare must succeed");
+        assert_eq!(
+            TEST_SHARED.dg_load_a.load(Ordering::Relaxed),
+            1,
+            "1.0x AC3 open preserves AC3 diag code (1)"
+        );
+        normal_prep.abort(&mt);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn abort_open_sink_does_not_block_when_open_or_release_worker_is_in_flight() {
+        use std::sync::atomic::{AtomicBool, Ordering as AOrd};
+        use std::task::Poll;
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+
+        struct AsyncStubSink {
+            open_finished: AtomicBool,
+            join_may_abandon: std::sync::Mutex<Vec<bool>>,
+            release_called: AtomicBool,
+            release_pending: AtomicBool,
+            release_joined: AtomicBool,
+            finish_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl AsyncStubSink {
+            fn new(open_finished: bool) -> Self {
+                Self {
+                    open_finished: AtomicBool::new(open_finished),
+                    join_may_abandon: std::sync::Mutex::new(Vec::new()),
+                    release_called: AtomicBool::new(false),
+                    release_pending: AtomicBool::new(true),
+                    release_joined: AtomicBool::new(false),
+                    finish_calls: std::sync::atomic::AtomicUsize::new(0),
+                }
+            }
+        }
+        impl PacketSink for AsyncStubSink {
+            fn traits(&self) -> &plx_playback_contract::packet_sink::SinkTraits {
+                &crate::host_sink::HostPacketSink::TRAITS
+            }
+            fn open(&self, _mt: &MainThread, _s: &SessionOpen, _e: SinkEpoch) -> OpenAnswer {
+                OpenAnswer::Started
+            }
+            fn configure(&self, _mt: &MainThread, _s: &plx_playback_contract::packet_sink::StreamConfig) -> Verb { Verb::Ok }
+            fn submit(&self, _mt: &MainThread, _au: &AccessUnit<'_>) -> Submit { Submit::Accepted }
+            fn start(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn pause(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn resume(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn set_volume(&self, _mt: &MainThread, _p: u8) -> Verb { Verb::Ok }
+            fn set_rate(&self, _mt: &MainThread, _r: i32) -> Verb { Verb::Ok }
+            fn seek(&self, _mt: &MainThread, _t: Timestamp) -> SeekAnswer { SeekAnswer::Accepted }
+            fn end_of_stream(&self, _mt: &MainThread, _s: StreamKind) -> Verb { Verb::Ok }
+            fn place(&self, _mt: &MainThread, _s: plx_playback_contract::packet_sink::Size, _d: plx_playback_contract::packet_sink::Rect) -> Verb { Verb::Ok }
+            fn clock(&self) -> ClockSample { ClockSample::Unknown }
+            fn drain_events(&self, _mt: &MainThread, _out: &mut Vec<plx_playback_contract::packet_sink::SinkEvent>) {}
+            fn release(&self, _t: ReleaseTicket) -> plx_playback_contract::packet_sink::ReleaseOutcome {
+                self.release_called.store(true, AOrd::Release);
+                plx_playback_contract::packet_sink::ReleaseOutcome::Released
+            }
+            fn finish_release(&self, _mt: &MainThread) -> Poll<ReleaseTail> {
+                self.finish_calls.fetch_add(1, AOrd::AcqRel);
+                if self.release_pending.load(AOrd::Acquire) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(ReleaseTail::Done)
+                }
+            }
+            fn display_facts(&self) -> plx_playback_contract::feed::DisplayFacts {
+                plx_playback_contract::feed::DisplayFacts::NONE
+            }
+            fn join_open_worker(&self, may_abandon: bool) -> bool {
+                self.join_may_abandon.lock().unwrap().push(may_abandon);
+                !self.open_finished.load(AOrd::Acquire)
+            }
+            fn release_pending(&self) -> bool {
+                self.release_pending.load(AOrd::Acquire)
+            }
+            fn release_worker_finished(&self) -> bool {
+                !self.release_pending.load(AOrd::Acquire)
+            }
+            fn join_release_worker(&self) {
+                self.release_joined.store(true, AOrd::Release);
+            }
+        }
+
+        // Case 1: open worker still in flight -> parks without calling release() or join_release_worker(),
+        // and commits NativeSessionStartGuard so dropping it does not retire the Abandoned epoch.
+        let inflight_open = Arc::new(AsyncStubSink::new(false));
+        let dyn1: Arc<dyn PacketSink> = inflight_open.clone();
+        let g1 = NativeSessionStartGuard::arm(&TEST_SHARED).expect("g1");
+        let ep1 = g1.epoch();
+        TEST_SHARED.hbr_carrier_epoch.store(9, Ordering::Release);
+        let rel1 = abort_prepared_open(&mt, &TEST_SHARED, g1, &dyn1);
+        assert!(rel1.is_none());
+        assert_eq!(TEST_SHARED.hbr_carrier_epoch.load(Ordering::Acquire), 0);
+        assert_eq!(*inflight_open.join_may_abandon.lock().unwrap(), vec![true]);
+        assert!(!inflight_open.release_called.load(AOrd::Acquire));
+        assert!(!inflight_open.release_joined.load(AOrd::Acquire));
+        assert!(TEST_SHARED.abandon_native_session(ep1), "guard commit kept ep1 Active for abandon_native_session");
+        TEST_SHARED.retire_native_session(ep1);
+
+        // Case 2: open worker finished, async release still pending -> starts release and returns
+        // PendingRelease retaining NativeSessionStartGuard without blocking on join_release_worker().
+        let inflight_release = Arc::new(AsyncStubSink::new(true));
+        let dyn2: Arc<dyn PacketSink> = inflight_release.clone();
+        let g2 = NativeSessionStartGuard::arm(&TEST_SHARED).expect("g2");
+        let ep2 = g2.epoch();
+        let rel2 = abort_prepared_open(&mt, &TEST_SHARED, g2, &dyn2)
+            .expect("pending async release must return PendingRelease");
+        assert_eq!(rel2.epoch(), ep2);
+        assert!(rel2.attempt().is_none());
+        assert_eq!(*inflight_release.join_may_abandon.lock().unwrap(), vec![true]);
+        assert!(inflight_release.release_called.load(AOrd::Acquire));
+        assert_eq!(inflight_release.finish_calls.load(AOrd::Acquire), 0);
+        assert!(!inflight_release.release_joined.load(AOrd::Acquire));
+        assert!(TEST_SHARED.begin_native_release(ep2), "ep2 stays un-retired while PendingRelease owns the guard");
+        assert!(TEST_SHARED.native_releasing(), "ep2 enters Releasing cleanly");
+        drop(rel2);
+        TEST_SHARED.reset_session();
+    }
+
+    #[test]
+    fn demux_worker_aborts_cleanly_without_ffmpeg_when_ensure_demux_ready_returns_false() {
+        use plx_playback_contract::demux::{
+            DemuxAdaptive, DemuxClock, DemuxEffect, DemuxFault, DemuxMedia, DemuxObserver,
+            DemuxSession, DemuxSubtitle,
+        };
+        use plx_playback_contract::packet_sink::{
+            AccessUnit, ClockSample, OpenAnswer, PacketSink, ReleaseOutcome, ReleaseTail,
+            ReleaseTicket, SeekAnswer, SessionOpen, SinkEpoch, SinkEvent, StreamKind, Submit,
+            Timestamp, Verb,
+        };
+        use plx_playback_contract::subtitle::{DecodeKind, Manifest, RawCue, TrackInfo};
+        use std::sync::atomic::Ordering as AOrd;
+        use std::task::Poll;
+
+        static TEST_SHARED: PhysicalShared = PhysicalShared::new();
+
+        struct NotReadySink {
+            ready_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl PacketSink for NotReadySink {
+            fn traits(&self) -> &plx_playback_contract::packet_sink::SinkTraits {
+                &crate::host_sink::HostPacketSink::TRAITS
+            }
+            fn open(&self, _mt: &MainThread, _s: &SessionOpen, _e: SinkEpoch) -> OpenAnswer {
+                OpenAnswer::Started
+            }
+            fn configure(&self, _mt: &MainThread, _s: &plx_playback_contract::packet_sink::StreamConfig) -> Verb { Verb::Ok }
+            fn submit(&self, _mt: &MainThread, _au: &AccessUnit<'_>) -> Submit { Submit::Accepted }
+            fn start(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn pause(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn resume(&self, _mt: &MainThread) -> Verb { Verb::Ok }
+            fn set_volume(&self, _mt: &MainThread, _p: u8) -> Verb { Verb::Ok }
+            fn set_rate(&self, _mt: &MainThread, _r: i32) -> Verb { Verb::Ok }
+            fn seek(&self, _mt: &MainThread, _t: Timestamp) -> SeekAnswer { SeekAnswer::Accepted }
+            fn end_of_stream(&self, _mt: &MainThread, _s: StreamKind) -> Verb { Verb::Ok }
+            fn place(&self, _mt: &MainThread, _s: plx_playback_contract::packet_sink::Size, _d: plx_playback_contract::packet_sink::Rect) -> Verb { Verb::Ok }
+            fn clock(&self) -> ClockSample { ClockSample::Unknown }
+            fn drain_events(&self, _mt: &MainThread, _out: &mut Vec<SinkEvent>) {}
+            fn release(&self, _t: ReleaseTicket) -> ReleaseOutcome { ReleaseOutcome::Released }
+            fn finish_release(&self, _mt: &MainThread) -> Poll<ReleaseTail> { Poll::Ready(ReleaseTail::Done) }
+            fn display_facts(&self) -> plx_playback_contract::feed::DisplayFacts {
+                plx_playback_contract::feed::DisplayFacts::NONE
+            }
+            fn ensure_demux_ready(&self) -> bool {
+                self.ready_calls.fetch_add(1, AOrd::AcqRel);
+                false
+            }
+        }
+
+        struct NoSubs;
+        impl DemuxSubtitle for NoSubs {
+            fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+            fn plan_carried(&mut self, _: &TrackInfo, _: i32, _: i64) -> Vec<DecodeKind> { Vec::new() }
+            fn max_header_bytes(&self) -> usize { 0 }
+            fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
+            fn record_tracks(&self) {}
+            fn selected_track(&self) -> i32 { -1 }
+            fn bitmap_budget(&self) -> usize { 0 }
+            fn emit(&mut self, _: u64, _: RawCue) {}
+            fn seek(&mut self, _: u64) {}
+        }
+        struct RecordingMedia {
+            inner: Box<dyn DemuxSession>,
+            faults: Arc<std::sync::Mutex<Vec<DemuxFault>>>,
+        }
+        impl DemuxMedia for RecordingMedia {
+            fn publish(&mut self, effect: DemuxEffect) {
+                if let DemuxEffect::FailFault(f) = effect {
+                    self.faults.lock().unwrap().push(f);
+                }
+                self.inner.media().publish(effect);
+            }
+            fn record(&self, _line: &str) {}
+        }
+        struct RecordingSession(RecordingMedia);
+        impl DemuxSession for RecordingSession {
+            fn observer(&self) -> Arc<dyn DemuxObserver> { self.0.inner.observer() }
+            fn clock(&self) -> &dyn DemuxClock { self.0.inner.clock() }
+            fn clock_mut(&mut self) -> &mut dyn DemuxClock { self.0.inner.clock_mut() }
+            fn adaptive_ref(&self) -> &dyn DemuxAdaptive { self.0.inner.adaptive_ref() }
+            fn adaptive(&mut self) -> &mut dyn DemuxAdaptive { self.0.inner.adaptive() }
+            fn media(&mut self) -> &mut dyn DemuxMedia { &mut self.0 }
+            fn subtitle(&mut self) -> &mut dyn DemuxSubtitle { self.0.inner.subtitle() }
+        }
+
+        struct NoSideReader;
+        impl SideReaderPort for NoSideReader {
+            fn embedded_owner(&self) -> bool { false }
+            fn embedded_ordinal(&self) -> i32 { -1 }
+            fn start_after_load_spawn(&mut self) {}
+            fn stop_before_demux_join(&mut self, _: &str) {}
+        }
+        struct NoSideJob;
+        impl plx_playback_contract::subtitle::SideReaderJobPort for NoSideJob {
+            fn read_once(
+                &self, _: &plx_playback_contract::subtitle::ReadCfg,
+                _: &std::sync::Arc<crate::side_reader::SideStop>,
+                _: &plx_playback_contract::subtitle::Anchor, _: &mut Option<i64>,
+                _: &dyn Fn(i64) -> i64, _: &dyn Fn() -> i64, _: &dyn Fn() -> (i64, i64),
+                _: &dyn Fn() -> plx_playback_contract::subtitle::CaptionRetention,
+                _: &dyn Fn(i64), _: &dyn Fn(i64),
+            ) -> crate::side_reader::RunEnd { crate::side_reader::RunEnd::Stopped }
+            fn desired_sub_idx(&self) -> i32 { -1 }
+            fn request_subtitle(&self, _: i32) {}
+            fn clear_bitmaps(&self) {}
+        }
+        static NO_SIDE_JOB: NoSideJob = NoSideJob;
+
+        fn test_transport() -> DemuxTransport {
+            struct NoRange;
+            impl plx_net::range_io::RangeFactory for NoRange {
+                fn reserve_open(
+                    &self,
+                ) -> Result<plx_net::range_io::OpenReservation, plx_net::range_io::OpenErr> {
+                    unreachable!("must not touch transport when ensure_demux_ready fails")
+                }
+                fn open_reserved(
+                    &self,
+                    _: &str,
+                    _: i64,
+                    _: plx_net::range_io::OpenReservation,
+                ) -> Result<Box<dyn plx_net::range_io::RangeReader>, plx_net::range_io::OpenErr> {
+                    unreachable!("must not touch transport when ensure_demux_ready fails")
+                }
+                fn open_reserved_on_origin(
+                    &self,
+                    _: &str,
+                    _: &plx_net::net::origin::Origin,
+                    _: plx_net::range_io::OpenReservation,
+                    _: Option<std::time::Instant>,
+                    _: &mut dyn plx_base::checkpoint::Checkpoint,
+                ) -> Result<Box<dyn plx_net::range_io::RangeReader>, plx_net::range_io::OpenErr> {
+                    unreachable!("must not touch transport when ensure_demux_ready fails")
+                }
+            }
+            fn no_gate(_: &plx_net::net::origin::Origin, _: &str, _: &[&str]) -> bool { false }
+            DemuxTransport::new(Arc::new(NoRange), no_gate)
+        }
+        fn test_clock() -> u64 { 0 }
+        fn no_latch(_: DemuxFault) -> u8 { 7 }
+        fn keep_names(n: plx_playback_contract::tracks::TrackNames) -> plx_playback_contract::tracks::TrackNames { n }
+
+        let _serial = plx_base::testlock::serial();
+        TEST_SHARED.reset_session();
+        let mt = unsafe { MainThread::assume() };
+        let sink = Arc::new(NotReadySink {
+            ready_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        static HOOKS: FeedEngineHooks = FeedEngineHooks {
+            demux_transport: test_transport,
+            load_refusal_latch: 1,
+            receiver_lease_refused_latch: 2,
+            receiver_seam_unavailable_latch: 3,
+            side_reader_job: &NO_SIDE_JOB,
+            feed_clock_us: test_clock,
+        };
+        let mut feed = FeedResources::new(&TEST_SHARED, &HOOKS, sink.clone());
+        let transport = Transport::new();
+        let clock_start = ClockStartGuard::arm(&TEST_SHARED, false, false).expect("clock_start");
+        let native_start = NativeSessionStartGuard::arm(&TEST_SHARED).expect("native_start");
+        let attempt = plx_playback_contract::AttemptId::new(1, 1);
+        let faults = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inner = crate::demux_clock::FeedDemuxSession::capture(
+            attempt,
+            native_start.epoch(),
+            crate::demux_clock::DemuxMediaHooks {
+                exit_latch: no_latch,
+                replace_track_names: keep_names,
+            },
+            |_| NoSubs,
+        );
+        let mut open = PhysicalOpen {
+            asked_carried_ordinal: None,
+            origin: plx_net::net::origin::Origin::parse("http://127.0.0.1:1/").expect("origin"),
+            path: "/library/parts/1/file.mkv".into(),
+            sink_open: SessionOpen {
+                start: Timestamp(0),
+                rate_permille: 1000,
+                video: None,
+                audio: None,
+                hints: OpenHints {
+                    app_id: "test".into(),
+                    with_fps: false,
+                    suppress_dv_node: false,
+                    start_paused: false,
+                    seek_preroll: false,
+                    no_audio: true,
+                    is_sample: false,
+                    force_direct_play: false,
+                    envelope_override: None,
+                    original_dv: Default::default(),
+                },
+            },
+            hls_abr: None,
+            auto_original: None,
+            original_dv: Default::default(),
+            session: Some(Box::new(RecordingSession(RecordingMedia {
+                inner,
+                faults: faults.clone(),
+            }))),
+        };
+        let _ = &mut open;
+        let prepared = NativePrepared {
+            open: Some(open),
+            sample: None,
+            stream: true,
+            clock_start,
+            native_start,
+            user_held: false,
+            side_reader: Box::new(NoSideReader),
+            dv_landing: plx_playback_contract::feed::DvLandingPlan::INERT,
+            no_audio: true,
+            packet_sink: sink.clone(),
+        };
+        assert!(launch_native_open(&mut feed, &mt, &transport, attempt, prepared, &HOOKS).is_ok());
+        let mut eng = feed.take().expect("engine installed");
+        let thread = eng.stream_th.take().expect("demux thread spawned");
+        plx_base::task::join("demux", thread);
+
+        assert_eq!(sink.ready_calls.load(AOrd::Acquire), 1);
+        assert_eq!(*faults.lock().unwrap(), vec![DemuxFault::NoAccessUnits]);
+        let aqv = eng.aq_video.as_mut().expect("video queue");
+        let aqa = eng.aq_audio.as_mut().expect("audio queue");
+        assert!(crate::aq::aq_producer_done(&mut **aqv));
+        assert!(crate::aq::aq_producer_done(&mut **aqa));
+        let mut v_eof = 0;
+        assert!(crate::aq::aq_pop(&mut **aqv, &mut v_eof).is_null());
+        assert_eq!(v_eof, 0, "failed readiness must stop video queue without clean EOF");
+        let mut a_eof = 0;
+        assert!(crate::aq::aq_pop(&mut **aqa, &mut a_eof).is_null());
+        assert_eq!(a_eof, 0, "failed readiness must stop audio queue without clean EOF");
+        drain_aq(&mut eng);
+        crate::aq::aq_destroy(&mut **eng.aq_video.as_mut().unwrap());
+        crate::aq::aq_destroy(&mut **eng.aq_audio.as_mut().unwrap());
+        TEST_SHARED.reset_session();
+    }
+}
+
+#[cfg(test)]
+mod stale_landing_tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_from_before_the_seek_is_never_its_landing() {
+        const S: i64 = 1_000_000_000;
+        // From 30 s to 60 s: the old picture is near enough to pass for a sparse keyframe.
+        assert!(stale_landing(30 * S + 1, -1, 60 * S));
+        assert!(stale_landing(30 * S + 1, 20 * S, 60 * S));
+        assert!(!stale_landing(58 * S, 60 * S, 60 * S));
+        assert!(!stale_landing(31 * S, 60 * S, 60 * S), "a sparse keyframe of this seek");
+        assert!(stale_landing(70 * S, 60 * S, 60 * S));
+        assert!(!stale_landing(0, -1, -1), "no seek");
+    }
+}

@@ -1,0 +1,166 @@
+//! Calendar and request projections retain the server's ordering. Missing
+//! request actions never grant the viewer permission to submit or follow.
+use super::{array, key, list, nonempty, project, segment, Library, Params};
+use crate::runtime::client::{Error, Request, Result};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+
+fn release(day: &Value, row: &Value) -> Value {
+    let mut item = project(row, &[
+        ("content_id","contentId"), ("type","type"), ("title","title"),
+        ("episode_title","episodeTitle"), ("series_id","seriesId"),
+        ("season_number","seasonNumber"), ("episode_number","episodeNumber"),
+        ("air_date","airDate"), ("air_time","airTime"), ("poster_url","posterUrl"),
+        ("poster_thumbhash","posterThumbhash"),
+    ]);
+    if let Some(date) = nonempty(&row["local_air_date"]) {
+        item["localAirDate"] = date.into();
+    } else if let Some(date) = day.get("date") {
+        item["localAirDate"] = date.clone();
+    }
+    item["watched"] = json!(row["watched"] == true);
+    item["badges"] = json!(list(&row["badges"]));
+    item
+}
+
+pub(crate) fn suggestion(media: &Value) -> Value {
+    let mut result = project(media, &[
+        ("title","title"), ("year","year"), ("backdrop_path","backdropPath"),
+        ("poster_path","posterPath"), ("media_type","mediaType"), ("tmdb_id","tmdbId"),
+        ("library_content_id","libraryContentId"),
+    ]);
+    result["overview"] = media["overview"].as_str().unwrap_or_default().into();
+    result["availability"] = media["availability"].as_str().unwrap_or("missing").into();
+    let action = &media["request"];
+    if let Some(id) = action.get("request_id") { result["requestId"] = id.clone(); }
+    result["following"] = json!(action["following"] == true);
+    result["reason"] = action["reason"].as_str().unwrap_or_default().into();
+    result["requestable"] = json!(action["requestable"] == true);
+    result
+}
+
+pub(crate) fn submitted(row: &Value) -> Value {
+    let mut result = project(row, &[
+        ("media_type","mediaType"), ("tmdb_id","tmdbId"), ("title","title"),
+        ("year","year"), ("status","status"), ("outcome","outcome"), ("state","state"),
+        ("created_at","createdAt"),
+    ]);
+    result["id"] = key(&row["id"]).into();
+    let completed = list(&row["targets"]).iter().any(|target| target["status"] == "completed");
+    result["removable"] = json!(row["outcome"] == "failed" && !completed);
+    result
+}
+
+fn route(item: &Value) -> String {
+    format!("{}/{}", segment(&key(&item["mediaType"])), segment(&key(&item["tmdbId"])))
+}
+
+pub(crate) fn request_artwork_url(path: &str) -> String {
+    let file = path.strip_prefix('/').unwrap_or(path);
+    if file.is_empty() || !file.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) {
+        return String::new();
+    }
+    format!("https://image.tmdb.org/t/p/w780/{file}")
+}
+
+impl Library {
+    pub(crate) async fn get_calendar(
+        &self, start: &str, end: &str, filter: &str, timezone: &str,
+    ) -> Result<Value> {
+        let mut params = Params::default();
+        for (field, value) in [("start",start), ("end",end), ("filter",filter), ("timezone",timezone)] {
+            params.add(field, value);
+        }
+        let calendar = self.get(params.path("/calendar")).await?;
+        let mut days = vec![];
+        for day in array(&calendar["events"])? {
+            let mut result = project(day, &[("date","date")]);
+            result["items"] = Value::Array(array(&day["items"])?.iter().map(|row| release(day, row)).collect());
+            days.push(result);
+        }
+        Ok(Value::Array(days))
+    }
+
+    pub(crate) async fn get_requests_feature_status(&self) -> Result<Value> {
+        self.get("/requests/status").await
+    }
+
+    pub(crate) async fn get_requests_discover(&self) -> Result<Value> {
+        let page = self.get("/requests/discover").await?;
+        let mut groups = vec![];
+        for row in array(&page["items"])? {
+            let mut group = project(row, &[("key","key"), ("title","title")]);
+            group["items"] = Value::Array(array(&row["results"])?.iter().map(suggestion).collect());
+            groups.push(group);
+        }
+        Ok(Value::Array(groups))
+    }
+
+    pub(crate) async fn search_requests(&self, query: &str) -> Result<Value> {
+        let mut params = Params::default();
+        params.add("q", query);
+        params.add("page", 1);
+        params.add("media_type", "all");
+        let page = self.get(params.path("/requests/search")).await?;
+        Ok(Value::Array(array(&page["results"])?.iter().map(suggestion).collect()))
+    }
+
+    pub(crate) async fn get_request_detail(&self, item: &Value) -> Result<Value> {
+        let data = self.get(format!("/requests/detail/{}", route(item))).await?;
+        Ok(suggestion(&data))
+    }
+
+    pub(crate) async fn get_my_requests(&self) -> Result<Value> {
+        let mut items = vec![];
+        let mut seen = HashSet::new();
+        let mut cursor = None;
+        while seen.len() < 100 {
+            let mut params = Params::default();
+            params.add("limit", 50);
+            params.optional("cursor", cursor.as_deref());
+            let data = self.get(params.path("/requests/mine")).await?;
+            items.extend(array(&data["items"])?.iter().map(submitted));
+            if data["page"]["has_more"] == false { return Ok(Value::Array(items)) }
+            let Some(next) = nonempty(&data["page"]["next_cursor"]) else { break };
+            if !seen.insert(next.to_owned()) { break }
+            cursor = Some(next.to_owned());
+        }
+        Err(Error::Plain("Couldn't load the complete request list."))
+    }
+
+    async fn request_record(&self, request: Request) -> Result<Value> {
+        let row = self.client.request(&self.who, request).await?;
+        if !row.is_object() { return Err(Error::invalid()) }
+        Ok(submitted(&row))
+    }
+
+    pub(crate) async fn create_media_request(&self, item: &Value) -> Result<Value> {
+        let body = project(item, &[
+            ("mediaType","media_type"), ("tmdbId","tmdb_id"), ("title","title"), ("year","year"),
+            ("overview","overview"), ("posterPath","poster_path"), ("backdropPath","backdrop_path"),
+        ]);
+        let request = Request::write("POST", "/requests", Some(&body));
+        self.request_record(request).await
+    }
+
+    pub(crate) async fn set_request_follow(&self, item: &Value, on: bool) -> Result<()> {
+        let method = if on { "PUT" } else { "DELETE" };
+        let request = Request::write(method, format!("/requests/follows/{}", route(item)), None);
+        self.client.request(&self.who, request).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn cancel_media_request(&self, id: &str) -> Result<Value> {
+        let request = Request::write("POST", format!("/requests/{}/cancel", segment(id)), Some(&json!({})));
+        self.request_record(request).await
+    }
+
+    pub(crate) async fn remove_failed_request(&self, id: &str) -> Result<&'static str> {
+        let request = Request::write("DELETE", format!("/requests/{}", segment(id)), None);
+        match self.client.request(&self.who, request).await {
+            Ok(_) => Ok("removed"),
+            Err(error) if error.answered(409) || error.answered(404) => Ok("changed"),
+            Err(error) => Err(error),
+        }
+    }
+}
