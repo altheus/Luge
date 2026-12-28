@@ -4,7 +4,7 @@
 
 Luge is a native [Silo](https://siloserver.org/) client for LG webOS TVs, built on [Płyń](https://github.com/plyn-tv/plyn). Płyń’s developers showed me what an LG TV could do with Plex. I wanted that same player for my Silo library, especially for 4K Blu-ray remuxes.
 
-[Download Luge v0.1.1-alpha.2](https://github.com/altheus/Luge/releases/tag/v0.1.1-alpha.2) · [Installation](#recommended-setup) · [Lossless audio on the LG C1](#do-i-need-dts-enabler)
+[Download Luge v0.1.2-alpha.3](https://github.com/altheus/Luge/releases/tag/v0.1.2-alpha.3) · [Installation](#recommended-setup) · [Lossless audio on the LG C1](#do-i-need-dts-enabler)
 
 **Public alpha.** Expect bugs. Use Luge at your own risk. LG doesn't support it. Luge isn't in Homebrew Channel yet. I plan to submit it.
 

@@ -1,6 +1,6 @@
 # Build Luge
 
-Use Docker on an ARM64 machine, Python 3 and the matching source archive for v0.1.1-alpha.2. The webOS package version is 0.1.1. The app ID is `io.github.altheus.luge`. Luge stores its settings separately from Plyn.
+Use Docker on an ARM64 machine, Python 3 and the matching source archive for v0.1.2-alpha.3. The webOS package version is 0.1.2. The app ID is `io.github.altheus.luge`. Luge stores its settings separately from Plyn.
 
 Run these commands from the extracted source directory. The first build downloads the compiler and dependencies.
 
@@ -16,4 +16,4 @@ For the FEL parser, use the original `libgstdovifel.so` from the revision in [FE
 python3 -IB package.py out /path/to/libgstdovifel.so
 ```
 
-The script writes `out/io.github.altheus.luge_0.1.1_arm.ipk` and prints its SHA-256. See [LUGE-NOTICES.md](LUGE-NOTICES.md) for attribution and [plyn/THIRD-PARTY-NOTICES.md](plyn/THIRD-PARTY-NOTICES.md) for dependency licences.
+The script writes `out/io.github.altheus.luge_0.1.2_arm.ipk` and prints its SHA-256. See [LUGE-NOTICES.md](LUGE-NOTICES.md) for attribution and [plyn/THIRD-PARTY-NOTICES.md](plyn/THIRD-PARTY-NOTICES.md) for dependency licences.
