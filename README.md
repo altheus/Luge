@@ -69,7 +69,15 @@ Runs without root. Lossless audio to your receiver needs a rooted TV with DTS Re
 
 Luge uses Plyn to deliver the original audio track. DTS Enabler provides the underlying high-bitrate eARC support.
 
-**Dolby Vision FEL is separate.** Luge includes its own copy of the FEL parser from DTS Restore Plus. FEL support is experimental.
+### Enabling advanced playback
+
+Open **Settings → Playback → Advanced** in Luge. Enable HDR and Dolby Vision for compatible displays. For lossless audio on a rooted LG C1, install [DTS Enabler](https://github.com/josippapez/dts_restore_plus), enable **DTS-HD** and **Full-rate**, connect a compatible receiver over eARC and set the TV’s Digital Sound Output to **Pass Through**. In Luge, set **Force Audio Passthrough → DTS + TrueHD** to send both formats directly to your receiver. Only force formats your receiver supports. For ordinary playback, leave this setting on **Auto**.
+
+### Dolby Vision Profile 7 FEL
+
+Luge includes its own **Full Enhancement Layer (FEL)** parser. Enable **HDR** and **Dolby Vision** under **Settings → Playback → Advanced**. When you play a compatible Profile 7 FEL remux, Luge automatically attempts to preserve both video layers rather than discard the enhancement layer during conversion to Profile 8.1.
+
+**No root, separate DTS Enabler installation or additional FEL switch is required for this feature.** FEL support remains experimental and depends on your TV and firmware.
 
 ### Recommended setup
 
