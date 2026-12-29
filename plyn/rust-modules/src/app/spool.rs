@@ -434,7 +434,10 @@ struct Report {
 }
 
 impl Report {
-    fn planned_audio(&mut self, actual: Option<String>) {
+    fn planned_audio(&mut self, actual: Option<String>, embedded: bool) {
+        // Standalone clients use Tracks to observe the *actual* stream, including
+        // substitutions. In Luge's own pages an audio change also saves a preference.
+        if !embedded { return }
         if let (Some((wanted, _, _)), Some(actual)) = (&mut self.tracks, actual) {
             if wanted.as_ref() != Some(&actual) {
                 *wanted = Some(actual.clone());
@@ -1217,7 +1220,7 @@ impl Spool {
         bridge.start_store_jobs();
         playback::start_playback(ps, pa, start_ns, playback::Origin::Unchanged, playback::HUD_LINGER_MS, None, pages, &mut bridge);
         self.report = Report::new(&order);
-        self.report.planned_audio(initial_audio);
+        self.report.planned_audio(initial_audio, self.pages.is_some());
         self.report.came = self.came;
         self.sound_told = false;
         self.report.took.asked_ms = now.wrapping_sub(self.came).max(1);
@@ -1622,15 +1625,22 @@ mod tests {
         let (chosen, subtitle) = silo::ordered_tracks(&movie);
         let sibling = movie.audio[1].id.clone();
         assert_ne!(chosen.as_ref(), Some(&sibling));
-        report.planned_audio(Some(sibling.clone()));
-        let mut at = Seen { tracks: (Some(sibling), subtitle, None), ..playing(1) };
+        let mut standalone = Report::new(&movie);
+        standalone.planned_audio(Some(sibling.clone()), false);
+        report.planned_audio(Some(sibling.clone()), true);
+        let mut at = Seen { tracks: (Some(sibling.clone()), subtitle, None), ..playing(1) };
+        assert!(standalone.frame(0, &at).iter().any(|e| matches!(e,
+            Event::Tracks { audio: Some(a), .. } if a == &sibling)));
         assert!(!report.frame(0, &at).iter().any(|e| matches!(e, Event::Tracks { .. })));
         at.tracks.1 = Some("s99".into());
         assert!(report.frame(1, &at).iter().any(|e| matches!(e,
             Event::Tracks { audio: None, subtitle: Some(s), .. } if s == "s99")));
-        at.tracks.0 = chosen.clone();
+        let third = "a99".to_owned();
+        assert_ne!(chosen.as_ref(), Some(&third));
+        assert_ne!(sibling, third);
+        at.tracks.0 = Some(third.clone());
         assert!(report.frame(2, &at).iter().any(|e| matches!(e,
-            Event::Tracks { audio, .. } if audio == &chosen)));
+            Event::Tracks { audio: Some(a), .. } if a == &third)));
         assert!(!report.frame(3, &at).iter().any(|e| matches!(e, Event::Tracks { .. })));
     }
 
