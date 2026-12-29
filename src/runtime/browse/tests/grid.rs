@@ -267,12 +267,55 @@ fn same_id_in_a_library_and_search_keeps_the_selected_copy_on_back() {
     let cards = tv.app.ui.cards(&tv.app.ui.session().unwrap()).unwrap();
     assert!(cards.borrow().latest("hd").unwrap().unwrap().get("LibraryId").is_none());
     tv.show("grid","browse:movies:4");
+    let mut refreshed = movies();
+    refreshed["page"] = json!({"has_more":true,"next_cursor":"fresh"});
+    tv.answer("/catalog?",refreshed);
     assert_eq!(cards.borrow().latest("hd").unwrap().unwrap()["LibraryId"],"4");
     tv.act("gridMore",&[]);
     tv.answer("/catalog?",json!({"items":[{"content_id":"uhd"},{"content_id":"third"}]}));
     let frame = tv.last("grid");
     assert_eq!(list(&frame["cards"]).len(),3);
     assert_eq!(frame["more"],false);
+}
+
+#[test]
+fn browse_retries_skips_duplicate_pages_and_refreshes_membership_and_sort() {
+    let mut tv = Tv::new();
+    tv.show("grid","browse:movies:4");
+    tv.reply("libraries",json!([{"id":4,"type":"mixed"}]));
+    tv.answer("/images/capabilities",json!({}));
+    let page = |id:&str,cursor:&str| json!({"items":[{"content_id":id}],"page":{"has_more":true,"next_cursor":cursor}});
+    tv.answer("/catalog?",page("old","two"));
+    tv.act("gridMore",&[]);
+    let req = tv.work(|w| matches!(w,Work::Fetch { url,.. } if url.contains("cursor=two"))).0;
+    tv.f.answer(req,503,json!({}));
+    let frame = tv.last("grid");
+    assert_eq!(frame["cards"][0]["id"],"old");
+    assert_eq!(frame["more"],true);
+    tv.act("gridMore",&[]);
+    let retry = tv.work(|w| matches!(w,Work::Fetch { url,.. } if url.contains("cursor=two"))).0;
+    tv.f.answer(retry,200,page("old","three"));
+    let third = tv.work(|w| matches!(w,Work::Fetch { url,.. } if url.contains("cursor=three"))).0;
+    tv.f.answer(third,200,page("next","four"));
+    assert_eq!(list(&tv.last("grid")["cards"]).len(),2);
+    tv.act("gridMore",&[]);
+    let rejected = tv.fetch("/catalog?");
+    tv.f.answer(rejected,400,json!({"code":"invalid_cursor"}));
+    assert_eq!(tv.last("grid")["cards"],json!([]));
+    tv.answer("/catalog?",page("changed","new"));
+    open_film(&mut tv);
+    tv.show("grid","browse:movies:4");
+    assert_eq!(tv.last("grid")["cards"],json!([]));
+    tv.answer("/catalog?",page("returned","last"));
+    tv.act("gridMore",&[]);
+    let late = tv.fetch("/catalog?");
+    tv.act("gridPill",&[json!("sort")]);
+    tv.choose(0);
+    tv.answer("/catalog?",page("sorted","s"));
+    tv.f.answer(late,200,page("wrong","z"));
+    let frame = tv.last("grid");
+    assert_eq!(list(&frame["cards"]).len(),1);
+    assert_eq!(frame["cards"][0]["id"],"sorted");
 }
 
 #[test]
@@ -333,6 +376,18 @@ fn filmography_failed_overlapping_tabs_restore_the_displayed_cursor() {
     let (_,Work::Silo { command,.. }) = tv.work(|w| matches!(w,Work::Silo { .. })) else { panic!("expected filmography") };
     assert_eq!(command["cursor"],"keep");
     assert_eq!(command["id"],"p:9");
+}
+
+#[test]
+fn missing_explicit_library_never_broadens_a_collection_read() {
+    for source in ["user_collection","library_collection"] {
+        let mut tv = Tv::new();
+        tv.show("grid",&format!("collection:{source}:4:c:Weekend"));
+        tv.reply("libraries",json!([{"id":7,"type":"mixed"}]));
+        tv.drain();
+        assert!(matches!(tv.app.ui.take(),Some(Effect::Failed(..))));
+        assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch { .. })));
+    }
 }
 
 #[test]
@@ -621,6 +676,7 @@ fn back_reopens_the_pinned_4k_file_only_in_its_original_grid_even_after_late_wat
             details.on_show("grid");
             assert!(tv.app.show("grid", grid));
             tv.f.tasks.drain();
+            if library.is_some() { tv.answer("/catalog?",first_page.clone()); }
             open_copy(tv, &details, library, false)
         };
         let old = reopen(&mut tv);

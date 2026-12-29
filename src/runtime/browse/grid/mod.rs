@@ -33,6 +33,7 @@ pub(super) struct Grid {
     title: String,
     items: Vec<Value>,
     cursor: Option<String>,
+    paged: bool,
     here: bool,
     busy: bool,
     ticket: u64,
@@ -81,7 +82,7 @@ impl Grid {
     fn new(id: &str) -> Self {
         Self {
             id:id.into(), source:Source::Search, look:"collection", eyebrow:"", title:String::new(),
-            items:vec![], cursor:None, here:false, busy:false, ticket:0, error:String::new(),
+            items:vec![], cursor:None, paged:false, here:false, busy:false, ticket:0, error:String::new(),
             empty:["Nothing here yet","Titles show here once the server has some."],
             sort:String::new(), order:"asc".into(), filters:json!({}), all:true, letter:String::new(),
             query:String::new(), words:vec![], person:None, view:json!({"sort":"newest"}),
@@ -237,7 +238,9 @@ impl Browse {
         }
         // Membership or the viewer's saved order can change while Details is open.
         // Never reuse a previous collection cursor or a card cached under another source.
-        if handle.borrow().here && (handle.borrow().scope.is_object() || matches!(handle.borrow().source, Source::Collections(_))) {
+        let redraw = self.ui.returning() && self.ui.before() == self.ui.open();
+        if handle.borrow().here && (handle.borrow().scope.is_object() || handle.borrow().paged && !redraw
+            || matches!(handle.borrow().source, Source::Collections(_))) {
             self.anew(p,&handle);
             return Ok(())
         }

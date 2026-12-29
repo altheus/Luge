@@ -99,6 +99,10 @@ impl Read {
 
 impl Browse {
     pub(super) fn read_grid(&self, p: &Page, handle: &Handle, mode: Mode) {
+        self.read_page(p,handle,mode,true);
+    }
+
+    fn read_page(&self, p: &Page, handle: &Handle, mode: Mode, skip_duplicate: bool) {
         let read = {
             let mut grid = handle.borrow_mut();
             if mode == Mode::More && (grid.busy || grid.cursor.is_none()) { return }
@@ -119,6 +123,7 @@ impl Browse {
             let result = read.get(&this,&p).await;
             if !read.accepts(&this,&p,&handle) { return }
             let success = result.is_ok();
+            let mut advance = false;
             match result {
                 Ok(reply) => {
                     let mut items = list(&reply.page["items"]).to_vec();
@@ -154,9 +159,13 @@ impl Browse {
                         grid.sort = effective["field"].as_str().filter(|s| !s.is_empty()).unwrap_or("collection").into();
                         grid.order = effective["order"].as_str().unwrap_or("asc").into();
                     }
+                    let before = grid.items.len();
                     if read.mode == Mode::Tab || matches!(read.source, Source::Collections(_)) { grid.items = items; }
                     else { append_distinct(&mut grid.items,items); }
                     grid.cursor = reply.page["nextCursor"].as_str().map(str::to_owned);
+                    grid.paged = matches!(read.source, Source::Catalog(_)) && (read.mode == Mode::More || grid.cursor.is_some());
+                    // Bound automatic work even if a server cycles opaque cursors.
+                    advance = skip_duplicate && read.mode == Mode::More && grid.cursor.is_some() && grid.items.len() == before;
                     grid.rest = grid.cursor.clone();
                     grid.shown = read.view.clone();
                     grid.here = true;
@@ -178,7 +187,7 @@ impl Browse {
                         this.ui.notice(&error.text("Couldn't load these titles."));
                     } else if read.mode == Mode::More || !grid.items.is_empty() {
                         drop(grid);
-                        this.ui.notice(&error.text("Couldn't load more titles."));
+                        this.ui.notice(&error.text("Couldn't load more titles. Press Down to retry."));
                     } else { grid.error = error.text("This page couldn't be loaded."); }
                 }
             }
@@ -188,6 +197,10 @@ impl Browse {
                 grid.pending_search = false;
                 grid.id == "search" && (!grid.items.is_empty() || !grid.people.is_empty())
             };
+            if advance {
+                this.read_page(&p,&handle,Mode::More,false);
+                return
+            }
             this.draw_grid(&p,&handle);
             if read.mode == Mode::First { this.grid_options(&p,&handle); }
             if read.mode == Mode::First && success && matched && !read.query.is_empty() && this.state.borrow().search.serial == serial {

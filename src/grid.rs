@@ -354,7 +354,8 @@ impl Screen for Page {
         let did = self.step(key);
         self.follow(now, 170);
         // The next titles before the last ones are reached.
-        if did == Did::Moved && self.data.more && self.wanted != self.data.cards.len() && self.at / COLUMNS + 4 > self.rows() {
+        let end = key == Key::Down && self.zone == Zone::Cards && did == Did::Nothing;
+        if (did == Did::Moved || end) && self.data.more && self.wanted != self.data.cards.len() && self.at / COLUMNS + 4 > self.rows() {
             self.wanted = self.data.cards.len();
             return Did::Call(Action::new("gridMore"));
         }
@@ -404,6 +405,8 @@ impl Screen for Page {
         let on = self.data.cards.get(self.at).map(|c| c.id.clone());
         let first = self.data.cards.first().map(|c| c.id.clone());
         self.data = *data;
+        // A continuation can finish without adding a card. Let the next move retry.
+        if self.data.more { self.wanted = 0; }
         if self.data.cards.first().map(|c| &c.id) != first.as_ref() { (self.wanted, self.pointed) = (0, false) }
         if self.data.cards.get(self.at).map(|c| &c.id) != on.as_ref() {
             self.at = if self.zone == Zone::Pills || self.data.look == Look::Search && self.zone == Zone::Tabs { 0 } else {
@@ -499,6 +502,17 @@ mod tests {
         data.cards[0].hold = Some(menu.clone());
         let mut page = Page::new(data, true);
         assert_eq!(page.key(Key::Ok, Instant::now()), Did::Hold(("film".into(), "0".into()), menu));
+    }
+
+    #[test]
+    fn down_retries_an_unchanged_last_row_only_once_until_a_reply() {
+        let now = Instant::now();
+        let mut p = Page::new(wall(Look::Browse, 1),true);
+        for _ in 0..2 {
+            assert_eq!(p.key(Key::Down,now),Did::Call(Action::new("gridMore")));
+            assert_eq!(p.key(Key::Down,now),Did::Nothing);
+            p.renew(Data::Grid(Box::new(wall(Look::Browse,1))),now);
+        }
     }
 
     #[test]
