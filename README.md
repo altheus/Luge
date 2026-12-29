@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://github.com/altheus/Luge/releases/tag/v0.1.3-rc.1"><strong>Download Luge 0.1.3 RC1</strong></a> ·
   <a href="#recommended-setup">Install on your TV</a> ·
-  <a href="#speed-on-the-lg-c1">Load times</a> ·
+  <a href="#how-luge-differs-from-hopper-and-other-webos-apps">Compare with Hopper</a> ·
   <a href="#do-i-need-dts-enabler">Lossless audio</a>
 </p>
 
@@ -29,18 +29,6 @@ I built Luge to play my 4K Blu-ray remuxes straight from [Silo](https://siloserv
 | [![Movies sorted by title with Sort and Filter controls above the poster grid](docs/screenshots/library.png)](docs/screenshots/library.png) | [![Beacon Sound details with playback choices and related movies](docs/screenshots/details.png)](docs/screenshots/details.png) |
 
 [Artwork credits](#artwork-credits)
-
-## Speed on the LG C1
-
-Luge loads Home while the launch animation plays. The player reads ahead and reuses buffered data when you seek. For jumps outside the buffer, it requests the new section from Silo.
-
-| What we measured on earlier C1 development builds | Time |
-| --- | --- |
-| App startup to first animation frame submitted, two cold starts | 174 and 221 ms |
-| App startup to Home drawn, same two starts | 2.79 and 2.85 s |
-| Play or Resume to first picture reported by the player, six starts of one 4K Dolby Vision Profile 7 remux | 4.36 s median |
-
-Startup timing begins inside Luge. Playback timing starts when Luge receives the button press and ends when the player reports the first picture.
 
 ## What “bit for bit” means
 
