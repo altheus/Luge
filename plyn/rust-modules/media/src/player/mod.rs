@@ -436,6 +436,12 @@ pub fn note_audio_pick() {
     SHARED.audio_switch.store(AudioSwitch::Picked as u8, Relaxed);
 }
 
+/// A selection changes the route before the pump takes its reload. Unlike
+/// the spinner below, a track acknowledgement must never time out into success.
+pub fn audio_pick_pending() -> bool {
+    !matches!(AudioSwitch::from_u8(SHARED.audio_switch.load(Relaxed)), AudioSwitch::None)
+}
+
 /// Is the rebuild now loading the one an audio-track pick asked for? A pick that is still waiting
 /// for its reload counts only inside [`AUDIO_PICK_WINDOW_MS`]; once the reload has begun
 /// it counts until the session's first frame.
@@ -5747,6 +5753,13 @@ mod audio_switch_tests {
         note_audio_pick();
         SHARED.audio_pick_ms.store(i64::from(vclock_ms()) - AUDIO_PICK_WINDOW_MS - 1, Relaxed);
         assert!(!audio_switching(), "a refused rebuild must not name a later one");
+        assert!(audio_pick_pending(), "the spinner timeout is not acceptance");
+        audio_rebuild_presented();
+        assert!(audio_pick_pending(), "an outgoing frame cannot acknowledge a queued pick");
+        SHARED.reset_session_for_reload();
+        assert!(audio_pick_pending());
+        audio_rebuild_presented();
+        assert!(!audio_pick_pending());
         note_audio_pick();
         assert!(audio_switching());
         crate::player::reset_session_for_test();

@@ -164,6 +164,9 @@ pub struct Order {
     /// The viewer chose local audio for this play only. Never change the saved receiver mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_audio: bool,
+    /// Honor an explicit track choice even when a sibling is easier to play.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_audio: bool,
     pub video: Video,
     pub audio: Vec<Audio>,
     /// [`Audio::id`]. None: the file's default.
@@ -595,9 +598,11 @@ pub enum Event {
     },
     /// On every change, and every 5 seconds while playing.
     Progress { order_id: String, at_ms: u64, state: State },
-    /// Integrated playback selected a compatible sibling. Synchronize the
-    /// live order and phone without changing a viewer's saved preference.
+    /// The first stable mix of an integrated order. Observation alone is
+    /// never a request to change a viewer's saved preference.
     AudioObserved { order_id: String, audio: String },
+    /// A phone request could not be applied. Retire only that request.
+    AudioRefused { order_id: String, audio: String },
     /// These tracks play now: the viewer changed one, [`Command::Tracks`] did, or the film started
     /// with another than the order's. Empty subtitle: off.
     Tracks {

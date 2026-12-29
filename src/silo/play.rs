@@ -1102,6 +1102,8 @@ impl Play {
             sound: self.sound, subtitle: target.subtitle, sign_in: self.sign_in, auto_next,
         });
         order.local_p81 = self.local_p81(desk, &target.active.plan);
+        order.keep_audio = self.phone_audio.opening.is_some() && self.phone_audio.opening == self.sound
+            && order.selected_audio.is_some() && !self.converting();
         order.local_audio = self.open["localAudio"].as_str().is_some_and(|file| {
             !file.is_empty() && file == id(&self.file["file_id"]) && file == id(&target.active.plan["effective_media_file_id"])
         });
@@ -1149,7 +1151,11 @@ impl Play {
     }
 
     fn mount(&mut self, next: Mount) {
+        let opening = self.phone_audio.opening.filter(|&at| next.order.keep_audio
+            && self.ordered_file == id(&self.file["file_id"])
+            && next.order.selected_audio == Some(order::sound_id(at)));
         self.phone_audio = Default::default();
+        self.phone_audio.opening = opening;
         self.order_id = next.order.id.clone();
         self.ordered_file = id(&self.file["file_id"]);
         self.ordered_captions = next.captions;
@@ -1207,7 +1213,8 @@ impl Play {
             // Before the first picture the player has no place of its own, nor always for a film that failed.
             Event::Failed { order_id, at_ms, .. } => (Some(order_id), Some(*at_ms).filter(|at| *at > 0)),
             Event::Progress { order_id, at_ms, .. } | Event::Wanted { order_id, at_ms, .. } | Event::Ended { order_id, at_ms } => (Some(order_id), Some(*at_ms).filter(|at| self.started || *at > 0)),
-            Event::AudioObserved { order_id, .. } | Event::Tracks { order_id, .. } | Event::SubtitleTiming { order_id, .. }
+            Event::AudioObserved { order_id, .. } | Event::AudioRefused { order_id, .. }
+            | Event::Tracks { order_id, .. } | Event::SubtitleTiming { order_id, .. }
             | Event::CaptionTool { order_id, .. } | Event::CaptionDismissed { order_id, .. }
             | Event::SavedResponse { order_id, .. }
             | Event::SecondaryAdjustment { order_id, .. } => (Some(order_id), None),
@@ -1269,13 +1276,22 @@ impl Play {
                 if let Some(style) = style { edit["style"] = json!(style); }
                 if self.upper.edit(&edit).is_some() && self.retain_upper { desk.page(edit); }
             }
+            Event::AudioRefused { audio, .. } => {
+                if let Some(at) = order::number(audio).filter(|_| audio.starts_with('a')) {
+                    self.phone_audio.refused(at);
+                }
+            }
             Event::AudioObserved { audio, .. } => {
-                if self.started && self.ordered_file == id(&self.file["file_id"]) && !self.busy()
+                // In-place link renewal keeps this order. A busy link request
+                // must not lose the player's one observation of its first mix.
+                if self.started && self.ordered_file == id(&self.file["file_id"]) && !self.switching()
+                    && self.due.is_none()
                     && audio.starts_with('a') {
                     if let Some(at) = order::number(audio).filter(|at| pick::audio_row(&self.file, *at).is_some()) {
                         if let Some(mounted) = self.order.as_mut().filter(|o| o.audio.iter().any(|a| a.id == *audio)) {
                             self.sound = Some(at);
                             mounted.selected_audio = Some(audio.clone());
+                            if self.phone_audio.opening.take() == Some(at) { self.confirm_audio(desk, at); }
                         }
                     }
                 }
@@ -1346,13 +1362,20 @@ impl Play {
             desk.player(Command::Tracks { order_id: self.order_id.clone(), audio: None, subtitle: None, secondary_subtitle: None });
         }
     }
+    fn confirm_audio(&mut self, desk: &mut Desk, at: i64) {
+        if let Some((row, track)) = pick::audio_row(&self.file, at) {
+            self.sound = Some(at);
+            if let Some(mounted) = &mut self.order {
+                mounted.selected_audio = Some(order::sound_id(at));
+            }
+            desk.page(json!({ "is": "sound", "n": self.who.n, "track": track, "index": at, "ordinal": row }))
+        }
+    }
+
     /// A pick in the player is remembered for the series.
     pub fn tracks(&mut self, desk: &mut Desk, audio: Option<&str>, subtitle: Option<&str>) {
         if let Some(at) = audio.and_then(order::number).filter(|at| Some(*at) != self.sound) {
-            if let Some((row, track)) = pick::audio_row(&self.file, at) {
-                self.sound = Some(at);
-                desk.page(json!({ "is": "sound", "n": self.who.n, "track": track, "index": at, "ordinal": row }))
-            }
+            self.confirm_audio(desk, at);
         }
         let at = subtitle.and_then(order::number);
         if at != self.subtitle {

@@ -341,6 +341,7 @@ struct Seen {
     /// `None` when nothing plays.
     state: Option<State>,
     tracks: Tracks,
+    audio_pending: bool,
     restoring: bool,
     failure: Option<(Failure, String)>,
     /// The film's, or that of a subtitle.
@@ -424,7 +425,7 @@ struct Report {
     tracks: Option<Tracks>,
     /// A planner-selected sibling is not a request to change the viewer's saved mix.
     automatic_audio: Option<String>,
-    observed_automatic: bool,
+    opening_mix: Option<String>,
     /// A new link was asked for then.
     link: Option<u32>,
     /// The last one asked for, whether nobody pressed for it, and when.
@@ -440,6 +441,7 @@ impl Report {
         // substitutions. In Luge's own pages an audio change also saves a preference.
         if !embedded { return }
         if let (Some((wanted, _, _)), Some(actual)) = (&mut self.tracks, actual) {
+            self.opening_mix = Some(actual.clone());
             if wanted.as_ref() != Some(&actual) {
                 *wanted = Some(actual.clone());
                 self.automatic_audio = Some(actual);
@@ -545,13 +547,16 @@ impl Report {
         if tell {
             out.push(self.progress(now, state));
         }
-        if self.started && !seen.restoring && state != State::Buffering && !self.observed_automatic {
-            if let Some(audio) = self.automatic_audio.as_ref().filter(|a| seen.tracks.0.as_ref() == Some(*a)) {
-                self.observed_automatic = true;
-                out.push(Event::AudioObserved { order_id:self.id.clone(), audio:audio.clone() });
-            }
+        // A paused or outgoing frame can coexist with a queued audio reload.
+        // Do not turn the intended track into an acknowledgement until the
+        // current load presents a frame. A failed load never gets that far.
+        if !self.started || seen.restoring || seen.audio_pending || state == State::Buffering {
+            return out
         }
-        if self.started && !seen.restoring && state != State::Buffering && self.tracks.as_ref() != Some(&seen.tracks) {
+        if let Some(audio) = self.opening_mix.take().filter(|a| seen.tracks.0.as_ref() == Some(a)) {
+            out.push(Event::AudioObserved { order_id:self.id.clone(), audio });
+        }
+        if self.tracks.as_ref() != Some(&seen.tracks) {
             self.tracks = Some(seen.tracks.clone());
             let (mut audio, subtitle, secondary_subtitle) = seen.tracks.clone();
             if self.automatic_audio == audio {
@@ -1168,6 +1173,9 @@ impl Spool {
         }
         if sound == Some(None) {
             plx_media::spool::say("This TV can't play that sound track.".into());
+            if let Some(name) = audio.filter(|_| self.pages.is_some()) {
+                self.emit(Event::AudioRefused { order_id: order.id.clone(), audio: name.into() });
+            }
         } else if text.is_none() {
             plx_media::spool::say("The player can't show that subtitle.".into());
         }
@@ -1278,6 +1286,8 @@ impl Spool {
             other = None;
         }
         let mut seen = Seen {
+            audio_pending: plx_media::player::audio_pick_pending() || !picture
+                || !matches!(plx_media::player::state(ps), PlaybackState::Playing | PlaybackState::Paused),
             restoring,
             node_lost,
             at_ms: plx_media::player::intended_pos_known_ns(ps).filter(|_| shown).map(|ns| (ns.max(0) / 1_000_000) as u64),
@@ -1626,6 +1636,27 @@ mod tests {
         // The player lost its place, as it does in the background.
         let gone = Seen { at_ms: None, state: Some(State::Buffering), ..Seen::default() };
         assert_eq!(places(&report.frame(61_000, &gone)), [(State::Buffering, 90_000)]);
+    }
+
+    #[test]
+    fn a_queued_audio_reload_cannot_be_acknowledged_by_the_outgoing_frame() {
+        for fail in [true,false] {
+            let mut r = Report::new(&order());
+            let mut s = Seen { tracks:r.tracks.clone().unwrap(), ..playing(1) };
+            r.frame(0,&s);
+            s.tracks.0 = Some("a99".into());
+            s.audio_pending = true;
+            for state in [State::Playing,State::Paused,State::Buffering] {
+                s.state = Some(state);
+                assert!(!r.frame(1000,&s).iter().any(|e| matches!(e, Event::Tracks { .. })));
+            }
+            s.state = Some(State::Paused);
+            s.audio_pending = false;
+            if fail { s.failure = Some((Failure::Passthrough,"unavailable".into())); }
+            let events = r.frame(2000,&s);
+            assert_eq!(events.iter().any(|e| matches!(e, Event::Tracks { audio:Some(a), .. } if a=="a99")),!fail);
+            assert_eq!(events.iter().any(|e| matches!(e, Event::Failed { .. })),fail);
+        }
     }
 
     #[test]

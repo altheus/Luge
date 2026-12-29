@@ -10,6 +10,47 @@ fn report(t: &mut Trial, at: i64) {
 }
 
 #[test]
+fn a_phone_choice_made_before_the_picture_waits_for_the_exact_opening_mix() {
+    for (heard,writes) in [(0,0), (1,1)] {
+        let mut t = Trial::playing("/f");
+        let old = t.order().id.clone();
+        assert_eq!(pick(&mut t, 1), Value::Null);
+        assert_ne!(t.order().id, old);
+        assert_eq!(t.order().selected_audio.as_deref(), Some("a1"));
+        assert!(t.order().keep_audio);
+        t.picture();
+        t.event(Event::AudioObserved { order_id:old, audio:"a1".into() });
+        assert!(!t.pages.iter().any(|p| p["is"] == "sound"));
+        for _ in 0..2 {
+            t.event(Event::AudioObserved { order_id:t.order().id.clone(), audio:format!("a{heard}") });
+        }
+        assert_eq!(t.pages.iter().filter(|p| p["is"] == "sound").count(),writes);
+        assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"], heard);
+    }
+}
+
+#[test]
+fn a_refused_return_allows_the_previous_pick_to_be_acknowledged() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    for index in [1,0] { assert!(pick(&mut t,index).is_null()); }
+    t.event(Event::AudioRefused { order_id:t.order().id.clone(), audio:"a0".into() });
+    report(&mut t,1);
+    assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"],1);
+    assert_eq!(t.pages.iter().filter(|p| p["is"] == "sound").count(),1);
+}
+
+#[test]
+fn an_in_place_renewal_does_not_consume_the_observed_mix() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    t.wants(Want::NewLink,false);
+    t.event(Event::AudioObserved { order_id:t.order().id.clone(), audio:"a1".into() });
+    assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"],1);
+    assert!(!t.pages.iter().any(|p| p["is"] == "sound"));
+}
+
+#[test]
 fn phone_echo_cannot_revert_a_b_a_but_the_next_local_press_can() {
     let mut t = Trial::playing("/f");
     t.picture();

@@ -878,6 +878,9 @@ fn a_phone_sees_and_changes_what_plays() {
     assert_eq!((&seen["currentTime"], &seen["isPlaying"], &seen["activeQualityId"], super::list(&seen["qualityOptions"]).len()), (&json!(45.0), &json!(true), &json!("file-8"), 2));
     assert_eq!(command(&mut t, json!({ "name": "select_audio_track", "trackId": 1 })), Value::Null);
     assert!(matches!(t.player.last(), Some(Command::Tracks { audio: Some(a), .. }) if a == "a1"));
+    assert!(!t.pages.iter().any(|page| page["is"] == "sound"));
+    t.event(Event::Tracks { order_id: t.order().id.clone(), audio: Some("a1".into()),
+        subtitle: None, secondary_subtitle: None });
     assert_eq!(t.pages.last().unwrap()["is"], "sound");
     assert!(command(&mut t, json!({ "name": "select_audio_track", "trackId": 9 })).is_string());
     assert_eq!(command(&mut t, json!({ "name": "set_quality", "value": "file-7" })), Value::Null);
