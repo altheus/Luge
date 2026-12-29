@@ -183,6 +183,32 @@ fn child_bar_omits_requests_and_calendar_and_home_has_no_removal_action() {
 }
 
 #[test]
+fn library_defaults_follow_the_visible_order_and_retire_late_viewers() {
+    let mut tv = Tv::new();
+    tv.app.bar();
+    let delayed = tv.native("libraries");
+    tv.switch();
+    tv.app.bar();
+    tv.show("rails","movies");
+    tv.reply("libraries",json!([{"id":3,"name":"Third","type":"movies"},{"id":1,"name":"First","type":"movies"}]));
+    let bar = tv.last("bar");
+    assert_eq!(bar["items"][2]["more"][0]["show"],json!(["rails","movies:3"]));
+    assert_eq!(bar["items"][2]["more"][1]["show"],json!(["rails","movies:1"]));
+    tv.fetch("/library/3/layout");
+    tv.f.reply(delayed,json!({"ok":[{"id":2,"name":"Old viewer","type":"movies"}]}));
+    assert!(tv.pages("bar").is_empty());
+
+    tv.app.ui.forget();
+    tv.app.forget();
+    tv.f.replace(viewer());
+    tv.app.bar();
+    tv.reply("libraries",json!([{"id":4,"name":"Shows","type":"series"}]));
+    let bar = tv.last("bar");
+    assert!(!list(&bar["items"]).iter().any(|row| row["label"]=="Movies"));
+    assert_eq!(bar["items"][2]["more"][1]["show"],json!(["grid","browse:series:4"]));
+}
+
+#[test]
 fn bar_shares_discovery_uses_the_selected_library_and_hides_only_known_empty_collections() {
     let mut tv = Tv::new();
     tv.app.bar();

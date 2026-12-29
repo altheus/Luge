@@ -5,6 +5,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 const LIST: &str = "/user/libraries";
+const DISPLAY: &str = "/settings/values/effective";
+const DISPLAY_QUERY: &str = "/settings/values/effective?keys=ui.disabled_library_ids&keys=ui.library_order";
 const COLLECTIONS: &str = "/library/:id/collections";
 
 #[derive(Deserialize)]
@@ -63,7 +65,56 @@ fn collections(tab: &Value) -> Result<Value> {
     Ok(Value::Array(cards))
 }
 
+// Earlier servers stored the array as JSON text. First occurrence wins.
+fn library_positions(value: &Value) -> Result<std::collections::HashMap<u64,usize>> {
+    let decoded;
+    let value = match value {
+        Value::Null => return Ok(Default::default()),
+        Value::String(raw) if raw.is_empty() => return Ok(Default::default()),
+        Value::String(raw) => {
+            decoded = serde_json::from_str::<Value>(raw).map_err(|_| Failure::invalid(DISPLAY))?;
+            &decoded
+        }
+        value => value,
+    };
+    let mut ids = std::collections::HashMap::new();
+    for (index,id) in value.as_array().ok_or_else(|| Failure::invalid(DISPLAY))?.iter().enumerate() {
+        if let Some(id) = id.as_u64().filter(|n| *n > 0) { ids.entry(id).or_insert(index); }
+    }
+    Ok(ids)
+}
+
 impl Client<'_> {
+    // Both keys are profile-only. Keep the same viewer and PIN context as the
+    // list and only narrow or reorder rows already authorised by the server.
+    fn display_libraries(&self, rows: &mut Vec<Value>, access: Access<'_>) -> Result<()> {
+        let data = match self.json(DISPLAY, DISPLAY_QUERY, Request::Get, access) {
+            Err(error) if error.status == 404 => return Ok(()),
+            other => other?,
+        };
+        let items = match data.as_object().ok_or_else(|| Failure::invalid(DISPLAY))?.get("items") {
+            None | Some(Value::Null) => return Ok(()),
+            Some(items) => items.as_array().ok_or_else(|| Failure::invalid(DISPLAY))?,
+        };
+        let mut hidden = None;
+        let mut order = None;
+        for item in items {
+            match item["key"].as_str() {
+                Some("ui.disabled_library_ids") => hidden = Some(library_positions(&item["value"])?),
+                Some("ui.library_order") => order = Some(library_positions(&item["value"])?),
+                Some(_) => (),
+                None => return Err(Failure::invalid(DISPLAY)),
+            }
+        }
+        if let Some(hidden) = hidden {
+            rows.retain(|row| row["id"].as_u64().is_some_and(|id| !hidden.contains_key(&id)));
+        }
+        if let Some(order) = order {
+            rows.sort_by_key(|row| row["id"].as_u64().and_then(|id| order.get(&id).copied()).unwrap_or(usize::MAX));
+        }
+        Ok(())
+    }
+
     fn libraries(&self, access: Access<'_>) -> Result<Value> {
         let data = self.json(LIST, LIST, Request::Get, access)?;
         let items = match &data["items"] {
@@ -79,6 +130,7 @@ impl Client<'_> {
             Some(row)
         }).collect();
         if assignable { rows.sort_by_key(|row| row["sortOrder"].as_i64()); }
+        else if !rows.is_empty() { self.display_libraries(&mut rows,access)?; }
         Ok(Value::Array(rows))
     }
 
@@ -109,6 +161,7 @@ mod tests {
             }
             let data = match url.strip_prefix("https://silo.test/sub/api/v2").unwrap() {
                 LIST => json!({"items":[{"id":"7","name":"Film","library_type":"MOVIES","box_sets_enabled":true},{"id":9,"type":"series"},{"id":0},{"id":"bad"}]}),
+                DISPLAY_QUERY => json!({"items":[]}),
                 "/library/7/collections" => json!({"collections":[{"id":42,"title":"Stories","poster_url":"","item_count":0}]}),
                 _ => panic!("unexpected library route"),
             };
@@ -139,6 +192,53 @@ mod tests {
             {"group":"Library","groupIndex":2,"id":"loose","name":"Collection","kind":"regular"},
             {"group":"Themes","groupIndex":3,"id":"late","name":"Collection","kind":"regular"}
         ]));
+    }
+
+    #[test]
+    fn viewer_libraries_hide_before_ranking_without_changing_assignments() {
+        let profile = Profile { id:"one".into(), token:Some("pin".into()) };
+        for (hidden,order,expected) in [
+            (json!([1]),json!([3,99,3,1]),vec![3,2]),
+            (json!("[3]"),json!("[3,99]"),vec![1,2]),
+            (json!([1,2,3]),Value::Null,vec![]),
+            (Value::Null,json!([3,99]),vec![3,1,2]),
+        ] {
+            let client = Client { server:"https://silo.test", send:&|method,url,headers,_| {
+                assert_eq!(method,"GET");
+                let data = match url.strip_prefix("https://silo.test/api/v2").unwrap() {
+                    LIST => json!({"items":[{"id":1},{"id":2},{"id":3}]}),
+                    "/settings/values/effective?keys=ui.disabled_library_ids&keys=ui.library_order" => {
+                        assert!(headers.lines().any(|h| h=="X-Profile-Id: one"));
+                        assert!(headers.lines().any(|h| h=="X-Profile-Token: pin"));
+                        json!({"items":[{"key":"ui.library_order","value":order},
+                            {"key":"ui.disabled_library_ids","value":hidden}]})
+                    }
+                    _ => panic!("unexpected library read"),
+                };
+                Some(Answer { status:200, heads:vec![("Content-Type".into(),"application/json".into())],
+                    body:data.to_string().into_bytes() })
+            }};
+            let ids = |scope| client.libraries(scope).ok().unwrap().as_array().unwrap().iter()
+                .map(|r| r["id"].as_u64().unwrap()).collect::<Vec<_>>();
+            assert_eq!(ids(Access::Viewer("account",&profile)),expected);
+            assert_eq!(ids(Access::Account("account")),vec![1,2,3]);
+        }
+    }
+
+    #[test]
+    fn viewer_preferences_retry_on_failure_and_allow_a_legacy_server_without_settings() {
+        let profile = Profile { id:"one".into(), token:None };
+        for status in [503,403,404] {
+            let client = Client { server:"https://silo.test", send:&|_,url,_,_| {
+                let list = url.ends_with(LIST);
+                Some(Answer { status:if list { 200 } else { status },
+                    heads:vec![("Content-Type".into(),"application/json".into())],
+                    body:json!({"items":[{"id":2}]}).to_string().into_bytes() })
+            }};
+            let result = client.libraries(Access::Viewer("account",&profile));
+            if status == 404 { assert_eq!(result.ok().unwrap()[0]["id"],2); }
+            else { assert_eq!(result.err().unwrap().status,status); }
+        }
     }
 
     #[test]

@@ -195,6 +195,16 @@ fn detached_edits_finish_before_a_return_to_the_same_scope() {
 }
 
 #[test]
+fn layout_picker_keeps_the_viewers_visible_library_order() {
+    let mut tv = Tv::new();
+    let menu = tv.open_editor();
+    tv.f.reply(menu,json!({"ok":[{"id":3,"name":"Third","type":"movies"},{"id":1,"name":"First","type":"movies"}]}));
+    let page = tv.page();
+    let names = page["pages"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(names,["Home","Third","First"]);
+}
+
+#[test]
 fn a_library_read_waits_for_home_and_a_late_conflict_does_not_replace_the_new_page() {
     let mut tv = Tv::new();
     tv.home();
