@@ -130,6 +130,26 @@ struct Job {
 }
 const MANUAL_LOSS: &str = "Selected subtitle unavailable.";
 
+/// Keep the negotiated track in the player. Only the previous play number
+/// crosses the page boundary, never URLs or session-specific track numbers.
+pub(super) struct RetryCaption {
+    who: Who,
+    user: String,
+    item: String,
+    file: String,
+    track: Box<order::CaptionKey>,
+}
+
+impl RetryCaption {
+    fn resume(self, who: &Who, open: &Value) -> Option<Pick> {
+        if who.temporary || who.n == self.who.n || who.server != self.who.server
+            || who.profile != self.who.profile || id(&open["user"]) != self.user
+            || id(&open["item"]) != self.item || open["localAudio"] != self.file
+            || open["captionFrom"].as_u64() != Some(self.who.n) { return None }
+        Some(Pick::Selected { file:self.file, track:self.track })
+    }
+}
+
 enum Pick {
     Stored(order::Stored),
     Lost,
@@ -248,6 +268,7 @@ impl Films {
     pub fn tell(&mut self, now: u64, message: &Value, kept: Kept) -> Value {
         self.desk.kept = kept.settings;
         let mut said = Value::Null;
+        if message["do"] == "viewer" { self.desk.retry_caption = None; }
         if message["do"] == "viewer" || text(&message["do"]).starts_with("device") {
             said = self.devices.tell(now, message, &mut self.play, &mut self.desk);
         }
@@ -306,6 +327,7 @@ impl Films {
         let retain_upper = !who.temporary && !who.profile.trim().is_empty() && !who.server.trim().is_empty()
             && message["user"].as_str().is_some_and(|user| !user.trim().is_empty());
         let mut open = message.clone();
+        let retry = desk.retry_caption.take().and_then(|c| c.resume(&who, &open));
         let seed = open.as_object_mut().and_then(|o| o.remove("upperPrefs"));
         let upper = seed.as_ref().filter(|_| retain_upper).map(crate::upper::Preferences::from_seed).unwrap_or_default();
         let mut play = Play {
@@ -314,6 +336,11 @@ impl Films {
             started: false, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
             reported: now, reporting: None, report_again: false, node: String::new(), node_renewed: None, failed_meanwhile: None, renewed: None, restarted: None, recovery: None, sign_in: false, over: false,
         };
+        if let Some(selected) = retry {
+            play.pick = selected;
+        } else if message.get("captionFrom").is_some() && message.get("localAudio").is_some() {
+            play.subtitle_notice = Some(MANUAL_LOSS);
+        }
         self.devices.opening(now, &mut play, desk);
         play.signed(&message["heads"]);
         // Before Silo has answered: from here on the player's own screen shows the title.
@@ -561,14 +588,18 @@ impl Play {
             self.sound = at;
             self.explicit_audio = true;
         }
-        let index = num(&choices["subtitleIndex"]);
-        self.pick = if yes(&choices["subtitleOff"]) || index.is_some_and(|n| n < 0.0) {
-            Pick::Off
-        } else if let Some(pick) = choices.get("storedSubtitle").filter(|_| !remote.is_object() && !self.who.temporary) {
-            order::Stored::parse(pick).map_or(Pick::Lost, Pick::Stored)
-        } else {
-            index.map_or(Pick::Auto, |n| Pick::At(n as i64))
-        };
+        // A retry can already have a negotiated identity. Rebind it to the
+        // refreshed inventory in dressed, never to the old Watch number.
+        if !matches!(self.pick, Pick::Selected { .. }) {
+            let index = num(&choices["subtitleIndex"]);
+            self.pick = if yes(&choices["subtitleOff"]) || index.is_some_and(|n| n < 0.0) {
+                Pick::Off
+            } else if let Some(pick) = choices.get("storedSubtitle").filter(|_| !remote.is_object() && !self.who.temporary) {
+                order::Stored::parse(pick).map_or(Pick::Lost, Pick::Stored)
+            } else {
+                index.map_or(Pick::Auto, |n| Pick::At(n as i64))
+            };
+        }
         if Parts::of(watch, &self.file).is_some() {
             if from > 0.0 && !yes(&self.open["explicit"]) {
                 self.resume = Some((from, back));
@@ -1040,7 +1071,7 @@ impl Play {
                     self.subtitle_notice = Some(MANUAL_LOSS);
                 }
                 self.pick = Pick::Off;
-            } else if had_subtitle {
+            } else if had_subtitle || first && self.open.get("captionFrom").is_some() {
                 // Warn on the transition only. Keep the identity so it can return.
                 self.subtitle_notice = Some(MANUAL_LOSS);
             }
@@ -1506,9 +1537,21 @@ impl Play {
                 return self.leave(desk, now, Some("Audio passthrough unavailable. Check eARC access or turn off forced passthrough."))
             }
             let at = self.seconds(now);
+            let mut offer = json!({"is":"over","n":self.who.n,"how":"back","at":at,
+                "offerLocalAudio":file,"sound":sound,"audioMix":mix});
+            match &self.pick {
+                Pick::Selected { file: original, track } if original == &file => {
+                    desk.retry_caption = Some(RetryCaption {
+                        who:self.who.clone(), user:id(&self.open["user"]), item:id(&self.open["item"]),
+                        file, track:track.clone(),
+                    });
+                    offer["captionFrom"] = self.who.n.into();
+                }
+                Pick::Off | Pick::Selected { .. } | Pick::Lost => offer["captionOff"] = true.into(),
+                _ => {}
+            }
             self.finish(desk, now, Player::Stops);
-            desk.page(json!({"is":"over","n":self.who.n,"how":"back","at":at,
-                "offerLocalAudio":file,"sound":sound,"audioMix":mix}));
+            desk.page(offer);
             return
         }
         // A failed native Load may surface as a generic transport failure.

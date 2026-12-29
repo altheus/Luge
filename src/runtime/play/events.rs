@@ -172,7 +172,17 @@ impl Play {
             choices["pinsVersion"] = true.into();
             let start = json!({"seek":message["at"]});
             let local_p81 = local.map(|file| (file.to_owned(), message["p81Mix"].clone()));
-            let local_audio = audio.map(|file| (file.to_owned(), message["audioMix"].clone()));
+            let caption = message["captionFrom"].as_u64().filter(|&from| from == n);
+            if audio.is_some() && (caption.is_some() || message["captionOff"] == true) {
+                // A copy chosen automatically can have a different track at
+                // the same number. Only the original player's key may rebind.
+                if let Some(fields) = choices.as_object_mut() {
+                    fields.remove("subtitleIndex");
+                    fields.remove("storedSubtitle");
+                    fields.insert("subtitleOff".into(), true.into());
+                }
+            }
+            let local_audio = audio.map(|file| (file.to_owned(), message["audioMix"].clone(), caption));
             let (title, body, accept) = if local_audio.is_some() {
                 ("Audio passthrough unavailable", "Luge can’t use eARC. Play with decoded audio this time? Your settings will stay the same.", "Play with decoded audio")
             } else if local_p81.is_some() {

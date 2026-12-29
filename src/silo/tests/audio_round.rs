@@ -1,5 +1,67 @@
 use super::*;
 
+#[test]
+fn decoded_retry_follows_the_remapped_caption_not_its_old_number() {
+    for case in ["unchanged","reordered","removed","viewer","old offer"] {
+        let mut t = Trial::new();
+        let mut dv = file(8,"2160p");
+        let mut sdr = file(7,"1080p");
+        dv["video_tracks"] = json!([{"dv_profile":5}]);
+        dv["hdr"] = true.into();
+        let audio = json!([{"index":0,"language":"en","codec":"dts","profile":"DTS-HD MA","channels":6}]);
+        dv["audio_tracks"] = audio.clone();
+        sdr["audio_tracks"] = audio;
+        let en = json!({"codec":"srt","language":"en","index":12});
+        let es = json!({"codec":"srt","language":"es","index":11});
+        dv["subtitle_tracks"] = json!([en]);
+        sdr["subtitle_tracks"] = json!([es,en]);
+        let watch = json!({"versions":[dv,sdr]});
+        t.open(1,json!({"video":{"detected":true,"hdr":false,"hdr10":false,"dolbyVision":false},
+            "choices":{"subtitleIndex":0,"audioIndex":0}}));
+        t.server();
+        t.tell(json!({"do":"watch","n":1,"watch":watch}));
+        let start = t.asked("/start");
+        assert_eq!(start["body"]["file_id"],"7");
+        let mut first = plan("s1",7,"/film");
+        let spanish = json!({"combined_index":0,"stream_index":11,"source":"embedded","language":"es","codec":"srt"});
+        let english = json!({"combined_index":1,"stream_index":12,"source":"embedded","language":"en","codec":"srt"});
+        first["playback_plan"]["subtitle"] = json!({"inventory":[spanish,english]});
+        t.answer(&start,200,first);
+        t.dress(1);
+        t.extras(1,json!({}));
+        assert_eq!(t.order().selected_subtitle.as_deref(),Some("s1"));
+        t.fails(Failure::Passthrough);
+        let offer=t.over().clone();
+        assert_eq!(offer["offerLocalAudio"],"7");
+        assert_eq!(offer["captionFrom"],1);
+        if case=="viewer" { t.tell(json!({"do":"viewer"})); }
+        let from=if case=="old offer" { 99 } else { 1 };
+        t.open(2,json!({"localAudio":"7","audioMix":offer["audioMix"],"captionFrom":from,
+            "choices":{"fileId":"7","pinsVersion":true,"audioIndex":0,"subtitleOff":true}}));
+        t.tell(json!({"do":"watch","n":2,"watch":watch}));
+        let stop=t.asked("/playback/s1");
+        t.answer(&stop,200,json!({}));
+        let next=t.asked("/start");
+        let mut second=plan("s2",7,"/film");
+        let mut tracks=json!([spanish,english]);
+        if case=="reordered" {
+            tracks[0]["combined_index"]=1.into();
+            tracks[1]["combined_index"]=0.into();
+        } else if case=="removed" {
+            tracks[1]["language"]="fr".into();
+        }
+        second["playback_plan"]["subtitle"]=json!({"inventory":tracks});
+        t.answer(&next,200,second);
+        t.dress(2);
+        t.extras(2,json!({}));
+        assert!(t.order().local_audio);
+        let expected=match case { "unchanged"=>Some("s1"), "reordered"=>Some("s0"), _=>None };
+        assert_eq!(t.order().selected_subtitle.as_deref(),expected,"{case}");
+        assert_eq!(t.order().subtitle_notice.is_some(),expected.is_none(),"{case}");
+        assert!(t.films.desk.retry_caption.is_none());
+    }
+}
+
 fn pick(t: &mut Trial, at: i64) -> Value {
     t.tell(json!({"do":"command","name":"select_audio_track","sessionId":"s1","trackId":at}))
 }

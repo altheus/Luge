@@ -291,6 +291,26 @@ pub(super) fn audio_row(file: &Value, at: i64) -> Option<(usize, &Value)> {
         && (t["index"].is_null() || t["index"].as_f64() == Some(at as f64))).then_some((n, t))
 }
 
+/// Setup can offer to change TV access only for the unique stream on the
+/// chosen copy. Use the same stream identity check as the player at open.
+pub(crate) fn setup_audio<'a>(file: &'a Value, choices: &Value) -> Option<&'a Value> {
+    let copy = id(&choices["fileId"]);
+    if !copy.is_empty() && copy != id(&file["file_id"]) { return None }
+    let rows = list(&file["audio_tracks"]);
+    let index = if choices["audioIndex"].is_null() {
+        &file["effective_audio_track_index"]
+    } else {
+        &choices["audioIndex"]
+    };
+    let at = if index.is_null() {
+        let n = rows.iter().position(|row| yes(&row["default"])).unwrap_or(0);
+        super::index(rows.get(n)?, n)
+    } else {
+        index.as_f64().filter(|n| n.fract() == 0.0)? as i64
+    };
+    audio_row(file, at).map(|(_, row)| row)
+}
+
 fn comments(t: &Value) -> bool {
     commentary(&t["title"]) || commentary(&t["embedded_title"])
         || yes(&t["commentary"]) || yes(&t["is_commentary"])

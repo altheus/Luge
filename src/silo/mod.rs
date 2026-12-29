@@ -14,7 +14,7 @@ pub(crate) use order::catalog_caption_supported;
 mod parts;
 mod phone;
 mod pick;
-pub(crate) use pick::{needs_audio_preference, saved_sound};
+pub(crate) use pick::{needs_audio_preference, saved_sound, setup_audio};
 mod plan;
 mod transcode;
 mod play;

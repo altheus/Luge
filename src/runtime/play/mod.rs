@@ -76,7 +76,7 @@ struct Launch {
     shuffle: Option<super::details::shuffle::Shuffle>,
     room: Option<u64>,
     convert: bool,
-    local_audio: Option<(String, Value)>,
+    local_audio: Option<(String, Value, Option<u64>)>,
     local_p81: Option<(String, Value)>,
     watch: Option<Value>,
     // A local lossless setup offer can need the exact mix before opening.
@@ -231,9 +231,10 @@ impl Play {
         message["upperPrefs"] = self.upper_seed(&run);
         if run.shuffle.is_some() { message["shuffle"] = true.into(); }
         if let Some(rev) = launch.room { message["room"] = rev.into(); }
-        if let Some((file, mix)) = launch.local_audio {
+        if let Some((file, mix, caption)) = launch.local_audio {
             message["localAudio"] = file.into();
             message["audioMix"] = mix;
+            if let Some(from) = caption { message["captionFrom"] = from.into(); }
         }
         if let Some((file, mix)) = launch.local_p81 {
             message["localP81"] = file.into();

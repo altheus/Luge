@@ -641,6 +641,22 @@ fn subtitle_identity_live_never_saves_to_another_series() {
 }
 
 #[test]
+fn decoded_retry_drops_the_old_copy_number_and_returns_only_the_play_reference() {
+    let (_f,play,host,who)=setup();
+    play.ui.begin_page("film","m");
+    play.start_ready(who,movie(),json!(0),json!({"subtitleIndex":0}),watch());
+    let n=host.last("open")["n"].clone();
+    play.event(&json!({"is":"over","n":n,"how":"back","at":53.5,"offerLocalAudio":"7",
+        "sound":6,"audioMix":["dts"],"captionFrom":n}));
+    play.ui.choose(play.ui.current_panel(),1);
+    let again=host.last("open");
+    assert_eq!(again["captionFrom"],n);
+    assert_eq!(again["choices"]["fileId"],"7");
+    assert!(again["choices"].get("subtitleIndex").is_none());
+    assert_eq!(again["choices"]["subtitleOff"],true);
+}
+
+#[test]
 fn passthrough_refusal_offers_back_or_one_local_play_without_changing_settings() {
     for accept in [false, true] {
         let (f, play, host, who) = setup();
