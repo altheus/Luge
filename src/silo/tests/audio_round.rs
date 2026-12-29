@@ -15,6 +15,22 @@ fn embedded_retry_needs_an_unambiguous_identity_in_both_inventories() {
     let duplicate = rows(json!([en, moved]));
     assert_eq!(initial[0].follow(&duplicate, true), None);
     assert_eq!(duplicate[0].follow(&initial, true), None);
+    moved["stream_index"] = 12.into();
+    let numbered = rows(json!([moved]));
+    assert_eq!(initial[0].follow(&numbered, true), Some(1));
+    assert_eq!(numbered[0].follow(&initial, true), Some(0));
+    for unsupported in [false, true] {
+        let mut other = en.clone();
+        other["stream_index"] = 13.into();
+        if unsupported { other["codec"] = "unsupported".into(); }
+        let repeated = rows(json!([other, moved]));
+        assert_eq!(initial[0].follow(&repeated, true), None);
+        assert_eq!(repeated.last().unwrap().follow(&initial, true), None);
+        assert_eq!(numbered[0].follow(&repeated, true), Some(1));
+    }
+    let mut unkeyed = moved.clone();
+    unkeyed["sync_key"] = Value::Null;
+    assert_eq!(initial[0].follow(&rows(json!([unkeyed])), true), None);
     for bad in [json!(-1), json!("12"), json!(1.5)] {
         let mut malformed = en.clone();
         malformed["stream_index"] = bad;
@@ -27,7 +43,8 @@ fn embedded_retry_needs_an_unambiguous_identity_in_both_inventories() {
 #[test]
 fn decoded_retry_follows_the_remapped_caption_not_its_old_number() {
     for case in ["unchanged","reordered","removed","viewer","old offer",
-        "shared sync","replaced","duplicate stream","hidden duplicate","old duplicate"] {
+        "shared sync","replaced","duplicate stream","hidden duplicate","old duplicate",
+        "number added","number omitted","number added shared"] {
         let mut t = Trial::new();
         let mut dv = file(8,"2160p");
         let mut sdr = file(7,"1080p");
@@ -54,6 +71,16 @@ fn decoded_retry_follows_the_remapped_caption_not_its_old_number() {
             english["sync_key"] = "shared".into();
         }
         first["playback_plan"]["subtitle"] = json!({"inventory":[spanish,english]});
+        if case.starts_with("number ") {
+            english["sync_key"] = "dialogue".into();
+            let before = &mut first["playback_plan"]["subtitle"]["inventory"][1];
+            before["sync_key"] = "dialogue".into();
+            if case.starts_with("number added") {
+                before.as_object_mut().unwrap().remove("stream_index");
+            } else {
+                english.as_object_mut().unwrap().remove("stream_index");
+            }
+        }
         if case == "old duplicate" {
             first["playback_plan"]["subtitle"]["inventory"].as_array_mut().unwrap().push(
                 json!({"combined_index":2,"stream_index":12,"source":"embedded","codec":"unsupported"}));
@@ -81,6 +108,10 @@ fn decoded_retry_follows_the_remapped_caption_not_its_old_number() {
             tracks[1]["combined_index"]=0.into();
         } else if case=="removed" {
             tracks[1]["language"]="fr".into();
+        } else if case == "number added shared" {
+            tracks.as_array_mut().unwrap().push(english.clone());
+            tracks[2]["combined_index"] = 2.into();
+            tracks[2]["stream_index"] = 13.into();
         } else if matches!(case, "shared sync" | "replaced") {
             tracks[1]["stream_index"] = 13.into();
             if case == "shared sync" {
@@ -100,7 +131,8 @@ fn decoded_retry_follows_the_remapped_caption_not_its_old_number() {
         t.extras(2,json!({}));
         assert!(t.order().local_audio);
         let expected=match case {
-            "unchanged"=>Some("s1"), "reordered"=>Some("s0"), "shared sync"=>Some("s2"), _=>None
+            "unchanged" | "number added" | "number omitted" => Some("s1"),
+            "reordered" => Some("s0"), "shared sync" => Some("s2"), _ => None
         };
         assert_eq!(t.order().selected_subtitle.as_deref(),expected,"{case}");
         assert_eq!(t.order().subtitle_notice.is_some(),expected.is_none(),"{case}");

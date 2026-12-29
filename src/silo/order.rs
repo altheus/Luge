@@ -198,6 +198,7 @@ pub(super) struct CaptionKey {
     stored: Option<stored::Binding>,
     sync: Option<String>,
     stream: Option<u64>,
+    unique_sync: bool,
     embedded_ambiguous: bool,
     sidecar: Option<[u8; 32]>,
     // Part of fast-renewal equality. A changed binding invalidates the open menu.
@@ -238,9 +239,14 @@ impl CaptionKey {
         next.iter().filter(|c| {
             if !c.same_dialogue(was, &was["label"]) { return false }
             if !same_file { return true }
-            // A sync key can be shared by two tracks of the same language.
-            // It must never redirect a known stream within the same file.
-            if c.row["source"] != was["source"] || c.embedded_ambiguous || self.stream != c.stream { return false }
+            if c.row["source"] != was["source"] || c.embedded_ambiguous { return false }
+            // A server can add or omit a stream number on refresh. Only a
+            // unique key on both sides can bridge that gap. Two different
+            // known streams are always different tracks in the same file.
+            if self.stream != c.stream {
+                return (self.stream.is_none() || c.stream.is_none())
+                    && self.unique_sync && c.unique_sync && self.sync == c.sync
+            }
             if self.sync.is_some() { return self.sync == c.sync }
             if self.stream.is_some() { return true }
             self.ordinal == c.ordinal && self.format == c.format && c.row["label"] == was["label"]
@@ -318,22 +324,23 @@ pub(super) fn caption_keys(plan: &Value, file: &Value) -> Vec<CaptionKey> {
         let bound = paired::bound(plan, file, &c, &downloads, &tracks, &sync);
         // Check the whole inventory, including tracks omitted from the menu.
         // A unique stream is sufficient even if its sync key is shared.
+        let sync_key = c.track["sync_key"].as_str().filter(|s| !s.trim().is_empty());
+        let unique_sync = sync_key.is_some_and(|k| sync.contains(k));
         let embedded_ambiguous = within(c.track) && {
             if !c.track["stream_index"].is_null() {
                 c.track["stream_index"].as_u64().is_none_or(|i| !streams.contains(&i))
             } else {
-                !c.track["sync_key"].is_null()
-                    && c.track["sync_key"].as_str().is_none_or(|k| k.trim().is_empty() || !sync.contains(k))
+                !c.track["sync_key"].is_null() && !unique_sync
             }
         };
         CaptionKey {
-            embedded_ambiguous,
+            unique_sync, embedded_ambiguous,
             pair_link: bound && plan["delivery"] == "original_http" && matches!(c.format.as_str(), "subrip" | "webvtt"),
             pair_stream: paired::embedded(plan, file, &c, &tracks, &streams),
             sidecar: sidecar(c.track),
             row: c.page(), ordinal: c.ordinal, format: c.format,
             stored: stored::Binding::checked(c.track, bound, &downloads),
-            sync: c.track["sync_key"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned),
+            sync: sync_key.map(str::to_owned),
             stream: c.track["stream_index"].as_u64(),
         }
     }).collect();
