@@ -61,6 +61,18 @@ fn sound_goes_whole_to_a_receiver_that_is_ready() {
 }
 
 #[test]
+fn a_viewer_selected_mix_is_decoded_instead_of_substituted_in_auto() {
+    let mut movie = order();
+    movie.audio = vec![track("main", 0, "dts", "en", ""), track("alt", 1, "ac3", "en", "")];
+    movie.selected_audio = Some("main".into());
+    assert_eq!(planned(&movie).feed_audio_ordinal, Some(1));
+    movie.keep_audio = true;
+    assert_eq!(planned(&movie).feed_audio_ordinal, Some(0));
+    movie.audio[0].codec = "wmapro".into();
+    assert!(planned(&movie).url.is_empty());
+}
+
+#[test]
 fn decoded_audio_retry_keeps_the_chosen_mix_over_a_native_sibling() {
     let mut movie = order();
     movie.local_audio = true;
