@@ -943,3 +943,36 @@ fn collection_panel_navigation_from_groups_pushes_the_selected_source() {
         assert!(ui.take().is_none(), "must not also start a direct load");
     }
 }
+
+fn shuffle_grid(kind: &str, allowed: bool) -> Tv {
+    let mut tv = Tv::new();
+    let route = match kind {
+        "library" => "browse:movies:4",
+        "library_collection" => "collection:library_collection:4:c:Weekend",
+        _ => "collection:user_collection::c:Weekend",
+    };
+    tv.show("grid",route);
+    if kind!="user_collection" { tv.reply("libraries",json!([{"id":4,"type":"mixed"}])); }
+    tv.answer("/images/capabilities",json!({}));
+    tv.answer("/catalog?",movies());
+    let has_shuffle = |page:Value| list(&page["pills"]).iter().any(|r| r["what"]=="shuffle");
+    assert!(!has_shuffle(tv.last("grid")));
+    tv.answer("/shuffles/capabilities",json!({"state":"available","allowed":allowed,"scope_kinds":[kind]}));
+    if allowed { assert!(has_shuffle(tv.last("grid"))); }
+    tv
+}
+
+#[test]
+fn grid_shuffle_is_grant_scoped_and_posts_the_complete_source() {
+    for kind in ["library","library_collection","user_collection"] {
+        let mut denied = shuffle_grid(kind,false);
+        denied.act("gridPill",&[json!("shuffle")]);
+        denied.drain();
+        assert!(!denied.queue.iter().any(|(_,w)| matches!(w,Work::Fetch {method:"POST",..})));
+        let mut tv = shuffle_grid(kind,true);
+        tv.act("gridPill",&[json!("shuffle")]);
+        let (_,work) = tv.work(|w| matches!(w,Work::Fetch {method:"POST",url,..} if url.ends_with("/shuffles")));
+        let Work::Fetch {body,..} = work else {unreachable!()};
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(),json!({"scope":{"kind":kind,"id":if kind=="library" {"4"} else {"c"}}}));
+    }
+}

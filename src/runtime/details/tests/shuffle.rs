@@ -219,3 +219,90 @@ fn stale_capability_advance_and_queue_are_retired_without_closing_other_panels()
     pages.cancel_pending();
     no_start(&pages);
 }
+
+#[test]
+fn mixed_collection_follows_server_order_across_skip_resume_advance_and_stop() {
+    let (mut f,pages) = setup(false);
+    let route = "collection:user_collection::c:Weekend";
+    begin(&pages,"grid",route);
+    let who = pages.ui.session().unwrap();
+    let scope = json!({"kind":"user_collection","id":"c"});
+    let cap = json!({"state":"available","scope_kinds":["user_collection"]});
+    let queue = super::super::shuffle::GridQueue::offered(&cap,"user_collection","c".into(),
+        route.into(),pages.ui.viewer(),None).unwrap();
+    let movie = json!({"content_id":"m","type":"movie","title":"A film","year":2024});
+    let data = |current:Value,next:Value| json!({"id":"mixed","scope":scope,"current":current,"next":next});
+    let film_watch = |f:&mut Fixture| {
+        let (read,command)=f.operation("watch");
+        assert_eq!(command["id"],"m");
+        let mut detail=fixture_watch_for("m");
+        detail.as_object_mut().unwrap().remove("series_id");
+        detail["type"]="movie".into();
+        reply(f,read,detail);
+    };
+    queue.press(&pages.ui,&who);
+    let create=fetch(&mut f,"POST","",json!({"scope":scope}));
+    f.answer(create,201,data(movie.clone(),card("e1")));
+    film_watch(&mut f);
+    let first=ready_pick(&pages,"m",None);
+    assert_eq!(first.current["Type"],"Movie");
+    assert_eq!(first.current["ProductionYear"],2024);
+    assert_eq!(first.next.unwrap()["SeriesId"],"s");
+    queue.press(&pages.ui,&who);
+    let manage=fetch(&mut f,"GET","/mixed",Value::Null);
+    f.answer(manage,200,data(movie.clone(),card("e1")));
+    pick(&pages,"Pick Another",0);
+    let skip=fetch(&mut f,"POST","/mixed/skip",json!({"next_content_id":"e1"}));
+    f.answer(skip,200,data(movie.clone(),card("e2")));
+    pick(&pages,"Play Current",0);
+    let resume=fetch(&mut f,"GET","/mixed",Value::Null);
+    f.answer(resume,200,data(movie.clone(),card("e2")));
+    film_watch(&mut f);
+    let resumed=ready_pick(&pages,"m",None);
+    assert_eq!(resumed.next.as_ref().unwrap()["Id"],"e2");
+    pages.advance_shuffle(&who,&resumed,1);
+    let advance=fetch(&mut f,"POST","/mixed/advance",json!({"from_content_id":"m"}));
+    f.answer(advance,200,data(card("e2"),movie));
+    watch_reply(&mut f,"e2");
+    let episode=ready_pick(&pages,"e2",Some(1));
+    assert_eq!(episode.next.as_ref().unwrap()["Type"],"Movie");
+    pages.stop_shuffle(&who,&episode);
+    let stop=fetch(&mut f,"DELETE","/mixed",Value::Null);
+    f.answer(stop,204,Value::Null);
+    pages.advance_shuffle(&who,&episode,2);
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
+    no_start(&pages);
+}
+
+#[test]
+fn grid_queue_rejects_stale_ownership_wrong_scope_and_unplayable_cards() {
+    for case in ["scope","viewer","leave","card","watch"] {
+        let (mut f,pages)=setup(false);
+        begin(&pages,"grid","browse:movies:4");
+        let who=pages.ui.session().unwrap();
+        let cap=json!({"state":"available","scope_kinds":["library"]});
+        let queue=super::super::shuffle::GridQueue::offered(&cap,"library","4".into(),
+            "browse:movies:4".into(),pages.ui.viewer(),None).unwrap();
+        queue.press(&pages.ui,&who);
+        let scope=json!({"kind":"library","id":"4"});
+        let id=fetch(&mut f,"POST","",json!({"scope":scope}));
+        let mut data=json!({"id":"mixed","scope":scope,"current":card("e1"),"next":card("e2")});
+        match case {
+            "scope" => data["scope"]["id"]="5".into(),
+            "card" => data["next"]["type"]="series".into(),
+            "viewer" => { let mut other=viewer(); other["profileId"]="two".into(); f.replace(other); }
+            "leave" => begin(&pages,"grid","browse:movies:5"),
+            _ => {}
+        }
+        f.answer(id,201,data);
+        if case=="watch" {
+            let (read,command)=f.operation("watch");
+            assert_eq!(command["id"],"e1");
+            assert_eq!(command["library"],"4");
+            reply(&mut f,read,fixture_watch_for("wrong"));
+        }
+        assert!(f.io.take().is_none(),"{case}");
+        no_start(&pages);
+    }
+}

@@ -762,6 +762,7 @@ fn next_up_requires_known_settings_except_on_a_proven_legacy_server() {
         (None, Some(true), 33, false), (Some(true), None, 33, false),
         (None, Some(true), 32, true), (None, Some(false), 32, false),
         (None, Some(true), 0, false), (Some(true), Some(true), 33, true),
+        (Some(false), Some(true), 33, false), (Some(true), Some(false), 33, false),
     ] {
         let (mut f, play, host, who) = setup();
         play.ui.begin_page("film","m");
@@ -786,6 +787,8 @@ fn next_up_requires_known_settings_except_on_a_proven_legacy_server() {
         let extras = host.all("extras");
         let answer = extras.iter().find_map(|e| e["extras"]["plays_on"].as_bool());
         assert_eq!(answer,Some(expected),"{enabled:?} {auto:?} {revision}");
+        let visible = extras.iter().find_map(|e| e["extras"]["show_next"].as_bool());
+        assert_eq!(visible, Some(enabled.unwrap_or(revision == 32)));
     }
 }
 

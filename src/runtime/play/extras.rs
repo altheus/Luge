@@ -65,12 +65,18 @@ impl Play {
                 (!value.is_null()).then(|| json!({(name):value}))
             }
             Extra::Continue(key) => {
+                // A shuffle owns its queue. An unavailable episode-card
+                // preference must not delay its next item.
+                if run.shuffle.is_some() && key == "playback.next_up_enabled" { return None }
                 let value = self.ui.effective(&run.who, &[key]).await.ok()
                     .and_then(|rows| rows[key]["value"].as_bool());
+                if run.shuffle.is_some() {
+                    return Some(json!({"show_next":true,"plays_on":value == Some(true)}))
+                }
                 let (prior, first) = enabled.replace(Some((key, value)))?;
                 let (show, auto) = if prior == "playback.next_up_enabled" { (first, value) } else { (value, first) };
                 // A failed read is not proof that this server predates the visibility setting.
-                let visible = run.shuffle.is_some() || match show {
+                let visible = match show {
                     Some(on) => on,
                     None if auto.is_some() && self.current(run) =>
                         self.ui.client().get(&run.who, settings::CONTRACT).await

@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::details::shuffle::GridQueue;
 use crate::runtime::catalog::{browse::*, metadata};
 mod filters;
 mod history;
@@ -73,6 +74,8 @@ pub(super) struct Grid {
     search_params: Option<crate::runtime::library::Params>,
     pending_search: bool,
     saving_sort: bool,
+    shuffle: Option<GridQueue>,
+    shuffle_allowed: bool,
 }
 
 impl Grid {
@@ -98,7 +101,7 @@ impl Grid {
             query:String::new(), words:vec![], person:None, view:json!({"sort":"newest"}),
             shown:json!({"sort":"newest"}), rest:None, counts:None, people:vec![], parts:SearchParts::default(), showing_people:false,
             library:Value::Null, kind:None, options:None, loading_options:None, ratings:Value::Null, scope:Value::Null, keep:None,
-            search_params:None, pending_search:false, saving_sort:false,
+            search_params:None, pending_search:false, saving_sort:false, shuffle:None, shuffle_allowed:false,
         }
     }
 
@@ -229,6 +232,42 @@ impl Browse {
         Ok(grid)
     }
 
+    fn discover_shuffle(&self, p: &Page, handle: &Handle) {
+        if p.who.temporary() { return }
+        let (kind,id,route,previous) = {
+            let mut grid = handle.borrow_mut();
+            let Source::Catalog(library) = grid.source else { return };
+            let (kind,id) = match text(&grid.scope["source"]) {
+                "library_collection" => ("library_collection",key(&grid.scope["collectionId"])),
+                "user_collection" => ("user_collection",key(&grid.scope["collectionId"])),
+                _ if grid.look == "browse" => {
+                    let Some(n) = library else { return };
+                    ("library",n.to_string())
+                }
+                _ => return,
+            };
+            // Hide the action during revalidation. A transient failure must
+            // not erase the existing server handle before the next visit.
+            grid.shuffle_allowed = false;
+            (kind,id,grid.id.clone(),grid.shuffle.clone())
+        };
+        let (this,p,handle) = (self.clone(),p.clone(),handle.clone());
+        self.ui.spawn(async move {
+            let live = || this.current(&p) && this.ui.at("grid",&route)
+                && this.state.borrow().grids.get(&route).is_some_and(|g| Rc::ptr_eq(g,&handle));
+            if !live() { return }
+            let Ok(cap) = this.ui.client().get(&p.who,"/shuffles/capabilities").await else { return };
+            if !live() { return }
+            if let Some(queue) = GridQueue::offered(&cap,kind,id,route.clone(),p.generation,previous.as_ref()) {
+                let mut grid = handle.borrow_mut();
+                grid.shuffle = Some(queue);
+                grid.shuffle_allowed = true;
+                drop(grid);
+                this.draw_grid(&p,&handle);
+            }
+        });
+    }
+
     pub(super) async fn grid_page(&self, p: &Page, id: &str) -> Result<()> {
         let cached = self.state.borrow().grids.get(id).cloned();
         let handle = if let Some(grid) = cached { grid } else {
@@ -238,6 +277,7 @@ impl Browse {
             self.state.borrow_mut().grids.insert(id.into(),handle.clone());
             handle
         };
+        self.discover_shuffle(p,&handle);
         if handle.borrow().look == "search" {
             if id == "search" {
                 let words = recent_searches(&self.ui.saved().store.borrow(),p.who.fields());

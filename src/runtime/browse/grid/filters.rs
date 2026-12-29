@@ -37,10 +37,15 @@ impl Grid {
         let fields = self.fields();
         let sort = fields.iter().find(|row| row["id"] == self.sort).map_or(self.sort.as_str(), |row| text(&row["label"]));
         let sort = if self.sort == "collection" { "Collection Order" } else { sort };
-        json!([
+        let mut pills = json!([
             {"what":"sort","icon":"sort","label":format!("Sort · {sort}"),"dim":sort_direction_label(&self.sort,&self.order)},
             {"what":"filter","icon":"filter","label":if count > 0 { format!("Filter · {count}") } else { "Filter".into() },"dim":""}
-        ])
+        ]);
+        if self.shuffle_allowed {
+            let label = if self.scope.is_object() { "Shuffle Collection" } else { "Shuffle Library" };
+            pills.as_array_mut().unwrap().push(json!({"what":"shuffle","icon":"switch","label":label,"dim":""}));
+        }
+        pills
     }
 }
 
@@ -89,6 +94,12 @@ impl Browse {
     pub(super) fn pill(&self, p: &Page, handle: &Handle, what: &str) {
         let grid = handle.borrow();
         let (this,p,handle) = (self.clone(),p.clone(),handle.clone());
+        if what == "shuffle" {
+            if grid.shuffle_allowed {
+                if let Some(queue) = &grid.shuffle { queue.press(&self.ui,&p.who); }
+            }
+            return
+        }
         if grid.saving_sort { self.ui.notice("Saving the collection order…"); return }
         if matches!(grid.source, Source::Collections(_)) {
             let mut lines = vec![];
