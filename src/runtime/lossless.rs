@@ -206,6 +206,9 @@ impl Controller {
     pub fn end_viewer(&self) {
         self.approved_check.take();
         self.authority.take();
+        // A returning owner must acquire a new live check. Durable opt-outs
+        // and pending removal still suppress any automatic work.
+        self.attempted.set(false);
         self.revoked.set(self.revoked.get().wrapping_add(1));
         self.cancel();
     }
@@ -221,7 +224,7 @@ impl Controller {
         if !current(ui, who) { return }
         let login = ui.saved().edit(|registry,store| registry.selected_lifetime(store));
         if let Some(login) = login.filter(|_| owner(who, rows)) {
-            if !self.primary(ui,who) { self.approved_check.take(); }
+            if !self.primary(ui,who) { self.end_viewer(); }
             self.authority.replace(Some((login, who.fields()["profileId"].as_str().unwrap_or_default().into())));
         } else {
             self.end_viewer();
@@ -463,6 +466,57 @@ pub(super) fn sheet() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::client::fixture::{viewer, Fixture};
+
+    #[test]
+    fn a_late_child_restriction_retires_authority_even_if_saving_fails() {
+        for writable in [false, true] {
+            let f = if writable { Fixture::writable(viewer()) } else { Fixture::new(viewer()) };
+            let ui = Ui::fixture(&f);
+            let who = ui.session().unwrap();
+            let login = f.saved.edit(|reg,s| reg.selected_lifetime(s)).unwrap();
+            let c = ui.lossless();
+            c.observe(&ui,&who,&[json!({"id":"one","isChild":false,"hasPin":true,"isPrimary":true})]);
+            let request = c.request(&ui,&who,Action::Repair).unwrap();
+            let before = c.revoked.get();
+            let rows = [json!({"id":"one","isChild":true})];
+            let stale = Rc::new(());
+            use crate::runtime::entry::observe_profiles;
+            assert!(observe_profiles(&ui,&who,&Rc::downgrade(&stale),&rows).is_none());
+            assert!(request.current() && c.primary(&ui,&who));
+            assert_eq!(before,c.revoked.get());
+            observe_profiles(&ui,&who,&login,&rows);
+            assert_eq!(f.saved.active().unwrap()["profileIsChild"],true);
+            assert!(!request.current());
+            assert!(c.authority.borrow().is_none());
+            assert_ne!(before,c.revoked.get());
+            assert!(c.request(&ui,&who,Action::Repair).is_none());
+        }
+    }
+
+    #[test]
+    fn returning_primary_can_recheck_once_without_reusing_a_previous_viewing() {
+        for consent in [Consent::Approved, Consent::Later, Consent::Cleanup] {
+            let f = Fixture::writable(viewer());
+            let ui = Ui::fixture(&f);
+            let who = ui.session().unwrap();
+            let c = ui.lossless();
+            let primary = [json!({"id":"one","isChild":false,"hasPin":true,"isPrimary":true})];
+            c.observe(&ui,&who,&primary);
+            assert_eq!(f.saved.store.borrow_mut().save_audio_approval(RECORD,consent.word()),Save::Durable);
+            c.attempted.set(true);
+            c.observe(&ui,&who,&primary);
+            assert_eq!(c.opportunity(&ui),None);
+            c.observe(&ui,&who,&[]);
+            assert!(c.request(&ui,&who,Action::Repair).is_none());
+            c.observe(&ui,&who,&primary);
+            assert!(c.primary(&ui,&who));
+            assert!(c.local_viewing(&ui,&who).is_none());
+            assert_eq!(c.opportunity(&ui),(consent == Consent::Approved).then_some(Action::Repair));
+            c.attempted.set(true);
+            assert_eq!(c.opportunity(&ui),None);
+        }
+    }
 
     #[test]
     fn repair_after_relaunch_requires_a_new_durable_save_of_an_existing_approval() {
