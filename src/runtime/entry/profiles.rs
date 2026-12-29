@@ -15,8 +15,12 @@ pub(crate) fn observe_profiles(ui: &Ui, who: &Session, login: &Weak<()>, rows: &
         registry.learn_profile_kind(store, &expected, rows, ui.now())
     });
     #[cfg(feature = "player")]
-    if result.is_ok() || matches!(&result, Err(account::Error::Save)) {
-        ui.lossless().observe(ui, who, rows);
+    match &result {
+        Ok(false) => ui.lossless().observe(ui, who, rows),
+        // The matched login is already restricted in memory. Its previous
+        // adult session can no longer pass the normal observation guard.
+        Ok(true) | Err(account::Error::Save) => ui.lossless().end_viewer(),
+        Err(_) => {}
     }
     match result {
         Ok(false) => Some(who.clone()),

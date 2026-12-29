@@ -209,6 +209,8 @@ impl Ui {
     pub fn notice(&self, words: &str) { self.emit(Effect::Notice(words.into())) }
     pub fn bar(&self) { self.emit(Effect::Bar) }
     pub fn restrict_viewer(&self) {
+        #[cfg(feature = "player")]
+        self.lossless().end_viewer();
         super::inbox::dismiss(self);
         self.emit(Effect::RestrictViewer)
     }
@@ -260,6 +262,8 @@ impl Ui {
     }
 
     pub fn forget(&self) {
+        #[cfg(feature = "player")]
+        self.lossless().end_viewer();
         self.cancel_pick_start();
         self.cancel_play_ready();
         {

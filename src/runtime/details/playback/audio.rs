@@ -51,6 +51,8 @@ impl Lane {
 }
 
 impl Watches {
+    pub(crate) fn audio_revision(&self) -> u64 { self.audio_revision.get() }
+
     pub(crate) fn audio_status(&self, who: &Session, id: &str) -> Option<Status> {
         self.audio.borrow().iter().find(|lane| lane.matches(who, id)).map(|lane| {
             if lane.failed { Status::Failed } else { Status::Saving(lane.done.clone()) }

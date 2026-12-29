@@ -13,9 +13,9 @@ use std::{
 
 const RECORD: &str = "luge-lossless-consent-v1";
 pub(super) const TITLE: &str = "Enable lossless audio?";
-pub(super) const PROMPT: &str = "Homebrew Channel uses root to set up eARC and repair it automatically. It may download a verified kernel driver that runs until the TV restarts.";
+pub(super) const PROMPT: &str = "Homebrew Channel uses root for eARC setup, checks and auto repair. It may download a verified kernel driver that runs until restart.";
 pub(super) const REVOKE: &str = "Remove access in Playback → Advanced.";
-pub(super) const DETAILS: &str = "Homebrew Channel will use root access to set up Luge’s eARC access and repair it automatically. If needed, it will download and load a verified kernel driver that runs until the TV restarts. You can remove access in Playback → Advanced.";
+pub(super) const DETAILS: &str = "Homebrew Channel will use root to set up, check and automatically repair Luge’s eARC access. If needed, it will download and load a verified kernel driver that runs until the TV restarts. You can remove access in Playback → Advanced.";
 pub(super) const ACCEPT: &str = "Enable lossless audio";
 pub(super) const LATER: &str = "Maybe later";
 
@@ -77,7 +77,6 @@ pub(super) fn current(ui: &Ui, who: &Session) -> bool {
 
 pub(super) fn status() -> Status { receiver::current() }
 
-#[cfg(feature = "tv")]
 pub(super) async fn prerequisites(ui: &Ui, current: impl Fn() -> bool) -> Result<(),Problem> {
     let (tx,rx) = sync_channel(1);
     if !plx_base::task::spawn_small("audio-support", move || { let _ = tx.send(lossless::prerequisites_now()); }) {
@@ -148,16 +147,20 @@ pub(super) fn eligible(file: &Value, choices: &Value, mode: &str, link: Link) ->
     } else {
         rows.iter().find(|row| row["default"] == true).or_else(|| rows.first())
     };
-    track.is_some_and(|row| {
-        let codec = row["codec"].as_str().unwrap_or_default();
-        if !link.supports(codec, row["channels"].as_i64().unwrap_or_default()) { return false }
-        match plx_os::devcaps::audio_codec_id(codec).as_ref() {
-            "truehd" => mode != "dts",
-            "dts" => matches!(row["sample_rate"].as_u64(), Some(48_000 | 96_000 | 192_000))
-                && plx_os::devcaps::has_dts_extension(codec, row["profile"].as_str().unwrap_or_default()),
-            _ => false,
-        }
-    })
+    track.is_some_and(|row| candidate(row, mode) && link.supports(
+        row["codec"].as_str().unwrap_or_default(), row["channels"].as_i64().unwrap_or_default()))
+}
+
+pub(super) fn candidate(row: &Value, mode: &str) -> bool {
+    let codec = row["codec"].as_str().unwrap_or_default();
+    if !matches!(row["channels"].as_i64(), Some(1..=8)) { return false }
+    match plx_os::devcaps::audio_codec_id(codec).as_ref() {
+        "truehd" => matches!(mode, "" | "auto" | "dts_truehd"),
+        "dts" => matches!(mode, "" | "auto" | "dts" | "dts_truehd")
+            && matches!(row["sample_rate"].as_u64(), Some(48_000 | 96_000 | 192_000))
+            && plx_os::devcaps::has_dts_extension(codec, row["profile"].as_str().unwrap_or_default()),
+        _ => false,
+    }
 }
 
 type Active = Rc<RefCell<Option<(Action, Arc<AtomicBool>)>>>;
@@ -191,6 +194,7 @@ impl Drop for Request {
 #[derive(Default)]
 pub(super) struct Controller {
     inflight: Active,
+    approved_check: RefCell<Option<lossless::Approval>>,
     // A login lifetime and profile, never a copy of the account credentials.
     authority: RefCell<Option<(Weak<()>, String)>>,
     revoked: Cell<u64>,
@@ -199,15 +203,31 @@ pub(super) struct Controller {
 }
 
 impl Controller {
+    pub fn end_viewer(&self) {
+        self.approved_check.take();
+        self.authority.take();
+        // A returning owner must acquire a new live check. Durable opt-outs
+        // and pending removal still suppress any automatic work.
+        self.attempted.set(false);
+        self.revoked.set(self.revoked.get().wrapping_add(1));
+        self.cancel();
+    }
+
+    pub fn local_viewing(&self, ui: &Ui, who: &Session) -> Option<lossless::Viewing> {
+        if self.state(ui) != Consent::Approved || !self.primary(ui, who) || mode(ui) == "off" {
+            return None
+        }
+        self.approved_check.borrow().as_ref().map(lossless::Approval::viewing)
+    }
+
     pub fn observe(&self, ui: &Ui, who: &Session, rows: &[Value]) {
         if !current(ui, who) { return }
         let login = ui.saved().edit(|registry,store| registry.selected_lifetime(store));
         if let Some(login) = login.filter(|_| owner(who, rows)) {
+            if !self.primary(ui,who) { self.end_viewer(); }
             self.authority.replace(Some((login, who.fields()["profileId"].as_str().unwrap_or_default().into())));
         } else {
-            self.authority.take();
-            self.revoked.set(self.revoked.get().wrapping_add(1));
-            self.cancel();
+            self.end_viewer();
         }
     }
 
@@ -240,7 +260,10 @@ impl Controller {
     }
 
     fn save(&self, ui: &Ui, consent: Consent) -> Save {
-        if consent == Consent::Cleanup { receiver::hold_access(true); }
+        if consent == Consent::Cleanup {
+            self.approved_check.take();
+            receiver::hold_access(true);
+        }
         let saved = ui.saved().store.borrow_mut().save_audio_approval(RECORD, consent.word());
         if saved == Save::Durable {
             self.withdrawn.set(false);
@@ -334,20 +357,23 @@ impl Controller {
             Err(Problem::Cancelled)
         } else { result };
         match result {
-            Ok(Outcome::Removed) => {
+            Ok((Outcome::Removed, _)) => {
                 if self.save(ui, Consent::Later) == Save::Durable {
                     "Luge’s setup was removed. Other providers and shared drivers can stay active."
                 } else { "Luge’s setup was removed. Couldn’t confirm the saved change. Check Advanced after restart." }
             }
-            Ok(Outcome::Ready) => {
-                if action == Action::Repair { return "Lossless audio is ready for supported mixes." }
-                match self.save(ui, Consent::Approved) {
-                    Save::Durable => "Lossless audio is ready for supported mixes.",
+            Ok((Outcome::Ready, check)) => {
+                let saved = if action == Action::Repair { Save::Durable } else { self.save(ui, Consent::Approved) };
+                match saved {
+                    Save::Durable => {
+                        self.approved_check.replace(check);
+                        "Lossless audio is ready for supported mixes."
+                    }
                     Save::VisibleUnconfirmed => "Couldn’t confirm saved permission. Automatic repair may remain enabled after restart. Choose Remove in Advanced to withdraw it.",
                     Save::Rejected => "Permission wasn’t saved. Audio access is blocked. Choose Remove in Advanced before trying again.",
                 }
             }
-            Ok(Outcome::Existing) => {
+            Ok((Outcome::Existing, _)) => {
                 let saved = if action == Action::Enable { self.save(ui, Consent::Later) } else { Save::Durable };
                 unchanged_provider(saved, None)
             }
@@ -385,7 +411,7 @@ fn download(url: &str, size: usize) -> Option<Vec<u8>> {
 }
 
 async fn worker(ui: &Ui, token: Arc<AtomicBool>, action: Action, allowed: &dyn Fn() -> bool)
-    -> Result<Outcome, Problem> {
+    -> Result<(Outcome, Option<lossless::Approval>), Problem> {
     let (tx, rx) = sync_channel(1);
     let permit = token.clone();
     std::thread::Builder::new().name("lossless-setup".into()).stack_size(512 * 1024).spawn(move || {
@@ -440,6 +466,57 @@ pub(super) fn sheet() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::client::fixture::{viewer, Fixture};
+
+    #[test]
+    fn a_late_child_restriction_retires_authority_even_if_saving_fails() {
+        for writable in [false, true] {
+            let f = if writable { Fixture::writable(viewer()) } else { Fixture::new(viewer()) };
+            let ui = Ui::fixture(&f);
+            let who = ui.session().unwrap();
+            let login = f.saved.edit(|reg,s| reg.selected_lifetime(s)).unwrap();
+            let c = ui.lossless();
+            c.observe(&ui,&who,&[json!({"id":"one","isChild":false,"hasPin":true,"isPrimary":true})]);
+            let request = c.request(&ui,&who,Action::Repair).unwrap();
+            let before = c.revoked.get();
+            let rows = [json!({"id":"one","isChild":true})];
+            let stale = Rc::new(());
+            use crate::runtime::entry::observe_profiles;
+            assert!(observe_profiles(&ui,&who,&Rc::downgrade(&stale),&rows).is_none());
+            assert!(request.current() && c.primary(&ui,&who));
+            assert_eq!(before,c.revoked.get());
+            observe_profiles(&ui,&who,&login,&rows);
+            assert_eq!(f.saved.active().unwrap()["profileIsChild"],true);
+            assert!(!request.current());
+            assert!(c.authority.borrow().is_none());
+            assert_ne!(before,c.revoked.get());
+            assert!(c.request(&ui,&who,Action::Repair).is_none());
+        }
+    }
+
+    #[test]
+    fn returning_primary_can_recheck_once_without_reusing_a_previous_viewing() {
+        for consent in [Consent::Approved, Consent::Later, Consent::Cleanup] {
+            let f = Fixture::writable(viewer());
+            let ui = Ui::fixture(&f);
+            let who = ui.session().unwrap();
+            let c = ui.lossless();
+            let primary = [json!({"id":"one","isChild":false,"hasPin":true,"isPrimary":true})];
+            c.observe(&ui,&who,&primary);
+            assert_eq!(f.saved.store.borrow_mut().save_audio_approval(RECORD,consent.word()),Save::Durable);
+            c.attempted.set(true);
+            c.observe(&ui,&who,&primary);
+            assert_eq!(c.opportunity(&ui),None);
+            c.observe(&ui,&who,&[]);
+            assert!(c.request(&ui,&who,Action::Repair).is_none());
+            c.observe(&ui,&who,&primary);
+            assert!(c.primary(&ui,&who));
+            assert!(c.local_viewing(&ui,&who).is_none());
+            assert_eq!(c.opportunity(&ui),(consent == Consent::Approved).then_some(Action::Repair));
+            c.attempted.set(true);
+            assert_eq!(c.opportunity(&ui),None);
+        }
+    }
 
     #[test]
     fn repair_after_relaunch_requires_a_new_durable_save_of_an_existing_approval() {

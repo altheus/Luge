@@ -82,6 +82,22 @@ pub struct Status {
     pub checking: bool,
 }
 
+/// Take a new sample at local Play. A short follow-up is useful only
+/// while an HDMI link is still negotiating eARC.
+pub fn inspect() -> Status {
+    inspect_with(read, || std::thread::sleep(std::time::Duration::from_millis(120)),
+        || !held() && super::sound::earc_route_writable())
+}
+
+fn inspect_with(read_link: impl Fn() -> Link, settle: impl Fn(), access: impl Fn() -> bool) -> Status {
+    let mut link = read_link();
+    if link.output == Output::Arc || (link.output == Output::Earc && link.pass_through && !link.ready()) {
+        settle();
+        link = read_link();
+    }
+    Status { link, device: link.ready() && access(), checking: false }
+}
+
 static CURRENT: Mutex<Option<Status>> = Mutex::new(None);
 // A half-completed setup or withdrawal can leave a node visible. It is
 // evidence for the verifier only, never permission to start a new carrier.
@@ -133,6 +149,24 @@ mod tests {
         }
         assert!(!matches_load(live,receiver,Status { device: false, ..live }));
         assert!(!matches_load(live,receiver,Status { checking: true, ..live }));
+    }
+
+    #[test]
+    fn play_samples_a_receiver_that_finishes_handshaking_without_a_name_change() {
+        let ready = Link { output: Output::Earc, pass_through: true, true_hd: 8, dts_hd: 8 };
+        let count = std::cell::Cell::new(0);
+        for first in [Link { output: Output::Arc, ..Link::default() },
+            Link { output: Output::Earc, pass_through: true, ..Link::default() }] {
+            count.set(0);
+            let measured = inspect_with(|| {
+                count.set(count.get()+1);
+                if count.get()==1 { first } else { ready }
+            }, || {}, || false);
+            assert_eq!(measured,Status {link:ready, device:false, checking:false});
+            assert_eq!(count.get(),2);
+        }
+        assert!(inspect_with(|| ready, || panic!("already ready"), || true).device);
+        assert!(!inspect_with(|| Link::default(), || panic!("not HDMI"), || panic!("no access check")).device);
     }
 
     #[test]

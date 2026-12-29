@@ -7,6 +7,9 @@ use std::path::Path;
 use std::sync::Mutex;
 
 mod provider;
+mod verification;
+pub use verification::{Approval, Viewing};
+pub(super) use verification::{can_check, check_now};
 #[cfg(test)]
 mod tests;
 
@@ -41,11 +44,16 @@ pub enum Outcome { Existing, Ready, Removed }
 
 /// The only webOS boundary. Nothing outside this module can construct a command.
 pub struct Request(Kind);
-enum Kind { Television, CheckRoot, Approved(String) }
+enum Kind { Television, CheckRoot, Status, Approved(String) }
 impl Request {
     pub fn command(&self) -> Option<&str> {
-        match &self.0 { Kind::Approved(body) => Some(body), _ => None }
+        match &self.0 {
+            Kind::Approved(body) => Some(body),
+            Kind::Status => Some(verification::STATUS),
+            _ => None,
+        }
     }
+    pub fn status_only(&self) -> bool { matches!(self.0, Kind::Status) }
     pub fn checks_root(&self) -> bool { matches!(self.0, Kind::CheckRoot) }
 }
 
@@ -78,7 +86,9 @@ type ResultOf<T> = Result<T, Problem>;
 struct Environment<'a> {
     known: &'a dyn Fn() -> ResultOf<bool>,
     link: &'a dyn Fn() -> receiver::Link,
-    access: &'a dyn Fn() -> bool,
+    // A provider confirmation covers hidden settings only. The public
+    // app must still validate the device and open it for itself.
+    access: &'a dyn Fn(bool) -> bool,
     call: &'a dyn Fn(&Request) -> ResultOf<String>,
     download: &'a dyn Fn(&str, usize) -> Option<Vec<u8>>,
     permitted: &'a dyn Fn() -> bool,
@@ -111,7 +121,7 @@ impl Environment<'_> {
                 _ => Err(Problem::Unconfirmed),
             }
         }
-        if (self.access)() {
+        if (self.access)(false) {
             return if (self.permitted)() { Ok(Outcome::Existing) } else { Err(Problem::Cancelled) };
         }
         if !(self.known)()? { return Err(Problem::Unsupported); }
@@ -129,7 +139,7 @@ impl Environment<'_> {
         }
         if reply != Reply::Ready { return Err(Problem::Unconfirmed); }
         self.check(action).map_err(|_| Problem::Unconfirmed)?;
-        if !(self.access)() { return Err(Problem::Access); }
+        if !(self.access)(true) { return Err(Problem::Access); }
         if action == Action::Enable {
             // No reusable grant until the public app has proved it can open
             // the device. A lost reply leaves cleanup pending at the caller.
@@ -138,7 +148,7 @@ impl Environment<'_> {
             }
         }
         self.check(action).map_err(|_| Problem::Unconfirmed)?;
-        if !(self.access)() { return Err(Problem::Access); }
+        if !(self.access)(true) { return Err(Problem::Access); }
         if !(self.permitted)() { return Err(Problem::Cancelled); }
         Ok(Outcome::Ready)
     }
@@ -175,7 +185,7 @@ pub fn prerequisites_now() -> Result<(), Problem> {
 /// One operation at a time across page and session changes. A timed-out service
 /// call may still be running, so the provider also takes its own exclusive lock.
 pub fn run(action: Action, permitted: impl Fn() -> bool,
-    download: impl Fn(&str, usize) -> Option<Vec<u8>>) -> ResultOf<Outcome> {
+    download: impl Fn(&str, usize) -> Option<Vec<u8>>) -> ResultOf<(Outcome, Option<Approval>)> {
     static RUNNING: Mutex<()> = Mutex::new(());
     let _guard = RUNNING.try_lock().map_err(|_| Problem::Busy)?;
     if !installed(paths::app_dir(), paths::app_id()) || !cfg!(all(target_os = "linux", target_arch = "arm")) {
@@ -188,9 +198,9 @@ pub fn run(action: Action, permitted: impl Fn() -> bool,
         else { receiver::Link::default() }
     };
     let result = Environment {
-        known: &known, link: &link, access: &sound::earc_route_writable,
+        known: &known, link: &link, access: &sound::access_with_confirmation,
         call: &call, download: &download, permitted: &permitted,
     }.perform(action);
     receiver::refresh();
-    result
+    result.map(|outcome| (outcome, (outcome == Outcome::Ready).then(Approval::confirmed)))
 }

@@ -61,7 +61,7 @@ fn offering_setup_requires_a_supported_tv_and_positive_read_only_root_status() {
 fn permission_and_receiver_are_both_checked_before_privileged_work() {
     let never = || -> ResultOf<bool> { panic!("no system query") };
     let mut env = Environment {
-        known: &never, link: &link, access: &|| false, call: &|_| panic!("no service"),
+        known: &never, link: &link, access: &|_| false, call: &|_| panic!("no service"),
         download: &|_,_| panic!("no download"), permitted: &|| false,
     };
     for action in [Action::Enable, Action::Repair, Action::Remove] {
@@ -71,9 +71,9 @@ fn permission_and_receiver_are_both_checked_before_privileged_work() {
     env.link = &receiver::Link::default;
     assert_eq!(env.perform(Action::Repair),Err(Problem::Receiver));
     env.link = &link;
-    env.access = &|| true;
+    env.access = &|_| true;
     assert_eq!(env.perform(Action::Enable), Ok(Outcome::Existing));
-    env.access = &|| false;
+    env.access = &|_| false;
     env.known = &|| Ok(false);
     assert_eq!(env.perform(Action::Enable), Err(Problem::Unsupported));
     assert_eq!(env.perform(Action::Repair), Err(Problem::Unsupported));
@@ -93,7 +93,7 @@ fn a_service_marker_is_never_proof_of_public_app_access() {
         access.set(count.get()==2);
         Ok(reply("LUGE_READY"))
     };
-    let env = Environment { known: &|| Ok(true), link: &link, access: &|| access.get(),
+    let env = Environment { known: &|| Ok(true), link: &link, access: &|_| access.get(),
         call: &grant, download: &|_,_| panic!("reuse"), permitted: &|| true };
     assert_eq!(env.perform(Action::Enable), Err(Problem::Access));
     assert_eq!(env.perform(Action::Enable), Ok(Outcome::Ready));
@@ -118,7 +118,7 @@ fn untrusted_replies_and_wrong_artifacts_cannot_succeed() {
         assert_eq!(len,15240);
         Some(vec![0;len])
     };
-    let mut env = Environment { known: &|| Ok(true), link: &link, access: &|| false,
+    let mut env = Environment { known: &|| Ok(true), link: &link, access: &|_| false,
         call: &fetch, download: &bad, permitted: &|| true };
     assert_eq!(env.perform(Action::Enable), Err(Problem::Integrity));
     assert_eq!(count.get(),1);
@@ -131,7 +131,7 @@ fn untrusted_replies_and_wrong_artifacts_cannot_succeed() {
 fn cleanup_after_a_firmware_change_has_no_receiver_or_download_dependency() {
     let env = Environment {
         known: &|| panic!("firmware does not control revocation"),
-        access: &|| panic!("do not open the device"),
+        access: &|_| panic!("do not open the device"),
         link: &|| panic!("no sound query"),
         download: &|_,_| panic!("no download"),
         call: &|req| {
@@ -147,14 +147,14 @@ fn cleanup_after_a_firmware_change_has_no_receiver_or_download_dependency() {
 fn withdrawal_during_a_receiver_or_access_read_prevents_dispatch() {
     let permitted = Cell::new(true);
     let mut env = Environment {
-        known: &|| Ok(true), link: &|| { permitted.set(false); link() }, access: &|| false,
+        known: &|| Ok(true), link: &|| { permitted.set(false); link() }, access: &|_| false,
         call: &|_| panic!("permission withdrawn"), download: &|_,_| panic!("no download"),
         permitted: &|| permitted.get(),
     };
     assert_eq!(env.perform(Action::Enable),Err(Problem::Cancelled));
     permitted.set(true);
     env.link = &link;
-    let cancel = || { permitted.set(false); false };
+    let cancel = |_| { permitted.set(false); false };
     env.access = &cancel;
     assert_eq!(env.perform(Action::Repair),Err(Problem::Cancelled));
 }
@@ -163,7 +163,7 @@ fn withdrawal_during_a_receiver_or_access_read_prevents_dispatch() {
 fn approval_does_not_outlive_failed_postconditions() {
     let phase = Cell::new(0);
     let mut env = Environment {
-        known: &|| Ok(true), link: &link, access: &|| phase.get()==1,
+        known: &|| Ok(true), link: &link, access: &|_| phase.get()==1,
         call: &|req| {
             let cmd = req.command().unwrap();
             if cmd.starts_with("operation=enable\n") {
@@ -187,7 +187,7 @@ fn approval_does_not_outlive_failed_postconditions() {
 #[test]
 fn removal_is_independent_of_the_receiver_and_never_installs() {
     let mut env = Environment { known: &|| panic!("no firmware query on removal"), link: &|| panic!("no receiver needed"),
-        access: &|| panic!("do not claim a lease"), call: &|req| {
+        access: &|_| panic!("do not claim a lease"), call: &|req| {
             assert!(req.command().unwrap().starts_with("operation=remove\n"));
             Ok(reply("LUGE_REMOVED"))
         }, download: &|_,_| panic!("no fetch"), permitted: &|| true };
@@ -196,7 +196,7 @@ fn removal_is_independent_of_the_receiver_and_never_installs() {
     assert_eq!(env.perform(Action::Remove),Err(Problem::Unconfirmed));
     env.link = &link;
     env.known = &|| Ok(true);
-    env.access = &|| false;
+    env.access = &|_| false;
     env.call = &|_| Ok(reply("LUGE_APPROVAL"));
     assert_eq!(env.perform(Action::Repair),Err(Problem::Consent));
 }
@@ -207,7 +207,7 @@ fn a_late_revoke_or_disconnect_stops_the_download() {
         let seen = Cell::new(false);
         let mut env = Environment { known: &|| Ok(true), link: &|| if !revoke && seen.get() {
             receiver::Link::default()
-        } else { link() }, access: &|| false, call: &|_| {
+        } else { link() }, access: &|_| false, call: &|_| {
             seen.set(true); Ok(reply("LUGE_FETCH"))
         }, download: &|_,_| panic!("revoked"), permitted: &|| !revoke || !seen.get() };
         assert_eq!(env.perform(Action::Repair), Err(if revoke {Problem::Cancelled} else {Problem::Receiver}));
