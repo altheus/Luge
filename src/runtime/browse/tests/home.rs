@@ -20,6 +20,32 @@ fn load(tv: &mut Tv) {
 }
 
 #[test]
+fn partial_home_retries_only_the_same_viewers_missing_progress_and_respects_empty_rows() {
+    let mut tv = Tv::new();
+    let mut rows = layout();
+    rows["sections"].as_array_mut().unwrap().push(json!({
+        "id":"next","section_type":"next_up","title":"Next Up"}));
+    for (i, code, name) in [(0,200,"First"),(1,503,"First"),(2,503,"First"),
+        (3,200,"Recovered"),(4,200,""),(5,503,""),(6,200,"Again"),(7,403,"")] {
+        tv.show("rails","home");
+        if i==0 { tv.answer("/images/capabilities",json!({})); }
+        tv.answer("/home/layout",rows.clone());
+        let progress = tv.fetch("/home/sections/cw/items");
+        let mut next = episode(&format!("Episode {i}"));
+        next["items"][0]["content_id"] = json!("next-episode");
+        tv.answer("/home/sections/next/items",next);
+        tv.f.answer(progress,code,if name.is_empty() || code != 200 { json!({"items":[]}) } else { episode(name) });
+        let frame = tv.last("rails");
+        let visible = frame["rows"].as_array().unwrap();
+        assert_eq!(visible.len(), if name.is_empty() {1} else {2},"refresh {i}");
+        if !name.is_empty() { assert_eq!(visible[0]["cards"][0]["title"],name); }
+        assert_eq!(visible.last().unwrap()["cards"][0]["title"],format!("Episode {i}"));
+        let who = tv.app.ui.session().unwrap();
+        assert_eq!(tv.app.recent_home_rails(&who).is_empty(),code != 200);
+    }
+}
+
+#[test]
 fn first_paint_waits_for_neither_settings_nor_logos_and_late_preferences_lose() {
     let mut tv = Tv::new();
     load(&mut tv);

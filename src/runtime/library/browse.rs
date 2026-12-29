@@ -144,6 +144,40 @@ fn rail(section: &Value, library: Option<i64>, page: &Value, small: Option<&Valu
     Ok(result)
 }
 
+// Wait for the active viewer check before consulting the current snapshot.
+// Only an unavailable progress section may borrow cards from its previous read.
+pub(crate) struct SectionRead(Vec<(Value, Result<Value>)>);
+
+impl SectionRead {
+    pub(crate) fn finish(self, prior: Option<&[Value]>) -> Result<(Vec<Value>, bool)> {
+        let mut filled = vec![];
+        let mut first_error = None;
+        for (section, reply) in self.0 {
+            match reply {
+                Ok(row) if !list(&row["items"]).is_empty() => filled.push(row),
+                Ok(_) => {}
+                Err(error) => {
+                    if matches!(error, Error::Network) || matches!(error.status(), Some(408 | 429 | 500..=599)) {
+                        let id = key(&section["id"]);
+                        let library = &section["library_id"];
+                        if let Some(row) = prior.unwrap_or_default().iter().find(|row|
+                            !id.is_empty() && row["id"] == id && row["sectionType"] == section["section_type"]
+                            && crate::runtime::catalog::home::is_progress_row(row)
+                            && (library.is_null() || row["cardLibraryId"] == key(library))) {
+                            filled.push(row.clone());
+                        }
+                    }
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if filled.is_empty() && prior.is_none() {
+            if let Some(error) = first_error { return Err(error) }
+        }
+        Ok((filled, first_error.is_some()))
+    }
+}
+
 impl Library {
     pub(crate) async fn get_library_items_page(&self, library: Option<i64>, options: &Value) -> Result<Value> {
         let art = self.artwork_width_params(&[("poster", 256)]).await?;
@@ -284,7 +318,7 @@ impl Library {
         rail(section, library, &page, preview.as_ref())
     }
 
-    async fn rails(&self, library: Option<i64>) -> Result<Vec<Value>> {
+    async fn rails(&self, library: Option<i64>) -> Result<SectionRead> {
         let root = rail_root(library);
         let (layout, widths) = together(self.get(format!("{root}/layout")), self.artwork_width_params(HERO)).await?;
         // Only individual sections settle independently. Their errors are data
@@ -294,29 +328,23 @@ impl Library {
             async move { Ok(read.await) }
         })).await?;
         self.client.check(&self.who)?;
-        let mut filled = vec![];
-        let mut first_error = None;
-        for row in rows {
-            match row {
-                Ok(row) if !list(&row["items"]).is_empty() => filled.push(row),
-                Err(error) if first_error.is_none() => first_error = Some(error),
-                _ => {}
-            }
-        }
-        if filled.is_empty() {
-            if let Some(error) = first_error { return Err(error) }
-        }
-        Ok(filled)
+        Ok(SectionRead(array(&layout["sections"])?.iter().cloned().zip(rows).collect()))
+    }
+
+    pub(crate) async fn home_sections(&self) -> Result<SectionRead> {
+        self.rails(None).await
     }
 
     pub(crate) async fn get_home_rails(&self) -> Result<Value> {
-        self.rails(None).await.map(Value::Array)
+        Ok(Value::Array(self.home_sections().await?.finish(None)?.0))
     }
 
     pub(crate) async fn get_libraries_rails(&self, libraries: &[Value]) -> Result<Value> {
         let ids = libraries.iter().map(|l| l["id"].as_i64().ok_or_else(Error::invalid))
             .collect::<Result<Vec<_>>>()?;
-        let groups = ordered(ids.into_iter().map(|id| self.rails(Some(id)))).await?;
+        let groups = ordered(ids.into_iter().map(|id| async move {
+            Ok(self.rails(Some(id)).await?.finish(None)?.0)
+        })).await?;
         self.client.check(&self.who)?;
         Ok(Value::Array(groups.into_iter().flatten().collect()))
     }
