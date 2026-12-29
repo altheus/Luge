@@ -1,8 +1,33 @@
 use super::*;
 
 #[test]
+fn embedded_retry_needs_an_unambiguous_identity_in_both_inventories() {
+    let rows = |inventory: Value| {
+        let plan = json!({"subtitle":{"inventory":inventory}});
+        crate::silo::order::caption_keys(&plan, &json!({"file_id":7}))
+    };
+    let en = json!({"combined_index":0,"sync_key":"dialogue","source":"embedded","language":"en","codec":"srt"});
+    let initial = rows(json!([en]));
+    let mut moved = en.clone();
+    moved["combined_index"] = 1.into();
+    let later = rows(json!([moved]));
+    assert_eq!(initial[0].follow(&later, true), Some(1));
+    let duplicate = rows(json!([en, moved]));
+    assert_eq!(initial[0].follow(&duplicate, true), None);
+    assert_eq!(duplicate[0].follow(&initial, true), None);
+    for bad in [json!(-1), json!("12"), json!(1.5)] {
+        let mut malformed = en.clone();
+        malformed["stream_index"] = bad;
+        let invalid = rows(json!([malformed]));
+        assert_eq!(initial[0].follow(&invalid, true), None);
+        assert_eq!(invalid[0].follow(&invalid, true), None);
+    }
+}
+
+#[test]
 fn decoded_retry_follows_the_remapped_caption_not_its_old_number() {
-    for case in ["unchanged","reordered","removed","viewer","old offer"] {
+    for case in ["unchanged","reordered","removed","viewer","old offer",
+        "shared sync","replaced","duplicate stream","hidden duplicate","old duplicate"] {
         let mut t = Trial::new();
         let mut dv = file(8,"2160p");
         let mut sdr = file(7,"1080p");
@@ -24,8 +49,15 @@ fn decoded_retry_follows_the_remapped_caption_not_its_old_number() {
         assert_eq!(start["body"]["file_id"],"7");
         let mut first = plan("s1",7,"/film");
         let spanish = json!({"combined_index":0,"stream_index":11,"source":"embedded","language":"es","codec":"srt"});
-        let english = json!({"combined_index":1,"stream_index":12,"source":"embedded","language":"en","codec":"srt"});
+        let mut english = json!({"combined_index":1,"stream_index":12,"source":"embedded","language":"en","codec":"srt"});
+        if matches!(case, "shared sync" | "replaced" | "duplicate stream" | "hidden duplicate" | "old duplicate") {
+            english["sync_key"] = "shared".into();
+        }
         first["playback_plan"]["subtitle"] = json!({"inventory":[spanish,english]});
+        if case == "old duplicate" {
+            first["playback_plan"]["subtitle"]["inventory"].as_array_mut().unwrap().push(
+                json!({"combined_index":2,"stream_index":12,"source":"embedded","codec":"unsupported"}));
+        }
         t.answer(&start,200,first);
         t.dress(1);
         t.extras(1,json!({}));
@@ -49,13 +81,27 @@ fn decoded_retry_follows_the_remapped_caption_not_its_old_number() {
             tracks[1]["combined_index"]=0.into();
         } else if case=="removed" {
             tracks[1]["language"]="fr".into();
+        } else if matches!(case, "shared sync" | "replaced") {
+            tracks[1]["stream_index"] = 13.into();
+            if case == "shared sync" {
+                tracks.as_array_mut().unwrap().push(english.clone());
+                tracks[2]["combined_index"] = 2.into();
+            }
+        } else if matches!(case, "duplicate stream" | "hidden duplicate") {
+            tracks.as_array_mut().unwrap().push(english.clone());
+            tracks[2]["combined_index"] = 2.into();
+            if case == "hidden duplicate" {
+                tracks[2]["codec"] = "unsupported".into();
+            }
         }
         second["playback_plan"]["subtitle"]=json!({"inventory":tracks});
         t.answer(&next,200,second);
         t.dress(2);
         t.extras(2,json!({}));
         assert!(t.order().local_audio);
-        let expected=match case { "unchanged"=>Some("s1"), "reordered"=>Some("s0"), _=>None };
+        let expected=match case {
+            "unchanged"=>Some("s1"), "reordered"=>Some("s0"), "shared sync"=>Some("s2"), _=>None
+        };
         assert_eq!(t.order().selected_subtitle.as_deref(),expected,"{case}");
         assert_eq!(t.order().subtitle_notice.is_some(),expected.is_none(),"{case}");
         assert!(t.films.desk.retry_caption.is_none());

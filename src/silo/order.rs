@@ -198,6 +198,7 @@ pub(super) struct CaptionKey {
     stored: Option<stored::Binding>,
     sync: Option<String>,
     stream: Option<u64>,
+    embedded_ambiguous: bool,
     sidecar: Option<[u8; 32]>,
     // Part of fast-renewal equality. A changed binding invalidates the open menu.
     pair_link: bool,
@@ -231,14 +232,17 @@ impl CaptionKey {
             let c = next.iter().find(|c| c.stored == Some(binding))?;
             return c.same_dialogue(was, &was["label"]).then(|| c.index())
         }
+        if same_file && self.embedded_ambiguous { return None }
         if same_file && next.contains(self) { return Some(self.index()) }
         if !same_file && pick::language(&was["language"]).is_none() { return None }
         next.iter().filter(|c| {
             if !c.same_dialogue(was, &was["label"]) { return false }
             if !same_file { return true }
-            if c.row["source"] != was["source"] { return false }
+            // A sync key can be shared by two tracks of the same language.
+            // It must never redirect a known stream within the same file.
+            if c.row["source"] != was["source"] || c.embedded_ambiguous || self.stream != c.stream { return false }
             if self.sync.is_some() { return self.sync == c.sync }
-            if self.stream.is_some() { return self.stream == c.stream }
+            if self.stream.is_some() { return true }
             self.ordinal == c.ordinal && self.format == c.format && c.row["label"] == was["label"]
         }).min_by_key(|c| (
             pick::variant(&c.row["language"]) != pick::variant(&was["language"]),
@@ -312,7 +316,18 @@ pub(super) fn caption_keys(plan: &Value, file: &Value) -> Vec<CaptionKey> {
     };
     let mut keys: Vec<_> = captions(plan, file).into_iter().map(|c| {
         let bound = paired::bound(plan, file, &c, &downloads, &tracks, &sync);
+        // Check the whole inventory, including tracks omitted from the menu.
+        // A unique stream is sufficient even if its sync key is shared.
+        let embedded_ambiguous = within(c.track) && {
+            if !c.track["stream_index"].is_null() {
+                c.track["stream_index"].as_u64().is_none_or(|i| !streams.contains(&i))
+            } else {
+                !c.track["sync_key"].is_null()
+                    && c.track["sync_key"].as_str().is_none_or(|k| k.trim().is_empty() || !sync.contains(k))
+            }
+        };
         CaptionKey {
+            embedded_ambiguous,
             pair_link: bound && plan["delivery"] == "original_http" && matches!(c.format.as_str(), "subrip" | "webvtt"),
             pair_stream: paired::embedded(plan, file, &c, &tracks, &streams),
             sidecar: sidecar(c.track),
