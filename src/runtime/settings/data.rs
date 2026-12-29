@@ -198,6 +198,7 @@ impl Editor {
         if !self.current(key, rev) { return }
         let Ok(rows) = self.ui.effective(&self.who, &[key]).await else { return };
         if !self.current(key, rev) || (visit_only && !self.visible()) { return }
+        if HOME_ROWS.contains(&key) && rows[key]["value"].is_null() { return }
         let value = rows[key].get("value").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| device_default(key));
         {
             let mut s = self.state.borrow_mut();

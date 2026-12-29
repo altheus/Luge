@@ -82,6 +82,18 @@ impl Editor {
 
     pub(super) fn appearance(&self, s: &State) -> Vec<Group> {
         let reduced = local::motion_reduced(&self.ui.saved().store.borrow());
+        let mut home = vec![Row::plain(json!({"key":"home-sections","kind":"value",
+            "label":"Home Sections","open":["arrange",""]}))];
+        if !self.who.temporary() && !text(&self.who.fields()["profileId"]).is_empty() {
+            for (key, label) in HOME_ROWS.into_iter().zip(["Next Up on Home", "Show new episodes first", "Hide watched items on Home"]) {
+                let Some(field) = s.field(key) else { continue };
+                if s.remote(key) && list(&field["allowed_scopes"]).iter().any(|scope| scope=="profile")
+                    && (if key == HOME_ROWS[0] { matches!(s.values[key].as_str(), Some("combined" | "separate")) }
+                        else { s.values[key].is_boolean() }) {
+                    home.extend(s.plain(key, label));
+                }
+            }
+        }
         let mut titles = vec![];
         if s.has(ART) {
             let show = s.values[ART] != false;
@@ -94,8 +106,7 @@ impl Editor {
                 Row::toggle(key, label, s.values[key] == true, Action::Spoiler(key))
             }).collect();
         vec![
-            Group::new("Home", vec![Row::plain(json!({"key":"home-sections","kind":"value",
-                "label":"Home Sections","open":["arrange",""]}))]),
+            Group::new("Home", home),
             Group::new("Accessibility", vec![Row::toggle("reduce-motion", "Reduce Motion", reduced,
                 Action::Local("reduce-motion", json!(!reduced)))]),
             Group::new("Title Pages", titles),

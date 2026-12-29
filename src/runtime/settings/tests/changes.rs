@@ -8,6 +8,52 @@ fn overrides(app: &Rc<Settings>, keys: &[&str]) {
 fn answer(f: &mut Fixture, id: u64) { f.answer(id, 204, Value::Null); }
 
 #[test]
+fn home_rows_follow_each_profile_without_changing_the_player_or_confirming_failed_saves() {
+    let mode = "ui.next_up_mode";
+    let latest = "ui.next_up_new_releases_first";
+    let watched = "home.hide_watched_items";
+    for (profile, prior, next, label) in [
+        ("one","combined","separate","Separate row"), ("two","separate","combined","With Continue Watching")
+    ] {
+        let (mut f, app, services) = ready();
+        if profile == "two" {
+            switch(&f);
+            app.owner.replace(Some(app.ui.session().unwrap()));
+        }
+        let editor = app.editor().unwrap();
+        let who = app.ui.session().unwrap();
+        services.browse.with_home_cache(&who, |cache| {
+            cache.store(&app.ui.saved().store.borrow(), who.fields(), vec![json!({"id":"cw","items":[{"Id":"paused"}]})], 1);
+        }).unwrap();
+        let start = prior == "separate";
+        for (key,value) in [(mode,json!(prior)),(latest,json!(start)),(watched,json!(start))] {
+            let rev = editor.state.borrow().revision(key);
+            editor.spawn(move |e| async move { e.reread(key,rev,true).await });
+            let id = fetch(&mut f, "GET", &format!("/settings/values/effective?keys={key}")).0;
+            f.answer(id,200,json!({"items":[{"key":key,"value":value,"source":"profile"}]}));
+        }
+        assert_eq!(row(&page(&app),latest)["on"],start);
+        for (key,value) in [(mode,json!(next)),(latest,json!(!start)),(watched,json!(!start))] {
+            ok(&app,key);
+            if key == mode { choose(&app,label); }
+            let (id, body) = fetch(&mut f,"PUT",&format!("/settings/values/{key}?scope=profile&profile_id={profile}"));
+            assert_eq!(body,json!({"value":value}));
+            if key == watched {
+                f.answer(id,403,json!({}));
+                assert_eq!(row(&page(&app),key)["on"],start);
+                ok(&app,key);
+                let retry = fetch(&mut f,"PUT",&format!("/settings/values/{key}?scope=profile&profile_id={profile}")).0;
+                answer(&mut f,retry);
+            } else { answer(&mut f,id); }
+            assert_eq!(app.state.borrow().values[key],value);
+        }
+        assert!(services.browse.cached_home_rails(&who).is_none());
+        for key in NEXT { assert_eq!(app.state.borrow().values[key],true); }
+        assert!(f.io.take().is_none());
+    }
+}
+
+#[test]
 fn no_limit_is_a_value_but_use_profile_is_an_idempotent_delete() {
     let (mut f, app, _) = ready();
     app.state.borrow_mut().values[RATE] = json!(10000);
