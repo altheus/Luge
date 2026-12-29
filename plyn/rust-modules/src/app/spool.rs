@@ -475,11 +475,11 @@ impl Report {
         Event::Progress { order_id: self.id.clone(), at_ms: self.at_ms, state }
     }
 
-    fn fail(&mut self, why: Failure, message: String, renewal_rejected: bool) -> Option<Event> {
+    fn fail(&mut self, why: Failure, message: String, renewal_rejected: bool, attempted_audio: Option<String>) -> Option<Event> {
         if std::mem::replace(&mut self.failed, true) {
             return None;
         }
-        Some(Event::Failed { order_id: self.id.clone(), at_ms: self.at_ms, why, message, renewal_rejected })
+        Some(Event::Failed { order_id: self.id.clone(), at_ms: self.at_ms, why, message, renewal_rejected, attempted_audio })
     }
 
     /// `None` while the same wish still waits for its answer. The viewer's own doesn't wait for one
@@ -509,11 +509,12 @@ impl Report {
         // The accepted replacement could not be spliced into this reader.
         // Luge owns the new address and reopens it at the last shown position.
         if seen.reopen {
-            out.extend(self.fail(Failure::Network, "The film needs to reopen on the new connection.".into(), true));
+            out.extend(self.fail(Failure::Network, "The film needs to reopen on the new connection.".into(), true, None));
             return out;
         }
         if let Some((why, message)) = &seen.failure {
-            out.extend(self.fail(*why, message.clone(), false));
+            let attempted = if *why == Failure::Passthrough { seen.tracks.0.clone() } else { None };
+            out.extend(self.fail(*why, message.clone(), false, attempted));
             return out;
         }
         // Before the first picture the place is the one the order asked for.
@@ -1000,7 +1001,7 @@ impl Spool {
     /// The film can't go on without the link the web app doesn't have.
     fn no_link(&mut self, app: &mut App, message: String) {
         self.stop(app);
-        if let Some(event) = self.report.fail(Failure::Network, message.clone(), false) {
+        if let Some(event) = self.report.fail(Failure::Network, message.clone(), false, None) {
             self.emit(event);
         }
         self.sentence = Some(Sentence { text: message, last: false });
@@ -1192,7 +1193,7 @@ impl Spool {
 
     fn refuse_passthrough(&mut self, app: &mut App, order: &Order) {
         self.report = Report::new(order);
-        if let Some(event) = self.report.fail(Failure::Passthrough, "eARC passthrough unavailable.".into(), false) {
+        if let Some(event) = self.report.fail(Failure::Passthrough, "eARC passthrough unavailable.".into(), false, order.selected_audio.clone()) {
             self.emit(event);
         }
         self.to_pages(app);
@@ -1656,6 +1657,9 @@ mod tests {
             let events = r.frame(2000,&s);
             assert_eq!(events.iter().any(|e| matches!(e, Event::Tracks { audio:Some(a), .. } if a=="a99")),!fail);
             assert_eq!(events.iter().any(|e| matches!(e, Event::Failed { .. })),fail);
+            if fail {
+                assert!(matches!(&events[..], [Event::Failed { attempted_audio:Some(id), .. }] if id == "a99"));
+            }
         }
     }
 

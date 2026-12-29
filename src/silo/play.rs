@@ -1053,7 +1053,7 @@ impl Play {
         if self.started { self.pause_request = None }
         // An in-place renewal or a refused change leaves the original seek alone.
         self.pending_seek = None;
-        if let Some((order, why)) = self.failed_meanwhile.take() { if order == self.order_id { self.failed(desk, now, why) } }
+        if let Some((order, why)) = self.failed_meanwhile.take() { if order == self.order_id { self.failed(desk, now, why, None) } }
     }
     fn no_plan(&mut self, desk: &mut Desk, now: u64, said: Answer) {
         let Some(job) = self.job.take() else { return };
@@ -1077,7 +1077,7 @@ impl Play {
             Then::Node(failure) => {
                 desk.log(format!("no file from the main server: {why}"));
                 // No answer says nothing about the file.
-                if away { self.leave(desk, now, Some(LOST)) } else { self.failed_meanwhile = None; self.failed(desk, now, failure) }
+                if away { self.leave(desk, now, Some(LOST)) } else { self.failed_meanwhile = None; self.failed(desk, now, failure, None) }
             }
             Then::Switch { was, back: false } => {
                 desk.log(format!("no other file: {why}"));
@@ -1346,7 +1346,10 @@ impl Play {
                 self.ended = true;
                 self.wish = Some((Go::End, self.order_id.clone()))
             }
-            Event::Failed { why, .. } => { desk.log(format!("failed: {why:?}")); self.failed(desk, now, *why) }
+            Event::Failed { why, attempted_audio, .. } => {
+                desk.log(format!("failed: {why:?}"));
+                self.failed(desk, now, *why, attempted_audio.as_deref())
+            }
         }
     }
     pub(super) fn secondary_subtitle(&self) -> Option<String> { self.paired.map(order::Pair::id) }
@@ -1471,12 +1474,21 @@ impl Play {
     }
     /// Before the first picture a delivery node that can't be reached looks like a file that can't be played, so the main
     /// server is asked for the same file, once.
-    fn failed(&mut self, desk: &mut Desk, now: u64, why: Failure) {
+    fn failed(&mut self, desk: &mut Desk, now: u64, why: Failure, attempted_audio: Option<&str>) {
         // Receiver loss says nothing about the video, server or delivery node.
         // Finish the exact order before offering an explicit, local-only retry.
         if why == Failure::Passthrough {
             let file = id(&self.file["file_id"]);
-            let sound = self.sound.or_else(|| self.active.as_ref()?.sound());
+            // After a live switch the last acknowledged mix can still be
+            // the old one. Identify the failed route without saving it.
+            let sound = match attempted_audio {
+                Some(key) => self.order.as_ref().and_then(|order| {
+                    let at = order::number(key)?;
+                    (key == order::sound_id(at) && order.audio.iter().any(|t| t.id == key)).then_some(at)
+                }),
+                None if !self.started => self.sound.or_else(|| self.active.as_ref()?.sound()),
+                None => None,
+            };
             let mix = p7::mix(&self.file, sound);
             if file.is_empty() || self.ordered_file != file || self.order.is_none() || self.busy()
                 || mix.is_null() || self.converting() || self.open.get("localAudio").is_some()

@@ -122,3 +122,27 @@ fn audio(index: i64, track: &Value) -> Value {
     if !signature.is_empty() { value["track_signature"] = Value::Object(signature); }
     value
 }
+
+#[cfg(test)]
+#[test]
+fn a_reordered_series_mix_must_survive_the_real_preference_wire_format() {
+    for (field, a, b) in [
+        ("audio_description", json!(false), json!(true)),
+        ("profile", json!("DTS-HD MA"), json!("DTS")),
+        ("sample_rate", json!(48000), json!(96000)),
+        ("commentary", json!(true), json!(false)),
+    ] {
+        let mut chosen = json!({"codec":"dts","title":"English","language":"en","channels":6});
+        let mut other = chosen.clone();
+        chosen[field] = a.clone();
+        other[field] = b;
+        let mut sent = audio(0, &chosen);
+        let episode = json!({"audio_tracks":[other, chosen]});
+        // The server's audio preference contract cannot store these fields.
+        // Its reduced signature must not turn a reorder into a false match.
+        assert!(sent["track_signature"].get(field).is_none());
+        assert_eq!(super::pick::saved_sound(&episode, &sent), None, "{field}");
+        sent["track_signature"][field] = a;
+        assert_eq!(super::pick::saved_sound(&episode, &sent), Some(1), "{field}");
+    }
+}

@@ -87,7 +87,7 @@ impl Trial {
     fn picture(&mut self) { let order_id = self.order().id.clone(); self.event(Event::Started { order_id, at_ms: 43_000, took: Default::default() }) }
     fn progress(&mut self, at_ms: u64, state: State) { let order_id = self.order().id.clone(); self.event(Event::Progress { order_id, at_ms, state }) }
     fn wants(&mut self, what: Want, auto: bool) { let order_id = self.order().id.clone(); self.event(Event::Wanted { order_id, at_ms: 100_000, what, auto, reason: None }) }
-    fn fails(&mut self, why: Failure) { let order_id = self.order().id.clone(); self.event(Event::Failed { order_id, at_ms: 0, why, renewal_rejected: false, message: String::new() }) }
+    fn fails(&mut self, why: Failure) { let order_id = self.order().id.clone(); self.event(Event::Failed { order_id, at_ms: 0, why, attempted_audio: None, renewal_rejected: false, message: String::new() }) }
 }
 fn file(id: u64, resolution: &str) -> Value { json!({ "file_id": id.to_string(), "resolution": resolution, "codec_video": "hevc", "audio_tracks": [{ "language": "en", "codec": "ac3" }, { "language": "de", "codec": "ac3" }] }) }
 fn plan(session: &str, file: u64, url: &str) -> Value {
@@ -100,7 +100,7 @@ fn passthrough_refusal_stops_once_and_never_asks_the_server_to_convert() {
     let mut t = Trial::playing("/file");
     let old = t.order().id.clone();
     t.event(Event::Failed { order_id: "stale".into(), at_ms: 0, why: Failure::Passthrough,
-        renewal_rejected: false, message: String::new() });
+        attempted_audio: None, renewal_rejected: false, message: String::new() });
     assert!(t.quiet("/playback/s1"));
     t.fails(Failure::Passthrough);
     let offer = t.over().clone();
@@ -110,7 +110,7 @@ fn passthrough_refusal_stops_once_and_never_asks_the_server_to_convert() {
     assert_eq!(offer["at"], 43.0);
     assert!(offer.get("offerConversion").is_none() && offer.get("offerP81").is_none());
     t.event(Event::Failed { order_id: old, at_ms: 0, why: Failure::Passthrough,
-        renewal_rejected: false, message: String::new() });
+        attempted_audio: None, renewal_rejected: false, message: String::new() });
     assert_eq!(t.player.iter().filter(|c| matches!(c, Command::Stop)).count(), 1);
     assert_eq!(t.asked("/playback/s1")["method"], "DELETE");
     assert!(t.quiet("/playback/s1"));
@@ -901,7 +901,7 @@ fn a_phone_sees_and_changes_what_plays() {
 fn what_another_film_still_says_is_not_heard() {
     let mut t = Trial::playing("/f");
     t.event(Event::Closing { order_id: Some("old".into()), at_ms: 1, exit_app: false });
-    t.event(Event::Failed { order_id: "old".into(), at_ms: 1, why: Failure::Decoder, renewal_rejected: false, message: String::new() });
+    t.event(Event::Failed { order_id: "old".into(), at_ms: 1, why: Failure::Decoder, attempted_audio: None, renewal_rejected: false, message: String::new() });
     assert!(!t.pages.iter().any(|p| p["is"] == "over"));
 }
 

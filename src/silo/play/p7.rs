@@ -62,7 +62,9 @@ pub(super) fn compatible(file: &Value, plan: &Value) -> bool {
 pub(super) fn mix(file: &Value, at: Option<i64>) -> Value {
     let Some((_, track)) = at.and_then(|n| pick::audio_row(file, n)) else { return Value::Null };
     json!([track["codec"], track["profile"], track["channels"], track["layout"],
-        track["language"], track["title"], track["embedded_title"], track["commentary"], track["is_commentary"]])
+        track["language"], track["title"], track["embedded_title"], track["commentary"], track["is_commentary"],
+        track["sample_rate"], track["audio_description"], track["descriptive"], track["is_descriptive"],
+        track["hearing_impaired"], track["label"]])
 }
 
 impl Play {

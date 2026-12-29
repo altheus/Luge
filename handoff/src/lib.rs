@@ -645,6 +645,10 @@ pub enum Event {
         at_ms: u64,
         why: Failure,
         message: String,
+        /// A failed carrier may belong to a live switch that never reached
+        /// its first picture. Retry identity only, never a track receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempted_audio: Option<String>,
         /// The replacement cannot safely reuse held bytes. A transport outage leaves this false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         renewal_rejected: bool,

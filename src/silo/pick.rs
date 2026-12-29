@@ -358,7 +358,38 @@ pub(crate) fn saved_sound(file: &Value, pref: &Value) -> Option<i64> {
     let signature = &pref["track_signature"];
     if signature.as_object().is_none_or(|fields| fields.is_empty()) { return None }
     let row = usize::try_from(pref["audio_track_index"].as_u64()?).ok()?;
-    resolve(signature, row, file)
+    // The preference endpoint stores a smaller signature than Watch. Filter
+    // by everything it returned before using the episode's original ordinal.
+    // Two otherwise identical rows can differ in role or receiver format.
+    const ROLES: &[&str] = &["audio_description", "descriptive", "is_descriptive",
+        "hearing_impaired", "commentary", "is_commentary"];
+    let tracks = list(&file["audio_tracks"]);
+    let known_only = tracks.iter().any(known);
+    let mut selected: Option<(usize, &Value)> = None;
+    let mut duplicate = false;
+    for (n, track) in tracks.iter().enumerate() {
+        if (known_only && !known(track)) || spoken(signature) != spoken(track)
+            || variant(&signature["language"]) != variant(&track["language"])
+            || ["codec", "profile", "layout", "title", "embedded_title", "label"].iter()
+                .any(|&k| !text(&signature[k]).is_empty() && low(&signature[k]) != low(&track[k]))
+            || ["channels", "sample_rate"].iter().any(|&k| !signature[k].is_null()
+                && (num(&signature[k]).is_none() || num(&signature[k]) != num(&track[k])))
+            || ROLES.iter().any(|&k| !signature[k].is_null() && signature[k] != track[k]) {
+            continue
+        }
+        if let Some((_, first)) = selected {
+            if !identical(first, track) || ROLES.iter().any(|&k| first[k] != track[k])
+                || ["profile", "sample_rate", "label"].iter().any(|&k| first[k] != track[k]) {
+                return None
+            }
+            duplicate = true;
+        }
+        if selected.is_none() || n == row { selected = Some((n, track)); }
+    }
+    let (n, track) = selected?;
+    if (duplicate && n != row) || comments(signature) != comments(track) { return None }
+    let at = super::index(track, n);
+    (audio_row(file, at)?.0 == n).then_some(at)
 }
 
 /// The file's subtitles by the numbers a session gives them: those beside the file first, then those in it.

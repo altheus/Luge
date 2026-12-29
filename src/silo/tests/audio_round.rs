@@ -10,6 +10,38 @@ fn report(t: &mut Trial, at: i64) {
 }
 
 #[test]
+fn failed_live_switch_retries_only_the_attempted_mix_and_never_acknowledges_it() {
+    for phone in [false, true] {
+        for presented in [false, true] {
+            let mut t = Trial::playing("/f");
+            t.picture();
+            if phone { assert!(pick(&mut t, 1).is_null()); }
+            if presented { report(&mut t, 1); }
+            let writes = t.pages.iter().filter(|p| p["is"] == "sound").count();
+            t.event(serde_json::from_value(json!({"is":"failed", "order_id":t.order().id, "at_ms":44000,
+                "why":"passthrough", "attempted_audio":"a1", "message":"unavailable"})).unwrap());
+            assert_eq!(t.over()["offerLocalAudio"], "8");
+            assert_eq!(t.over()["sound"], 1, "retry the selected mix only");
+            assert_eq!(t.over()["audioMix"][4], "de");
+            assert_eq!(t.pages.iter().filter(|p| p["is"] == "sound").count(), writes);
+            assert_eq!(writes, usize::from(presented));
+        }
+    }
+}
+
+#[test]
+fn live_passthrough_failure_cannot_guess_a_mix_from_the_previous_picture() {
+    for audio in [json!(null), json!("a44"), json!("s1"), json!("a01")] {
+        let mut t = Trial::playing("/f");
+        t.picture();
+        t.event(serde_json::from_value(json!({"is":"failed", "order_id":t.order().id, "at_ms":44000,
+            "why":"passthrough", "attempted_audio":audio, "message":"unavailable"})).unwrap());
+        assert!(t.over().get("offerLocalAudio").is_none());
+        assert!(!t.pages.iter().any(|p| p["is"] == "sound"));
+    }
+}
+
+#[test]
 fn a_phone_choice_made_before_the_picture_waits_for_the_exact_opening_mix() {
     for (heard,writes) in [(0,0), (1,1)] {
         let mut t = Trial::playing("/f");
