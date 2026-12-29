@@ -140,13 +140,7 @@ pub(super) fn mode(ui: &Ui) -> &'static str {
 /// makes its own fresh decision at Play, including when setup is declined.
 pub(super) fn eligible(file: &Value, choices: &Value, mode: &str, link: Link) -> bool {
     if !link.ready() || !matches!(mode, "" | "auto" | "dts" | "dts_truehd") { return false }
-    let Some(rows) = file["audio_tracks"].as_array() else { return false };
-    let index = choices["audioIndex"].as_i64().or_else(|| file["effective_audio_track_index"].as_i64());
-    let track = if let Some(index) = index {
-        rows.iter().enumerate().find(|(i, row)| row["index"].as_i64().unwrap_or(*i as i64) == index).map(|(_, row)| row)
-    } else {
-        rows.iter().find(|row| row["default"] == true).or_else(|| rows.first())
-    };
+    let track = crate::silo::setup_audio(file, choices);
     track.is_some_and(|row| candidate(row, mode) && link.supports(
         row["codec"].as_str().unwrap_or_default(), row["channels"].as_i64().unwrap_or_default()))
 }
@@ -612,6 +606,30 @@ mod tests {
             c.cancel();
             assert_eq!(token.load(Ordering::Acquire),action == Action::Remove);
         }
+    }
+
+    #[test]
+    fn setup_uses_the_players_unique_stream_on_the_opened_copy() {
+        let link = Link { output:Output::Earc,pass_through:true,dts_hd:0,true_hd:8 };
+        let mut file = json!({"file_id":11,"audio_tracks":[
+            {"index":8.0,"codec":"truehd","channels":8,"default":true},
+            {"index":0,"codec":"ac3","channels":6}]});
+        let offer = |file:&Value,choices:Value| eligible(file,&choices,"auto",link);
+        assert!(!offer(&file,json!({"audioIndex":0})));
+        assert!(offer(&file,json!({"audioIndex":8.0})));
+        assert!(!offer(&file,json!({"fileId":12,"audioIndex":8})));
+        assert!(!offer(&file,json!({"audioIndex":0.5})));
+        assert!(!offer(&file,json!({"audioIndex":"8"})));
+        file["effective_audio_track_index"] = json!(0.0);
+        assert!(!offer(&file,json!({})));
+        file["audio_tracks"][0]["index"] = json!(0);
+        assert!(!offer(&file,json!({"audioIndex":0})));
+        assert!(!offer(&file,json!({})));
+        file["audio_tracks"][1]["index"] = json!(4);
+        file["audio_tracks"][0]["index"] = Value::Null;
+        assert!(offer(&file,json!({"audioIndex":0})));
+        file["audio_tracks"][0]["index"] = json!("invalid");
+        assert!(!offer(&file,json!({"audioIndex":0})));
     }
 
     #[test]
