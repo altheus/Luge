@@ -10,6 +10,79 @@ fn report(t: &mut Trial, at: i64) {
 }
 
 #[test]
+fn failed_live_switch_retries_only_the_attempted_mix_and_never_acknowledges_it() {
+    for phone in [false, true] {
+        for presented in [false, true] {
+            let mut t = Trial::playing("/f");
+            t.picture();
+            if phone { assert!(pick(&mut t, 1).is_null()); }
+            if presented { report(&mut t, 1); }
+            let writes = t.pages.iter().filter(|p| p["is"] == "sound").count();
+            t.event(serde_json::from_value(json!({"is":"failed", "order_id":t.order().id, "at_ms":44000,
+                "why":"passthrough", "attempted_audio":"a1", "message":"unavailable"})).unwrap());
+            assert_eq!(t.over()["offerLocalAudio"], "8");
+            assert_eq!(t.over()["sound"], 1, "retry the selected mix only");
+            assert_eq!(t.over()["audioMix"][4], "de");
+            assert_eq!(t.pages.iter().filter(|p| p["is"] == "sound").count(), writes);
+            assert_eq!(writes, usize::from(presented));
+        }
+    }
+}
+
+#[test]
+fn live_passthrough_failure_cannot_guess_a_mix_from_the_previous_picture() {
+    for audio in [json!(null), json!("a44"), json!("s1"), json!("a01")] {
+        let mut t = Trial::playing("/f");
+        t.picture();
+        t.event(serde_json::from_value(json!({"is":"failed", "order_id":t.order().id, "at_ms":44000,
+            "why":"passthrough", "attempted_audio":audio, "message":"unavailable"})).unwrap());
+        assert!(t.over().get("offerLocalAudio").is_none());
+        assert!(!t.pages.iter().any(|p| p["is"] == "sound"));
+    }
+}
+
+#[test]
+fn a_phone_choice_made_before_the_picture_waits_for_the_exact_opening_mix() {
+    for (heard,writes) in [(0,0), (1,1)] {
+        let mut t = Trial::playing("/f");
+        let old = t.order().id.clone();
+        assert_eq!(pick(&mut t, 1), Value::Null);
+        assert_ne!(t.order().id, old);
+        assert_eq!(t.order().selected_audio.as_deref(), Some("a1"));
+        assert!(t.order().keep_audio);
+        t.picture();
+        t.event(Event::AudioObserved { order_id:old, audio:"a1".into() });
+        assert!(!t.pages.iter().any(|p| p["is"] == "sound"));
+        for _ in 0..2 {
+            t.event(Event::AudioObserved { order_id:t.order().id.clone(), audio:format!("a{heard}") });
+        }
+        assert_eq!(t.pages.iter().filter(|p| p["is"] == "sound").count(),writes);
+        assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"], heard);
+    }
+}
+
+#[test]
+fn a_refused_return_allows_the_previous_pick_to_be_acknowledged() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    for index in [1,0] { assert!(pick(&mut t,index).is_null()); }
+    t.event(Event::AudioRefused { order_id:t.order().id.clone(), audio:"a0".into() });
+    report(&mut t,1);
+    assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"],1);
+    assert_eq!(t.pages.iter().filter(|p| p["is"] == "sound").count(),1);
+}
+
+#[test]
+fn an_in_place_renewal_does_not_consume_the_observed_mix() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    t.wants(Want::NewLink,false);
+    t.event(Event::AudioObserved { order_id:t.order().id.clone(), audio:"a1".into() });
+    assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"],1);
+    assert!(!t.pages.iter().any(|p| p["is"] == "sound"));
+}
+
+#[test]
 fn phone_echo_cannot_revert_a_b_a_but_the_next_local_press_can() {
     let mut t = Trial::playing("/f");
     t.picture();
@@ -21,7 +94,32 @@ fn phone_echo_cannot_revert_a_b_a_but_the_next_local_press_can() {
     report(&mut t, 0);
     let picks: Vec<_> = t.pages.iter().filter(|v| v["is"] == "sound")
         .map(|v| v["index"].as_i64().unwrap()).collect();
-    assert_eq!(picks, [1, 0, 1, 0]);
+    assert_eq!(picks, [1, 0], "only confirmed changes write the preference");
+}
+
+#[test]
+fn an_automatic_sibling_updates_the_phone_without_saving_or_swallowing_the_next_pick() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    let order = t.order().id.clone();
+    let writes = |t: &Trial| t.pages.iter().filter(|v| v["is"] == "sound").count();
+    for (id,mix) in [("retired","a1"),(&*order,"a99"),(&*order,"s1")] {
+        t.event(Event::AudioObserved { order_id:id.into(), audio:mix.into() });
+        assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"], 0);
+    }
+    t.event(Event::AudioObserved { order_id:order.clone(), audio:"a1".into() });
+    assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"], 1);
+    assert_eq!(writes(&t),0);
+    assert_eq!(pick(&mut t, 0), Value::Null);
+    assert!(matches!(t.player.last(), Some(Command::Tracks { audio:Some(a), .. }) if a == "a0"));
+    assert_eq!(writes(&t),0);
+    report(&mut t,1);
+    assert_eq!(writes(&t),0, "a refused pick must not be remembered");
+    assert_eq!(pick(&mut t,0),Value::Null);
+    report(&mut t,0);
+    report(&mut t,0);
+    assert_eq!(writes(&t),1);
+    assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"], 0);
 }
 
 #[test]
@@ -37,6 +135,32 @@ fn untagged_move_duplicate_position_and_embedded_commentary_have_distinct_outcom
     let comment = json!({"language":"eng","codec":"ac3","embedded_title":"Director commentary"});
     assert_eq!(same_sound(&file(&main,&a), &file(&comment,&c), Some(1)), None);
     assert_eq!(same_sound(&file(&main,&a), &file(&main,&main), Some(1)), None);
+}
+
+#[test]
+fn only_an_explicit_or_remembered_opening_mix_disables_automatic_siblings() {
+    for source in ["options", "series", "automatic"] {
+        let mut t = Trial::new();
+        let mut choices = json!({});
+        if source == "options" { choices = json!({"fileId":"8", "audioIndex":0}) }
+        t.open(1, json!({"choices":choices}));
+        t.server();
+        let mut movie = file(8, "2160p");
+        movie["audio_tracks"] = json!([
+            {"language":"en","codec":"truehd","channels":8,"sample_rate":48000,"default":true},
+            {"language":"en","codec":"ac3","channels":6,"sample_rate":48000}
+        ]);
+        let mut message = json!({"do":"watch","n":1,"watch":{"versions":[movie]}});
+        if source == "series" { message["savedAudio"] = 0.into(); }
+        t.tell(message);
+        let start = t.asked("/start");
+        t.answer(&start, 200, plan("s1", 8, "/f"));
+        t.dress(1);
+        t.extras(1, json!({}));
+        assert_eq!(t.order().selected_audio.as_deref(), Some("a0"));
+        assert_eq!(t.order().keep_audio, source != "automatic", "{source}");
+        assert!(!t.order().local_audio, "this is not a request to decode");
+    }
 }
 
 #[test]
@@ -56,6 +180,7 @@ fn saved_sparse_mix_drives_dress_and_player_even_if_original_plan_defaults_to_fi
     t.dress(1);
     t.extras(1, json!({}));
     assert_eq!(t.order().selected_audio.as_deref(), Some("a9"));
+    assert!(t.order().keep_audio);
 }
 
 #[test]

@@ -21,10 +21,20 @@ impl Editor {
                 "This profile shares the title artwork choice across devices."
             } else { "This TV has its own title artwork choice." },
             QUALITY => return Some(resolution_words(&s.value(QUALITY))),
+            "picture-output" => "See which formats the TV reports and how your HDR and Dolby Vision choices affect playback.",
+            #[cfg(feature = "player")]
+            "receiver-output" => {
+                use crate::runtime::lossless;
+                lossless::reason(lossless::status(), lossless::mode(&self.ui))
+            }
+            #[cfg(feature = "player")]
+            "lossless-access" => "Optional setup for supported rooted TVs. It won’t change LG sound settings.",
+            #[cfg(feature = "player")]
+            "lossless-remove" => "Turn off automatic repair and remove only the files and access Luge created.",
             "force-audio-passthrough" => match local::local_force_audio_passthrough(&self.ui.saved().store.borrow()) {
                 "off" => "Decode DTS and TrueHD on the TV or in the player.",
-                "dts" => "Send DTS-HD directly. The TV handles plain DTS. An amplifier without DTS-HD support may stay silent.",
-                "dts_truehd" => "Send both DTS-HD and TrueHD directly. Check that the amplifier supports both formats to avoid silence.",
+                "dts" => "Require a compatible receiver for DTS. If it’s unavailable, choose decoded audio or go back.",
+                "dts_truehd" => "Require passthrough for DTS and TrueHD. If unavailable, choose decoded audio or go back.",
                 _ => "Check what the TV and amplifier support before sending DTS-HD or TrueHD unchanged.",
             },
             META => "Choose the language Silo should look for when filling in title details and artwork.",
@@ -51,8 +61,8 @@ impl Editor {
             REWIND => "Replay a few seconds for context when you resume.",
             PASSOUT => "Choose how many consecutive episodes play before a check-in.",
             "missing-episodes" => "Show gaps for episodes that have aired but are absent from this library.",
-            HDR => "Use HDR for supported video on this TV.",
-            VISION => "Use Dolby Vision for compatible files on this TV.",
+            HDR => crate::runtime::picture::hdr_help(self.ui.video_settings(&self.who)),
+            VISION => crate::runtime::picture::dv_help(self.ui.video_settings(&self.who)),
             "reset-playback" => "Remove playback overrides for this TV. Keep subtitle and hardware choices.",
             "playback-advanced" => "Adjust picture formats and amplifier output.",
             "playback-advanced-back" => "Return to the main playback controls.",

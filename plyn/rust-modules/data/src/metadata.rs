@@ -1085,20 +1085,7 @@ impl Stream {
     /// substring check (which would misclassify e.g. `"main"`). The demuxer still verifies the
     /// EXSS syncword `0x64 0x58 0x20 0x25` on the packet bytes. See `docs/pms-api.md`.
     pub fn has_dts_extension(&self) -> bool {
-        let codec = self.codec.to_ascii_lowercase();
-        if matches!(
-            codec.as_str(),
-            "dtshd" | "dts-hd" | "dts_hd" | "dtsma" | "dts-ma" | "dts_ma" | "dca-ma" | "dca_ma" | "dts:x" | "dtsx"
-        ) {
-            return true;
-        }
-        if !matches!(codec.as_str(), "dts" | "dca") {
-            return false;
-        }
-        let profile = self.profile.to_ascii_lowercase();
-        profile
-            .split(|c: char| c.is_whitespace() || matches!(c, '+' | '-' | '/'))
-            .any(|tok| matches!(tok, "ma" | "hra" | "dts:x" | "dtsx" | "x" | "hd"))
+        plx_os::devcaps::has_dts_extension(&self.codec, &self.profile)
     }
 }
 

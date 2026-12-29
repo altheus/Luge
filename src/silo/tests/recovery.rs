@@ -800,7 +800,7 @@ fn fast_node_reopen_keeps_pause_audio_and_caption_identity_or_off() {
         assert_eq!(t.player.last(), Some(&Command::Pause));
         assert!(t.order().media.url.0.ends_with("main?st=2"));
         t.answer(&req, 200, plan("s1",8,"/duplicate"));
-        t.event(Event::Failed { order_id:old, at_ms:0, why:Failure::Network, renewal_rejected:true, message:String::new() });
+        t.event(Event::Failed { order_id:old, at_ms:0, why:Failure::Network, attempted_audio:None, renewal_rejected:true, message:String::new() });
         assert!(t.quiet("/replan") && t.quiet("/start") && t.orders() == 2);
     }
 }
@@ -823,7 +823,7 @@ fn fast_node_origin_failure_returns_to_normal_recovery_and_never_blames_it() {
 
 fn rejected(t: &mut Trial) {
     t.event(Event::Failed { order_id:t.order().id.clone(), at_ms:0, why:Failure::Network,
-        renewal_rejected:true, message:String::new() });
+        attempted_audio:None, renewal_rejected:true, message:String::new() });
 }
 
 #[test]
@@ -840,7 +840,7 @@ fn fast_node_only_the_accepted_order_can_reject_its_renewal_even_after_a_long_pa
     assert_eq!((t.orders(),t.order().start_ms), (2,45_200));
     assert_eq!(t.player.last(), Some(&Command::Pause));
     t.event(Event::Failed { order_id:old, at_ms:99_000, why:Failure::Network,
-        renewal_rejected:true, message:String::new() });
+        attempted_audio:None, renewal_rejected:true, message:String::new() });
     assert!(t.quiet("/replan") && t.orders() == 2);
 }
 

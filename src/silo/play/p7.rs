@@ -39,12 +39,24 @@ pub(super) fn limit_request(body: &mut Value, local: bool) {
     }
 }
 
+// Missing fields can be supplied by the playback plan. Explicit conflicting
+// metadata disqualifies this copy before comparison or advertisement.
+pub(super) fn plausible(file: &Value) -> bool {
+    let track = &file["video_tracks"][0];
+    let base = &track["dv_bl_compat_id"];
+    (base.is_null() || matches!(num(base), Some(1.0 | 6.0)))
+        && (track["dv_el_present"].is_null() || track["dv_el_present"] == true)
+        && [&track["codec"], &file["codec_video"]].into_iter()
+            .all(|c| c.is_null() || c.as_str().is_some_and(|s| s.is_empty() || s.eq_ignore_ascii_case("hevc")))
+        && !text(&file["dynamic_range"]).eq_ignore_ascii_case("sdr")
+}
+
 pub(super) fn compatible(file: &Value, plan: &Value) -> bool {
     let v = order::video(plan, file);
     let t = &file["video_tracks"][0];
     let s = &plan["source"];
     let Some(d) = v.dolby_vision else { return false };
-    v.codec == "hevc" && d.profile == 7 && d.enhancement_layer && matches!(d.bl_compat_id, 1 | 6)
+    plausible(file) && v.codec == "hevc" && d.profile == 7 && d.enhancement_layer && matches!(d.bl_compat_id, 1 | 6)
         && [&t["dv_profile"], &s["dolby_vision_profile"]].into_iter()
             .all(|p| p.is_null() || num(p) == Some(7.0))
         && [&t["dv_bl_compat_id"], &s["dv_bl_compat_id"]].into_iter()
@@ -62,7 +74,9 @@ pub(super) fn compatible(file: &Value, plan: &Value) -> bool {
 pub(super) fn mix(file: &Value, at: Option<i64>) -> Value {
     let Some((_, track)) = at.and_then(|n| pick::audio_row(file, n)) else { return Value::Null };
     json!([track["codec"], track["profile"], track["channels"], track["layout"],
-        track["language"], track["title"], track["embedded_title"], track["commentary"], track["is_commentary"]])
+        track["language"], track["title"], track["embedded_title"], track["commentary"], track["is_commentary"],
+        track["sample_rate"], track["audio_description"], track["descriptive"], track["is_descriptive"],
+        track["hearing_impaired"], track["label"]])
 }
 
 impl Play {

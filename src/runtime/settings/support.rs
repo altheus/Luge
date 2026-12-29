@@ -175,6 +175,15 @@ impl Editor {
             "buttons":buttons,"at":if toggle { at } else { 0 }}), actions));
     }
 
+    pub(super) fn picture_output(&self) {
+        use crate::runtime::picture;
+        let saved = self.ui.video_settings(&self.who);
+        self.over(Sheet::new(json!({"kind":"read","title":"Picture output","parts":[
+            ["HDR",picture::hdr_help(saved),""],
+            ["Dolby Vision",picture::dv_help(saved),""]],
+            "buttons":[button("Done")]}), vec![Action::Close]));
+    }
+
     pub(super) fn source(&self) {
         self.over(Sheet::new(json!({"kind":"read","title":"Source code","parts":[
             [app(),"https://github.com/altheus/Luge",""],

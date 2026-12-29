@@ -10,6 +10,8 @@ mod pending;
 mod performance;
 mod rows;
 mod help;
+#[cfg(feature = "player")]
+mod audio;
 mod support;
 mod writes;
 #[cfg(test)]
@@ -74,6 +76,10 @@ struct State {
     metadata: bool,
     badges: bool,
     adult: bool,
+    #[cfg(feature = "player")]
+    primary: bool,
+    #[cfg(feature = "player")]
+    audio_setup: Option<std::result::Result<(), plx_os::tv::lossless::Problem>>,
     look: Value,
     look_here: bool,
     brightness: Option<Value>,
@@ -119,7 +125,10 @@ impl std::ops::Deref for Editor {
 // command, never in the JSON sent to the renderer or the input queue.
 #[derive(Clone)]
 enum Action {
+    Picture,
     Close,
+    #[cfg(feature = "player")]
+    Audio(audio::Choice),
     Retry,
     Choose(&'static str, String),
     Save(&'static str, Value),
@@ -205,6 +214,8 @@ impl Settings {
         {
             let mut s = self.state.borrow_mut();
             s.adult = false;
+            #[cfg(feature = "player")]
+            { s.primary = false; }
             s.over = None;
             s.runs.clear();
         }
@@ -237,6 +248,8 @@ impl Settings {
         if let Some(account) = pending { editor.sign_out(account); } else { editor.draw(); }
         editor.discover();
         editor.load();
+        #[cfg(feature = "tv")]
+        editor.follow_receiver();
     }
 
     pub(crate) fn action(self: &Rc<Self>, name: &str, args: &[Value]) -> bool {
@@ -286,6 +299,8 @@ impl Editor {
         use Action::*;
         match action {
             Close => self.draw(),
+            #[cfg(feature = "player")]
+            Audio(choice) => self.audio_choice(choice),
             Retry => {
                 if self.state.borrow().retrying { return }
                 self.state.borrow_mut().retrying = true;
@@ -335,6 +350,7 @@ impl Editor {
             ForgetPhone(id) => self.forget_phone(&id),
             Report(details, at) => self.report(details, at),
             Privacy => self.privacy(),
+            Picture => self.picture_output(),
             Source => self.source(),
             Thanks(at) => self.thanks(at),
             Licenses => self.licenses(),

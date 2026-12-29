@@ -128,7 +128,7 @@ impl Watches {
 // using its probe signature and ordinal when that default can be ambiguous.
 // The catalog, never the Watch response, supplies the preference scope.
 pub(crate) async fn replay(ui: &Ui, who: &Session, item: &Value, watch: &Value,
-    choices: &Value, cap: u32) -> Result<Option<i64>>
+    choices: &Value, opening: &Value) -> Result<Option<(Value,i64)>>
 {
     use super::Error;
     let cache = ui.watches();
@@ -137,7 +137,7 @@ pub(crate) async fn replay(ui: &Ui, who: &Session, item: &Value, watch: &Value,
     if !choices["audioIndex"].is_null() || who.temporary() || !matches_watch(item, watch) {
         return Ok(None)
     }
-    let Some(file) = super::select_playback_version(watch, choices, cap) else { return Ok(None) };
+    let Some(file) = crate::silo::automatic_version(opening, watch, &mut choices.clone()) else { return Ok(None) };
     if !crate::silo::needs_audio_preference(file) { return Ok(None) }
     if matches!(id, "" | "." | "..") || id.chars().any(char::is_control) { return Err(Error::invalid()) }
     let revision = cache.audio_revision.get();
@@ -156,5 +156,6 @@ pub(crate) async fn replay(ui: &Ui, who: &Session, item: &Value, watch: &Value,
     // Legacy rows can predate signatures. A bare ordinal from another
     // episode is not a stream ID on this one.
     if pref["audio_track_index"] == -1 || pref["track_signature"].is_null() { return Ok(None) }
-    crate::silo::saved_sound(file, &pref).map(Some).ok_or(Error::Plain("Choose audio in Options."))
+    crate::silo::saved_sound(file, &pref).map(|at| Some((file["file_id"].clone(), at)))
+        .ok_or(Error::Plain("Choose audio in Options."))
 }

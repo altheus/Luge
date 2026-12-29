@@ -339,7 +339,7 @@ pub enum ReceiverEffect {
 enum CarrierPolicy {
     #[default]
     Automatic,
-    Required,
+    Required { true_hd: bool },
     Refused,
 }
 
@@ -349,21 +349,33 @@ enum CarrierPolicy {
 pub struct ReceiverMachine {
     state: ReceiverState,
     policy: CarrierPolicy,
+    pub(super) keep_mix: bool,
 }
 
 impl ReceiverMachine {
     pub const fn new() -> Self {
-        Self { state: ReceiverState::Off, policy: CarrierPolicy::Automatic }
+        Self { state: ReceiverState::Off, policy: CarrierPolicy::Automatic, keep_mix: false }
     }
 
-    pub(super) fn require_hbr(&mut self) {
-        self.policy = CarrierPolicy::Required;
+    pub(super) fn require_hbr(&mut self, true_hd: bool) {
+        self.policy = CarrierPolicy::Required { true_hd };
+    }
+
+    pub(super) fn requires(&self, codec: &str) -> bool {
+        match self.policy {
+            CarrierPolicy::Automatic => false,
+            CarrierPolicy::Required { true_hd } => {
+                let id = plx_os::devcaps::audio_codec_id(codec);
+                id == "dts" || true_hd && id == "truehd"
+            }
+            CarrierPolicy::Refused => true,
+        }
     }
 
     /// Keep a refusal across the deferred Load drain. Ordinary tracks remain
     /// playable even if a receiver disappears while a forced mode is saved.
     pub(super) fn refuse_if_required(&mut self) -> bool {
-        if self.policy == CarrierPolicy::Required && self.state.plan().declares_hbr_carrier() {
+        if matches!(self.policy, CarrierPolicy::Required { .. }) && self.state.plan().declares_hbr_carrier() {
             self.policy = CarrierPolicy::Refused;
         }
         self.policy == CarrierPolicy::Refused
@@ -447,6 +459,7 @@ impl ReceiverMachine {
             }
             ReceiverEvent::Reset => {
                 self.policy = CarrierPolicy::Automatic;
+                self.keep_mix = false;
                 if let Some(token) = self.state.watch_token() {
                     fx.push(ReceiverEffect::StopWatch(token));
                 }

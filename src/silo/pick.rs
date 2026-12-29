@@ -309,6 +309,41 @@ fn identical(a: &Value, b: &Value) -> bool {
         && num(&a["channels"]).unwrap_or_default() == num(&b["channels"]).unwrap_or_default()
 }
 
+// Automatic picture selection cannot make the best-effort substitutions
+// used by a manual quality switch. Both ends must identify one unique mix.
+pub(super) fn exact_sound(from: &Value, to: &Value, at: i64) -> Option<i64> {
+    let (_, was) = audio_row(from, at)?;
+    if !known(was) || spoken(was).is_none() || !num(&was["channels"]).is_some_and(|n| n > 0.0) {
+        return None
+    }
+    let unique = |file: &Value| {
+        let mut rows = list(&file["audio_tracks"]).iter().enumerate().filter(|(_, row)|
+            identical(was,row) && ["profile", "sample_rate", "audio_description", "descriptive",
+                "is_descriptive", "hearing_impaired", "label"].iter().all(|&k| row[k] == was[k]));
+        let (n, row) = rows.next()?;
+        let index = super::index(row, n);
+        (rows.next().is_none() && audio_row(file,index).is_some_and(|(i,_)| i == n)).then_some(index)
+    };
+    if unique(from)? != at { return None }
+    unique(to)
+}
+
+pub(super) fn exact_subtitle(from: &Value, to: &Value, at: i64) -> Option<i64> {
+    let was = numbered(from).into_iter().find(|(i,_)| *i == at)?.1;
+    spoken(was)?;
+    if text(&was["codec"]).is_empty() && text(&was["format"]).is_empty() { return None }
+    let unique = |file: &Value| {
+        let mut rows = numbered(file).into_iter().filter(|(_, row)|
+            ["language", "label", "title", "embedded_title", "codec", "format", "external",
+                "forced", "hearing_impaired", "sdh", "commentary", "is_commentary"].iter()
+                .all(|&k| row[k] == was[k]));
+        let n = rows.next()?.0;
+        rows.next().is_none().then_some(n)
+    };
+    if unique(from)? != at { return None }
+    unique(to)
+}
+
 fn resolve(was: &Value, row: usize, to: &Value) -> Option<i64> {
     let tracks = list(&to["audio_tracks"]);
     let known_only = tracks.iter().any(known);
@@ -358,7 +393,38 @@ pub(crate) fn saved_sound(file: &Value, pref: &Value) -> Option<i64> {
     let signature = &pref["track_signature"];
     if signature.as_object().is_none_or(|fields| fields.is_empty()) { return None }
     let row = usize::try_from(pref["audio_track_index"].as_u64()?).ok()?;
-    resolve(signature, row, file)
+    // The preference endpoint stores a smaller signature than Watch. Filter
+    // by everything it returned before using the episode's original ordinal.
+    // Two otherwise identical rows can differ in role or receiver format.
+    const ROLES: &[&str] = &["audio_description", "descriptive", "is_descriptive",
+        "hearing_impaired", "commentary", "is_commentary"];
+    let tracks = list(&file["audio_tracks"]);
+    let known_only = tracks.iter().any(known);
+    let mut selected: Option<(usize, &Value)> = None;
+    let mut duplicate = false;
+    for (n, track) in tracks.iter().enumerate() {
+        if (known_only && !known(track)) || spoken(signature) != spoken(track)
+            || variant(&signature["language"]) != variant(&track["language"])
+            || ["codec", "profile", "layout", "title", "embedded_title", "label"].iter()
+                .any(|&k| !text(&signature[k]).is_empty() && low(&signature[k]) != low(&track[k]))
+            || ["channels", "sample_rate"].iter().any(|&k| !signature[k].is_null()
+                && (num(&signature[k]).is_none() || num(&signature[k]) != num(&track[k])))
+            || ROLES.iter().any(|&k| !signature[k].is_null() && signature[k] != track[k]) {
+            continue
+        }
+        if let Some((_, first)) = selected {
+            if !identical(first, track) || ROLES.iter().any(|&k| first[k] != track[k])
+                || ["profile", "sample_rate", "label"].iter().any(|&k| first[k] != track[k]) {
+                return None
+            }
+            duplicate = true;
+        }
+        if selected.is_none() || n == row { selected = Some((n, track)); }
+    }
+    let (n, track) = selected?;
+    if (duplicate && n != row) || comments(signature) != comments(track) { return None }
+    let at = super::index(track, n);
+    (audio_row(file, at)?.0 == n).then_some(at)
 }
 
 /// The file's subtitles by the numbers a session gives them: those beside the file first, then those in it.
@@ -386,6 +452,24 @@ pub fn moment<'a>(tracks: impl Iterator<Item = &'a Value>, sound: &Value, own: &
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_saved_mix_never_degrades_into_a_similar_track() {
+        let wanted = json!({"codec":"truehd","profile":"Atmos","channels":8,"language":"en-US",
+            "title":"Main","layout":"7.1","audio_description":false});
+        let pref = json!({"audio_track_index":0,"track_signature":wanted});
+        let mut track = wanted;
+        track["index"] = 6.into();
+        track["codec"] = "TrueHD".into();
+        assert_eq!(saved_sound(&json!({"audio_tracks":[track]}), &pref), Some(6));
+        for (field, wrong) in [("codec",json!("ac3")), ("profile",json!("Core")), ("channels",json!(6)),
+            ("language",json!("en-GB")), ("layout",json!("5.1")), ("audio_description",json!(true)),
+            ("title",json!("Commentary"))] {
+            let mut other = track.clone();
+            other[field] = wrong;
+            assert_eq!(saved_sound(&json!({"audio_tracks":[other]}), &pref), None, "{field}");
+        }
+    }
 
     #[test]
     fn silos_own_cases_for_the_first_subtitle() {

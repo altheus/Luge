@@ -215,7 +215,8 @@ pub fn validate_earc_route_sysfs(sys_root: &std::path::Path, major: u32, minor: 
 
     let params_dir = sys_root.join("module").join("earc_route").join("parameters");
     let mut verified = 0u8;
-    for (param, expected) in [("es_ch", "8"), ("es_rate", "192000"), ("es_out", "1")] {
+    for (param, expected) in [("es_ch", "8"), ("es_rate", "192000"), ("es_out", "1"),
+        ("enabled", "1"), ("arc_type", "6")] {
         if let Ok(raw) = std::fs::read_to_string(params_dir.join(param)) {
             let actual = raw.trim();
             if actual != expected {
@@ -225,7 +226,7 @@ pub fn validate_earc_route_sysfs(sys_root: &std::path::Path, major: u32, minor: 
                     actual: actual.to_string(),
                 };
             }
-            verified += 1;
+            if param.starts_with("es_") { verified += 1; }
         }
     }
     EarcRouteStatus::Ready { params_verified: verified == 3 }
@@ -298,9 +299,27 @@ pub fn probe_earc_route_logged() -> bool {
     }
 }
 
-/// Acquire a live `earc_route` HBR kernel lease by validating `/dev/earc_route`, opening it
-/// without following symlinks, and writing `"2"`. Dropping the returned `File` releases the lease.
+/// Check the real app's access, never the installer’s. The driver takes a lease only
+/// on write. Opening and immediately closing it leaves an existing lease alone.
+pub fn earc_route_writable() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(mock) = earc_test_support::try_probe() {
+        return mock.is_ready();
+    }
+    open_route().is_ok()
+}
+
+/// Only playback can take the lease. Dropping this file releases it.
 pub fn hbr_lease() -> std::io::Result<std::fs::File> {
+    use std::io::Write;
+    if !super::receiver::verified_for_load() { return Err(std::io::ErrorKind::PermissionDenied.into()) }
+    let mut file = open_route()?;
+    if super::receiver::held() { return Err(std::io::ErrorKind::PermissionDenied.into()) }
+    file.write_all(b"2")?;
+    Ok(file)
+}
+
+fn open_route() -> std::io::Result<std::fs::File> {
     match probe_earc_route() {
         EarcRouteStatus::Ready { .. } => {}
         EarcRouteStatus::NodeInvalid(why) => {
@@ -315,11 +334,10 @@ pub fn hbr_lease() -> std::io::Result<std::fs::File> {
     }
     #[cfg(target_os = "linux")]
     {
-        use std::io::Write;
         use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(EARC_ROUTE_DEV)?;
         let meta = file.metadata()?;
         if !meta.file_type().is_char_device() {
@@ -341,7 +359,6 @@ pub fn hbr_lease() -> std::io::Result<std::fs::File> {
                 ));
             }
         }
-        file.write_all(b"2")?;
         Ok(file)
     }
     #[cfg(not(target_os = "linux"))]
@@ -787,6 +804,12 @@ mod tests {
             validate_earc_route_sysfs(&root, 10, 53),
             EarcRouteStatus::Ready { params_verified: true }
         );
+        for (param, wrong, valid) in [("enabled", "0", "1"), ("arc_type", "2", "6")] {
+            std::fs::write(params.join(param), wrong).unwrap();
+            assert!(matches!(validate_earc_route_sysfs(&root, 10, 53),
+                EarcRouteStatus::WrongParams { param: name, .. } if name == param));
+            std::fs::write(params.join(param), valid).unwrap();
+        }
         std::fs::write(params.join("es_rate"), "48000\n").unwrap();
         assert_eq!(
             validate_earc_route_sysfs(&root, 10, 53),

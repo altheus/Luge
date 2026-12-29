@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn saved_audio_is_resolved_on_the_compatible_copy_and_uses_its_stream_id() {
+    let (mut f, play, _, who) = setup();
+    let mut detail = watch();
+    detail["content_id"] = "e".into();
+    detail["series_id"] = "s".into();
+    detail["versions"][0]["video_tracks"] = json!([{"dv_profile":5}]);
+    detail["versions"].as_array_mut().unwrap().push(json!({"file_id":7,"resolution":"1080p","codec_video":"h264",
+        "audio_tracks":[{"index":8,"codec":"ac3","language":"und"},{"index":4,"codec":"AC3"}]}));
+    let result = Rc::new(RefCell::new(None));
+    let sink = result.clone();
+    let ui = play.ui.clone();
+    play.ui.spawn(async move {
+        let open = json!({"video":{"detected":true, "hdr":false, "hdr10":false, "dolbyVision":false}});
+        let choice = playback::audio::replay(&ui, &who, &episode(), &detail, &json!({}), &open).await.unwrap();
+        sink.replace(choice);
+    });
+    let work = queued(&mut f);
+    let id = work.iter().find_map(|(id, w)| match w {
+        Work::Fetch { method, url, .. } if *method == "GET" && url.ends_with("/audio-prefs/s") => Some(*id),
+        _ => None,
+    }).expect("resolve the saved mix on the SDR fallback");
+    f.answer(id, 200, json!({"series_id":"s","profile_id":"one","audio_track_index":1,
+        "track_signature":{"codec":"ac3"}}));
+    assert_eq!(*result.borrow(), Some((json!(7), 4)));
+}
+
+#[test]
 fn series_tail_survives_back_before_poll_and_a_failed_middle_reply() {
     let (mut f, play, _, who) = setup();
     let mut detail = watch();

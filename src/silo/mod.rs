@@ -22,6 +22,8 @@ mod play;
 mod tests;
 pub use desk::{Out, LEFT};
 pub use play::{Films, Kept};
+#[cfg(feature = "player")]
+pub(crate) use play::picture::version as automatic_version;
 mod catalog;
 mod household;
 mod library;

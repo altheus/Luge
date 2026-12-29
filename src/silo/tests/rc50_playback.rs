@@ -125,7 +125,7 @@ fn rapid_return_to_a_survives_delayed_b_report_before_reconnection() {
     t.dress(1);
     assert_eq!(t.order().selected_audio.as_deref(), Some("a0"));
     assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"], 0);
-    assert_eq!(t.pages.iter().rev().find(|p| p["is"] == "sound").unwrap()["index"], 0);
+    assert!(t.pages.iter().all(|p| p["is"] != "sound"), "no new mix was confirmed before the reconnect");
 }
 
 #[test]

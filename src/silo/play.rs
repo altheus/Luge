@@ -1,6 +1,7 @@
 //! One film in the player: its session with Silo from Play to the stop. Silo plans, the player owns the picture, and the
 //! pages know the titles. All three are slow, and may fail or answer late, in any order.
 pub(super) mod p7;
+pub(super) mod picture;
 mod preview;
 mod saved;
 use super::desk::{answer, name, Desk, For, Out, Who, LEFT};
@@ -196,6 +197,7 @@ pub struct Play {
     /// The saved whole-item position and the viewer's rewind. Only for split titles.
     resume: Option<(f64, f64)>,
     pub sound: Option<i64>,
+    pub(super) explicit_audio: bool,
     pub(super) phone_audio: super::phone::PhoneAudio,
     pub subtitle: Option<i64>,
     pick: Pick,
@@ -309,7 +311,7 @@ impl Films {
         let mut play = Play {
             upper, retain_upper,
             who, way: Way { server: text(&message["server"]).into(), ..Way::default() }, open, watch: Value::Null, file: Value::Null, active: None, control: Control::default(), preview: preview::Preview::default(), order_id: name(), order: None, ordered_file: String::new(), ordered_captions: Vec::new(), paired: None, dress: Value::Null, extras: json!({}),
-            started: false, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
+            started: false, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
             reported: now, reporting: None, report_again: false, node: String::new(), node_renewed: None, failed_meanwhile: None, renewed: None, restarted: None, recovery: None, sign_in: false, over: false,
         };
         self.devices.opening(now, &mut play, desk);
@@ -502,10 +504,13 @@ impl Play {
         if yes(&message["audioUnavailable"]) { return self.leave(desk, now, Some(super::phone::NO_MIX)) }
         let watch = &message["watch"];
         let mut choices = self.open["choices"].clone();
+        let file = picture::version(&self.open, watch, &mut choices).cloned().unwrap_or_default();
         if let Some(at) = message["savedAudio"].as_i64().filter(|_| choices["audioIndex"].is_null()) {
+            if message.get("savedAudioFile").is_some_and(|key| id(key).is_empty() || id(key) != id(&file["file_id"])) {
+                return self.leave(desk, now, Some(super::phone::NO_MIX))
+            }
             choices["audioIndex"] = at.into();
         }
-        let file = pick::version(watch, &choices, num(&self.open["cap"]).map_or(2160, |n| n as u32)).cloned().unwrap_or_default();
         let only_sound = text(&file["codec_video"]).is_empty() && !list(&file["audio_tracks"]).is_empty();
         if file.is_null() || only_sound { return self.cannot(desk, now) }
         if let Some(retry) = self.open.get("localAudio") {
@@ -554,6 +559,7 @@ impl Play {
                 return self.leave(desk, now, Some(super::phone::NO_MIX))
             }
             self.sound = at;
+            self.explicit_audio = true;
         }
         let index = num(&choices["subtitleIndex"]);
         self.pick = if yes(&choices["subtitleOff"]) || index.is_some_and(|n| n < 0.0) {
@@ -721,7 +727,7 @@ impl Play {
                     if self.resume.is_some() { body.as_object_mut().expect("start").remove("start_position"); }
                     let fixed = (yes(&self.open["choices"]["pinsVersion"]) || matches!(job.then, Then::Switch { .. })
                         || matches!(job.then, Then::First) && sound.is_some()) && server.has("fixed_media_file_v1");
-                    if p7::known(&self.file, &Value::Null) || self.open.get("localP81").is_some()
+                    if self.open["video"]["detected"] == true || p7::known(&self.file, &Value::Null) || self.open.get("localP81").is_some()
                         || job.origin_only || self.recovery.is_some() || fixed || matches!(job.then, Then::First) && self.open["remote"].is_object() {
                         body["allow_alternate_versions"] = false.into();
                     }
@@ -730,6 +736,8 @@ impl Play {
             };
             if yes(&self.open["convert"]) {
                 transcode::request(&mut sent.1, num(&self.open["cap"]).unwrap_or(1080.0) as u32);
+            } else {
+                picture::capabilities(&self.open, &self.file, &mut sent.1);
             }
             p7::limit_request(&mut sent.1, self.open.get("localP81").is_some());
             job.sent = Some(sent);
@@ -877,9 +885,10 @@ impl Play {
         // Switching asks for an exact copy, including when restoring the old
         // one. A new copy without a Watch entry has no usable track map.
         if (self.order.is_some() && effective.is_empty())
-            || changed && (self.switching() || (selected.is_none() && parts.is_none()))
+            || changed && (self.switching() || self.open["video"]["detected"] == true && parts.is_none()
+                || (selected.is_none() && parts.is_none()))
             || !self.converting() && (selected.is_some_and(|f| order::needs_another(&self.open, f))
-            || order::needs_another_source(&self.open, &plan["source"])) {
+            || order::needs_another_source(&self.open, selected.unwrap_or(&self.file), &plan["source"])) {
             return self.reject_file(desk, now, &plan)
         }
         if let Some(job) = self.job.as_ref().filter(|j| matches!(j.then, Then::Withdraw(_))) {
@@ -1053,7 +1062,7 @@ impl Play {
         if self.started { self.pause_request = None }
         // An in-place renewal or a refused change leaves the original seek alone.
         self.pending_seek = None;
-        if let Some((order, why)) = self.failed_meanwhile.take() { if order == self.order_id { self.failed(desk, now, why) } }
+        if let Some((order, why)) = self.failed_meanwhile.take() { if order == self.order_id { self.failed(desk, now, why, None) } }
     }
     fn no_plan(&mut self, desk: &mut Desk, now: u64, said: Answer) {
         let Some(job) = self.job.take() else { return };
@@ -1077,7 +1086,7 @@ impl Play {
             Then::Node(failure) => {
                 desk.log(format!("no file from the main server: {why}"));
                 // No answer says nothing about the file.
-                if away { self.leave(desk, now, Some(LOST)) } else { self.failed_meanwhile = None; self.failed(desk, now, failure) }
+                if away { self.leave(desk, now, Some(LOST)) } else { self.failed_meanwhile = None; self.failed(desk, now, failure, None) }
             }
             Then::Switch { was, back: false } => {
                 desk.log(format!("no other file: {why}"));
@@ -1102,6 +1111,7 @@ impl Play {
             sound: self.sound, subtitle: target.subtitle, sign_in: self.sign_in, auto_next,
         });
         order.local_p81 = self.local_p81(desk, &target.active.plan);
+        order.keep_audio = self.explicit_audio && order.selected_audio.is_some() && !self.converting();
         order.local_audio = self.open["localAudio"].as_str().is_some_and(|file| {
             !file.is_empty() && file == id(&self.file["file_id"]) && file == id(&target.active.plan["effective_media_file_id"])
         });
@@ -1149,7 +1159,11 @@ impl Play {
     }
 
     fn mount(&mut self, next: Mount) {
+        let opening = self.phone_audio.opening.filter(|&at| next.order.keep_audio
+            && self.ordered_file == id(&self.file["file_id"])
+            && next.order.selected_audio == Some(order::sound_id(at)));
         self.phone_audio = Default::default();
+        self.phone_audio.opening = opening;
         self.order_id = next.order.id.clone();
         self.ordered_file = id(&self.file["file_id"]);
         self.ordered_captions = next.captions;
@@ -1207,7 +1221,8 @@ impl Play {
             // Before the first picture the player has no place of its own, nor always for a film that failed.
             Event::Failed { order_id, at_ms, .. } => (Some(order_id), Some(*at_ms).filter(|at| *at > 0)),
             Event::Progress { order_id, at_ms, .. } | Event::Wanted { order_id, at_ms, .. } | Event::Ended { order_id, at_ms } => (Some(order_id), Some(*at_ms).filter(|at| self.started || *at > 0)),
-            Event::Tracks { order_id, .. } | Event::SubtitleTiming { order_id, .. }
+            Event::AudioObserved { order_id, .. } | Event::AudioRefused { order_id, .. }
+            | Event::Tracks { order_id, .. } | Event::SubtitleTiming { order_id, .. }
             | Event::CaptionTool { order_id, .. } | Event::CaptionDismissed { order_id, .. }
             | Event::SavedResponse { order_id, .. }
             | Event::SecondaryAdjustment { order_id, .. } => (Some(order_id), None),
@@ -1269,6 +1284,26 @@ impl Play {
                 if let Some(style) = style { edit["style"] = json!(style); }
                 if self.upper.edit(&edit).is_some() && self.retain_upper { desk.page(edit); }
             }
+            Event::AudioRefused { audio, .. } => {
+                if let Some(at) = order::number(audio).filter(|_| audio.starts_with('a')) {
+                    self.phone_audio.refused(at);
+                }
+            }
+            Event::AudioObserved { audio, .. } => {
+                // In-place link renewal keeps this order. A busy link request
+                // must not lose the player's one observation of its first mix.
+                if self.started && self.ordered_file == id(&self.file["file_id"]) && !self.switching()
+                    && self.due.is_none()
+                    && audio.starts_with('a') {
+                    if let Some(at) = order::number(audio).filter(|at| pick::audio_row(&self.file, *at).is_some()) {
+                        if let Some(mounted) = self.order.as_mut().filter(|o| o.audio.iter().any(|a| a.id == *audio)) {
+                            self.sound = Some(at);
+                            mounted.selected_audio = Some(audio.clone());
+                            if self.phone_audio.opening.take() == Some(at) { self.confirm_audio(desk, at); }
+                        }
+                    }
+                }
+            }
             Event::Tracks { audio, subtitle, secondary_subtitle, .. } => {
                 if self.order.is_some() && self.ordered_file == id(&self.file["file_id"])
                     && (self.saving() || !self.job.as_ref().is_some_and(|j| j.dressing)) && self.due.is_none() {
@@ -1319,7 +1354,10 @@ impl Play {
                 self.ended = true;
                 self.wish = Some((Go::End, self.order_id.clone()))
             }
-            Event::Failed { why, .. } => { desk.log(format!("failed: {why:?}")); self.failed(desk, now, *why) }
+            Event::Failed { why, attempted_audio, .. } => {
+                desk.log(format!("failed: {why:?}"));
+                self.failed(desk, now, *why, attempted_audio.as_deref())
+            }
         }
     }
     pub(super) fn secondary_subtitle(&self) -> Option<String> { self.paired.map(order::Pair::id) }
@@ -1335,13 +1373,21 @@ impl Play {
             desk.player(Command::Tracks { order_id: self.order_id.clone(), audio: None, subtitle: None, secondary_subtitle: None });
         }
     }
+    fn confirm_audio(&mut self, desk: &mut Desk, at: i64) {
+        if let Some((row, track)) = pick::audio_row(&self.file, at) {
+            self.sound = Some(at);
+            self.explicit_audio = true;
+            if let Some(mounted) = &mut self.order {
+                mounted.selected_audio = Some(order::sound_id(at));
+            }
+            desk.page(json!({ "is": "sound", "n": self.who.n, "track": track, "index": at, "ordinal": row }))
+        }
+    }
+
     /// A pick in the player is remembered for the series.
     pub fn tracks(&mut self, desk: &mut Desk, audio: Option<&str>, subtitle: Option<&str>) {
         if let Some(at) = audio.and_then(order::number).filter(|at| Some(*at) != self.sound) {
-            if let Some((row, track)) = pick::audio_row(&self.file, at) {
-                self.sound = Some(at);
-                desk.page(json!({ "is": "sound", "n": self.who.n, "track": track, "index": at, "ordinal": row }))
-            }
+            self.confirm_audio(desk, at);
         }
         let at = subtitle.and_then(order::number);
         if at != self.subtitle {
@@ -1437,12 +1483,21 @@ impl Play {
     }
     /// Before the first picture a delivery node that can't be reached looks like a file that can't be played, so the main
     /// server is asked for the same file, once.
-    fn failed(&mut self, desk: &mut Desk, now: u64, why: Failure) {
+    fn failed(&mut self, desk: &mut Desk, now: u64, why: Failure, attempted_audio: Option<&str>) {
         // Receiver loss says nothing about the video, server or delivery node.
         // Finish the exact order before offering an explicit, local-only retry.
         if why == Failure::Passthrough {
             let file = id(&self.file["file_id"]);
-            let sound = self.sound.or_else(|| self.active.as_ref()?.sound());
+            // After a live switch the last acknowledged mix can still be
+            // the old one. Identify the failed route without saving it.
+            let sound = match attempted_audio {
+                Some(key) => self.order.as_ref().and_then(|order| {
+                    let at = order::number(key)?;
+                    (key == order::sound_id(at) && order.audio.iter().any(|t| t.id == key)).then_some(at)
+                }),
+                None if !self.started => self.sound.or_else(|| self.active.as_ref()?.sound()),
+                None => None,
+            };
             let mix = p7::mix(&self.file, sound);
             if file.is_empty() || self.ordered_file != file || self.order.is_none() || self.busy()
                 || mix.is_null() || self.converting() || self.open.get("localAudio").is_some()

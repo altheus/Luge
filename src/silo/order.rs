@@ -565,23 +565,52 @@ pub fn cast(way: &Way, people: &Value) -> Vec<Person> {
 // Keep profile choices with the opening request through retries and part
 // changes. Older TV-wide values have no owner. This player supports P7 FEL.
 fn dolby_vision(opening: &Value) -> bool {
-    opening["temporary"] == true || opening["video"]["dolbyVision"] != false
+    let video = &opening["video"];
+    if video["detected"] == true { return video["hdr"] == true && video["dolbyVision"] == true }
+    opening["temporary"] == true || video["dolbyVision"] != false
 }
 fn profile(file: &Value) -> u32 { whole(&file["video_tracks"][0]["dv_profile"]) }
 fn hdr(file: &Value) -> bool { yes(&file["hdr"]) || profile(file) > 0 }
 /// Settings that need another picture than the file's: HDR off, and Dolby Vision off for Profile 5, which has wrong colours without it.
 pub fn needs_another(opening: &Value, file: &Value) -> bool {
-    unsupported(opening, hdr(file), profile(file))
+    unsupported(opening, hdr(file), profile(file), whole(&file["video_tracks"][0]["dv_bl_compat_id"]),
+        &low(&file["dynamic_range"]))
 }
 
 /// A plan can be the first place the server identifies the picture.
-pub fn needs_another_source(opening: &Value, source: &Value) -> bool {
-    let profile = whole(&source["dolby_vision_profile"]);
+pub fn needs_another_source(opening: &Value, file: &Value, source: &Value) -> bool {
+    let mut dv = whole(&source["dolby_vision_profile"]);
     let range = low(&source["dynamic_range"]);
-    unsupported(opening, profile > 0 || !range.is_empty() && range != "sdr", profile)
+    if opening["video"]["detected"] == true && dv == 0 && range == "dolby_vision" {
+        dv = profile(file);
+        if dv == 0 { return true }
+    }
+    let base = if dv == profile(file) && source["dv_bl_compat_id"].is_null() {
+        whole(&file["video_tracks"][0]["dv_bl_compat_id"])
+    } else { whole(&source["dv_bl_compat_id"]) };
+    unsupported(opening, dv > 0 || !range.is_empty() && range != "sdr", dv, base, &range)
 }
 
-fn unsupported(opening: &Value, high_range: bool, profile: u32) -> bool {
+fn unsupported(opening: &Value, high_range: bool, profile: u32, base: u32, range: &str) -> bool {
+    let video = &opening["video"];
+    if video["detected"] == true {
+        // A temporary profile may ignore another viewer's preferences, never
+        // the panel's limits. A receiver or a decoder alone proves no range.
+        let hdr10 = video["hdr"] == true && video["hdr10"] == true;
+        if profile == 0 {
+            return match range {
+                "hlg" | "dolby_vision" => true,
+                "" | "sdr" => high_range && !hdr10,
+                "hdr" | "hdr10" | "hdr10_plus" | "hdr10+" => !hdr10,
+                _ => true,
+            }
+        }
+        if !matches!(profile, 5 | 7 | 8) { return true }
+        if dolby_vision(opening) { return false }
+        // Don't infer a compatible base from resolution, HDR or DV alone.
+        return !matches!((profile, base), (8, 2))
+            && !(hdr10 && matches!((profile, base), (7, 1 | 6) | (8, 1)))
+    }
     (high_range && opening["temporary"] != true && opening["video"]["hdr"] == false)
         || (profile == 5 && !dolby_vision(opening))
 }
@@ -635,13 +664,22 @@ pub struct Parts<'a> {
     /// Whether the next episode follows by itself. None: not known yet.
     pub auto_next: Option<bool>,
 }
+fn brightness(video: &Video, dolby_vision: bool) -> &'static str {
+    match video.dolby_vision {
+        Some(_) if dolby_vision => "dolbyVision",
+        Some(d) if d.bl_compat_id == 2 => "sdr",
+        Some(_) => "hdr",
+        None if video.hdr => "hdr",
+        None => "sdr",
+    }
+}
+
 pub fn order(p: Parts) -> Order {
     let (plan, file, extras) = (&p.active.plan, p.file, p.extras);
     let available = captions(plan, file);
     let (video, audio, subtitles) = (video(plan, file), sounds(file, &p.dress["sounds"]), subtitles(p.way, &available, &p.dress["subtitles"]));
     let dolby_vision = dolby_vision(p.opening);
-    // As the pages' preview: what this television shows isn't known, so the file's range counts.
-    let range = if dolby_vision && profile(file) > 0 { "dolbyVision" } else if hdr(file) { "hdr" } else { "sdr" };
+    let range = if super::transcode::hls(plan) { "sdr" } else { brightness(&video, dolby_vision) };
     let known = |id: String| subtitles.iter().any(|s| s.id == id).then_some(id);
     let moment = (p.kept["player.subtitles_after_skip_back"] != false).then(|| {
         let spoken = p.sound.and_then(|n| sound(file, n)).map_or(&Value::Null, |t| &t["language"]);
@@ -651,7 +689,7 @@ pub fn order(p: Parts) -> Order {
     let duration = ms(either(&plan["source"]["duration_seconds"], &file["duration"]));
     let media = media(p.way, plan, p.sign_in);
     let mut order = Order {
-        id: p.id.into(), local_p81: false, local_audio: false, delivery: Delivery::File, container: container(plan, file), bitrate_kbps: whole(either(&plan["source"]["bitrate_kbps"], &file["bitrate"])),
+        id: p.id.into(), local_p81: false, local_audio: false, keep_audio: false, delivery: Delivery::File, container: container(plan, file), bitrate_kbps: whole(either(&plan["source"]["bitrate_kbps"], &file["bitrate"])),
         duration_ms: (duration > 0).then_some(duration), start_ms: p.at_ms, words: words(p.active, file, &video, dolby_vision, media.monitor_node), media, video,
         selected_audio: p.sound.map(sound_id).filter(|id| audio.iter().any(|a| a.id == *id)), audio,
         selected_subtitle: p.subtitle.map(subtitle_id).and_then(known),
@@ -833,6 +871,17 @@ mod tests {
         assert_eq!((set.skip_back_ms, set.skip_forward_ms, set.subtitle_timing_ms), (10_000, 60_000, -250));
         assert_eq!(order.up_next, Some(UpNext { auto: true, before_end_ms: 0 }));
     }
+    #[test]
+    fn caption_brightness_uses_the_resolved_range_including_a_late_plan() {
+        let dv = video(&Value::Null, &json!({"video_tracks":[{"dv_profile":8,"dv_bl_compat_id":2}]}));
+        assert_eq!(brightness(&dv, false), "sdr");
+        assert_eq!(brightness(&dv, true), "dolbyVision");
+        let hdr = video(&json!({"source":{"dynamic_range":"hdr10"}}), &Value::Null);
+        assert_eq!(brightness(&hdr, false), "hdr");
+        let sdr = video(&json!({"source":{"dynamic_range":"sdr"}}), &json!({"hdr":true}));
+        assert_eq!(brightness(&sdr, true), "sdr");
+    }
+
     #[test]
     fn sounds_in_words() {
         let said = |codec: &str, channels: u32| sound_words(&json!({ "codec": codec, "channels": channels }), false);

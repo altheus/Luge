@@ -182,6 +182,11 @@ impl Editor {
         let store = self.ui.saved().store.borrow();
         rows.push(local_pills("force-audio-passthrough", "Force Audio Passthrough", local::local_force_audio_passthrough(&store),
             &[("off","Off"), ("auto","Auto"), ("dts","DTS"), ("dts_truehd","DTS + TrueHD")]));
+        drop(store);
+        #[cfg(feature = "player")]
+        self.audio_rows(s, &mut rows);
+        rows.push(Row::value("picture-output", "Picture output",
+            crate::runtime::picture::label(self.ui.video_settings(&self.who)), Action::Picture));
         vec![Group::new("Advanced", rows)]
     }
 }

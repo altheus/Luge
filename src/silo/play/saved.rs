@@ -44,6 +44,10 @@ impl Play {
             || saved.file != active.file() || saved.file != id(&plan["effective_media_file_id"])
             || saved.session != active.session() || saved.session != id(&plan["session_id"])
             || plan["delivery"] != "original_http" || transcode::hls(plan)
+            || order::needs_another(&self.open, &self.file)
+            || order::needs_another_source(&self.open, &self.file, &plan["source"])
+            || self.order.as_ref()?.video != order::video(plan, &self.file)
+            || active.plan["source"]["dynamic_range"] != plan["source"]["dynamic_range"]
             || text(&plan["stream"]["url"]).is_empty() || self.sound != saved.audio
         { return None }
         if self.p7() || super::p7::known(&self.file, &plan["source"]) {

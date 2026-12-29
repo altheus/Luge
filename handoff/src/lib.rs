@@ -164,6 +164,10 @@ pub struct Order {
     /// The viewer chose local audio for this play only. Never change the saved receiver mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_audio: bool,
+    /// A named viewer choice or saved mix. Only an unselected default can
+    /// move to a similar track to improve receiver compatibility.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_audio: bool,
     pub video: Video,
     pub audio: Vec<Audio>,
     /// [`Audio::id`]. None: the file's default.
@@ -595,6 +599,11 @@ pub enum Event {
     },
     /// On every change, and every 5 seconds while playing.
     Progress { order_id: String, at_ms: u64, state: State },
+    /// The first stable mix of an integrated order. Observation alone is
+    /// never a request to change a viewer's saved preference.
+    AudioObserved { order_id: String, audio: String },
+    /// A phone request could not be applied. Retire only that request.
+    AudioRefused { order_id: String, audio: String },
     /// These tracks play now: the viewer changed one, [`Command::Tracks`] did, or the film started
     /// with another than the order's. Empty subtitle: off.
     Tracks {
@@ -637,6 +646,10 @@ pub enum Event {
         at_ms: u64,
         why: Failure,
         message: String,
+        /// A failed carrier may belong to a live switch that never reached
+        /// its first picture. Retry identity only, never a track receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempted_audio: Option<String>,
         /// The replacement cannot safely reuse held bytes. A transport outage leaves this false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         renewal_rejected: bool,

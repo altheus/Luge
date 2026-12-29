@@ -7,6 +7,11 @@ use std::fs::File;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
+/// A successful rename followed by a failed directory sync is already
+/// visible to a new process. It cannot safely be treated as a rejected edit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Save { Durable, VisibleUnconfirmed, Rejected }
+
 #[derive(Default)]
 pub struct Store {
     all: BTreeMap<String, String>,
@@ -301,6 +306,26 @@ impl Store {
         self.commit(next)
     }
 
+    pub(crate) fn save_audio_approval(&mut self, key: &str, value: &str) -> Save {
+        self.audio_approval_with(key, value, File::sync_all)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_audio_sync(&mut self, key: &str, value: &str) -> Save {
+        self.audio_approval_with(key, value, |_| Err(io::ErrorKind::Other.into()))
+    }
+
+    fn audio_approval_with(&mut self, key: &str, value: &str, sync: impl FnOnce(&File) -> io::Result<()>) -> Save {
+        let mut next = self.all.clone();
+        next.insert(key.into(), value.into());
+        let Ok(payload) = self.payload(&next) else { return Save::Rejected };
+        let result = self.persist_with(&payload, sync);
+        // Reflect the file a subsequent launch can read. The controller
+        // separately blocks use until a durable decision has been recorded.
+        if result != Save::Rejected { self.all = next; }
+        result
+    }
+
     fn payload(&self, values: &BTreeMap<String, String>) -> serde_json::Result<String> {
         use std::borrow::Cow;
         let disk: BTreeMap<_, _> = values.iter().map(|(key, value)| {
@@ -325,6 +350,10 @@ impl Store {
     }
 
     fn persist(&mut self, text: &str) -> bool {
+        self.persist_with(text, File::sync_all) == Save::Durable
+    }
+
+    fn persist_with(&mut self, text: &str, sync: impl FnOnce(&File) -> io::Result<()>) -> Save {
         for place in &self.places {
             let legacy_parent;
             let parent = if let Some(dir) = self.private.as_ref().filter(|d| d.file() == *place) {
@@ -339,17 +368,17 @@ impl Store {
                 legacy_parent = parent;
                 &legacy_parent
             };
-            if parent.sync_all().is_err() {
+            if sync(parent).is_err() {
                 self.places.clear();
                 crate::say("store: cannot confirm account save, restart required");
-                return false;
+                return Save::VisibleUnconfirmed;
             }
             self.places = vec![place.clone()];
             self.changed = false;
             self.reported_failure = false;
-            return true;
+            return Save::Durable;
         }
-        false
+        Save::Rejected
     }
 
     /// Keep failed writes dirty so the next save can retry without a new edit.
@@ -376,6 +405,25 @@ fn write(to: &PathBuf, text: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn audio_consent_distinguishes_a_visible_rename_from_a_rejected_withdrawal() {
+        let dir = std::env::temp_dir().join(format!("luge-consent-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("spool.json");
+        let mut store = Store { places: vec![file.clone()], ..Store::default() };
+        let key = "luge-lossless-consent-v1";
+        assert_eq!(store.save_audio_approval(key, "cleanup"), Save::Durable);
+        assert_eq!(store.audio_approval_with(key, "approved", |_| Err(io::ErrorKind::Other.into())),
+            Save::VisibleUnconfirmed);
+        assert_eq!(store.get(key).as_deref(), Some("approved"));
+        let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(read()[key], "approved");
+        assert_eq!(store.save_audio_approval(key, "cleanup"), Save::Rejected);
+        assert_eq!(store.get(key).as_deref(), Some("approved"));
+        assert_eq!(read()[key], "approved");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn mixed_legacy_files_and_competing_snapshots() {
         let media = std::env::temp_dir().join(format!("luge-mixed-{}", std::process::id()));

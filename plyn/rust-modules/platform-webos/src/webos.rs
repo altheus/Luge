@@ -49,6 +49,51 @@ pub mod sound_watch;
 #[cfg(not(feature = "hosted-entry"))]
 pub mod updater;
 pub mod caps;
+
+pub fn lossless(req: &plx_os::tv::lossless::Request) -> Result<String, plx_os::tv::lossless::Problem> {
+    use plx_os::tv::lossless::Problem;
+    #[cfg(all(not(test), not(feature = "hosted-entry"), target_arch = "arm", target_os = "linux"))]
+    {
+        use std::time::Duration;
+        let bus = ls2::register().map_err(|_| Problem::Unavailable)?;
+        match req.command() {
+            None if req.checks_root() => bus.call("luna://org.webosbrew.hbchannel.service/checkRoot",
+                "{}", Duration::from_secs(2)).map_err(|_| Problem::Unavailable),
+            None => bus.call("luna://com.webos.service.tv.systemproperty/getSystemInfo",
+                r#"{"keys":["modelName","firmwareVersion","sdkVersion"]}"#, Duration::from_secs(2))
+                .map_err(|_| Problem::Unsupported),
+            Some(command) => {
+                let payload = serde_json::json!({ "command": command }).to_string();
+                bus.call("luna://org.webosbrew.hbchannel.service/exec", &payload, Duration::from_secs(20))
+                    .map_err(|error| match error {
+                        ls2::Fail::Timeout => Problem::Unconfirmed,
+                        ls2::Fail::Setup { .. } => Problem::Unavailable,
+                    })
+            }
+        }
+    }
+    #[cfg(any(test, feature = "hosted-entry", not(target_arch = "arm"), not(target_os = "linux")))]
+    { let _ = req; Err(Problem::Unsupported) }
+}
+
+pub fn receiver_info() -> plx_os::tv::receiver::Link {
+    #[cfg(not(test))]
+    if let Ok(bus) = ls2::register() {
+        let read = |uri: &str, body: &str| -> serde_json::Value {
+            bus.call(uri, body, std::time::Duration::from_millis(180)).ok()
+                .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        };
+        let settings = read("luna://com.webos.settingsservice/getSystemSettings",
+            r#"{"category":"sound","keys":["soundOutput","soundOutputDigital"]}"#);
+        let mut arc = serde_json::Value::Null;
+        if settings["returnValue"] == true && settings["settings"]["soundOutput"].as_str()
+            .is_some_and(plx_os::tv::sound::arc_output) {
+            arc = read("luna://com.webos.service.arccontroller/getARCState", "{}");
+        }
+        return plx_os::tv::receiver::Link::from_replies(&settings, &arc)
+    }
+    plx_os::tv::receiver::Link::default()
+}
 pub mod toast;
 #[cfg(not(test))]
 pub mod video_sink;

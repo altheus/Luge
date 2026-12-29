@@ -10,6 +10,8 @@ mod phone;
 mod title;
 mod upper;
 mod captions;
+#[cfg(feature = "player")]
+mod lossless;
 #[cfg(test)]
 mod tests;
 
@@ -134,6 +136,8 @@ impl Play {
     // Title pages already resolved the Watch used for the numeric position.
     // Re-reading it here could attach that position to a different copy.
     pub(crate) fn start_ready(self: &Rc<Self>, who: Session, item: Value, start: Value, choices: Value, watch: Value) {
+        #[cfg(feature = "player")]
+        if self.offer_audio(&who, &item, &start, &choices, &watch) { return }
         self.open(who, item, start, choices, Launch { watch: Some(watch), ..Launch::default() });
     }
 
@@ -199,9 +203,9 @@ impl Play {
         let fields = run.who.fields();
         let explicit = start.is_object();
         let reduced = local::motion_reduced(&self.ui.saved().store.borrow());
-        let video = self.ui.video_settings(&run.who);
+        let video = super::picture::selection(self.ui.video_settings(&run.who));
         let mut message = json!({
-            "video":{"hdr":video.hdr,"dolbyVision":video.dolby_vision},
+            "video":video,
             "do":"open", "n":n, "item":run.id(), "kind":run.item["Type"], "user":fields["userId"],
             "temporary":run.who.temporary(), "server":run.who.server(), "heads":heads,
             "app":{"version":include_str!("../../../brand/version").trim(), "agent":crate::APP.trim()},
@@ -229,6 +233,13 @@ impl Play {
             ("sleep", run.choices.get("sleep")), ("wash", display.get("BackdropThumbhash"))] {
             if let Some(value) = value { message[key] = value.clone(); }
         }
+        // Resolve preferences against the very same opening rules as the
+        // player. Keep account headers and private links out of this copy.
+        let mut selection = json!({});
+        for key in ["video", "cap", "room", "shuffle", "localAudio", "localP81", "convert"] {
+            if let Some(value) = message.get(key) { selection[key] = value.clone(); }
+        }
+        if message["remote"].is_object() { selection["remote"] = json!({}); }
         self.host.film(message);
         if !self.current(&run) { return }
         let snapshot = self.native_snapshot(&run);
@@ -245,10 +256,13 @@ impl Play {
             if let Some(detail) = watch.as_deref() { mine.facts.replace(title::facts(detail, &mine)); }
             let mut message = json!({"do":"watch", "n":n, "watch":watch.as_deref()});
             if let Some(detail) = watch.as_deref().filter(|_| local_audio) {
-                let saved = playback::audio::replay(&play.ui, &mine.who, &mine.item, detail, &mine.choices, mine.cap).await;
+                let saved = playback::audio::replay(&play.ui, &mine.who, &mine.item, detail, &mine.choices, &selection).await;
                 if !play.current(&mine) { return }
                 match saved {
-                    Ok(Some(at)) => message["savedAudio"] = at.into(),
+                    Ok(Some((file, at))) => {
+                        message["savedAudioFile"] = file;
+                        message["savedAudio"] = at.into();
+                    }
                     Err(_) => message["audioUnavailable"] = true.into(),
                     Ok(None) => {}
                 }

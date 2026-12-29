@@ -66,12 +66,23 @@ pub fn subtitle_to_show(order: &Order, item: &PlayingItem, name: Option<&str>) -
     (s.sidecar_renderable() || !s.external && embedded_subtitle_renderable(&s.codec)).then_some(id)
 }
 
-/// The player's number for the track that plays when the order's sound `name` is asked for in the
-/// middle of the film, by the same rules as at its start ([`playable`]).
-pub fn sound_to_play(ps: &super::PlaybackSession, order: &Order, item: &PlayingItem, name: &str) -> Option<i64> {
+/// Luge can save an acknowledged choice. The standalone player also accepts
+/// best-effort orders where the host expects to learn which mix actually plays.
+#[derive(Clone, Copy)]
+pub enum MixRequest { Exact, Compatible }
+
+pub fn sound_to_play(ps: &super::PlaybackSession, order: &Order, item: &PlayingItem,
+    name: &str, request: MixRequest) -> Option<i64> {
     let id = audio_id(order.audio.iter().position(|a| a.id == name)?);
     let wanted = item.audio.iter().position(|s| s.id == id)?;
-    playable(&item.audio, wanted, &ps.attempt_caps()).map(|i| item.audio[i].id)
+    let track = &item.audio[wanted];
+    if !super::decision::carrier_allows_pick(ps, &track.codec, track.channels, track.sampling_rate,
+        track.has_dts_extension()) { return None }
+    if matches!(request, MixRequest::Compatible) && !order.keep_audio
+        && !super::decision::carrier_required(ps, &track.codec) {
+        return playable(&item.audio, wanted, &ps.attempt_caps()).map(|i| item.audio[i].id)
+    }
+    playable(std::slice::from_ref(track), 0, &ps.attempt_caps()).map(|_| id)
 }
 
 fn language(code: &str) -> String {
@@ -377,7 +388,7 @@ pub fn plan(order: &Order, tv: &Television) -> Plan {
     let wanted = wanted_audio(&item.audio, order);
     // The viewer consented to decoding this mix once. A same-language
     // sibling would also look like a manual pick to the preference store.
-    let picked = if order.local_audio {
+    let picked = if order.local_audio || order.keep_audio {
         let Some(w) = wanted.filter(|&w| {
             order.delivery == Delivery::File && order.selected_audio.is_some()
                 && audio_name(order, item.audio[w].id) == order.selected_audio
@@ -385,8 +396,12 @@ pub fn plan(order: &Order, tv: &Television) -> Plan {
             return Plan { playing: Some(item), ..message("The selected audio track is unavailable.") };
         };
         let s = &item.audio[w];
-        audio_direct_plays_track_with(tv.caps, DirectPlayMode::Forced, &s.codec, s.channels, s.sampling_rate, false)
-            .then_some(w)
+        if order.local_audio {
+            audio_direct_plays_track_with(tv.caps, DirectPlayMode::Forced, &s.codec, s.channels, s.sampling_rate, false)
+                .then_some(w)
+        } else {
+            playable(std::slice::from_ref(s), 0, tv.caps).map(|_| w)
+        }
     } else {
         wanted.and_then(|w| playable(&item.audio, w, tv.caps))
     };

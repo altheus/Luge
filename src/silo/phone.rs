@@ -62,7 +62,7 @@ impl Play {
                     || !self.order.as_ref().is_some_and(|o| o.audio.iter().any(|a| a.id == order::sound_id(at))) {
                     return Err("That audio track isn't available.")
                 }
-                if Some(at) != self.sound {
+                if Some(at) != self.sound || self.phone_audio.wanted.is_some() {
                     if self.started { self.phone_audio.request(at); }
                     self.pick(desk, now, Some(at), self.subtitle)
                 }
@@ -100,7 +100,15 @@ impl Play {
     /// Other tracks. A film without a picture yet is ordered again with them.
     fn pick(&mut self, desk: &mut Desk, now: u64, sound: Option<i64>, subtitle: Option<i64>) {
         let (audio, subtitle) = (sound.map(order::sound_id), subtitle.map(order::subtitle_id));
-        self.tracks(desk, audio.as_deref(), subtitle.as_deref());
+        // A request alone is never a preference. Save only the observed
+        // selection reported back by the mounted player for this order.
+        if sound.is_none() {
+            self.tracks(desk, None, subtitle.as_deref());
+        } else if !self.started {
+            self.sound = sound;
+            self.phone_audio.opening = sound;
+            self.explicit_audio = true;
+        }
         if self.started { desk.player(Command::Tracks { order_id: self.order_id.clone(), audio, subtitle, secondary_subtitle: self.secondary_subtitle() }) } else { self.order_again(desk, now) }
     }
 }
@@ -114,14 +122,24 @@ pub(super) const NO_MIX: &str = "That audio mix isn't available. Choose audio in
 // a new local pick. Discard the fence on acknowledgement or a new order.
 #[derive(Default)]
 pub(super) struct PhoneAudio {
+    pub(super) opening: Option<i64>,
     wanted: Option<i64>,
     earlier: Vec<i64>,
 }
 
 impl PhoneAudio {
     fn request(&mut self, at: i64) {
+        self.opening = None;
         if let Some(old) = self.wanted.replace(at) {
             if !self.earlier.contains(&old) { self.earlier.push(old); }
+        }
+    }
+
+    pub(super) fn refused(&mut self, at: i64) {
+        if self.wanted == Some(at) {
+            *self = Self::default();
+        } else {
+            self.earlier.retain(|&other| other != at);
         }
     }
 

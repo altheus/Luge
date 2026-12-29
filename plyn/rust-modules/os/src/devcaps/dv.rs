@@ -8,6 +8,49 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+// LG's HDR10 setting is independent of Dolby Vision and of the connected
+// audio receiver. A missing or malformed reply never means "supported".
+static HDR10: OnceLock<Option<bool>> = OnceLock::new();
+
+pub fn hdr10() -> Option<bool> { HDR10.get().copied().flatten() }
+
+pub fn publish_hdr10(reply: &str) {
+    let _ = HDR10.set(parse_hdr10(reply));
+}
+
+fn parse_hdr10(reply: &str) -> Option<bool> {
+    const KEY: &str = "tv.model.supportHDR";
+    let data: serde_json::Value = serde_json::from_str(reply).ok()?;
+    if data["returnValue"] != true { return None }
+    if let Some(missing) = data.get("missingConfigs") {
+        if missing.as_array()?.iter().any(|key| !key.is_string() || key == KEY) { return None }
+    }
+    let value = &data["configs"][KEY];
+    match (value.as_bool(), value.as_u64(), value.as_str().map(str::trim)) {
+        (Some(answer), _, _) => Some(answer),
+        (_, Some(n @ 0..=1), _) => Some(n == 1),
+        (_, _, Some(s)) if s.eq_ignore_ascii_case("true") => Some(true),
+        (_, _, Some(s)) if s.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
+}
+
+#[test]
+fn hdr10_requires_a_positive_unambiguous_reply() {
+    use serde_json::json;
+    for (field, expected) in [(json!(true), Some(true)), (json!(false), Some(false)),
+        (json!(" True "), Some(true)), (json!(0), Some(false)), (json!(1), Some(true)),
+        (json!("yes"), None), (json!(2), None), (json!(null), None)] {
+        let mut reply = json!({"returnValue":true, "configs":{"tv.model.supportHDR":field}});
+        assert_eq!(parse_hdr10(&reply.to_string()), expected);
+        reply["missingConfigs"] = json!(["tv.model.supportHDR"]);
+        assert_eq!(parse_hdr10(&reply.to_string()), None);
+        reply["returnValue"] = false.into();
+        reply["missingConfigs"] = json!([]);
+        assert_eq!(parse_hdr10(&reply.to_string()), None);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DvCapability {
     Unknown,

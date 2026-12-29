@@ -341,6 +341,7 @@ struct Seen {
     /// `None` when nothing plays.
     state: Option<State>,
     tracks: Tracks,
+    audio_pending: bool,
     restoring: bool,
     failure: Option<(Failure, String)>,
     /// The film's, or that of a subtitle.
@@ -424,6 +425,7 @@ struct Report {
     tracks: Option<Tracks>,
     /// A planner-selected sibling is not a request to change the viewer's saved mix.
     automatic_audio: Option<String>,
+    opening_mix: Option<String>,
     /// A new link was asked for then.
     link: Option<u32>,
     /// The last one asked for, whether nobody pressed for it, and when.
@@ -434,8 +436,12 @@ struct Report {
 }
 
 impl Report {
-    fn planned_audio(&mut self, actual: Option<String>) {
+    fn planned_audio(&mut self, actual: Option<String>, embedded: bool) {
+        // Standalone clients use Tracks to observe the *actual* stream, including
+        // substitutions. In Luge's own pages an audio change also saves a preference.
+        if !embedded { return }
         if let (Some((wanted, _, _)), Some(actual)) = (&mut self.tracks, actual) {
+            self.opening_mix = Some(actual.clone());
             if wanted.as_ref() != Some(&actual) {
                 *wanted = Some(actual.clone());
                 self.automatic_audio = Some(actual);
@@ -469,11 +475,11 @@ impl Report {
         Event::Progress { order_id: self.id.clone(), at_ms: self.at_ms, state }
     }
 
-    fn fail(&mut self, why: Failure, message: String, renewal_rejected: bool) -> Option<Event> {
+    fn fail(&mut self, why: Failure, message: String, renewal_rejected: bool, attempted_audio: Option<String>) -> Option<Event> {
         if std::mem::replace(&mut self.failed, true) {
             return None;
         }
-        Some(Event::Failed { order_id: self.id.clone(), at_ms: self.at_ms, why, message, renewal_rejected })
+        Some(Event::Failed { order_id: self.id.clone(), at_ms: self.at_ms, why, message, renewal_rejected, attempted_audio })
     }
 
     /// `None` while the same wish still waits for its answer. The viewer's own doesn't wait for one
@@ -503,11 +509,12 @@ impl Report {
         // The accepted replacement could not be spliced into this reader.
         // Luge owns the new address and reopens it at the last shown position.
         if seen.reopen {
-            out.extend(self.fail(Failure::Network, "The film needs to reopen on the new connection.".into(), true));
+            out.extend(self.fail(Failure::Network, "The film needs to reopen on the new connection.".into(), true, None));
             return out;
         }
         if let Some((why, message)) = &seen.failure {
-            out.extend(self.fail(*why, message.clone(), false));
+            let attempted = if *why == Failure::Passthrough { seen.tracks.0.clone() } else { None };
+            out.extend(self.fail(*why, message.clone(), false, attempted));
             return out;
         }
         // Before the first picture the place is the one the order asked for.
@@ -541,7 +548,16 @@ impl Report {
         if tell {
             out.push(self.progress(now, state));
         }
-        if self.started && !seen.restoring && state != State::Buffering && self.tracks.as_ref() != Some(&seen.tracks) {
+        // A paused or outgoing frame can coexist with a queued audio reload.
+        // Do not turn the intended track into an acknowledgement until the
+        // current load presents a frame. A failed load never gets that far.
+        if !self.started || seen.restoring || seen.audio_pending || state == State::Buffering {
+            return out
+        }
+        if let Some(audio) = self.opening_mix.take().filter(|a| seen.tracks.0.as_ref() == Some(a)) {
+            out.push(Event::AudioObserved { order_id:self.id.clone(), audio });
+        }
+        if self.tracks.as_ref() != Some(&seen.tracks) {
             self.tracks = Some(seen.tracks.clone());
             let (mut audio, subtitle, secondary_subtitle) = seen.tracks.clone();
             if self.automatic_audio == audio {
@@ -882,11 +898,14 @@ impl Spool {
                 return;
             }
         }
-        // Never while a film plays: that one has its answer.
+        // A live film may lose receiver admission, never silently gain it.
         match &self.pages {
             Some(pages) if front => self.sound.follow(pages.passthrough()),
             None if self.peer.is_some() && matches!(self.phase, Phase::Waiting { .. }) => self.sound.follow(Passthrough::Auto),
             _ => {}
+        }
+        if matches!(self.phase, Phase::Playing) && plx_media::route::receiver_hbr_admitted(&app.player.session) {
+            self.sound.monitor(std::time::Instant::now());
         }
         self.sound.frame();
         self.start(app, now);
@@ -985,7 +1004,7 @@ impl Spool {
     /// The film can't go on without the link the web app doesn't have.
     fn no_link(&mut self, app: &mut App, message: String) {
         self.stop(app);
-        if let Some(event) = self.report.fail(Failure::Network, message.clone(), false) {
+        if let Some(event) = self.report.fail(Failure::Network, message.clone(), false, None) {
             self.emit(event);
         }
         self.sentence = Some(Sentence { text: message, last: false });
@@ -1035,6 +1054,7 @@ impl Spool {
             Command::Play { order } => {
                 self.later.clear();
                 self.sentence = None;
+                self.sound.prepare(&order);
                 self.came = now;
                 self.coming = Some(order);
             }
@@ -1143,7 +1163,8 @@ impl Spool {
         let App { player, adapters, runtime, .. } = &mut *app;
         let (ps, pa) = (&mut player.session, &mut adapters.player);
         let Some(item) = runtime.metadata_view().playing().cloned() else { return };
-        let sound = audio.map(|name| silo::sound_to_play(ps, order, &item, name));
+        let request = if self.pages.is_some() { silo::MixRequest::Exact } else { silo::MixRequest::Compatible };
+        let sound = audio.map(|name| silo::sound_to_play(ps, order, &item, name, request));
         let text = silo::subtitle_to_show(order, &item, subtitle);
         let commits = [
             sound.flatten().filter(|id| *id != plx_media::route::cur_audio_sid(ps)).and_then(|id| TrackCommit::audio_for_stream_id(&item, id)),
@@ -1158,6 +1179,9 @@ impl Spool {
         }
         if sound == Some(None) {
             plx_media::spool::say("This TV can't play that sound track.".into());
+            if let Some(name) = audio.filter(|_| self.pages.is_some()) {
+                self.emit(Event::AudioRefused { order_id: order.id.clone(), audio: name.into() });
+            }
         } else if text.is_none() {
             plx_media::spool::say("The player can't show that subtitle.".into());
         }
@@ -1172,6 +1196,14 @@ impl Spool {
         }
     }
 
+    fn refuse_passthrough(&mut self, app: &mut App, order: &Order) {
+        self.report = Report::new(order);
+        if let Some(event) = self.report.fail(Failure::Passthrough, "eARC passthrough unavailable.".into(), false, order.selected_audio.clone()) {
+            self.emit(event);
+        }
+        self.to_pages(app);
+    }
+
     fn start(&mut self, app: &mut App, now: u32) {
         use plx_media::route::AudioStart;
         let Some(order) = self.coming.take() else { return };
@@ -1180,14 +1212,7 @@ impl Spool {
                 self.coming = Some(order);
                 return;
             }
-            AudioStart::Unavailable => {
-                self.report = Report::new(&order);
-                if let Some(event) = self.report.fail(Failure::Passthrough, "eARC passthrough unavailable.".into(), false) {
-                    self.emit(event);
-                }
-                self.to_pages(app);
-                return;
-            }
+            AudioStart::Unavailable => return self.refuse_passthrough(app, &order),
             AudioStart::Ready => {}
         }
         let local = SoundKeeper::default();
@@ -1204,6 +1229,9 @@ impl Spool {
         let start_ns = order.start_ms as i64 * 1_000_000;
         plx_media::spool::follow(order.settings.clone());
         let plan = silo::plan(&order, &television);
+        if sound.missing_forced_carrier(&order, &plan) {
+            return self.refuse_passthrough(app, &order);
+        }
         let initial_audio = plan.audio.as_ref().and_then(|a| silo::audio_name(&order, a.sid));
         if !self.retiring.stop(|| plx_media::player::stop_for_replacement(ps, pa))
             || !plx_media::route::play_order(ps, runtime.metadata_mut(), caps.clone(), sound, plan, &order.title.main, &order.title.sub, start_ns)
@@ -1211,13 +1239,16 @@ impl Spool {
             self.coming = Some(order); // The next frame tries again.
             return;
         }
+        if self.pages.is_some() || order.keep_audio {
+            plx_media::route::preserve_active_mix(ps);
+        }
         plx_media::spool::open(&order);
         let mut bridge = runtime.bridge(retained);
         bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::SetNowPlaying(Some(silo::now_playing(&order))));
         bridge.start_store_jobs();
         playback::start_playback(ps, pa, start_ns, playback::Origin::Unchanged, playback::HUD_LINGER_MS, None, pages, &mut bridge);
         self.report = Report::new(&order);
-        self.report.planned_audio(initial_audio);
+        self.report.planned_audio(initial_audio, self.pages.is_some());
         self.report.came = self.came;
         self.sound_told = false;
         self.report.took.asked_ms = now.wrapping_sub(self.came).max(1);
@@ -1264,6 +1295,8 @@ impl Spool {
             other = None;
         }
         let mut seen = Seen {
+            audio_pending: plx_media::player::audio_pick_pending() || !picture
+                || !matches!(plx_media::player::state(ps), PlaybackState::Playing | PlaybackState::Paused),
             restoring,
             node_lost,
             at_ms: plx_media::player::intended_pos_known_ns(ps).filter(|_| shown).map(|ns| (ns.max(0) / 1_000_000) as u64),
@@ -1615,6 +1648,30 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_audio_reload_cannot_be_acknowledged_by_the_outgoing_frame() {
+        for fail in [true,false] {
+            let mut r = Report::new(&order());
+            let mut s = Seen { tracks:r.tracks.clone().unwrap(), ..playing(1) };
+            r.frame(0,&s);
+            s.tracks.0 = Some("a99".into());
+            s.audio_pending = true;
+            for state in [State::Playing,State::Paused,State::Buffering] {
+                s.state = Some(state);
+                assert!(!r.frame(1000,&s).iter().any(|e| matches!(e, Event::Tracks { .. })));
+            }
+            s.state = Some(State::Paused);
+            s.audio_pending = false;
+            if fail { s.failure = Some((Failure::Passthrough,"unavailable".into())); }
+            let events = r.frame(2000,&s);
+            assert_eq!(events.iter().any(|e| matches!(e, Event::Tracks { audio:Some(a), .. } if a=="a99")),!fail);
+            assert_eq!(events.iter().any(|e| matches!(e, Event::Failed { .. })),fail);
+            if fail {
+                assert!(matches!(&events[..], [Event::Failed { attempted_audio:Some(id), .. }] if id == "a99"));
+            }
+        }
+    }
+
+    #[test]
     fn automatic_sibling_is_never_saved_even_after_a_subtitle_change() {
         let mut movie = order();
         movie.audio[0].codec = "dts".into();
@@ -1622,15 +1679,25 @@ mod tests {
         let (chosen, subtitle) = silo::ordered_tracks(&movie);
         let sibling = movie.audio[1].id.clone();
         assert_ne!(chosen.as_ref(), Some(&sibling));
-        report.planned_audio(Some(sibling.clone()));
-        let mut at = Seen { tracks: (Some(sibling), subtitle, None), ..playing(1) };
-        assert!(!report.frame(0, &at).iter().any(|e| matches!(e, Event::Tracks { .. })));
+        let mut standalone = Report::new(&movie);
+        standalone.planned_audio(Some(sibling.clone()), false);
+        report.planned_audio(Some(sibling.clone()), true);
+        let mut at = Seen { tracks: (Some(sibling.clone()), subtitle, None), ..playing(1) };
+        assert!(standalone.frame(0, &at).iter().any(|e| matches!(e,
+            Event::Tracks { audio: Some(a), .. } if a == &sibling)));
+        let initial = report.frame(0, &at);
+        assert!(initial.iter().any(|e| matches!(e, Event::AudioObserved { audio, .. } if audio == &sibling)));
+        assert!(!initial.iter().any(|e| matches!(e, Event::Tracks { .. })));
+        assert!(!report.frame(0, &at).iter().any(|e| matches!(e, Event::AudioObserved { .. })));
         at.tracks.1 = Some("s99".into());
         assert!(report.frame(1, &at).iter().any(|e| matches!(e,
             Event::Tracks { audio: None, subtitle: Some(s), .. } if s == "s99")));
-        at.tracks.0 = chosen.clone();
+        let third = "a99".to_owned();
+        assert_ne!(chosen.as_ref(), Some(&third));
+        assert_ne!(sibling, third);
+        at.tracks.0 = Some(third.clone());
         assert!(report.frame(2, &at).iter().any(|e| matches!(e,
-            Event::Tracks { audio, .. } if audio == &chosen)));
+            Event::Tracks { audio: Some(a), .. } if a == &third)));
         assert!(!report.frame(3, &at).iter().any(|e| matches!(e, Event::Tracks { .. })));
     }
 

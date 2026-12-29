@@ -8825,10 +8825,16 @@ fn receiver_mode(mode: DirectPlayMode) -> DirectPlayMode {
     if crate::spool::on() { DirectPlayMode::Auto } else { mode }
 }
 
+/// After presentation, a new track report in Luge can save a preference.
+/// A lost receiver is never a request to change that preference.
+pub fn preserve_active_mix(ps: &mut PlaybackSession) {
+    ps.receiver.keep_mix = true;
+}
+
 /// A Spool play lost its receiver: stages the track that plays best without one, when that is not
 /// the one that played. The caller reloads.
 fn stand_in_without_receiver(ps: &mut PlaybackSession) {
-    if !crate::spool::on() {
+    if !crate::spool::on() || ps.receiver.keep_mix {
         return;
     }
     let caps = ps.attempt_caps();
@@ -8872,6 +8878,13 @@ pub fn receiver_watch_active(ps: &PlaybackSession) -> bool {
 /// Whether the session currently carries active HBR admission (even if temporarily suspended off 1x).
 pub fn receiver_hbr_admitted(ps: &PlaybackSession) -> bool {
     ps.receiver.hbr_admitted()
+}
+
+/// An ARC alias can denote a different connection. A link measured on
+/// the old output cannot authorize playback on the new one.
+pub fn receiver_link_changed(ps: &PlaybackSession, output: &str) -> bool {
+    ps.attempt_caps().receiver_link.is_some()
+        && ps.receiver.planned_config().is_some_and(|(previous, ..)| previous != output)
 }
 
 /// If a withdrawal was deferred while a native `Load` was still running, returns its reason.
@@ -8918,13 +8931,17 @@ pub fn forced_passthrough_refused(ps: &PlaybackSession) -> bool {
 
 #[cfg(test)]
 pub(crate) fn require_hbr_for_test(ps: &mut PlaybackSession) {
-    ps.receiver.require_hbr();
+    ps.receiver.require_hbr(true);
 }
 
 /// Whether an ARC -> optical switch while `Load` is still running can defer into
 /// `PendingDowngrade` (preserving the live watch for a `ReloadDtsCore` once `Load` returns).
 /// Never downgrades into `DtsCore` while remaining on an ARC/eARC output (#1784).
 pub fn can_defer_hbr_downgrade(ps: &PlaybackSession, new_output: Option<&str>) -> bool {
+    // An eARC receiver's advertisement says nothing about a new optical receiver.
+    if ps.attempt_caps().receiver_link.is_some() {
+        return false;
+    }
     if ps.receiver.pending_downgrade().is_some() {
         return new_output.is_none_or(|o| {
             plx_os::tv::sound::receiver_output(o) && !plx_os::tv::sound::arc_output(o)
@@ -9029,17 +9046,36 @@ pub fn update_receiver_output(ps: &mut PlaybackSession, new_output: String) {
 /// Re-run the pure receiver planner on the currently selected audio track (e.g. after a native
 /// AC-3 <-> DTS/TrueHD track switch).
 fn replan_receiver_for_current_track(ps: &mut PlaybackSession) {
-    let Some((output, pref, offer, hbr_admitted)) = ps
-        .receiver
-        .planned_config()
-        .map(|(o, p, f, h)| (o.to_string(), p, f, h))
-    else {
-        return;
-    };
     let (codec, channels, sample_rate, dts_extension) = ps.cur_audio.as_ref().map_or_else(
         || (ps.stream_acodec.as_str(), stream_achannels(ps), 0, false),
         |a| (a.codec.as_str(), a.channels, a.sample_rate, a.dts_extension),
     );
+    if let Some(next) = receiver_for_track(ps, codec, channels, sample_rate, dts_extension) {
+        let _ = step_receiver(ps, super::receiver::ReceiverEvent::SetPlan(next));
+    }
+}
+
+pub fn requires_normal_receiver_speed(ps: &PlaybackSession) -> bool {
+    let codec = ps.cur_audio.as_ref().map_or(ps.stream_acodec.as_str(), |a| a.codec.as_str());
+    ps.receiver.requires(codec)
+}
+
+/// Use the same pure plan before a manual pick as after the commit.
+/// A refusal cannot replace the old stream or update track memory.
+pub(super) fn carrier_required(ps: &PlaybackSession, codec: &str) -> bool {
+    ps.receiver.requires(codec)
+}
+
+pub(super) fn carrier_allows_pick(ps: &PlaybackSession, codec: &str, channels: i64,
+    sample_rate: i64, dts_extension: bool) -> bool {
+    !carrier_required(ps, codec) || (1..=8).contains(&channels)
+        && receiver_for_track(ps, codec, channels, sample_rate, dts_extension)
+            .is_some_and(|p| p.declares_hbr_carrier())
+}
+
+fn receiver_for_track(ps: &PlaybackSession, codec: &str, channels: i64, sample_rate: i64,
+    dts_extension: bool) -> Option<plx_playback_contract::feed::ReceiverAudioPlan> {
+    let (output, pref, offer, hbr_admitted) = ps.receiver.planned_config()?;
     let app_lossy_forced = !codec.is_empty()
         && ps
             .attempt_caps()
@@ -9053,11 +9089,12 @@ fn replan_receiver_for_current_track(ps: &mut PlaybackSession) {
     let next_plan = if app_lossy_forced {
         plx_playback_contract::feed::ReceiverAudioPlan::Standard
     } else {
+        let link = ps.attempt_caps().receiver_link;
         super::receiver::plan(super::receiver::PlanInput {
             pref,
             offer,
-            hbr_admitted,
-            output: Some(&output),
+            hbr_admitted: hbr_admitted && link.is_none_or(|l| l.supports(codec, channels)),
+            output: Some(output),
             feed_engine: ps.backends.feed,
             direct_play: !is_transcoding(ps),
             direct_play_mode: receiver_mode(ps.direct_play_mode),
@@ -9068,7 +9105,7 @@ fn replan_receiver_for_current_track(ps: &mut PlaybackSession) {
             dts_extension,
         })
     };
-    let _ = step_receiver(ps, super::receiver::ReceiverEvent::SetPlan(next_plan));
+    Some(next_plan)
 }
 
 /// Withdraw receiver passthrough for this play request (output left receiver, watch failed/refused,
@@ -9093,7 +9130,7 @@ pub fn withdraw_receiver_with_fallback(
 ) -> super::receiver::ReceiverWithdrawal {
     let current_plan = receiver_plan(ps);
     let was_pending_downgrade = ps.receiver.pending_downgrade().is_some();
-    if allow_dts_core_fallback {
+    if allow_dts_core_fallback && ps.attempt_caps().receiver_link.is_none() {
         let downgrade_cfg = if let Some((orig_why, cur_output, pref, offer)) = ps
             .receiver
             .pending_downgrade_config()
@@ -17093,6 +17130,10 @@ pub(super) fn commit_audio_selection_routed(ps: &mut PlaybackSession, audio: Car
 
 /// The route half of [`commit_audio_selection`]: which way the pick reloads, and what it displaces.
 fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> PickRoute {
+    if !carrier_allows_pick(ps, &audio.codec, audio.channels, audio.sample_rate, audio.dts_extension) {
+        crate::spool::say("Passthrough unavailable for this track. Your audio hasn’t changed.".into());
+        return PickRoute::Refused;
+    }
     if forced_direct_play(ps)
         && !audio_track_direct_plays_ext(
             ps,
