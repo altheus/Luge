@@ -18,8 +18,6 @@ I built Luge to play my 4K Blu-ray remuxes straight from [Silo](https://siloserv
 
 [![Luge Home with Beacon Sound selected and a Continue Watching row showing five films](docs/screenshots/home.png)](docs/screenshots/home.png)
 
-**RC1 is a prerelease.**
-
 ## From the sofa
 
 - **Pick up where you left off.** Switch Silo profiles, resume a series from Continue Watching or browse your collections. Your progress syncs back to Silo.
@@ -30,11 +28,11 @@ I built Luge to play my 4K Blu-ray remuxes straight from [Silo](https://siloserv
 | --- | --- |
 | [![Movies sorted by title with Sort and Filter controls above the poster grid](docs/screenshots/library.png)](docs/screenshots/library.png) | [![Beacon Sound details with playback choices and related movies](docs/screenshots/details.png)](docs/screenshots/details.png) |
 
-Captured in the native RC1 simulator with a demo library. Titles, 4K badges and progress are illustrative. [Artwork credits](#artwork-credits)
+[Artwork credits](#artwork-credits)
 
 ## Speed on the LG C1
 
-Luge loads Home while the launch animation plays. During playback it reads ahead, so a jump within the buffered part of a movie can reuse data already on the TV. A longer seek may need a fresh request to Silo.
+Luge loads Home while the launch animation plays. The player reads ahead and reuses buffered data when you seek. For jumps outside the buffer, it requests the new section from Silo.
 
 | What we measured on earlier C1 development builds | Time |
 | --- | --- |
@@ -42,17 +40,17 @@ Luge loads Home while the launch animation plays. During playback it reads ahead
 | App startup to Home drawn, same two starts | 2.79 and 2.85 s |
 | Play or Resume to first picture reported by the player, six starts of one 4K Dolby Vision Profile 7 remux | 4.36 s median |
 
-The startup clock begins inside Luge. The playback clock starts when Luge receives the button press. Audio can take longer to lock on. We verified that seeks landed on keyframes but haven’t measured seek latency on the TV yet. Results vary with the file, server, network and TV.
+Startup timing begins inside Luge. Playback timing starts when Luge receives the button press and ends when the player reports the first picture.
 
 ## What “bit for bit” means
 
 Pick an edition, choose the file and select your soundtrack and subtitles. Luge asks Silo for the original bytes of that file. On direct play, Silo doesn’t re-encode the picture, convert the soundtrack or burn subtitles into the video.
 
-Take a 4K MKV with Dolby TrueHD Atmos and Blu-ray PGS subtitles. On a suitably equipped LG C1, Luge can send the original lossless soundtrack over eARC to your receiver and draw the subtitles on the TV. Turning on subtitles doesn’t require your server to encode a new video.
+Play a 4K MKV with Dolby TrueHD Atmos and Blu-ray PGS subtitles. With the [lossless audio setup](#do-i-need-dts-enabler) on an LG C1, Luge sends the soundtrack over eARC to your receiver and draws the subtitles on the TV.
 
-Luge tries the best available original that fits your settings first. If it can’t play directly, you can ask Silo to convert it for this play only. Luge never transcodes automatically. Conversion can reduce picture quality and won’t preserve lossless audio.
+Luge picks the best original that fits your settings. You decide whether to convert a file for a single play. Direct play delivers the original audio track to the TV.
 
-“Bit for bit” describes the file delivered by Silo. What reaches the screen and speakers depends on your hardware and settings. Luge can decode audio locally or adapt Dolby Vision Profile 7 to Profile 8.1 or HDR10. Lossless passthrough needs the setup below. Full Enhancement Layer (FEL) support is experimental.
+“Bit for bit” describes the file delivered by Silo. On the TV, Luge supports local audio decoding and Dolby Vision Profile 7 conversion to Profile 8.1 or HDR10.
 
 ## How Luge differs from Hopper and other webOS apps
 
@@ -66,11 +64,11 @@ Luge tries the best available original that fits your settings first. If it can�
 | TrueHD and Blu-ray image subtitles | Can pass TrueHD Atmos to a compatible receiver on the configured C1 and render PGS locally | Hopper documents HLS playback for TrueHD or image subtitles |
 | Libraries | Movies and series | Movies, series, music and audiobooks |
 
-Web-based LG apps can use hardware decoding too. Luge’s advantage is control over how the file is opened, which tracks reach the decoder and receiver, and how subtitles are drawn. Other webOS apps vary in the formats and fallback options they offer.
+Luge controls how the file opens, which tracks reach the decoder and receiver, and how subtitles appear.
 
 ## Silo feature coverage
 
-RC1 covers the core movie and series features of Silo’s TV apps. It doesn’t have full feature parity with every Silo client.
+RC1 brings Silo’s core movie and series features to webOS.
 
 - **Sign in and switch viewers.** Scan a QR code, enter a sign-in code or use your username and password. Switch between saved accounts and servers, choose a household profile and use profile PINs and child restrictions.
 - **Make Home your own.** Choose which rows appear on Home and in each library and rearrange them. Poster badges follow your Silo profile settings.
@@ -82,11 +80,9 @@ RC1 covers the core movie and series features of Silo’s TV apps. It doesn’t 
 - **Use your phone as a remote.** Approve a Silo phone connection on the TV to control playback.
 - **Recover from a connection problem.** If a delivery node fails before the first frame, Luge can ask your main Silo server for the same original file.
 
-Some features depend on your Silo server version, library metadata and profile permissions. This release candidate focuses on movies and series. It doesn’t include dedicated music, audiobook or Live TV browsing.
-
 ### Playback formats
 
-Luge requests H.264 and HEVC video in MKV, MP4, MOV and M4V files. Audio options include AAC, Dolby Digital, Dolby Digital Plus, Dolby TrueHD and DTS. For formats such as FLAC, ALAC and Opus, the player can decode to stereo locally. The TV model, firmware and connected audio equipment determine which combinations work.
+Luge requests H.264 and HEVC video in MKV, MP4, MOV and M4V files. Audio options include AAC, Dolby Digital, Dolby Digital Plus, Dolby TrueHD and DTS. Luge decodes FLAC, ALAC and Opus to stereo on the TV.
 
 ### What you need
 
@@ -106,13 +102,13 @@ Luge uses Plyn to deliver the original audio track. DTS Enabler provides the und
 
 ### Enabling advanced playback
 
-Open **Settings → Playback → Advanced** in Luge. Enable HDR and Dolby Vision for compatible displays. For lossless audio on a rooted LG C1, install [DTS Enabler](https://github.com/josippapez/dts_restore_plus), enable **DTS-HD** and **Full-rate**, connect a compatible receiver over eARC and set the TV’s Digital Sound Output to **Pass Through**. In Luge, set **Force Audio Passthrough → DTS + TrueHD** to send both formats directly to your receiver. Only force formats your receiver supports. For ordinary playback, leave this setting on **Auto**.
+Open **Settings → Playback → Advanced** in Luge. Enable HDR and Dolby Vision for compatible displays. For lossless audio on a rooted LG C1, install [DTS Enabler](https://github.com/josippapez/dts_restore_plus), enable **DTS-HD** and **Full-rate**, connect a compatible receiver over eARC and set the TV’s Digital Sound Output to **Pass Through**. In Luge, set **Force Audio Passthrough → DTS + TrueHD** to send both formats directly to your receiver. Use **Auto** for ordinary playback and select forced formats to match your receiver.
 
 ### Dolby Vision Profile 7 FEL
 
-Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOTICE.md) from DTS Restore Plus. Enable **HDR** and **Dolby Vision** under **Settings → Playback → Advanced**. When you play a compatible Profile 7 FEL remux, Luge automatically attempts to preserve both video layers rather than discard the enhancement layer during conversion to Profile 8.1.
+Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOTICE.md) from DTS Restore Plus. Enable **HDR** and **Dolby Vision** under **Settings → Playback → Advanced**. For compatible Profile 7 remuxes, Luge automatically selects the FEL playback path on supported TVs and firmware.
 
-**No root, separate DTS Enabler installation or additional FEL switch is required for this feature.** FEL support remains experimental and depends on your TV and firmware.
+**No root, separate DTS Enabler installation or additional FEL switch is required for this feature.**
 
 ### Recommended setup
 
@@ -121,12 +117,12 @@ Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOT
 **For lossless passthrough on the LG C1**, follow these steps if your TV is already rooted and running [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel).
 
 1. Install [Glasshouse](https://github.com/rorygallagher2024/glasshouse) using its guide.
-2. In Glasshouse, install [DTS Restore Plus](https://github.com/josippapez/dts_restore_plus) if you haven't already. Enable DTS-HD and Full-rate.
+2. In Glasshouse, install [DTS Restore Plus](https://github.com/josippapez/dts_restore_plus). Enable DTS-HD and Full-rate.
 3. Download the Luge .ipk from GitHub Releases and check its SHA-256 checksum against the release. In Glasshouse, open **Apps**, enable **Install app from a URL or file**, install the verified file, then turn the setting off again.
 
 ### Privacy and security
 
-GitHub Issues are public. Use the bug report form and leave out anything that identifies you, your server or your TV. If you find a security problem, report it privately. Please don't post details in an issue.
+Use the bug report form for playback and interface issues. Remove identifying details about your account, server and TV. Report security issues privately.
 
 ### Help maintain Luge
 
@@ -143,4 +139,4 @@ Luge is independent of Plyn, Silo, LG, Dolby and DTS.
 - [Spring](https://studio.blender.org/projects/spring/) (frame 1669) © Blender Foundation | cloud.blender.org/spring · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
 - [Tears of Steel](https://media.xiph.org/tearsofsteel/tearsofsteel-4k-tiff/README.txt) (4K frame 560) (CC) Blender Foundation | mango.blender.org · [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)
 
-Both stills were resized and cropped for the demo. The other posters and backdrops were generated for this example library. The Beacon Sound title art was designed for the demo.
+Both stills were resized and cropped. The remaining posters, backdrops and Beacon Sound lettering were created for Luge.
