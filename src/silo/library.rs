@@ -70,7 +70,6 @@ fn library_positions(value: &Value) -> Result<std::collections::HashMap<u64,usiz
     let decoded;
     let value = match value {
         Value::Null => return Ok(Default::default()),
-        Value::String(raw) if raw.is_empty() => return Ok(Default::default()),
         Value::String(raw) => {
             decoded = serde_json::from_str::<Value>(raw).map_err(|_| Failure::invalid(DISPLAY))?;
             &decoded
@@ -232,6 +231,7 @@ mod tests {
     fn incomplete_display_settings_never_make_a_hidden_library_the_default() {
         let profile = Profile { id:"one".into(), token:None };
         for bad in [json!({}), json!({"items":null}), json!({"items":[]}),
+            json!({"items":[{"key":"ui.disabled_library_ids","value":""}]}),
             json!({"items":[{"key":"ui.disabled_library_ids"}]}),
             json!({"items":[{"key":"ui.library_order","value":[1]}]}),
             json!({"items":[{"key":"ui.disabled_library_ids","value":[1]},
