@@ -1,0 +1,44 @@
+use super::*;
+use crate::runtime::details::shuffle::fixture_pick;
+
+fn picks(next: &str) -> Value {
+    let card = |id: &str| json!({"content_id":id,"type":"episode","series_id":"s","season_number":1,
+        "episode_number":3,"series_title":"Series","title":"Episode","position_seconds":91});
+    json!({"id":"test-1","scope":{"kind":"series","id":"s"},"current":card("e"),"next":card(next)})
+}
+
+#[test]
+fn shuffle_zero_start_refresh_and_back_stop_are_run_scoped() {
+    for how in ["back", "previous", "stop"] {
+        let (mut f, play, host, who) = setup();
+        play.ui.begin_page("series", "s");
+        let mut detail = watch();
+        detail["content_id"] = "e".into();
+        detail["series_id"] = "s".into();
+        play.start_shuffle(who, fixture_pick(&picks("other")), detail, Some(2));
+        let opened = host.last("open");
+        assert_eq!(opened["start"], 0);
+        assert_eq!(opened["count"], 2);
+        assert_eq!(opened["choices"], json!({}));
+        assert_eq!(opened["shuffle"], true);
+        let queue = queued(&mut f);
+        assert!(!queue.iter().any(|(_, work)| matches!(work, Work::Silo { command, .. }
+            if command["op"] == "episodes" || command["op"] == "seasons")));
+        let id = queue.iter().find_map(|(id, work)| match work {
+            Work::Fetch { method:"GET", url, .. } if url.ends_with("/shuffles/test-1") => Some(*id),
+            _ => None,
+        }).unwrap();
+        f.answer(id, 200, picks("replacement"));
+        let run = play.on().unwrap();
+        assert!(run.previous.borrow().is_none());
+        assert_eq!(run.next.borrow().as_ref().unwrap()["Id"], "replacement");
+        play.event(&json!({"is":"over","n":1,"how":how,"at":12}));
+        play.event(&json!({"is":"over","n":1,"how":"next"}));
+        let after = queued(&mut f);
+        let deletes = after.iter().filter(|(_, work)| matches!(work, Work::Fetch { method:"DELETE", url, .. }
+            if url.ends_with("/shuffles/test-1"))).count();
+        assert_eq!(deletes, usize::from(how == "stop"));
+        assert_eq!(host.all("open").len(), 1);
+        assert!(play.playing().is_none());
+    }
+}

@@ -9,8 +9,8 @@
 //!   (`measure`: the television's SDL_ttf there, the simulator's here), because whether a line fits is a
 //!   question about the text the set draws.
 //! - **The PRICE pass** ([`lint_price`]) is `HUD-E1401` and the cost lines alone, and nothing else. It is
-//!   priced by one model on every side, `price`: the whole-pixel advances of `appfont.ttf` and
-//!   `appfont-bold.ttf` with a line height of 1.21 x size
+//!   priced by one model on every side, `price`: the whole-pixel advances of `inter-regular.otf` and
+//!   `inter-bold.otf` with a line height of 1.21 x size
 //!   ([`WholePixelMeasure`](plx_base::fontcov::advances::WholePixelMeasure)). The ceilings
 //!   ([`lint_cost`]) are numbers taken with that model, so the same bytes get the same verdict wherever the
 //!   lint runs, whatever each firmware's SDL_ttf does with hinting.

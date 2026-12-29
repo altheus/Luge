@@ -5,11 +5,12 @@ pub(super) struct Sheet {
     pub actions: Vec<Action>,
     pub back: Action,
     pub phone: bool,
+    pub performance: bool,
 }
 
 impl Sheet {
     pub fn new(doc: Value, actions: Vec<Action>) -> Self {
-        Self { doc, actions, back: Action::Close, phone: false }
+        Self { doc, actions, back: Action::Close, phone: false, performance: false }
     }
 }
 
@@ -190,7 +191,10 @@ impl Editor {
         if changed { s.listed.clone_from(&listed); }
         let under = if s.role.eq_ignore_ascii_case("admin") { "Administrator" }
             else if !account.is_empty() && account != name { account } else { "Signed in" };
-        if s.over.as_ref().is_some_and(|sheet| sheet.phone) && (!s.adult || self.host.phone_security() != "sealed") {
+        if s.over.as_ref().is_some_and(|sheet| {
+            (sheet.performance && !s.adult)
+                || (sheet.phone && (!s.adult || self.host.phone_security() != "sealed"))
+        }) {
             s.over = None;
         }
         let mut doc = json!({"who":{"name":name,"under":under,"image":picture,"initial":initial},

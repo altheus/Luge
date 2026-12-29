@@ -1,9 +1,13 @@
 //! Whole plays against a pretend server, pages and player: what goes out for what comes in.
+mod p7_consent;
 mod captions;
 mod control;
 mod devices;
 mod parts;
 mod pinned;
+mod rc50_playback;
+#[path = "rooms/trial.rs"]
+mod room_tests;
 mod recovery;
 mod replacement;
 use super::desk::{Out, LEFT};
@@ -500,7 +504,7 @@ fn midfilm_node_loss_asks_for_the_same_original_at_the_last_sample_first() {
     t.dress(1);
     t.extras(1, json!({}));
     t.picture();
-    t.event(Event::Tracks { order_id: t.order().id.clone(), audio: Some("a1".into()), subtitle: Some("s0".into()) });
+    t.event(Event::Tracks { order_id: t.order().id.clone(), audio: Some("a1".into()), subtitle: Some("s0".into()), secondary_subtitle:None });
     t.progress(45_200, State::Playing);
     t.wait(1_500); // No newer position on the failure.
     t.fails(Failure::Network);
@@ -1014,6 +1018,41 @@ fn the_opening_viewer_decides_dolby_vision_even_on_retry() {
     }
 }
 
+
+#[test]
+fn p7load_original_keeps_viewer_policy_and_mix_without_a_local_grant() {
+    for (opening, enabled) in [
+        (json!({"video":{"hdr":true,"dolbyVision":true}}), true),
+        (json!({"video":{"hdr":true,"dolbyVision":false}}), false),
+        (json!({"temporary":true,"video":{"hdr":false,"dolbyVision":false}}), true),
+    ] {
+        let mut t = Trial::new();
+        t.settings = json!({"player.dolby_vision_enabled":!enabled,
+            "player.dv_profile7_hdr10_fallback":true});
+        let mut movie = file(7, "2160p");
+        movie["video_tracks"] = json!([{"dv_profile":7,"dv_bl_compat_id":6,
+            "dv_el_present":true,"dv_enhancement_layer":"fel"}]);
+        movie["audio_tracks"] = json!([{"index":0,"codec":"truehd","channels":8}]);
+        t.open(1, opening);
+        t.server();
+        t.tell(json!({"do":"watch","n":1,"watch":{"versions":[movie]}}));
+        let ask = t.asked("/start");
+        assert_eq!(ask["body"]["client_playback_context"]["deliveries"]["original_http"]["transformations"], json!([]));
+        t.answer(&ask, 200, plan("s1", 7, "/original"));
+        t.dress(1);
+        t.extras(1, json!({}));
+        assert_eq!(t.orders(), 1);
+        let o = t.order();
+        assert_eq!(o.settings.as_ref().unwrap().dolby_vision, enabled);
+        assert_eq!(o.delivery, spool_handoff::Delivery::File);
+        assert!(!o.local_p81);
+        let dv = o.video.dolby_vision.as_ref().unwrap();
+        assert_eq!((dv.profile, dv.bl_compat_id, dv.enhancement_layer), (7, 6, true));
+        assert_eq!(dv.layer, Some(spool_handoff::Layer::Fel));
+        assert_eq!(o.audio[0].codec, "truehd");
+    }
+}
+
 #[test]
 fn an_unowned_hdr_switch_cannot_block_a_new_viewers_film() {
     let mut t = Trial::new();
@@ -1176,3 +1215,23 @@ fn the_offer_reuses_the_rewound_position_and_never_plays_unsolicited_hls() {
     assert_eq!(original.orders(),0);
     assert_eq!(original.asked("/playback/unexpected")["method"],"DELETE");
 }
+
+#[test]
+fn an_unrequested_conversion_on_renewal_leaves_the_original_in_control() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    t.wants(Want::NewLink, false);
+    let request = t.asked("/replan");
+    let mut converted = plan("s1", 8, "/master.m3u8");
+    converted["playback_plan"]["delivery"] = "server_transcode_hls".into();
+    t.answer(&request, 200, converted);
+    assert!(matches!(t.player.last(), Some(Command::Refused { .. })));
+    assert!(t.quiet("/playback/s1"));
+    assert_eq!(t.orders(), 1);
+    t.wants(Want::NewLink, false);
+    let request = t.asked("/replan");
+    t.answer(&request, 200, plan("s1", 8, "/f?st=2"));
+    assert!(matches!(t.player.last(), Some(Command::Renew { .. })));
+}
+
+mod audio_round;

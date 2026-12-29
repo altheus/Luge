@@ -118,9 +118,13 @@ unsafe fn once(curl: &Curl, easy: *mut c_void, method: &str, url: &str, heads: &
     set(easy, LOW_SPEED_TIME, 30 as c_long);
     if let Some(ms) = timeout { set(easy, TIMEOUT_MS, ms); }
     // libcurl can replay a write when a reused socket closes without a reply.
-    // Only the playback controller should retry a start, replan or stop.
+    // Keep retries under the playback controller. A subtitle job can
+    // spend quota or cancel someone else's work even if its reply is lost.
     let stop = method == "DELETE" && playback_path(url).is_some_and(|s| !s.is_empty() && !s.contains('/'));
-    if stop || (method == "POST" && timeout.is_some()) { set(easy, FRESH_CONNECT, 1 as c_long); }
+    let job = url.split(['?', '#']).next().is_some_and(|s| s.contains("/api/v2/subtitles/ai/"));
+    if stop || (method == "POST" && (timeout.is_some() || job)) {
+        set(easy, FRESH_CONNECT, 1 as c_long);
+    }
     let counting = method == "COUNT";
     let method = if counting { "GET" } else { method };
     let how = CString::new(method).ok()?;
@@ -237,12 +241,18 @@ mod tests {
 
     #[test]
     fn one_replan_reaches_the_server_when_it_closes_without_replying() {
-        one_write("POST", "s1/replan");
+        one_write("POST", "playback/s1/replan");
     }
 
     #[test]
     fn one_stop_reaches_the_server_when_it_closes_without_replying() {
-        one_write("DELETE", "s1");
+        one_write("DELETE", "playback/s1");
+    }
+
+    #[test]
+    fn lost_job_receipt_never_replays_a_charge_or_a_cancellation() {
+        one_write("POST", "subtitles/ai/translate");
+        one_write("POST", "subtitles/ai/jobs/9007199254740995/cancel");
     }
 
     fn one_write(method: &'static str, path: &'static str) {
@@ -265,9 +275,9 @@ mod tests {
 
         assert!(ready());
         let door = TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = format!("http://{}/api/v2/playback", door.local_addr().unwrap());
+        let at = format!("http://{}/api/v2", door.local_addr().unwrap());
         let client = thread::spawn(move || {
-            assert_eq!(ask("GET", &format!("{at}/capabilities"), "", "").unwrap().status, 204);
+            assert_eq!(ask("GET", &format!("{at}/playback/capabilities"), "", "").unwrap().status, 204);
             assert!(ask(method, &format!("{at}/{path}"), "", "{}").is_none());
         });
         let mut warm = BufReader::new(door.accept().unwrap().0);
@@ -289,7 +299,7 @@ mod tests {
             }
         };
         client.join().unwrap();
-        assert!(fresh.starts_with(&format!("{method} /api/v2/playback/{path} ")));
+        assert!(fresh.starts_with(&format!("{method} /api/v2/{path} ")));
         assert_eq!(reused.join().unwrap(), "");
     }
 

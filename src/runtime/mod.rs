@@ -1,7 +1,10 @@
 //! One event stream per core. Requests return to the same page with its ticket.
 //! No credentials or storage handles cross this boundary.
+mod rooms;
 mod arrange;
 mod calendar;
+mod inbox;
+mod caption_jobs;
 mod catalog;
 mod tasks;
 mod transport;

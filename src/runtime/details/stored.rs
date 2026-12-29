@@ -69,6 +69,16 @@ impl Page {
 }
 
 impl Details {
+    // The job result is a stored ID, never a playback-plan ordinal.
+    pub(in crate::runtime) async fn caption_result(&self, who: &Session, file: &str, id: &str)
+        -> crate::runtime::client::Result<Value> {
+        use crate::runtime::client::Error;
+        if who.temporary() || crate::runtime::account::profile::childs_app(who.fields()) { return Err(Error::Changed) }
+        let inventory = provider::list(self.ui.client(), who, file).await?;
+        let rows = inventory.rows(self.ui.client(), who, file)?;
+        rows.iter().find(|r| r.id == id).map(|r| choice(file, r)).ok_or(Error::Changed)
+    }
+
     // The caller verifies the active local run. A new pick (even the same
     // row), library, episode or title visit retires this page's handoff.
     pub(crate) fn stored_track_unavailable(&self, who: &Session, item: &Value, pick: &Value) -> bool {

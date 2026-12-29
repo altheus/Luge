@@ -415,3 +415,57 @@ fn first_pin_offer_allows_a_real_rotation_but_not_renewed_navigation_or_a_child(
         assert!(!child::pin_set(&f.saved.store.borrow()));
     }
 }
+
+#[test]
+fn home_removal_server_cleans_live_and_expired_rows_only_after_commit() {
+    for blocked in [true, false] {
+        let (disk, f, app) = saved(false);
+        away(&f, true);
+        let mut store = f.saved.store.borrow_mut();
+        let mut rows: Value = serde_json::from_str(&store.get(SERVERS).unwrap()).unwrap();
+        rows[1]["accounts"][0]["session"]["profileId"] = json!("away");
+        rows[1]["accounts"].as_array_mut().unwrap().push(json!({"id":"c","userId":"expired"}));
+        store.set(SERVERS.into(), rows.to_string());
+        let layout = |url: &str, user: &str| format!("luge-home-sections-v2|{}", json!([url,user,"p"]));
+        let gone = [layout(AWAY,"other"), layout(AWAY,"expired"),
+            format!("luge-recent-searches-v1|{AWAY}|expired|p"),
+            format!("silo-webos-home-sections.{AWAY}.away")];
+        let keep = [layout(HOME,"reader"), layout(&format!("{AWAY}/more"),"other"),
+            format!("luge-recent-searches-v1|{HOME}|reader|p")];
+        for key in gone.iter().chain(keep.iter()) { store.set(key.clone(), "old".into()); }
+        store.save();
+        drop(store);
+        if blocked { fs::create_dir(disk.0.join("prefs.new")).unwrap(); }
+        assert!(app.action("changeAccount", &[]));
+        for n in [9, 1, 1] { app.ui.choose(app.ui.current_panel(), n); }
+        assert!(f.saved.active().unwrap()["userId"] == "reader");
+        assert!(f.saved.edit(|r,s| r.saved_accounts(s)).unwrap() == if blocked { 3 } else { 1 });
+        let store = f.saved.store.borrow();
+        assert!(gone.iter().all(|k| store.get(k).is_some() == blocked));
+        assert!(keep.iter().all(|k| store.get(k).is_some()));
+    }
+}
+
+#[test]
+fn home_removal_server_preserves_expired_alias_ownership() {
+    let (_disk, f, app) = saved(false);
+    away(&f, true);
+    let mut store = f.saved.store.borrow_mut();
+    let mut rows: Value = serde_json::from_str(&store.get(SERVERS).unwrap()).unwrap();
+    rows.as_array_mut().unwrap().push(json!({
+        "id":"alias","url":format!("{AWAY}/"),"name":"Alias",
+        "accounts":[{"id":"retired","userId":"other"}]
+    }));
+    store.set(SERVERS.into(), rows.to_string());
+    let keys = [format!("luge-home-sections-v2|{}", json!([AWAY,"other","p"])),
+        format!("luge-recent-searches-v1|{AWAY}|other|p")];
+    for key in &keys { store.set(key.clone(), "keep".into()); }
+    store.save();
+    drop(store);
+    assert!(app.action("changeAccount", &[]));
+    for n in [11, 1, 1] { app.ui.choose(app.ui.current_panel(), n); }
+    let servers = f.saved.edit(|r,s| r.all(s)).unwrap();
+    assert!(servers.len() == 2 && servers.iter().any(|r| r["id"] == "alias"));
+    assert!(f.saved.active().unwrap()["userId"] == "reader");
+    assert!(keys.iter().all(|k| f.saved.store.borrow().get(k).is_some()));
+}

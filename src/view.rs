@@ -56,8 +56,18 @@ fn card_menu<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Action
         _ => Err(serde::de::Error::custom("invalid card menu")),
     }
 }
+// Older frames and non-section rows may have no usable identity.
+fn row_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(input)? {
+        serde_json::Value::String(id) if !id.trim().is_empty() => Some(id),
+        _ => None,
+    })
+}
+
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Row {
+    #[serde(default, deserialize_with = "row_id")]
+    pub id: Option<String>,
     pub title: String,
     pub wide: bool,
     /// Where "Explore all" leads.
@@ -104,6 +114,9 @@ pub struct Film {
     pub cast: Vec<Person>,
     pub trailers: Vec<Trailer>,
     pub similar: Option<Row>,
+    pub franchise: Option<Row>,
+    #[serde(default)]
+    pub box_pending: bool,
     pub facts: Vec<(String, String)>,
     pub series: Option<Series>,
 }
@@ -374,7 +387,14 @@ impl Message {
             "leave" => Message::Leave,
             "pick" => page(Data::Pick(serde_json::from_str(json)?)),
             "go" => Message::Go(serde_json::from_str(json)?),
-            "rails" => page(Data::Rails(serde_json::from_str(json)?)),
+            "rails" => {
+                let mut rails: Rails = serde_json::from_str(json)?;
+                // For You synthesizes IDs from type and position, which change on reorder.
+                if id.split(':').next() == Some("foryou") {
+                    for row in &mut rails.rows { row.id = None; }
+                }
+                page(Data::Rails(rails))
+            }
             "settings" => page(Data::Settings(serde_json::from_str(json)?)),
             "arrange" => page(Data::Arrange(serde_json::from_str(json)?)),
             "calendar" => page(Data::Calendar(serde_json::from_str(json)?)),

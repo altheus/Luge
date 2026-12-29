@@ -1,6 +1,6 @@
 //! Artwork: fetched and decoded away from the drawing thread, cut to exactly the size it is drawn at, and uploaded
 //! a few at a time. The two backdrops get their shade worked in there too, so each is one layer on the screen.
-use crate::http;
+use crate::{http, perf};
 use image::{imageops, RgbaImage};
 use plx_gfx::gfx;
 use std::collections::HashMap;
@@ -13,7 +13,34 @@ const WORKERS: usize = 4;
 /// Pictures not drawn lately go once all of them together pass this.
 const KEEP: u64 = 72 << 20;
 const PER_FRAME: usize = 2;
-pub const REVEAL: Duration = Duration::from_millis(160);
+pub const REVEAL: Duration = Duration::from_millis(120);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reveal { Regular, Logo, Immediate }
+
+impl Reveal {
+    fn sample(&mut self, requested: Self, elapsed: Duration, continuous: bool, reduced: bool) -> f32 {
+        if !continuous || *self != requested || reduced { *self = Self::Immediate }
+        let shown = self.opacity(elapsed);
+        if shown >= 1.0 { *self = Self::Immediate }
+        shown
+    }
+
+    fn opacity(self, elapsed: Duration) -> f32 {
+        let duration = match self {
+            Self::Regular => REVEAL,
+            Self::Logo => Duration::from_millis(200),
+            Self::Immediate => return 1.0,
+        };
+        if elapsed >= duration { return 1.0 }
+        let t = elapsed.as_secs_f32() / duration.as_secs_f32();
+        match self {
+            Self::Regular => 1.0 - (1.0 - t).powi(3),
+            Self::Logo => t * t * (3.0 - 2.0 * t),
+            Self::Immediate => 1.0,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Fit {
@@ -35,9 +62,9 @@ enum Key {
     Settings,
 }
 enum State {
-    Asked,
+    Asked(Reveal),
     Failed,
-    Ready { tex: u32, w: u32, h: u32, since: Instant },
+    Ready { tex: u32, w: u32, h: u32, since: Instant, reveal: Reveal, ambient: Option<[f32; 3]> },
 }
 struct Entry {
     state: State,
@@ -51,48 +78,69 @@ pub struct Picture {
     /// 0..1 since it came.
     pub shown: f32,
 }
-type Done = (Key, Option<RgbaImage>);
+struct Wish {
+    key: Key,
+    run: u64,
+    queued: Option<Instant>,
+}
+
+type Done = (Key, u64, Option<RgbaImage>, Option<[f32; 3]>);
+
+fn stage(run: u64, phase: perf::Phase, start: Option<Instant>) {
+    if let Some(start) = start { perf::stage(run, phase, Instant::now() - start) }
+}
 
 pub struct Pictures {
     all: HashMap<Key, Entry>,
     /// Newest wish first: what is on the screen now goes before what was passed.
-    wishes: Arc<(Mutex<Vec<Key>>, Condvar)>,
+    wishes: Arc<(Mutex<Vec<Wish>>, Condvar)>,
     done: Receiver<Done>,
     frame: u64,
+    animating: bool,
     /// Something is still coming or appearing.
     pub busy: bool,
 }
 
 impl Pictures {
     pub fn start() -> Pictures {
-        let wishes: Arc<(Mutex<Vec<Key>>, Condvar)> = Arc::default();
+        let wishes: Arc<(Mutex<Vec<Wish>>, Condvar)> = Arc::default();
         let (tx, done) = channel();
         for n in 0..WORKERS {
             let (wishes, tx) = (wishes.clone(), tx.clone());
             let work = move || loop {
-                let key = {
+                let Wish { key, run, queued } = {
                     let mut list = wishes.0.lock().unwrap();
                     loop {
                         if let Some(k) = list.pop() { break k }
                         list = wishes.1.wait(list).unwrap();
                     }
                 };
-                let made = make(&key);
-                if tx.send((key, made)).is_err() { return }
+                stage(run, perf::Phase::Queue, queued);
+                let mut ambient = None;
+                let made = make(&key, run, &mut ambient);
+                if tx.send((key, run, made, ambient)).is_err() { return }
             };
             std::thread::Builder::new().name(format!("art{n}")).stack_size(1 << 20).spawn(work).expect("a picture thread");
         }
-        Pictures { all: HashMap::new(), wishes, done, frame: 0, busy: false }
+        Pictures { all: HashMap::new(), wishes, done, frame: 0, animating: false, busy: false }
     }
 
     pub fn begin(&mut self, now: Instant) {
         self.frame += 1;
-        for (key, made) in self.done.try_iter().take(PER_FRAME).collect::<Vec<_>>() {
-            let state = made.map_or(State::Failed, |m| {
+        // Standalone checks busy after begin, embedded checks it before begin.
+        // Present the last reveal frame and any completion (including a fallback) once.
+        self.busy = std::mem::take(&mut self.animating);
+        for (key, run, made, ambient) in self.done.try_iter().take(PER_FRAME).collect::<Vec<_>>() {
+            let Some(e) = self.all.get_mut(&key) else { continue };
+            let State::Asked(reveal) = e.state else { continue };
+            self.busy = true;
+            e.state = made.map_or(State::Failed, |m| {
+                let start = (run != 0).then(Instant::now);
                 let tex = gfx::upload_rgba(0, m.width() as i32, m.height() as i32, m.as_raw().as_ptr());
-                State::Ready { tex, w: m.width(), h: m.height(), since: now }
+                stage(run, perf::Phase::Upload, start);
+                if tex == 0 { return State::Failed }
+                State::Ready { tex, w: m.width(), h: m.height(), since: now, reveal, ambient }
             });
-            if let Some(e) = self.all.get_mut(&key) { e.state = state }
         }
         let size = |e: &Entry| if let State::Ready { w, h, .. } = e.state { w as u64 * h as u64 * 4 } else { 0 };
         let mut total: u64 = self.all.values().map(size).sum();
@@ -103,36 +151,67 @@ impl Pictures {
             total -= size(&e);
             if let State::Ready { tex, .. } = e.state { gfx::delete_tex(tex) }
         }
-        self.busy = self.all.values().any(|e| match e.state {
-            State::Asked => true,
-            State::Ready { since, .. } => now - since < REVEAL,
-            State::Failed => false,
-        });
+        self.busy |= self.all.values().any(|e| matches!(e.state, State::Asked(_)));
     }
 
-    /// The picture if it is there; asks for it if not.
+    /// Only visual work requested during this draw, never pending I/O.
+    pub fn animating(&self) -> bool { self.animating }
+
     pub fn get(&mut self, url: &str, w: u32, h: u32, fit: Fit, now: Instant) -> Option<Picture> {
         if url.is_empty() { return None }
-        self.ask(Key::Remote(url.to_string(), w, h, fit), now)
+        let reveal = if fit == Fit::Home { Reveal::Immediate } else { Reveal::Regular };
+        self.ask(Key::Remote(url.to_string(), w, h, fit), now, reveal)
     }
 
-    pub fn settings(&mut self, now: Instant) -> Option<Picture> { self.ask(Key::Settings, now) }
+    /// Cache warming and callers that supply their own opacity.
+    pub fn ready(&mut self, url: &str, w: u32, h: u32, fit: Fit, now: Instant) -> Option<Picture> {
+        if url.is_empty() { return None }
+        self.ask(Key::Remote(url.to_string(), w, h, fit), now, Reveal::Immediate)
+    }
 
-    fn ask(&mut self, key: Key, now: Instant) -> Option<Picture> {
+    pub fn detail_logo(&mut self, url: &str, w: u32, h: u32, now: Instant) -> Option<Picture> {
+        if url.is_empty() { return None }
+        self.ask(Key::Remote(url.to_string(), w, h, Fit::Whole), now, Reveal::Logo)
+    }
+
+    pub fn settings(&mut self, now: Instant) -> Option<Picture> { self.ask(Key::Settings, now, Reveal::Regular) }
+
+    fn ask(&mut self, key: Key, now: Instant, requested: Reveal) -> Option<Picture> {
         let frame = self.frame;
         if let Some(e) = self.all.get_mut(&key) {
-            e.used = frame;
-            return match e.state {
-                State::Ready { tex, w, h, since } => Some(Picture { tex, w: w as f32, h: h as f32, shown: ((now - since).as_secs_f32() / REVEAL.as_secs_f32()).min(1.0) }),
-                _ => None,
+            let previous = std::mem::replace(&mut e.used, frame);
+            return match &mut e.state {
+                State::Ready { tex, w, h, since, reveal, .. } => {
+                    // A return after a gap or a different consumer is a memory hit.
+                    let shown = reveal.sample(requested, now.saturating_duration_since(*since), previous + 1 >= frame, crate::draw::reduced());
+                    if shown < 1.0 {
+                        self.animating = true;
+                        self.busy = true;
+                    }
+                    Some(Picture { tex: *tex, w: *w as f32, h: *h as f32, shown })
+                }
+                State::Asked(reveal) => { *reveal = requested; None }
+                State::Failed => None,
             };
         }
         self.busy = true;
-        self.all.insert(key.clone(), Entry { state: State::Asked, used: frame });
-        self.wishes.0.lock().unwrap().push(key);
+        self.all.insert(key.clone(), Entry { state: State::Asked(requested), used: frame });
+        {
+            let mut list = self.wishes.0.lock().unwrap();
+            let run = if matches!(key, Key::Remote(_, _, _, Fit::Home)) { perf::artwork_ticket() } else { 0 };
+            list.push(Wish { key, run, queued: (run != 0).then(Instant::now) });
+        }
         self.wishes.1.notify_one();
         None
     }
+
+    pub fn ambient(&self, url: &str, w: u32, h: u32) -> Option<[f32; 3]> {
+        match self.all.get(&Key::Remote(url.to_string(), w, h, Fit::Home))?.state {
+            State::Ready { ambient, .. } => ambient,
+            _ => None,
+        }
+    }
+
     /// The picture if it is there, asking for nothing.
     pub fn there(&self, url: &str, w: u32, h: u32, fit: Fit) -> Option<(u32, f32, f32)> {
         match self.all.get(&Key::Remote(url.to_string(), w, h, fit))?.state { State::Ready { tex, w, h, .. } => Some((tex, w as f32, h as f32)), _ => None }
@@ -148,14 +227,29 @@ impl Pictures {
     }
 }
 
-fn make(key: &Key) -> Option<RgbaImage> {
+fn average(art: &RgbaImage) -> [f32; 3] {
+    let mut sum = [0u64; 3];
+    for pixel in art.pixels() {
+        for c in 0..3 { sum[c] += pixel[c] as u64 }
+    }
+    let scale = 255.0 * (art.width() as f32 * art.height() as f32).max(1.0);
+    sum.map(|v| v as f32 / scale)
+}
+
+fn make(key: &Key, run: u64, ambient: &mut Option<[f32; 3]>) -> Option<RgbaImage> {
     let Key::Remote(url, w, h, fit) = key else {
         let pixels = plx_gfx::svg::rasterize(include_str!("settings.svg"), 1920, 1080)?;
         return RgbaImage::from_raw(1920, 1080, pixels);
     };
-    let got = http::ask("GET", url, "", "").filter(|a| a.status == 200)?;
+    let start = (run != 0).then(Instant::now);
+    let response = http::ask("GET", url, "", "");
+    stage(run, perf::Phase::Fetch, start);
+    let got = response.filter(|a| a.status == 200)?;
     let at = Instant::now();
-    let raw = decoded(&got.body)?;
+    let Some(raw) = decoded(&got.body) else {
+        stage(run, perf::Phase::Decode, (run != 0).then_some(at));
+        return None;
+    };
     let read = at.elapsed();
     let made = match fit {
         Fit::Cover => cover(raw, *w as f32, *h as f32, *w, *h, 0.5),
@@ -168,7 +262,10 @@ fn make(key: &Key) -> Option<RgbaImage> {
         Fit::Series => shaded(cover(raw, *w as f32, *h as f32, *w, *h, 0.35), 1.0, series_shade),
         Fit::Film => shaded(cover(raw, *w as f32 * 1.03, *h as f32 * 1.03, *w, *h, 0.5), 0.72, film_shade),
     };
-    crate::STATS.picture(read, at.elapsed());
+    let elapsed = at.elapsed();
+    if run != 0 { perf::stage(run, perf::Phase::Decode, elapsed) }
+    crate::STATS.picture(read, elapsed);
+    if *fit == Fit::Home { *ambient = Some(average(&made)) }
     Some(made)
 }
 
@@ -250,6 +347,63 @@ fn shaded(mut art: RgbaImage, strength: f32, shade: impl Fn(f32, f32) -> (f32, f
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_art_eases_out_and_detail_logos_ease_both_ways() {
+        let ms = Duration::from_millis;
+        for (kind, end, quarter, half) in [(Reveal::Regular, 120, 0.578125, 0.875), (Reveal::Logo, 200, 0.15625, 0.5)] {
+            assert_eq!(kind.opacity(ms(0)), 0.0);
+            assert_eq!(kind.opacity(ms(end / 4)), quarter);
+            assert_eq!(kind.opacity(ms(end / 2)), half);
+            assert!(kind.opacity(ms(end - 1)) < 1.0);
+            assert_eq!(kind.opacity(ms(end)), 1.0);
+            assert_eq!(kind.opacity(ms(end + 1)), 1.0);
+        }
+    }
+
+    #[test]
+    fn cache_hits_and_reduced_motion_settle_permanently() {
+        for kind in [Reveal::Regular, Reveal::Logo] {
+            for (continuous, reduced) in [(false, false), (true, true)] {
+                let mut reveal = kind;
+                assert_eq!(reveal.sample(kind, Duration::ZERO, true, false), 0.0);
+                assert_eq!(reveal.sample(kind, Duration::from_millis(10), continuous, reduced), 1.0);
+                assert_eq!(reveal.sample(kind, Duration::from_millis(20), true, false), 1.0);
+            }
+        }
+        let mut cached = Reveal::Regular;
+        assert_eq!(cached.sample(Reveal::Logo, Duration::ZERO, true, false), 1.0);
+    }
+
+    #[test]
+    fn waiting_failure_and_hidden_art_do_not_count_as_motion() {
+        let (tx, done) = channel();
+        let mut art = Pictures { all: HashMap::new(), wishes: Arc::default(), done, frame: 0, animating: false, busy: false };
+        let now = Instant::now();
+        for _ in 0..2 { assert!(art.detail_logo("test", 4, 2, now).is_none()) }
+        assert_eq!(art.wishes.0.lock().unwrap().len(), 1);
+        assert!(art.busy && !art.animating());
+        let key = Key::Remote("test".into(), 4, 2, Fit::Whole);
+        assert!(tx.send((key.clone(), 0, None, None)).is_ok());
+        art.begin(now);
+        assert!(art.failed("test", 4, 2, Fit::Whole) && art.busy && !art.animating());
+        art.begin(now);
+        assert!(!art.busy && !art.animating());
+        let state = State::Ready { tex: 1, w: 4, h: 2, since: now, reveal: Reveal::Logo, ambient: None };
+        art.all.insert(key, Entry { state, used: art.frame });
+        art.begin(now);
+        assert!(!art.busy && !art.animating());
+        art.begin(now);
+        assert_eq!(art.detail_logo("test", 4, 2, now).unwrap().shown, 1.0);
+        assert!(!art.busy && !art.animating());
+    }
+
+    #[test]
+    fn ambient_is_normalised_rgb_without_changing_pixels() {
+        let art = RgbaImage::from_raw(2, 1, vec![255, 0, 255, 255, 0, 0, 255, 255]).unwrap();
+        assert_eq!(average(&art), [0.5, 0.0, 1.0]);
+        assert_eq!(art.get_pixel(0, 0).0, [255, 0, 255, 255]);
+    }
+
     #[test]
     fn a_ramp_holds_its_ends_and_runs_straight_between() {
         let r = [(0.2, 1.0), (0.4, 0.0)];

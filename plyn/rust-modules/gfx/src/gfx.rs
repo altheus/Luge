@@ -1423,7 +1423,7 @@ impl ScrimLoc {
 /// host build against a Mesa GLES2 driver (a Pi, a Linux VM) would have bound a VAO into a context
 /// that has none *while* compiling ES shaders. A nonsense state that compiles clean. (The desktop
 /// platform's bind now asks the driver the same question itself.)
-fn gl_is_es() -> bool {
+pub(crate) fn gl_is_es() -> bool {
     use std::sync::OnceLock;
     static ES: OnceLock<bool> = OnceLock::new();
     *ES.get_or_init(|| unsafe {
@@ -1743,6 +1743,11 @@ fn strip_col_mesh(rows: usize) -> Vec<f32> {
 }
 
 pub fn init_gl() -> Result<(), GfxFault> {
+    init_gl_with_progress(&mut || {})
+}
+
+/// Yield between shader links to a same-context presenter that restores GL state.
+pub fn init_gl_with_progress(progress: &mut dyn FnMut()) -> Result<(), GfxFault> {
     unsafe {
         WARM_TARGET = None;
         // A desktop core profile needs a vertex array object bound before any buffer or attribute state
@@ -1767,6 +1772,7 @@ pub fn init_gl() -> Result<(), GfxFault> {
         // The same program behind `PLX_RCLIP`, for the draws made under a rounded clip. Optional:
         // the plain program and the scissor box are the fallback, and `use_prog` logs the first
         // unmasked bind under a clip.
+        progress();
         RECT_RC = link_optional_program(VS_SRC_RC.as_ptr(), FS_SRC_RC.as_ptr()).map(|program| {
             use_prog(program);
             let u = RectUniforms::of(program);
@@ -1780,6 +1786,7 @@ pub fn init_gl() -> Result<(), GfxFault> {
         if std::ptr::addr_of!(RECT_RC).read().is_none() {
             log("rect rclip prog unavailable — a rounded clip bounds the rows by its scissor box only");
         }
+        progress();
         RECT_RCUT = link_optional_program(VS_SRC_RCUT.as_ptr(), FS_SRC_RCUT.as_ptr()).map(|program| {
             use_prog(program);
             let u = RectUniforms::of(program);
@@ -1812,6 +1819,7 @@ pub fn init_gl() -> Result<(), GfxFault> {
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, std::ptr::null());
 
+        progress();
         APROG = degrade_on_link_failure(
             link_program(VS_AMBIENT_DITHERED.as_ptr(), FS_AMBIENT.as_ptr()),
             // draw_ambient then binds program 0 and draws nothing — the corner wash is a nicety
@@ -1850,7 +1858,9 @@ pub fn init_gl() -> Result<(), GfxFault> {
                 scrim: ScrimLoc::of(prog),
             }))
         };
+        progress();
         APROG_EDGE = init_ambient_scrim(VS_AMBIENT_EDGE, "ambient (edge) prog link failed")?;
+        progress();
         APROG_BLOCKS = init_ambient_scrim(VS_AMBIENT_BLOCKS, "ambient (blocks) prog link failed")?;
         SCRIM_SENT = [scrim::GroundShade::NONE; 6];
         let init_scrim_layer = |vs: &CStr, msg: &str| -> Result<Option<ScrimLayerProgram>, GfxFault> {
@@ -1867,16 +1877,19 @@ pub fn init_gl() -> Result<(), GfxFault> {
                 scrim: ScrimLoc::of(prog),
             }))
         };
+        progress();
         SCRIM_PROG = init_scrim_layer(
             VS_SCRIM_LAYER,
             "scrim layer prog link failed — a layered hero draws no scrim over its art",
         )?;
+        progress();
         SCRIM_EDGE_PROG = init_scrim_layer(
             VS_SCRIM_LAYER_EDGE,
             "scrim layer (edge) prog link failed — a layered hero draws no edge scrim over its art",
         )?;
         bind_dither_tile();
 
+        progress();
         APROG_PLAIN = degrade_on_link_failure(
             link_program(VS_AMBIENT.as_ptr(), FS_AMBIENT_PLAIN.as_ptr()),
             "ambient (plain) prog link failed — the dithered program serves every frame",
@@ -1892,6 +1905,7 @@ pub fn init_gl() -> Result<(), GfxFault> {
         }
 
         // Soft-shadow program (own program so the hot FS_SRC pays nothing; mirrors init_image).
+        progress();
         SPROG = degrade_on_link_failure(
             link_program(VS_SRC.as_ptr(), FS_SHADOW.as_ptr()),
             // draw_shadow no-ops → cards simply lose the drop-shadow, nothing else breaks
@@ -1908,6 +1922,7 @@ pub fn init_gl() -> Result<(), GfxFault> {
             SL_CUT = glGetUniformLocation(SPROG, c"u_cut".as_ptr());
             SL_COL = glGetUniformLocation(SPROG, c"u_col".as_ptr());
         }
+        progress();
         SHADOW_RCUT = link_optional_program(VS_SRC_RCUT.as_ptr(), FS_SHADOW_RCUT.as_ptr()).map(|program| {
             let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
             use_prog(program);
@@ -1926,6 +1941,7 @@ pub fn init_gl() -> Result<(), GfxFault> {
         });
         SHADOW_RCUT_SEEN = u32::MAX;
 
+        progress();
         FPROG = degrade_on_link_failure(
             link_program(VS_SRC.as_ptr(), FS_FLAT.as_ptr()),
             "flat prog link failed — uniform rects take the fill program's flat path",
@@ -1940,6 +1956,7 @@ pub fn init_gl() -> Result<(), GfxFault> {
         // Optional on purpose: `link_program` makes a compile rejection a fault boot returns
         // (`link_required`), which would make `draw_ramp`'s fallback unreachable for the failure a
         // driver is likeliest to give a new program. `try_compile` logs the compile error itself.
+        progress();
         RPROG = link_optional_program(VS_SRC.as_ptr(), FS_RAMP.as_ptr()).unwrap_or_else(|| {
             log("ramp prog compile/link failed — square gradients take the fill program's flat path");
             0
@@ -1956,6 +1973,7 @@ pub fn init_gl() -> Result<(), GfxFault> {
         // unit quad IS the texture coordinate and there is nothing for a `u_uvrect` to express.
         // DITHERED: `fs_field.frag` is built with `glsl_dithered!`, so its paired vertex source
         // must be the `PLX_DITHER_NC` variant that supplies `v_dither_nc` (cost rule 4).
+        progress();
         UPROG = degrade_on_link_failure(
             link_program(VS_SRC_DITHERED.as_ptr(), FS_FIELD.as_ptr()),
             "field prog link failed — an underlay field draws nothing",
@@ -1972,6 +1990,7 @@ pub fn init_gl() -> Result<(), GfxFault> {
         // The same field as a popover's material — `draw_field_panel`. DITHERED, same contract as
         // `UPROG` above: `fs_field_panel.frag` is built with `glsl_dithered!`, so it must link
         // against the `PLX_DITHER_NC` vertex variant.
+        progress();
         PPROG = degrade_on_link_failure(
             link_program(VS_SRC_DITHERED.as_ptr(), FS_FIELD_PANEL.as_ptr()),
             "field-panel prog link failed — popover panels fall back to the flat sheet",
@@ -1988,6 +2007,7 @@ pub fn init_gl() -> Result<(), GfxFault> {
             FP_DITHER = dither_uniforms(PPROG);
         }
 
+        progress();
         AS_PROG = link_optional_program(VS_ART_SCRIM.as_ptr(), FS_ART_SCRIM.as_ptr()).unwrap_or_else(|| {
             log("art scrim prog link failed — retaining the scissored corner bands");
             0
@@ -3326,6 +3346,11 @@ pub fn draw_number(mut n: i32, right_x: f32, y: f32, s: f32, col: *const f32) {
 
 // ---- image program: RGBA textures (posters/logos/backdrop) with rounded corners ----
 pub fn init_image() -> Result<(), GfxFault> {
+    init_image_with_progress(&mut || {})
+}
+
+/// Yield between shader links to a same-context presenter that restores GL state.
+pub fn init_image_with_progress(progress: &mut dyn FnMut()) -> Result<(), GfxFault> {
     unsafe {
         IPROG = match link_program(VS_IMG.as_ptr(), FS_IMG.as_ptr()) {
             Ok(p) => p,
@@ -3352,6 +3377,7 @@ pub fn init_image() -> Result<(), GfxFault> {
         glUniform2f(IL_SCREEN, SCR_W, SCR_H);
         glUniform1i(IL_TEX, 0);
 
+        progress();
         STILL_IMAGE = link_optional_program(VS_STILL.as_ptr(), FS_STILL.as_ptr()).map(|program| {
             let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
             let uniforms = ImageUniforms {
@@ -3368,6 +3394,7 @@ pub fn init_image() -> Result<(), GfxFault> {
             log("still image prog unavailable — using separate artwork scrim");
         }
 
+        progress();
         FOCUS_IMAGE = link_optional_program(VS_FOCUS.as_ptr(), FS_FOCUS.as_ptr()).map(|program| {
             let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
             let uniforms = ImageUniforms {
@@ -3397,10 +3424,13 @@ pub fn init_image() -> Result<(), GfxFault> {
                 (program, uniforms, loc(c"u_cut_c"))
             })
         };
+        progress();
         RCUT_IMAGE = init_rcut_image(VS_IMG_RCUT, FS_IMG_RCUT);
         RCUT_IMAGE_SEEN = u32::MAX;
+        progress();
         RCUT_FOCUS_IMAGE = init_rcut_image(VS_FOCUS_RCUT, FS_FOCUS_RCUT);
         RCUT_FOCUS_IMAGE_SEEN = u32::MAX;
+        progress();
         FOCUS_INTERIOR = link_optional_program(VS_FOCUS.as_ptr(), FS_TEX_GLOSS.as_ptr()).map(|program| {
             let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
             let uniforms = ImageUniforms {
@@ -3414,6 +3444,7 @@ pub fn init_image() -> Result<(), GfxFault> {
             (program, uniforms)
         });
 
+        progress();
         INSET_IMAGE = link_optional_program(VS_FOCUS.as_ptr(), FS_INSET.as_ptr()).map(|program| {
             let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
             let uniforms = ImageUniforms {
@@ -3431,6 +3462,7 @@ pub fn init_image() -> Result<(), GfxFault> {
             log("inset image prog unavailable - contained art keeps its two plain quads");
         }
 
+        progress();
         PLAIN_IMAGE = link_optional_program(VS_IMG.as_ptr(), FS_TEX.as_ptr()).map(|program| {
             let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
             use_prog(program);
@@ -3441,6 +3473,7 @@ pub fn init_image() -> Result<(), GfxFault> {
         if std::ptr::addr_of!(PLAIN_IMAGE).read().is_none() {
             log("plain image prog unavailable — square-cornered pictures and card interiors stay on the image program");
         }
+        progress();
         PLAIN_IMAGE_RC = link_optional_program(VS_IMG_RC.as_ptr(), FS_TEX_RC.as_ptr()).map(|program| {
             let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
             use_prog(program);
@@ -3480,8 +3513,11 @@ pub fn init_image() -> Result<(), GfxFault> {
                 }
             })
         };
+        progress();
         ART_WASH = init_art_wash(VS_ART_WASH);
+        progress();
         ART_WASH_EDGE = init_art_wash(VS_ART_WASH_EDGE);
+        progress();
         ART_WASH_BLOCKS = init_art_wash(VS_ART_WASH_BLOCKS);
         SCRIM_SENT[2] = scrim::GroundShade::NONE;
         SCRIM_SENT[3] = scrim::GroundShade::NONE;
@@ -12271,7 +12307,7 @@ mod tests {
         }
         // The program's own link block: which vertex source it links against, what is set once, and
         // which looked-up location lands in which field.
-        let init = body("pub fn init_image(");
+        let init = body("pub fn init_image_with_progress(");
         let link = &init[init.find("PLAIN_IMAGE = link_optional_program(").expect("the plain program's link")..];
         let link = &link[..link.find("});").expect("the end of its link closure")];
         for needle in [

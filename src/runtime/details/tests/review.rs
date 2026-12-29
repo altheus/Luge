@@ -1476,3 +1476,18 @@ fn subtitle_identity_options_save_and_clear_using_the_catalog_key_without_a_watc
         }
     }
 }
+
+#[test]
+fn home_recheck_details_rejects_a_superseded_current_confirmation() {
+    let (mut f, pages) = setup(false);
+    open_rewatch(&mut f, &pages, false, 64);
+    let older = unmark(&mut f, &pages, "Film", "m");
+    let newer = unmark(&mut f, &pages, "Film", "m");
+    let cards = pages.ui.cards(&pages.ui.session().unwrap()).unwrap();
+    let tile = pages.film("m").unwrap().detail;
+    cards.borrow_mut().card(&tile, false, false).unwrap();
+    reply(&mut f, older, Value::Null);
+    assert_eq!(cards.borrow().latest("m").unwrap().unwrap()["UserData"]["Played"], true);
+    reply(&mut f, newer, Value::Null);
+    assert_eq!(cards.borrow().latest("m").unwrap().unwrap()["UserData"]["Played"], false);
+}

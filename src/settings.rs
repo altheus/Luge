@@ -8,6 +8,7 @@ use crate::start::{squares, Tex};
 use crate::view::{Button, Choice, Data, Kind, Over, Setting, Settings};
 use crate::Key;
 use plx_gfx::gfx;
+use std::collections::HashMap;
 use std::time::Instant;
 
 const INK: Ink = rgb(244, 244, 247);
@@ -44,6 +45,9 @@ const OVER: u8 = 2;
 
 pub struct Page {
     data: Settings,
+    focus: Vec<(At, Move)>,
+    shade: Move,
+    switches: HashMap<String, Move>,
     section: usize,
     at: At,
     slide: Move,
@@ -53,11 +57,13 @@ pub struct Page {
     pointed: bool,
 }
 
+fn knob_x(on: bool) -> f32 { if on { 34.0 } else { 4.0 } }
 fn stops(row: &Setting) -> bool { !row.dim && !matches!(row.kind, Kind::Static | Kind::Note) }
 impl Page {
     pub fn new(data: Settings) -> Page {
         let top = data.over.as_ref().map(Top::new);
-        Page { data, section: 0, at: At::Rail(1), slide: Move::at(0.0), range: 0, top, pointed: false }
+        Page { data, focus: vec![(At::Rail(1), Move::at(1.0))], shade: Move::at(0.0), switches: HashMap::new(),
+            section: 0, at: At::Rail(1), slide: Move::at(0.0), range: 0, top, pointed: false }
     }
     fn rows(&self) -> impl DoubleEndedIterator<Item = &Setting> { self.data.sections[self.section].groups.iter().flat_map(|g| &g.rows) }
     fn row(&self) -> Option<&Setting> { match self.at { At::Pane(n) => self.rows().nth(n), At::Rail(_) => None } }
@@ -97,15 +103,37 @@ impl Page {
         self.slide.to.clamp(y + ROOM + margin - FOOT, y - TOP - margin).clamp(0.0, most).round()
     }
     fn go(&mut self, at: usize, now: Instant) -> Did {
-        self.at = At::Pane(at);
+        self.focus(At::Pane(at), now);
         if let Some(range) = self.row().and_then(|r| r.range) { self.range = range }
         self.slide.go(self.wanted(), 180, now);
         Did::Moved
     }
-    fn show(&mut self, section: usize) { if self.section != section { self.section = section; self.slide = Move::at(0.0) } }
-    fn rail(&mut self, to: usize) -> Did {
-        self.at = At::Rail(to);
-        if (1..OUT).contains(&to) { self.show(to - 1) }
+    fn focus(&mut self, at: At, now: Instant) {
+        self.at = at;
+        self.focus.retain(|(id, m)| *id == at || m.to != 0.0 || m.moving(now));
+        if !self.focus.iter().any(|(id, _)| *id == at) {
+            self.focus.push((at, Move::at(0.0)));
+        }
+        for (id, m) in &mut self.focus { m.go(if *id == at { 1.0 } else { 0.0 }, 120, now) }
+    }
+    fn lift(&self, at: At, now: Instant) -> f32 {
+        self.focus.iter().find(|(id, _)| *id == at).map_or(0.0, |(_, m)| m.now(now))
+    }
+    fn show(&mut self, section: usize, now: Instant) {
+        if self.section == section { return }
+        self.section = section;
+        self.slide = Move::at(0.0);
+        self.focus.retain(|(id, _)| matches!(id, At::Rail(_)));
+        self.switches.clear();
+        // Reveal only the live pane. Repeated presses continue the current reveal.
+        if !self.shade.moving(now) {
+            self.shade = Move::at(0.36);
+            self.shade.go(0.0, 200, now);
+        }
+    }
+    fn rail(&mut self, to: usize, now: Instant) -> Did {
+        self.focus(At::Rail(to), now);
+        if (1..OUT).contains(&to) { self.show(to - 1, now) }
         Did::Moved
     }
     fn stop(&self) -> usize { if self.section >= ICONS.len() { PLAYBACK + 1 } else { self.section + 1 } }
@@ -118,12 +146,12 @@ impl Screen for Page {
         match (self.at, key) {
             (_, Key::Back) if self.section >= ICONS.len() => self.lead("playback", now),
             (_, Key::Back) => Did::Nothing,
-            (At::Rail(n), Key::Up) if n > 0 => self.rail(n - 1),
-            (At::Rail(n), Key::Down) if n < OUT => self.rail(n + 1),
+            (At::Rail(n), Key::Up) if n > 0 => self.rail(n - 1, now),
+            (At::Rail(n), Key::Down) if n < OUT => self.rail(n + 1, now),
             (At::Rail(0), Key::Ok) => Did::Call(Action::new("switchProfile")),
             (At::Rail(OUT), Key::Ok) => Did::Call(Action::new("settingsSignOut")),
             (At::Rail(_), Key::Right | Key::Ok) => match self.next(0) { Some(n) => self.go(n, now), None => Did::Nothing },
-            (At::Pane(_), Key::Left) => { self.at = At::Rail(self.stop()); Did::Moved }
+            (At::Pane(_), Key::Left) => { self.focus(At::Rail(self.stop()), now); Did::Moved }
             (At::Pane(n), Key::Up) => self.before(n).map_or(Did::Nothing, |n| self.go(n, now)),
             (At::Pane(n), Key::Down) => self.next(n + 1).map_or(Did::Nothing, |n| self.go(n, now)),
             (At::Pane(_), Key::Ok) => {
@@ -139,12 +167,15 @@ impl Screen for Page {
     fn point(&mut self, (part, n): Spot, press: bool, now: Instant) -> Did {
         if let Some(top) = &mut self.top { if part == OVER { top.on = n; return Did::Moved } return Did::Nothing }
         match part {
-            RAIL if press || n == 0 || n == OUT => { self.pointed = true; self.rail(n) }
+            RAIL if press || n == 0 || n == OUT => { self.pointed = true; self.rail(n, now) }
             ROW if self.rows().nth(n).is_some_and(stops) => { self.pointed = true; self.go(n, now) }
             _ => Did::Nothing,
         }
     }
-    fn moving(&self, now: Instant) -> bool { self.slide.moving(now) || self.top.as_ref().is_some_and(|t| t.slide.moving(now)) }
+    fn moving(&self, now: Instant) -> bool { self.slide.moving(now) || self.shade.moving(now)
+        || self.focus.iter().any(|(_, m)| m.moving(now))
+        || self.switches.values().any(|m| m.moving(now))
+        || self.top.as_ref().is_some_and(|t| t.slide.moving(now)) }
     fn renew(&mut self, data: Data, now: Instant) {
         let Data::Settings(data) = data else { return };
         let was = self.row().map(|r| r.key.clone());
@@ -153,12 +184,23 @@ impl Screen for Page {
             (Some(new), _) => Some(Top::new(new)),
             (None, _) => None,
         };
+        let section = self.section.min(data.sections.len() - 1);
+        if section == self.section {
+            let mut active = HashMap::new();
+            for row in data.sections[section].groups.iter().flat_map(|g| &g.rows).filter(|r| r.kind == Kind::Toggle) {
+                let Some(old) = self.rows().find(|r| r.kind == Kind::Toggle && r.key == row.key) else { continue };
+                let mut knob = self.switches.get(&row.key).copied().unwrap_or_else(|| Move::at(knob_x(old.on)));
+                if knob.to != knob_x(row.on) { knob.go_spring(knob_x(row.on), 220, now) }
+                if knob.moving(now) { active.insert(row.key.clone(), knob); }
+            }
+            self.switches = active;
+        }
         self.data = *data;
-        self.section = self.section.min(self.data.sections.len() - 1);
+        self.show(section, now);
         if let (At::Pane(n), Some(key)) = (self.at, was) {
             // Its row, or where that one went, the one above.
             let to = self.rows().position(|r| r.key == key && stops(r)).or(self.before(n)).or(self.next(0));
-            match to { Some(n) => { self.go(n, now); } None => self.at = At::Rail(self.stop()) }
+            match to { Some(n) => { self.go(n, now); } None => self.focus(At::Rail(self.stop()), now) }
         } else { self.slide.go(self.wanted(), 180, now) }
     }
     fn draw(&mut self, ui: &mut Ui) {
@@ -168,6 +210,8 @@ impl Screen for Page {
         if let Some(p) = ground { picture(p, 0.0, 0.0, p.w, p.h, 0.0, p.shown) }
         self.draw_rail(ui, away);
         self.draw_pane(ui, away);
+        let shade = self.shade.now(ui.now);
+        if shade > 0.0 { fill(600.0, 0.0, 1320.0, if ui.notice { FOOT } else { 1080.0 }, 0.0, faint(DARK, shade)) }
         if let (Some(top), Some(over)) = (&mut self.top, &self.data.over) {
             fill(0.0, 0.0, 1920.0, 1080.0, 0.0, [0.0, 0.0, 0.0, 0.88]);
             no_spots();
@@ -179,16 +223,19 @@ impl Page {
     /// Into Playback's Advanced page and out of it, onto the row that led there.
     fn lead(&mut self, to: &str, now: Instant) -> Did {
         let into = to == "advanced";
-        self.show(if into { self.data.sections.len() - 1 } else { PLAYBACK });
+        self.show(if into { self.data.sections.len() - 1 } else { PLAYBACK }, now);
         let at = if into { None } else { self.rows().position(|r| r.leads.is_some()) };
-        match at.or(self.next(0)) { Some(n) => self.go(n, now), None => self.rail(PLAYBACK + 1) }
+        match at.or(self.next(0)) { Some(n) => self.go(n, now), None => self.rail(PLAYBACK + 1, now) }
     }
     fn draw_rail(&self, ui: &mut Ui, away: bool) {
+        let now = ui.now;
         let on = |n| !away && self.at == At::Rail(n);
         let ground = |n: usize, y: f32, h: f32| {
             spot(88.0, y, 472.0, h, (RAIL, n));
-            if on(n) { platter(88.0, y, 472.0, h, 3.0, if n == OUT { RED } else { INK }) }
+            let lift = if away { 0.0 } else { self.lift(At::Rail(n), now) };
+            if on(n) { platter(88.0, y, 472.0, h, 3.0, lift, if n == OUT { RED } else { INK }) }
             else if n > 0 && n < OUT && self.stop() == n { framed(88.0, y, 472.0, h, 14.0, 1.0, 0.14, 0.095) }
+            if !on(n) && lift > 0.0 { fill(88.0, y, 472.0, h, 14.0, white(0.15 * lift)) }
             if on(n) && n != OUT { DARK } else { INK }
         };
         put("Settings", 108.0, 58.0, face(48, 700), INK);
@@ -242,7 +289,8 @@ impl Page {
                 },
                 Part::Row(n, row) => if y > TOP - ROOM && visible(y, ROOM) {
                     if stops(row) { spot(LEFT, y, self.wide(), ROOM, (ROW, n)) }
-                    self.draw_row(ui, row, y, !away && self.at == At::Pane(n))
+                    let lift = if away { 0.0 } else { self.lift(At::Pane(n), ui.now) };
+                    self.draw_row(ui, row, y, !away && self.at == At::Pane(n), lift)
                 },
             }
         }
@@ -258,16 +306,18 @@ impl Page {
         let y = 1008.0 - 14.0 * lines.len() as f32;
         for (n, line) in lines.iter().enumerate() { put(line, LEFT + 24.0, y + 28.0 * n as f32, face(22, 400), SOFT); }
     }
-    fn draw_row(&self, ui: &mut Ui, row: &Setting, y: f32, on: bool) {
+    fn draw_row(&self, ui: &mut Ui, row: &Setting, y: f32, on: bool, lift: f32) {
         let (w, a) = (self.wide(), if row.dim { 0.45 } else { 1.0 });
-        if on { platter(LEFT, y, w, ROOM, 6.0, INK) } else if row.kind == Kind::Static { framed(LEFT, y, w, ROOM, 14.0, 1.0, 0.065, 0.03) } else { framed(LEFT, y, w, ROOM, 14.0, 1.0, 0.068 * a, 0.045 * a) }
+        if on { platter(LEFT, y, w, ROOM, 6.0, lift, INK) } else if row.kind == Kind::Static { framed(LEFT, y, w, ROOM, 14.0, 1.0, 0.065, 0.03) } else { framed(LEFT, y, w, ROOM, 14.0, 1.0, 0.068 * a, 0.045 * a) }
+        if !on && lift > 0.0 { fill(LEFT, y, w, ROOM, 14.0, white(0.15 * lift)) }
         let ink = match (row.danger, on) { (true, true) => DEEP, (true, false) => RED, (false, true) => DARK, _ => INK };
         let mut end = LEFT + w - 24.0;
         match row.kind {
             Kind::Toggle => {
                 end -= 64.0;
                 fill(end, y + 14.0, 64.0, 34.0, 17.0, if row.on { faint(GREEN, a) } else if on { [0.0, 0.0, 0.0, 0.26] } else { white(0.18 * a) });
-                fill(end + if row.on { 34.0 } else { 4.0 }, y + 18.0, 26.0, 26.0, 13.0, white(a));
+                let x = self.switches.get(&row.key).map_or(knob_x(row.on), |m| m.px(ui.now));
+                fill(end + x, y + 18.0, 26.0, 26.0, 13.0, white(a));
             }
             Kind::Pills => {
                 let f = |n| face(22, if n == row.at { 600 } else { 500 });
@@ -345,7 +395,11 @@ struct Top { on: usize, slide: Move, qr: Option<(Vec<String>, Tex)>, /** A long 
 const STEP: f32 = 360.0;
 impl Top {
     fn new(over: &Over) -> Top {
-        let on = match over { Over::Pick { lines, .. } => lines.iter().position(|l| l.on).unwrap_or(0), Over::Code { at, .. } | Over::Thanks { at, .. } => *at, _ => 0 };
+        let on = match over {
+            Over::Pick { lines, .. } => lines.iter().position(|l| l.on).unwrap_or(0),
+            Over::Code { at, .. } | Over::Thanks { at, .. } => *at,
+            _ => 0,
+        };
         let mut top = Top { on, slide: Move::at(0.0), qr: None, text: vec![], tall: 0.0 };
         top.slide = Move::at(top.wanted(over));
         top
@@ -374,7 +428,7 @@ impl Top {
                 let to = (self.slide.to + if key == Key::Up { -STEP } else { STEP }).clamp(0.0, self.tall);
                 if to == self.slide.to { return Did::Nothing }
                 self.slide.go(to, 180, now);
-                return Did::Moved;
+                return Did::Scrolled;
             }
             (Over::Pick { .. } | Over::Code { .. }, Key::Up) => -1,
             (Over::Pick { .. } | Over::Code { .. }, Key::Down) => 1,
@@ -446,7 +500,7 @@ impl Top {
             if y > from + room + 20.0 || y + h < from - 20.0 { continue }
             if !self.slide.moving(ui.now) && (y < from || y + h > from + room) { continue }
             spot(610.0, y, 700.0, *h, (OVER, n));
-            if on { platter(610.0, y, 700.0, *h, 4.0, INK) } else { framed(610.0, y, 700.0, *h, 14.0, 1.0, 0.068, 0.045) }
+            if on { platter(610.0, y, 700.0, *h, 4.0, 1.0, INK) } else { framed(610.0, y, 700.0, *h, 14.0, 1.0, 0.068, 0.045) }
             let ink = if on { DARK } else { INK };
             let mut x = 634.0;
             if let Some(ground) = &line.swatch {
@@ -572,9 +626,10 @@ fn panel(x: f32, w: f32, h: f32) -> f32 {
     y
 }
 /// What has the focus: light, a little wider than at rest, over its own shadow.
-fn platter(x: f32, y: f32, w: f32, h: f32, more: f32, ink: Ink) {
+fn platter(x: f32, y: f32, w: f32, h: f32, more: f32, lift: f32, ink: Ink) {
+    let more = (more * lift).round();
     let (x, y, w, h) = (x - more, y - 1.0, w + 2.0 * more, h + 2.0);
-    gfx::draw_shadow(x, y + 9.0, w, h, 14.0, 22.0, 9.0, 14.0, [0.0, 0.0, 0.0, 0.55].as_ptr());
+    gfx::draw_shadow(x, y + 9.0, w, h, 14.0, 22.0, 9.0, 14.0, [0.0, 0.0, 0.0, 0.55 * lift].as_ptr());
     fill(x, y, w, h, 14.0, ink);
 }
 fn broad_pill(b: &Button) -> f32 { wide(&b.label, face(24, 600)).ceil() + 56.0 }
@@ -605,6 +660,44 @@ mod tests {
         }
     }
     #[test]
+    fn focus_reverses_without_resetting_and_section_input_is_live() {
+        let (mut p, t) = (Page::new(data()), Instant::now());
+        let at = |ms| t + std::time::Duration::from_millis(ms);
+        assert_eq!(p.key(Key::Down, t), Did::Moved);
+        assert_eq!(p.section, 1);
+        assert!(p.focus.iter().any(|(_, m)| m.moving(at(119))));
+        assert!(!p.focus.iter().any(|(_, m)| m.moving(at(120))));
+        let lift = p.lift(At::Rail(1), at(40));
+        let shade = p.shade.now(at(40));
+        assert!(lift > 0.0 && lift < 1.0 && shade > 0.0);
+        assert_eq!(p.key(Key::Up, at(40)), Did::Moved);
+        assert_eq!(p.lift(At::Rail(1), at(40)), lift);
+        assert_eq!(p.shade.now(at(40)), shade);
+        assert_eq!(p.lift(At::Rail(1), at(160)), 1.0);
+        assert!(p.moving(at(199)));
+        assert!(!p.moving(at(200)));
+    }
+
+    #[test]
+    fn toggle_tracks_its_key_through_insertion_and_reversal() {
+        let (mut p, t) = (Page::new(data()), Instant::now());
+        let mut next = data();
+        let rows = &mut next.sections[0].groups[0].rows;
+        rows[3].on = true;
+        rows.insert(0, row("new", Kind::Toggle));
+        p.renew(Data::Settings(Box::new(next)), t);
+        let mid = t + std::time::Duration::from_millis(55);
+        let x = p.switches["g3"].px(mid);
+        assert!(x > 4.0 && x < 34.0 && x.fract() == 0.0);
+        assert!(!p.switches.contains_key("new"));
+        p.renew(Data::Settings(Box::new(data())), mid);
+        assert_eq!(p.switches["g3"].px(mid), x);
+        assert_eq!(p.switches["g3"].px(mid + std::time::Duration::from_secs(2)), 4.0);
+        p.key(Key::Down, mid);
+        assert!(p.switches.is_empty());
+    }
+
+    #[test]
     fn long_sections_show_the_whole_focused_row_and_its_neighbours_on_whole_pixels() {
         let mut settings = data();
         settings.sections[PLAYBACK].groups = (0..10).map(|g| Group {
@@ -612,7 +705,7 @@ mod tests {
             rows: (0..3).map(|r| row(&format!("{g}-{r}"), Kind::Value)).collect(),
         }).collect();
         let (mut p, now) = (Page::new(settings), Instant::now());
-        p.show(PLAYBACK);
+        p.show(PLAYBACK, now);
         for at in (0..30).chain((0..30).rev()) {
             p.go(at, now);
             let by = p.slide.to;
@@ -624,6 +717,19 @@ mod tests {
             }
         }
         assert_eq!(p.slide.to, 0.0);
+    }
+
+    #[test]
+    fn a_reader_scroll_changes_the_offset_without_moving_focus() {
+        let now = Instant::now();
+        let over = Over::Read { title: "Test".into(), parts: vec![], buttons: vec![] };
+        let mut top = Top::new(&over);
+        top.tall = 100.0;
+        assert_eq!(top.key(&over, Key::Down, now), Did::Scrolled);
+        assert_eq!(top.slide.to, 100.0);
+        assert_eq!(top.key(&over, Key::Down, now), Did::Nothing);
+        assert_eq!(top.key(&over, Key::Up, now), Did::Scrolled);
+        assert_eq!(top.on, 0);
     }
 
     #[test]
@@ -646,9 +752,9 @@ mod tests {
     #[test]
     fn account_buttons_send_no_row_key() {
         let (mut p, now) = (Page::new(data()), Instant::now());
-        p.rail(0);
+        p.rail(0, now);
         assert_eq!(p.key(Key::Ok, now), Did::Call(Action::new("switchProfile")));
-        p.rail(OUT);
+        p.rail(OUT, now);
         assert_eq!(p.key(Key::Ok, now), Did::Call(Action::new("settingsSignOut")));
     }
 

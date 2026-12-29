@@ -59,6 +59,89 @@ pub enum Delivery {
     Hls,
 }
 
+/// One verified embedded SubRip track eligible as the primary of a pair.
+/// The menu ID selects a Subtitle with a File ordinal. Its
+/// decoder must also match this absolute stream index in the original.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddedPrimary {
+    pub id: String,
+    pub stream_index: u32,
+}
+
+/// Appearance for the upper text layer. Its position is fixed to keep
+/// the two dialogue bands apart. These names are stable across menu reorders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecondaryStyle {
+    pub size: SecondarySize,
+    pub color: SecondaryColor,
+    pub font: SecondaryFont,
+    pub edge: SecondaryEdge,
+    pub background: SecondaryBackground,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondarySize { Small, Medium, Large, ExtraLarge, Huge }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondaryColor { White, Yellow }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondaryFont { Inter, LgDisplay, Arimo }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondaryEdge { None, Outline, ThickOutline, DropShadow, OutlineShadow }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondaryBackground { Off, Translucent, Solid }
+
+/// Only current order IDs cross this boundary. Stable track identity
+/// and the right to retain a preference belong to the host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecondarySettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<SecondaryStyle>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub offsets_ms: BTreeMap<String, i32>,
+}
+
+/// An in-play page. Only the host knows what an index does. A new revision
+/// retires every pending press from the previous page, including a retry.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptionMenu {
+    pub revision: u64,
+    pub title: String,
+    pub rows: Vec<CaptionRow>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CaptionRow {
+    pub label: String,
+    pub detail: String,
+    pub enabled: bool,
+}
+
+/// Absolute file time. Never include a viewer's cues in debug output.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LiveCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: Secret,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum LiveUpdate {
+    Begin,
+    Append { cues: Vec<LiveCue> },
+    Clear,
+}
+
 /// One film or episode, ready to play.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Order {
@@ -75,6 +158,9 @@ pub struct Order {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub start_ms: u64,
+    /// Allow this original file’s Profile 7 enhancement layer to be dropped locally.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_p81: bool,
     pub video: Video,
     pub audio: Vec<Audio>,
     /// [`Audio::id`]. None: the file's default.
@@ -85,6 +171,29 @@ pub struct Order {
     /// [`Subtitle::id`]. None: off.
     #[serde(default)]
     pub selected_subtitle: Option<String>,
+    /// Linked text tracks eligible for the second slot. These can also
+    /// be primary. No list means a single subtitle, as on older hosts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_candidates: Vec<String>,
+    /// Identity check for eligible file tracks. This list alone permits
+    /// only the primary slot, including on orders from older hosts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embedded_primaries: Vec<EmbeddedPrimary>,
+    /// Explicit subset of embedded_primaries eligible in the second slot.
+    /// No in-file track can be selected as the second on older orders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embedded_secondaries: Vec<String>,
+    /// Optional second text track for this play only. Its ID must occur in
+    /// secondary_candidates or embedded_secondaries and differ from the primary.
+    /// Primary Off clears both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_subtitle: Option<String>,
+    /// This does not select a track. Apply a seed only to an authorized pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_settings: Option<SecondarySettings>,
+    /// Absent for older clients and when no in-play tools are available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_tools: Option<CaptionMenu>,
     #[serde(default)]
     pub chapters: Vec<Chapter>,
     #[serde(default)]
@@ -107,6 +216,10 @@ pub struct Order {
     /// already. Empty: the player's own words.
     #[serde(default)]
     pub loading: Vec<String>,
+    /// An unavailable choice left subtitles off. Repeat the explanation
+    /// over the first picture, even when loading was too brief to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_notice: Option<String>,
 }
 
 /// How long a start took in the player, in ms since the order came. 0: not known.
@@ -415,6 +528,10 @@ pub enum Command {
     },
     /// Play this, instead of whatever plays now.
     Play { order: Box<Order> },
+    /// A delayed subtitle result must not supersede a manual selection.
+    /// The player decides against its current order and local input before
+    /// it queues a replacement. It answers even if the request is stale.
+    PlaySaved { order_id: String, epoch: u64, order: Box<Order>, paused: bool },
     /// The same film at a new address after expiry or node loss. Playback goes on where it is.
     /// `subtitles` has fresh links for those with a file of their own, by [`Subtitle::id`].
     Renew {
@@ -438,6 +555,9 @@ pub enum Command {
         /// [`Subtitle::id`].
         #[serde(default)]
         subtitle: Option<String>,
+        /// The complete pair, scoped to this order. Omission clears the second track.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secondary_subtitle: Option<String>,
     },
     /// The answer to [`Want::Cast`], in billing order. Empty: the film has none. `logo` is the title's
     /// or its show's, for an order that had none.
@@ -447,6 +567,9 @@ pub enum Command {
         #[serde(default)]
         logo: Option<Link>,
     },
+    /// The player advances epoch locally on manual track changes.
+    CaptionTools { order_id: String, epoch: u64, menu: Option<CaptionMenu> },
+    LiveText { order_id: String, epoch: u64, instance: u64, update: LiveUpdate },
     /// Stop and close the player.
     Stop,
 }
@@ -455,6 +578,11 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "is", rename_all = "snake_case")]
 pub enum Event {
+    CaptionTool { order_id: String, epoch: u64, revision: u64, row: u16, at_ms: u64 },
+    /// Any older receipt, page or picture was invalidated at the player.
+    CaptionDismissed { order_id: String, epoch: u64 },
+    /// Sent before any events for the replacement order.
+    SavedResponse { order_id: String, epoch: u64, replacement: String, accepted: bool },
     /// The first picture is on the screen.
     Started {
         order_id: String,
@@ -466,9 +594,27 @@ pub enum Event {
     Progress { order_id: String, at_ms: u64, state: State },
     /// These tracks play now: the viewer changed one, [`Command::Tracks`] did, or the film started
     /// with another than the order's. Empty subtitle: off.
-    Tracks { order_id: String, audio: Option<String>, subtitle: Option<String> },
+    Tracks {
+        order_id: String,
+        audio: Option<String>,
+        subtitle: Option<String>,
+        /// Session only. Never a replacement for the primary preference.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secondary_subtitle: Option<String>,
+    },
     /// The viewer moved the subtitles in the player: Spool keeps it, for the films after this one too.
     SubtitleTiming { order_id: String, ms: i32 },
+    /// A confirmed edit of the currently selected pair. No selection implied.
+    /// Positive milliseconds delay the upper cue. Zero clears the saved offset.
+    SecondaryAdjustment {
+        order_id: String,
+        subtitle: String,
+        secondary_subtitle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delay_ms: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<SecondaryStyle>,
+    },
     /// The viewer asked for something only the web app can do.
     Wanted {
         order_id: String,
@@ -587,9 +733,96 @@ mod tests {
     }
 
     #[test]
+    fn caption_commands_keep_exact_identity_and_do_not_log_text() {
+        let instance = 9_007_199_254_740_995;
+        let cue = LiveCue { start_ms: 100, end_ms: 500, text: Secret("never print me".into()) };
+        let command = Command::LiveText {
+            order_id: "one".into(), epoch: 5, instance, update: LiveUpdate::Append { cues: vec![cue] },
+        };
+        let wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(wire["instance"].as_u64(), Some(instance));
+        assert_eq!(serde_json::from_value::<Command>(wire).unwrap(), command);
+        assert!(!format!("{command:?}").contains("never print me"));
+        let event = Event::CaptionTool { order_id: "one".into(), epoch: 5, revision: instance, row: 3, at_ms: 68750 };
+        assert_eq!(serde_json::from_slice::<Event>(&serde_json::to_vec(&event).unwrap()).unwrap(), event);
+    }
+
+    #[test]
+    fn secondary_preferences_are_optional_and_never_select_a_track() {
+        let Command::Play { mut order } = serde_json::from_str(ORDER).unwrap() else { panic!() };
+        assert!(order.secondary_settings.is_none());
+        assert!(order.caption_tools.is_none());
+        assert!(serde_json::to_value(&order).unwrap().get("caption_tools").is_none());
+        assert!(serde_json::to_value(&order).unwrap().get("secondary_settings").is_none());
+        let style = SecondaryStyle {
+            size: SecondarySize::ExtraLarge, color: SecondaryColor::Yellow, font: SecondaryFont::Arimo,
+            edge: SecondaryEdge::ThickOutline, background: SecondaryBackground::Off,
+        };
+        order.secondary_settings = Some(SecondarySettings {
+            style: Some(style), offsets_ms: BTreeMap::from([("s3".into(), -1500)]),
+        });
+        let value = serde_json::to_value(&order).unwrap();
+        assert_eq!(value["secondary_settings"]["style"]["edge"], "thick_outline");
+        assert_eq!(value["secondary_settings"]["offsets_ms"]["s3"], -1500);
+        assert!(value.get("secondary_subtitle").is_none());
+        assert_eq!(serde_json::from_value::<Order>(value).unwrap(), *order);
+        let reset = Event::SecondaryAdjustment {
+            order_id: "order".into(), subtitle: "s1".into(), secondary_subtitle: "s3".into(),
+            delay_ms: Some(0), style: None,
+        };
+        let report = serde_json::to_value(&reset).unwrap();
+        assert_eq!(report["is"], "secondary_adjustment");
+        assert_eq!(report["delay_ms"], 0);
+        assert!(report.get("style").is_none());
+        assert!(matches!(serde_json::from_value::<Event>(report).unwrap(),
+            Event::SecondaryAdjustment { delay_ms: Some(0), style: None, .. }));
+        assert!(serde_json::from_str::<SecondaryColor>(r#""silver""#).is_err());
+    }
+
+    #[test]
+    fn secondary_subtitles_are_optional_on_both_sides() {
+        let Command::Play { mut order } = serde_json::from_str(ORDER).unwrap() else { panic!() };
+        let single = serde_json::to_value(&order).unwrap();
+        assert!(single.get("secondary_candidates").is_none());
+        assert!(single.get("embedded_primaries").is_none());
+        assert!(single.get("secondary_subtitle").is_none());
+        order.secondary_candidates = vec!["a".into(), "b".into()];
+        order.selected_subtitle = Some("a".into());
+        order.secondary_subtitle = Some("b".into());
+        assert_eq!(serde_json::from_value::<Order>(serde_json::to_value(&order).unwrap()).unwrap(), *order);
+        order.secondary_candidates = vec!["b".into()];
+        order.embedded_primaries = vec![EmbeddedPrimary { id: "a".into(), stream_index: 5 }];
+        let mixed = serde_json::to_value(&order).unwrap();
+        assert_eq!(mixed["embedded_primaries"][0]["stream_index"], 5);
+        assert!(mixed.get("embedded_secondaries").is_none());
+        assert_eq!(serde_json::from_value::<Order>(mixed).unwrap(), *order);
+        order.embedded_secondaries = vec!["a".into()];
+        order.selected_subtitle = Some("b".into());
+        order.secondary_subtitle = Some("a".into());
+        let dual = serde_json::to_value(&order).unwrap();
+        assert_eq!(dual["embedded_secondaries"][0], "a");
+        assert_eq!(serde_json::from_value::<Order>(dual).unwrap(), *order);
+        let older = r#"{"is":"tracks","order_id":"film","audio":null,"subtitle":"a"}"#;
+        let old: Event = serde_json::from_str(older).unwrap();
+        assert!(matches!(old, Event::Tracks { secondary_subtitle: None, .. }));
+        assert!(serde_json::to_value(old).unwrap().get("secondary_subtitle").is_none());
+        let change = Command::Tracks { order_id: "film".into(), audio: None,
+            subtitle: Some("a".into()), secondary_subtitle: Some("b".into()) };
+        let report = Event::Tracks { order_id: "film".into(), audio: None,
+            subtitle: Some("a".into()), secondary_subtitle: Some("b".into()) };
+        assert_eq!(serde_json::from_value::<Command>(serde_json::to_value(&change).unwrap()).unwrap(), change);
+        assert_eq!(serde_json::from_value::<Event>(serde_json::to_value(&report).unwrap()).unwrap(), report);
+    }
+
+    #[test]
     fn a_side_without_the_later_fields_is_understood() {
+        let Command::Play { mut order } = serde_json::from_str(include_str!("../examples/order.json")).unwrap() else { panic!() };
+        assert_eq!(order.subtitle_notice, None);
+        assert!(serde_json::to_value(&order).unwrap().get("subtitle_notice").is_none());
+        order.subtitle_notice = Some("Unavailable".into());
+        assert_eq!(serde_json::from_value::<Order>(serde_json::to_value(&order).unwrap()).unwrap(), *order);
         let tracks: Command = serde_json::from_str(r#"{"do":"tracks","order_id":"a"}"#).unwrap();
-        assert_eq!(tracks, Command::Tracks { order_id: "a".into(), audio: None, subtitle: None });
+        assert_eq!(tracks, Command::Tracks { order_id: "a".into(), audio: None, subtitle: None, secondary_subtitle: None });
         let opening: Command = serde_json::from_str(r#"{"do":"opening","order_id":"a","title":{"main":"b"}}"#).unwrap();
         assert_eq!(opening, Command::Opening { order_id: "a".into(), title: Title { main: "b".into(), ..Default::default() }, loading: Vec::new(), wash: None, reduce_motion: false });
         let up_next: UpNext = serde_json::from_str(r#"{"auto":false}"#).unwrap();

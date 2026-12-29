@@ -607,6 +607,7 @@ pub(crate) unsafe fn boot(
     pms_port: c_int,
     mt: plx_base::task::MainThread,
     preflight: super::bootstrap::Preflight,
+    host: Option<super::spool::Spool>,
 ) -> Result<App, Exit> {
     // The Up Next still prefetch `route::pump_play` asks for is `ui`'s, which `route` may not name,
     // so it is handed over here, before any playback can land. Replay boots take it too.
@@ -624,7 +625,7 @@ pub(crate) unsafe fn boot(
     };
     match initial {
         Some((initial, deferred)) => App::from_init(platform, initial, preflight, pms_host, pms_port, mt, deferred),
-        None => construct(platform, pms_host, pms_port, mt, preflight, None, None),
+        None => construct(platform, pms_host, pms_port, mt, preflight, None, None, host),
     }
 }
 
@@ -673,6 +674,7 @@ pub(crate) unsafe fn construct(
     platform: &'static Platform, pms_host: *const c_char, pms_port: c_int, mt: plx_base::task::MainThread,
     preflight: super::bootstrap::Preflight, initial: Option<super::bootstrap::Initial>,
     deferred: Option<plx_plex::plex::session::DeferredLoad>,
+    host: Option<super::spool::Spool>,
 ) -> Result<App, Exit> {
     let controlled = !plx_base::flavor::SPOOL_ONLY && preflight.controlled();
     let spool = plx_media::spool::on();
@@ -729,6 +731,18 @@ pub(crate) unsafe fn construct(
     let dumping = false;
     let vsync_enabled = !dumping && (controlled || !crate::dev::scenarios::novsync_armed());
     surface.set_swap_interval(if vsync_enabled { 1 } else { 0 });
+    // Declare after surface so a boot refusal drops launch GL resources first.
+    let mut host = host;
+    let embedded = host.as_ref().is_some_and(super::spool::Spool::embedded);
+    if let Some(owner) = host.as_mut() {
+        owner.begin_launch();
+    }
+    let mut progress = || {
+        if let Some(owner) = host.as_mut() {
+            owner.progress(platform, surface.as_ref(), false);
+        }
+    };
+    progress();
     let frame = platform.shell.frame();
     let frame_pacing = (frame.pacer.armed)(vsync_enabled);
     {
@@ -785,10 +799,15 @@ pub(crate) unsafe fn construct(
     platform.shell.arm_opaque_region();
     // A required shader the driver refuses is a refusal like any other (`Exit::from(GfxFault)`):
     // the same status the process always ended with, returned instead of `exit_now`'d from inside GL.
-    plx_gfx::gfx::init_gl()?;
+    progress();
+    plx_gfx::gfx::init_gl_with_progress(&mut progress)?;
+    progress();
     plx_gfx::text::init_text()?;
-    plx_gfx::gfx::init_image()?;
-    plx_gfx::gfx::init_blur();
+    progress();
+    plx_gfx::gfx::init_image_with_progress(&mut progress)?;
+    // The blur path already initializes on first use.
+    if !embedded { plx_gfx::gfx::init_blur(); }
+    progress();
     // The transport takes the client's `User-Agent` as a value (it names no Plex layer): hand it
     // over before any request can be made, so the first one already carries it.
     if plx_net::net::set_user_agent(plx_plex::plex::identity::user_agent()).is_err() {
@@ -936,6 +955,7 @@ pub(crate) unsafe fn construct(
     #[cfg(feature = "devtriggers")]
     crate::dev::scenarios::clock_fact::arm_at_boot();
 
+    progress();
     #[cfg(not(test))]
     plx_os::i18n::initialize(session.language, controlled);
     let forced_login = !controlled && crate::dev::scenarios::login_forced();
@@ -1100,11 +1120,13 @@ pub(crate) unsafe fn construct(
         activate_session(&mut bridge, &mut pages, &mut super::recorder::Recplay::Off)
     };
     if !controlled {
+        progress();
         (platform.media.early_init)(&mt); // every backend set: platform boot facts & bundled codecs (controlled Home skips probes)
     }
                        // dev: /tmp/plxnative-logintest validates the plex.tv account path end-to-end on the device — a
                        // real typed create_pin() through the libcurl transport + DTO deserialize. Logs only the
                        // public pin id + code length + that authToken is still null (never a token/secret).
+    progress();
     if !controlled { crate::dev::scenarios::arm_logintest(); }
     // dev: the animation-diagnostic overlay is OFF by default; /tmp/plxnative-anim enables it (its
     // trace goes to /tmp/plxnative-anim.log, a separate stream from the main event log)
@@ -1538,7 +1560,12 @@ pub(crate) unsafe fn construct(
     if !controlled && !spool { crate::lab::start_control(); }
     // **The HUD compiles here, at boot, outside any frame**, and the mounter is seeded with it (`run::boot_hud`;
     // a controlled run defers it to the first player frame).
+    progress();
     let hud = super::run::boot_hud(&mut bridge, controlled);
+    // Fast boots may have finished before the compositor lead-in ended.
+    if let Some(owner) = host.as_mut() {
+        owner.progress(platform, surface.as_ref(), true);
+    }
     // End the bootstrap capability before moving its physical owners into App.
     drop(bridge);
     let extension = super::take_pending_extension();
@@ -1571,7 +1598,7 @@ pub(crate) unsafe fn construct(
         decoder_parked: false,
         foreground_retry: None,
         extension,
-        spool: None,
+        spool: host,
         pending_ext_actions: Vec::new(),
         pending_extension_play: None,
         extension_resume_pending: false,

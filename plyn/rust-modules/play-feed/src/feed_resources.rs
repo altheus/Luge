@@ -40,7 +40,37 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{mpsc, Arc};
 
+// Bound a pending flush or EOS. Paused playback and an advancing
+// presentation clock cannot spend the drain's stall budget.
+#[derive(Default)]
+struct ParserDrain(std::cell::Cell<Option<(u32, i64, std::time::Instant)>>);
+
+impl ParserDrain {
+    fn sample(&self, epoch: u32, paused: bool, at: i64,
+        mut poll: impl FnMut(u32, bool) -> plx_base::fel::Progress,
+        clock: impl FnOnce() -> std::time::Instant) -> plx_base::fel::Progress {
+        use plx_base::fel::Progress;
+        let progress = poll(epoch, false);
+        if paused || progress != Progress::Draining {
+            self.0.set(None);
+            return progress;
+        }
+        let now = clock();
+        if let Some((id, previous, since)) = self.0.get() {
+            if id == epoch && at == previous {
+                if now.saturating_duration_since(since).as_secs() >= 12 {
+                    return poll(epoch, true)
+                }
+                return progress;
+            }
+        }
+        self.0.set(Some((epoch, at, now)));
+        progress
+    }
+}
+
 pub struct FeedResources {
+    parser_drain: ParserDrain,
     shared: &'static crate::shared::PhysicalShared,
     hooks: &'static crate::native_executor::FeedEngineHooks,
     sink: Arc<dyn PacketSink>,
@@ -76,6 +106,7 @@ impl FeedResources {
             hooks,
             sink,
             engine: None,
+            parser_drain: ParserDrain::default(),
             load_tx,
             load_rx,
             load_tickets: BTreeMap::new(),
@@ -166,7 +197,15 @@ impl FeedResources {
         let Some(engine) = self.engine.as_ref() else {
             return LoadRaw::IDLE;
         };
+        use std::sync::atomic::Ordering::Relaxed;
+        let parser = self.parser_drain.sample(engine.native_epoch,
+            crate::shared::FEED_TX.paused.load(Relaxed),
+            crate::shared::FEED_SHARED.playpos_ns.load(Relaxed),
+            plx_base::fel::progress, std::time::Instant::now);
         LoadRaw {
+            parser_failed: parser == plx_base::fel::Progress::Failed,
+            parser_draining: parser == plx_base::fel::Progress::Draining,
+            parser_paired: parser == plx_base::fel::Progress::Paired,
             stage: Some(engine.stage),
             load_thread_finished: self.sink.open_worker_finished(),
             route_actions_ready: matches!(&engine.source, feed_state::Source::Stream)
@@ -339,5 +378,31 @@ impl FeedResources {
 
     pub fn take_pending_release_any(&self) -> Option<feed_state::PendingRelease> {
         self.pending_release.borrow_mut().take()
+    }
+}
+
+#[cfg(test)]
+mod parser_drain_tests {
+    use super::*;
+    use plx_base::fel::Progress::{Draining, Failed, Ready};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn fel_drain_belongs_to_one_unpaused_stationary_load() {
+        let drain = ParserDrain::default();
+        let start = Instant::now();
+        let step = |epoch, paused, at, seconds, status| drain.sample(epoch, paused, at,
+            |n, expired| { assert_eq!(n,epoch); if expired { Failed } else { status } },
+            || start + Duration::from_secs(seconds));
+        assert_eq!(step(1,false,10,0,Draining),Draining);
+        assert_eq!(step(1,false,10,11,Draining),Draining);
+        assert_eq!(step(1,false,11,12,Draining),Draining);
+        assert_eq!(step(1,true,11,60,Draining),Draining);
+        assert_eq!(step(1,false,11,61,Draining),Draining);
+        assert_eq!(step(2,false,11,75,Draining),Draining);
+        assert_eq!(step(2,false,11,87,Draining),Failed);
+        assert_eq!(step(3,false,10,100,Draining),Draining);
+        assert_eq!(step(3,false,10,101,Ready),Ready);
+        assert_eq!(step(3,true,10,102,Failed),Failed);
     }
 }

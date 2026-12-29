@@ -1,4 +1,6 @@
 use super::*;
+mod paired;
+mod preview;
 
 // Simulate the handoff from the negotiated original to the pages and back.
 fn prepared(choices: Value, actual: u64, tracks: Value) -> Trial {
@@ -26,8 +28,24 @@ fn explicit_off_survives_another_original_on_the_first_start() {
     for choices in [json!({"subtitleOff":true}), json!({"subtitleIndex":-1})] {
         let mut t = prepared(choices, 7, tracks.clone());
         start(&mut t, 0);
+        assert!(!t.order().loading.iter().any(|line| line.contains("unavailable")));
         assert!(t.order().selected_subtitle.is_none());
     }
+}
+
+#[test]
+fn an_alternate_original_cannot_replace_a_manual_choice_with_auto() {
+    let tracks = json!([{"combined_index":0,"source":"embedded","codec":"pgs","language":"en","forced":true}]);
+    let mut t = prepared(json!({"subtitleIndex":0}), 7, tracks.clone());
+    start(&mut t, 0);
+    assert!(t.order().selected_subtitle.is_none());
+    assert_eq!(t.order().loading, ["Selected subtitle unavailable. Subtitles are off."]);
+    assert_eq!(t.order().subtitle_notice.as_deref(), Some("Selected subtitle unavailable.\nSubtitles are off."));
+
+    let mut auto = prepared(json!({}), 7, tracks);
+    start(&mut auto, 0);
+    assert_eq!(auto.order().selected_subtitle.as_deref(), Some("s0"));
+    assert!(auto.order().loading.is_empty());
 }
 
 #[test]
@@ -71,7 +89,7 @@ fn the_accepted_manual_pick_uses_the_same_private_projection() {
     ]));
     start(&mut t, -1);
     t.picture();
-    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s4".into()) });
+    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s4".into()), secondary_subtitle:None });
     let selected = &t.pages.iter().rev().find(|p| p["is"] == "subtitle").unwrap()["track"];
     assert_eq!(selected["combined_index"], 4);
     assert_eq!(selected["label"], "Dialogue");
@@ -86,7 +104,7 @@ fn an_unavailable_selection_cannot_turn_a_player_echo_into_a_saved_off_choice() 
     start(&mut t, -1);
     assert!(t.order().selected_subtitle.is_none());
     t.picture();
-    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:None });
+    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:None, secondary_subtitle:None });
     assert!(t.pages.iter().all(|p| p["is"] != "subtitle"));
 }
 
@@ -140,7 +158,7 @@ fn turning_off_in_the_player_overrides_auto_on_the_next_original() {
     let mut t = prepared(json!({}), 8, json!([french(3)]));
     start(&mut t, 3);
     t.picture();
-    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:None });
+    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:None, secondary_subtitle:None });
     switch(&mut t, json!([french(1)]), 1);
     assert!(t.order().selected_subtitle.is_none());
 }
@@ -151,7 +169,7 @@ fn a_manual_download_is_matched_against_the_new_session() {
     let mut t = prepared(json!({}), 8, json!([en,french(3)]));
     start(&mut t, 0);
     t.picture();
-    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s3".into()) });
+    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s3".into()), secondary_subtitle:None });
     switch(&mut t, json!([en,french(2)]), 0);
     assert_eq!(t.order().selected_subtitle.as_deref(), Some("s2"));
 }
@@ -209,10 +227,24 @@ fn an_explicit_embedded_choice_survives_an_inserted_sidecar() {
 
 #[test]
 fn a_missing_manual_choice_cannot_select_an_unrelated_replacement() {
-    let t = from_preview(json!({"subtitleIndex":0}),
+    let mut t = from_preview(json!({"subtitleIndex":0}),
         json!([{"language":"fr","codec":"srt","external":true}]),
         json!([{"combined_index":0,"language":"en","codec":"srt","source":"external","url":"/s.vtt"}]));
+    assert_eq!(t.order().loading, ["Selected subtitle unavailable. Subtitles are off."]);
+    assert_eq!(t.order().subtitle_notice.as_deref(), Some("Selected subtitle unavailable.\nSubtitles are off."));
+    assert!(!t.pages.iter().any(|v| v["is"] == "storedLost"));
     assert!(t.order().selected_subtitle.is_none());
+    t.picture();
+    t.wants(Want::NewLink, false);
+    let req = t.asked("/replan");
+    let mut reply = response(8, json!([french(1)]));
+    reply["playback_plan"]["session_id"] = "s1".into();
+    t.answer(&req, 200, reply);
+    t.dress(1);
+    assert_eq!(t.orders(), 2);
+    assert!(t.order().selected_subtitle.is_none());
+    assert!(t.order().loading.is_empty());
+    assert!(t.order().subtitle_notice.is_none());
 }
 
 #[test]
@@ -254,7 +286,7 @@ fn same_label_different_sidecar_keeps_the_chosen_one_after_renewal() {
     let mut t = prepared(json!({}), 8, json!([external(0,"first"), external(1,"second")]));
     start(&mut t, 0);
     t.picture();
-    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s1".into()) });
+    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s1".into()), secondary_subtitle:None });
     assert!(t.pages.last().unwrap()["track"].get("sync_key").is_none());
     t.wants(Want::NewLink, false);
     let req = t.asked("/replan");
@@ -277,7 +309,7 @@ fn a_new_original_anchors_the_manual_pick_to_its_own_stored_row() {
     let mut t = prepared(json!({}), 8, json!([stored(0,40)]));
     start(&mut t, -1);
     t.picture();
-    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s0".into()) });
+    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s0".into()), secondary_subtitle:None });
     switch(&mut t, json!([stored(0,41),stored(1,42)]), -1);
     assert_eq!(t.order().selected_subtitle.as_deref(), Some("s0"));
     t.picture();
@@ -289,11 +321,69 @@ fn a_new_original_anchors_the_manual_pick_to_its_own_stored_row() {
 }
 
 #[test]
+fn pending_explanation_survives_startup_network_retry() {
+    let mut t = prepared(json!({"subtitleIndex":0}), 7, json!([]));
+    start(&mut t, -1);
+    let first = t.order().id.clone();
+    let notice = t.order().subtitle_notice.clone();
+    assert!(notice.is_some());
+    t.fails(Failure::Network);
+    let request = t.asked("/replan");
+    t.answer(&request, 200, plan("s1", 7, "/renewed"));
+    t.dress(1);
+    assert_ne!(t.order().id, first);
+    assert_eq!(t.order().subtitle_notice, notice);
+    // A picture from the superseded decoder cannot spend the notice.
+    t.event(Event::Started { order_id:first, at_ms:0, took:Default::default() });
+    assert_eq!(t.tell(json!({"do":"command","name":"select_audio_track","trackId":1})), Value::Null);
+    assert_eq!(t.orders(), 3);
+    assert_eq!(t.order().subtitle_notice, notice);
+}
+
+#[test]
+fn pending_explanation_survives_audio_only_but_not_explicit_off() {
+    for cancel in [false, true] {
+        let mut t = prepared(json!({"subtitleIndex":0}), 7, json!([]));
+        start(&mut t, -1);
+        assert!(t.order().subtitle_notice.is_some());
+        if cancel {
+            assert_eq!(t.tell(json!({"do":"command","name":"select_subtitle_track","trackId":-1})), Value::Null);
+            assert!(matches!(t.player.last(), Some(Command::Tracks { order_id, audio:None, subtitle:None, secondary_subtitle:None }) if *order_id == t.order().id));
+        }
+        assert_eq!(t.tell(json!({"do":"command","name":"select_audio_track","trackId":1})), Value::Null);
+        assert_eq!(t.orders(), 2);
+        assert_eq!(t.order().subtitle_notice.is_some(), !cancel);
+    }
+}
+
+#[test]
+fn a_manual_pick_lost_during_renewal_is_explained_once_and_can_return() {
+    let mut t = prepared(json!({}), 8, json!([french(0)]));
+    start(&mut t, -1);
+    t.picture();
+    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s0".into()), secondary_subtitle:None });
+    let saves = t.pages.iter().filter(|v| v["is"]=="subtitle").count();
+    for (n, tracks) in [json!([]), json!([external(0,"other")]), json!([french(1)])].into_iter().enumerate() {
+        t.wants(Want::NewLink, false);
+        let req = t.asked("/replan");
+        let mut reply = response(8, tracks);
+        reply["playback_plan"]["session_id"] = "s1".into();
+        t.answer(&req, 200, reply);
+        t.dress(1);
+        assert_eq!(t.order().selected_subtitle.as_deref(), (n==2).then_some("s1"));
+        assert_eq!(t.order().subtitle_notice.is_some(), n==0);
+        t.picture();
+        t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:t.order().selected_subtitle.clone(), secondary_subtitle:None });
+        assert_eq!(t.pages.iter().filter(|v| v["is"]=="subtitle").count(), saves);
+    }
+}
+
+#[test]
 fn phone_off_cancels_a_manual_subtitle_while_it_is_missing() {
     let mut t = prepared(json!({}), 8, json!([french(0)]));
     start(&mut t, -1);
     t.picture();
-    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s0".into()) });
+    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s0".into()), secondary_subtitle:None });
     for tracks in [json!([]), json!([french(0)])] {
         t.wants(Want::NewLink, false);
         let req = t.asked("/replan");
@@ -370,6 +460,8 @@ fn stored_pick_respects_off_and_never_follows_a_different_original() {
     switch(&mut t, json!([pinned_download(0,40)]), 0);
     assert!(t.order().selected_subtitle.is_none());
     assert!(t.pages.iter().any(|v| v["is"]=="storedLost"));
+    assert_eq!(t.order().loading, ["Downloaded subtitle unavailable. Subtitles are off."]);
+    assert_eq!(t.order().subtitle_notice.as_deref(), Some("Downloaded subtitle unavailable.\nSubtitles are off."));
 }
 
 #[test]
@@ -392,7 +484,7 @@ fn check_manual_override(download: impl Fn(i64, u64) -> Value) {
         json!([download(0,40),download(1,41)]));
     start(&mut t, -1);
     t.picture();
-    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s1".into()) });
+    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()), subtitle:Some("s1".into()), secondary_subtitle:None });
     t.wants(Want::NewLink, false);
     let req = t.asked("/replan");
     let mut reply = response(8, json!([download(0,41),download(1,40)]));

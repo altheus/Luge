@@ -206,7 +206,7 @@
   "browse.detail.full_screen_hint": "{key} Pantalla completa",
   "browse.auth.discovery_trouble": "Plex no responde. Seguimos intentándolo…",
   "browse.auth.signin_refused": "Plex no aceptó este inicio de sesión. Inténtalo de nuevo.",
-  "browse.auth.servers_unreachable": "plex.tv devolvió tus servidores, pero ninguno respondió. Comprueba que Plex Media Server está encendido y en línea, y reinténtalo.",
+  "browse.auth.servers_unreachable": "Ningún servidor de la lista de plex.tv respondió. Comprueba que Plex Media Server está encendido y en línea y reinténtalo.",
   "browse.auth.plex_tls": "Este televisor no pudo conectarse de forma segura con plex.tv. Comprueba la fecha y la hora del televisor e inténtalo de nuevo.",
   "browse.auth.plex_unavailable": "plex.tv tiene problemas en este momento; no se comprobaron tus servidores. Inténtalo de nuevo en unos minutos.",
   "browse.auth.profile_signin_refused": "plex.tv rechazó el inicio de sesión de {profile}. Inténtalo de nuevo.",

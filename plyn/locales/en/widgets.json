@@ -984,6 +984,10 @@
     "value": "Other languages",
     "description": "Subtitles panel of the player's track selector. Row that opens the page of subtitle languages that are not the viewer's own, and that page's title."
   },
+  "widgets.tracks.secondary": {
+    "value": "Second subtitle",
+    "description": "Subtitles panel. Opens the optional second subtitle track selection and labels that page."
+  },
   "widgets.tracks.search.open": {
     "value": "Search for subtitles",
     "description": "Subtitles panel of the player's track selector, the Search for subtitles page (an agent search on the Plex server, e.g. OpenSubtitles). Row on the Subtitles tab that opens the page, and that page's title."

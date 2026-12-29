@@ -91,6 +91,7 @@ impl Browse {
     pub(crate) fn forget(&self) { self.state.replace(State::default()); }
 
     pub(crate) fn on_show(&self, _kind: &str) {
+        super::inbox::dismiss(&self.ui);
         let mut state = self.state.borrow_mut();
         state.pick.interrupt();
         for grid in state.grids.values() { grid.borrow_mut().interrupt(); }
@@ -149,6 +150,7 @@ impl Browse {
             "titleMenu" => self.title_menu(text(arg)),
             "cardMenu" => self.card_menu(text(arg), args.get(1).map(text).unwrap_or_default()),
             "request" => self.request(text(arg)),
+            "openInbox" if args.is_empty() => super::inbox::open(&self.ui),
             "pickBack" | "pickDo" => self.pick_action(name, index(arg)),
             "gridType" | "gridRetry" | "gridMore" | "gridLetter" | "gridClearWords" |
             "gridTab" | "gridPill" => self.grid_action(name, arg),

@@ -1,12 +1,76 @@
-//! Whether this install keeps a Dolby Vision Profile 7 film's full enhancement layer (FEL): it does
-//! when the FEL parser is packaged beside the executable (`src/fel.c` puts it in the pipeline).
-//! Without the file every Profile 7 is converted to 8.1, as upstream does.
-use std::sync::OnceLock;
-
+//! Profile 7 capability and the current Feed pipeline's failure latch.
+//! A negative capability is never permission to convert a film.
 pub const PLUGIN: &str = "libgstdovifel.so";
 
-/// `plxnative-nofel` turns it off for a comparison.
-pub fn kept() -> bool {
-    static KEPT: OnceLock<bool> = OnceLock::new();
-    *KEPT.get_or_init(|| crate::paths::app_dir().join(PLUGIN).is_file() && !crate::devtrig::flag("nofel"))
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "linux",
+    not(any(test, feature = "sim", feature = "test-support"))
+))]
+mod native {
+    extern "C" {
+        fn plx_fel_ready() -> std::ffi::c_int;
+        fn plx_fel_failed() -> std::ffi::c_int;
+        fn plx_fel_poll(epoch: u32, expired: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    pub fn kept() -> bool {
+        #[cfg(feature = "devtriggers")]
+        {
+            static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DISABLED.get_or_init(|| crate::devtrig::flag("nofel")) {
+                return false;
+            }
+        }
+        // SAFETY: no borrowed arguments. The adapter serializes initialization
+        // and rechecks the atomic failure latch on every query.
+        matches!(unsafe { plx_fel_ready() }, 1 | 2)
+    }
+
+    pub fn progress(epoch: u32, expired: bool) -> super::Progress {
+        // SAFETY: integer-only ABI. The observer checks ownership and
+        // serializes drain, failure and timeout with the actual pad events.
+        match unsafe { plx_fel_poll(epoch, i32::from(expired)) } {
+            0 => super::Progress::Ready,
+            1 => super::Progress::Draining,
+            2 => super::Progress::Paired,
+            _ => super::Progress::Failed,
+        }
+    }
+
+    pub fn failed() -> bool {
+        // SAFETY: argument-free atomic read in the linked Feed adapter.
+        unsafe { plx_fel_failed() != 0 }
+    }
+}
+
+#[cfg(not(all(
+    target_arch = "arm",
+    target_os = "linux",
+    not(any(test, feature = "sim", feature = "test-support"))
+)))]
+mod native {
+    pub fn kept() -> bool {
+        false
+    }
+
+    pub fn progress(_epoch: u32, _expired: bool) -> super::Progress {
+        super::Progress::Ready
+    }
+
+    pub fn failed() -> bool {
+        false
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Progress { Ready, Paired, Draining, Failed }
+
+pub use native::{failed, kept, progress};
+
+#[cfg(test)]
+#[test]
+fn host_has_no_native_parser_or_failed_load() {
+    assert!(!kept());
+    assert!(!failed());
 }

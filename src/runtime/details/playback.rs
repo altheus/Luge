@@ -36,12 +36,13 @@ fn watch_audio_key(item: &Value) -> &str {
 pub(crate) struct Watches {
     origin: Instant,
     audio: RefCell<Vec<audio::Lane>>,
+    audio_revision: std::cell::Cell<u64>,
     titles: RefCell<HashMap<String, HashMap<Scope, Entry>>>,
 }
 
 impl Default for Watches {
     fn default() -> Self {
-        Self { origin: Instant::now(), audio: RefCell::default(), titles: RefCell::default() }
+        Self { origin: Instant::now(), audio: RefCell::default(), audio_revision: Default::default(), titles: RefCell::default() }
     }
 }
 
@@ -248,10 +249,13 @@ pub(crate) fn title_start(item: &Value, watch: Option<&Value>, choices: &Value, 
     select("start", &input)
 }
 
-pub(crate) async fn save_audio_preference(ui: &Ui, who: &Session, id: &str, track: &Value) -> Result<()> {
+pub(crate) fn save_audio_preference(ui: &Ui, who: &Session, id: &str, track: &Value)
+    -> impl std::future::Future<Output = Result<()>> + 'static
+{
     let data = tracks::audio_preference(id, track, &track["index"]);
     let index = data["index"].as_i64().unwrap_or(-1);
-    ui.watches().write_audio(ui, who, id, Some((track.clone(), index))).wait().await
+    let done = ui.watches().write_audio(ui, who, id, Some((track.clone(), index)));
+    async move { done.wait().await }
 }
 
 // Read outside the shared cache. Only the same page can accept the answer

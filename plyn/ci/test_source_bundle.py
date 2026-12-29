@@ -576,7 +576,9 @@ class BundleTests(unittest.TestCase):
         self.assertTrue(allowed('.gitmodules'))
         self.assertTrue(allowed('pkg/plyn-roots.pem'))
         self.assertTrue(allowed('pkg/spool/largeIcon.png'))
-        self.assertTrue(allowed('pkg/fit/27-600t.ttf'))
+        self.assertTrue(allowed('pkg/inter-semibold.otf'))
+        self.assertFalse(allowed('pkg/inter-adjusted.otf'))
+        self.assertFalse(allowed('pkg/fit/27-600t.ttf'))
         self.assertFalse(allowed('pkg/spool/other.png'))
         with self.assertRaisesRegex(ValueError, 'private path'):
             allowed('pkg/spool/auth.json')

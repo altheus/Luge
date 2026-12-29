@@ -136,10 +136,13 @@ impl Editor {
         let present = servers.iter().any(|server| list(&server["accounts"]).iter()
             .any(|row| Account::new(self.host.entry(), server, row, &active) == account));
         if !present || !self.visible() { return self.draw() }
-        let removed = if let Some(grant) = saved.saved(&account.url, &account.user) {
-            self.host.entry().end_sign_in(&grant).is_ok()
-        } else {
-            saved.edit(|r, store| r.remove_account(store, &account.url, Some(&account.user))).is_ok()
+        let removed = match saved.edit(|r,s| r.removal_target(s, &account.server, &account.url, &account.slot, &account.user)) {
+            Ok(true) => saved.saved(&account.url, &account.user)
+                .is_some_and(|grant| self.host.entry().end_sign_in(&grant).is_ok()),
+            // Expiry retired the grant and chooser. Only the exact account scope is known.
+            Ok(false) => saved.edit(|r,s| r.remove_account(s, &account.url, Some(&account.user))).is_ok()
+                && saved.removed(&account.url, &account.user).is_ok(),
+            Err(_) => false,
         };
         if !removed { self.ui.notice("Couldn't sign out. Try again."); }
         self.draw();

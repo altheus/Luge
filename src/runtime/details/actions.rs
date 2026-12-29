@@ -49,9 +49,12 @@ impl Title {
 }
 
 enum Action {
+    Shuffle(super::shuffle::Step),
+    Together(String),
     Mark(String, bool),
     Rate,
     Favorite,
+    Collections,
 }
 
 fn stars(n: i64) -> String {
@@ -202,8 +205,13 @@ impl Page {
         });
     }
 
-    fn more(&self) {
+    pub(super) fn more(&self) {
         self.owner.cancel_pending();
+        self.more_with(&Value::Null);
+        self.discover_shuffle(self.ui().current_panel());
+    }
+
+    pub(super) fn more_with(&self, cap: &Value) {
         let mut lines = vec![];
         let mut actions = vec![];
         let title = self.title.borrow();
@@ -245,12 +253,35 @@ impl Page {
                 actions.push(Action::Rate);
             }
         }
+        if title.show.is_some() || item["Type"] == "Movie" {
+            lines.push(json!({"label":"Collections","more":true}));
+            actions.push(Action::Collections);
+        }
+        let selected = title.show.as_ref().and_then(|show| show.on.clone())
+            .or_else(|| (item["Type"] == "Movie").then(|| self.id.clone()));
+        if let Some(id) = selected.filter(|_| crate::runtime::rooms::eligible(&self.who)) {
+            lines.push(json!({"label":"Watch Together","more":true}));
+            actions.push(Action::Together(id));
+        }
+        if let Some(show) = &title.show {
+            // Keep the focused action at the same index as discovery finishes.
+            for (label, step) in self.shuffle_rows(show, cap) {
+                lines.push(json!({"label":label}));
+                actions.push(Action::Shuffle(step));
+            }
+        }
         drop(title);
         let page = self.clone();
         self.ui().panel(json!({"title":name,"lines":lines}), move |i| {
             if !page.current() { return }
             match actions.get(i) {
+                Some(Action::Shuffle(step)) => page.shuffle(step.clone()),
+                Some(Action::Together(id)) => if let Some((item, choices)) = page.target(id) {
+                    let mix = page.title.borrow().room_mix();
+                    crate::runtime::rooms::menu_with_mix(page.ui(), item, choices, mix);
+                },
                 Some(Action::Rate) => page.rate(),
+                Some(Action::Collections) => page.collections(),
                 Some(Action::Mark(id, on)) => {
                     page.ui().close();
                     page.mark(id.clone(), *on);
@@ -290,6 +321,7 @@ impl Page {
 
     fn mark(&self, id: String, on: bool) {
         let change = Rc::new(self.watch_mark(&id, on));
+        let press = self.ui().watch_press(&self.who, &change);
         let home = self.ui().prepare_home_mark(&self.who, &change);
         let done = Shared::default();
         self.title.borrow_mut().marks.push((change.clone(), done.clone()));
@@ -301,7 +333,7 @@ impl Page {
             page.title.borrow_mut().marks.retain(|(_, pending)| !pending.same(&done));
             // Waking queues the waiter for the next turn of the core loop.
             done.finish(());
-            if client.check(&page.who).is_err() { return }
+            if press.upgrade().is_none() || client.check(&page.who).is_err() { return }
             if let Err(error) = answer {
                 if error != Error::Changed && page.current() {
                     let words = if page.kind == "film" { "Couldn't change this." }

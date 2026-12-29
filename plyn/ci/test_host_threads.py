@@ -98,7 +98,9 @@ class Recipes(unittest.TestCase):
     def test_the_flag_reaches_exactly_the_host_test_recipes(self):
         for goal in HOST_RECIPES:
             with self.subTest(goal[0]):
-                self.assertIn(f"{FLAG}='-Zthreads=4'", recipe(goal, "HOST_THREADS=4", NIGHTLY))
+                out = recipe(goal, "HOST_THREADS=4", NIGHTLY).replace("\\\n", " ")
+                flag = f"{FLAG}='-Zthreads=4'"
+                self.assertEqual(out.count(flag), 2 if goal[0] == "check-cargo-unit-hostsim" else 1)
 
     def test_off_means_no_recipe_names_it(self):
         # One `make -n` per condition, naming every goal it applies to: each parse of the Makefile is
@@ -125,7 +127,7 @@ class Recipes(unittest.TestCase):
                 self.assertNotIn(banned, line, f"Makefile:{lineno} puts the host flag on a non-host line")
         # ...and the lines that DO carry it are the host test recipes, nothing else.
         users = [l for l in text.splitlines() if "$(HOST_ENV)" in l and not l.lstrip().startswith("#")]
-        # `check-cargo-unit-hostsim` carries it on two cargo lines (the `--lib` suite and W7a's `--test host_interface`).
+        # Hostsim also runs host_interface.
         self.assertEqual(len(users), len(HOST_RECIPES) + 1, users)
 
     def test_no_workflow_names_it(self):

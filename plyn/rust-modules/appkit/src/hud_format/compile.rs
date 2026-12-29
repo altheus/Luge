@@ -34,7 +34,7 @@
 //! in `plx_ui::hstack::HStack` runs, `gap` apart, with `gap_before`/`gap_after` as `Item::before` /
 //! `Item::after`; a segment is one `HStack` of controls; a `vstack` is a `VStack`. Widths come from the
 //! same widget functions the draw calls (`TabPill::width_measured`,
-//! `Button::pill_w_measured`, `classic::stand_in_w`, `up_next::layout_at`), never a re-derived padding.
+//! `Button::pill_w_measured`, `classic::stand_in_w`, `up_next::layout_at`), with padding adjusted for the HUD plates below.
 //!
 //! **Fill.** A start-aligned `w: fill` cell runs to the nearest edge of the next present cell of a
 //! later group (a control's rect scaled by `CTRL_FOCUS_SCALE`, a slot stand-in's leftmost rect), minus
@@ -1369,6 +1369,11 @@ impl Size {
     }
 }
 
+/// Keep at least the tab pill's 22 px per side, even beyond the preferred width.
+fn offer_width(advance: f32, preferred: f32) -> f32 {
+    stand_in_w(advance, 0.0).min(preferred).max(advance + 44.0).ceil()
+}
+
 /// One cell of a row, measured.
 struct CellIn<'p> {
     kind: &'static str,
@@ -1729,7 +1734,10 @@ impl<'e, 'p> Env<'e, 'p> {
             Widget::Disc => size,
             Widget::Pill if item.get("face").is_none() => TabPill::width_measured(label, theme::size::BODY, self.measure),
             Widget::Pill | Widget::Button => Button::pill_w_measured(&cstring(label), theme::size::BODY,
-                item.get("face").is_some() || native_icon, None, self.measure),
+                item.get("face").is_some() || native_icon, None, self.measure)
+                // The native Info column keeps the full icon, gap and widest label. Reserve
+                // 28 px per side instead of 34, rounding the fractional icon box outwards.
+                - if native_icon { plx_ui::widgets::BTN_PILL_AIR - 56.0 } else { 0.0 },
         }).fold(0.0, f32::max)
     }
 
@@ -1786,7 +1794,7 @@ impl<'e, 'p> Env<'e, 'p> {
         let widest = self.objects(o, "items").into_iter().filter(|item| self.when(item))
             .map(|item| self.control_w(item, Self::widget(item), item.get("size").and_then(Val::as_f64).unwrap_or(0.0) as f32, true))
             .fold(0.0, f32::max);
-        widest.max(self.num(o, "min_w").unwrap_or(0.0))
+        widest.max(self.num(o, "min_w").unwrap_or(0.0)).ceil()
     }
 
     // ---- sizes ----
@@ -2055,7 +2063,8 @@ impl<'e, 'p> Env<'e, 'p> {
                 .flat_map(|i| self.left_edges(&row[i], at[i].0))
                 .chain(mode.standin_left)
                 .reduce(f32::min);
-            let limit = later.map_or(boxr.x + boxr.w, |l| l - gap);
+            // A focus pop may end between pixels. Keep the fill on the safe side of it.
+            let limit = later.map_or(boxr.x + boxr.w, |l| (l - gap).floor());
             widths[f] = (limit - x - (group_end - x)).max(0.0);
         }
 
@@ -2585,8 +2594,19 @@ impl<'e, 'p> Env<'e, 'p> {
         let label_w = std::iter::once(&self.labels.next_episode)
             .chain(self.labels.next_seconds.iter().filter(|_| countdown == crate::up_next::CountdownFace::Numeric))
             .map(|label| self.measure.width_str(label, theme::size::BODY, true)).fold(0.0, f32::max);
-        let w_next = stand_in_w(label_w, floor.unwrap_or(0.0));
-        let w_credits = Button::pill_w_measured(&cstring(&self.labels.watch_credits), theme::size::BODY, false, None, self.measure);
+        // The primary also sets the 16:9 still width (337 x 190 at the compact
+        // texture limit). With a 316 px primary and 369 px of tabs the compact
+        // blend budget leaves 391 px for Credits. Give up only spare side padding,
+        // never the row floor or the label. Longer translations must grow the
+        // actual plates and still, and remain subject to the normal lint.
+        // Numeric countdowns must reserve the full measured stand-in for every second.
+        let w_next = if countdown == crate::up_next::CountdownFace::Numeric {
+            stand_in_w(label_w, 0.0)
+        } else {
+            offer_width(label_w, 337.0)
+        }.max(floor.unwrap_or(0.0));
+        let credits = self.measure.width_str(&self.labels.watch_credits, theme::size::BODY, true);
+        let w_credits = offer_width(credits, 391.0);
         // the pills are one run, right-anchored at `edge`; its width comes from the offer's own layout
         let probe = up_next::layout_at(RowAnchor { right: 0.0, top: union.y, h: union.h }, w_next, w_credits);
         let run = probe.next.x + probe.next.w - probe.credits.x;

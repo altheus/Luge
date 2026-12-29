@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 enum Field {
-    Name, Avatar, Pin, Child, Rating, Libraries, Requests, Save, Delete,
+    Name, Avatar, Pin, Child, Rating, Libraries, Requests, Save, Delete, Allowances,
 }
 
 impl Form {
@@ -50,6 +50,9 @@ impl Form {
         add(Save, json!({"label":label}));
         if self.id.as_deref().is_some_and(|id| id != primary) {
             add(Delete, json!({"label":"Delete Profile","danger":true}));
+            if self.allowance_target(primary).is_some() {
+                add(Allowances, json!({"label":"Allowed titles and collections","more":true}));
+            }
         }
         (json!({"title":self.title(),"text":self.error,"at":self.at,"lines":lines}), fields)
     }
@@ -88,6 +91,7 @@ impl Entry {
                 Some(Field::Requests) => app.change(|f| f.access.set_requests(!f.access.requests), false),
                 Some(Field::Save) => app.save(),
                 Some(Field::Delete) => app.remove_profile(),
+                Some(Field::Allowances) => app.allowance_menu(),
                 None => {}
             }
         }, |app| { app.ui.close(); app.management_list(""); });

@@ -22,6 +22,14 @@ pub fn vclock_us() -> u64 {
     origin().elapsed().as_micros() as u64
 }
 
+/// High precision timestamps for the input and presentation boundaries.
+/// The machine receives events with time already sampled by the host.
+#[inline]
+pub fn monotonic_now() -> Instant {
+    crate::step::assert_io_allowed("clock::monotonic_now");
+    Instant::now()
+}
+
 /// Wall time is an IO port too; machine inputs carry already-sampled time.
 #[inline]
 pub fn wall_now() -> std::time::SystemTime {

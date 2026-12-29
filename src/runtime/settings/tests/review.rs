@@ -659,3 +659,26 @@ fn an_older_visits_child_reply_retires_the_current_visits_adult_prompt() {
     assert!(!app.state.borrow().adult && !child::pin_set(&f.saved.store.borrow()));
     assert!(f.io.take().is_none());
 }
+
+#[test]
+fn home_removal_expired_settings_row_forgets_only_its_account_after_approval() {
+    let (mut f, app, host) = departure(true);
+    f.saved.edit(|r,s| r.clear_session(s, HOME, Some("other"))).unwrap();
+    app.editor().unwrap().draw();
+    let layout = |user: &str| format!("luge-home-sections-v2|{}", json!([HOME,user,"hidden"]));
+    let search = |user: &str| format!("luge-recent-searches-v1|{HOME}|{user}|hidden");
+    let shared = format!("silo-webos-home-sections.{HOME}.hidden");
+    for key in [layout("other"), search("other"), layout("reader"), search("reader"), shared.clone()] {
+        f.saved.store.borrow_mut().set(key, "keep".into());
+    }
+    let revision = confirm_departure(&app, &host, "account-1");
+    assert!(f.saved.store.borrow().get(&layout("other")).is_some());
+    approve_removal(&mut f, &host, revision);
+    assert!(f.saved.active().unwrap()["userId"] == "reader");
+    assert!(f.saved.edit(|r,s| r.saved_accounts(s)).unwrap() == 1);
+    let store = f.saved.store.borrow();
+    assert!(store.get(&layout("other")).is_none() && store.get(&search("other")).is_none());
+    assert!(store.get(&layout("reader")).is_some() && store.get(&search("reader")).is_some());
+    assert!(store.get(&shared).is_some() && child::pin_set(&store));
+    assert!(f.io.take().is_none());
+}

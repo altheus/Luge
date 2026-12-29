@@ -24,7 +24,8 @@ impl Play {
             "contextActions": if self.started && !self.busy() { desk.prompt.actions(&self.order_id) } else { Vec::new() },
             "audioTracks": sounds, "selectedAudioTrackId": self.sound, "subtitleTracks": subtitles, "selectedSubtitleTrackId": self.subtitle,
             "qualityOptions": qualities, "activeQualityId": if files.is_empty() { "original".into() } else { quality(&self.file) }, "isQualitySwitching": self.switching(), "playbackSpeed": 1, "isMuted": false,
-            "hasNextEpisode": self.extras["next"].is_object(), "nextEpisodeTitle": self.extras["next"]["name"],
+            "hasNextEpisode": !yes(&self.open["shuffle"]) && self.extras["next"].is_object(),
+            "nextEpisodeTitle": if yes(&self.open["shuffle"]) { &Value::Null } else { &self.extras["next"]["name"] },
         })
     }
     /// What a phone asks for. The answer: null, or why not.
@@ -33,22 +34,38 @@ impl Play {
     }
     fn obey(&mut self, desk: &mut Desk, now: u64, asked: &Value) -> Result<(), &'static str> {
         let (what, track) = (text(&asked["name"]), num(&asked["trackId"]).map(|n| n as i64));
-        if matches!(what, "select_audio_track" | "select_subtitle_track" | "set_quality") && (self.order.is_none() || self.active.is_none() || self.busy()) { return Err(SWITCHING) }
+        let selection = matches!(what, "select_audio_track" | "select_subtitle_track" | "set_quality");
+        if selection && (self.order.is_none() || self.active.is_none() || self.busy()) { return Err(SWITCHING) }
+        // The runtime snapshot may predate a switch in the same run.
+        if selection && !asked["sessionId"].is_null() && self.active.as_ref().is_none_or(|a| {
+            let session = a.session();
+            session.is_empty() || asked["sessionId"] != session
+        }) {
+            return Err("Playback changed.")
+        }
         match what {
             "play" => self.pause(desk, false),
             "pause" => self.pause(desk, true),
             "play_pause" => self.pause(desk, !self.wants_pause()),
             "seek" => self.seek(desk, now, (num(&asked["seconds"]).ok_or("No position given.")?.max(0.0) * 1000.0).round() as u64)?,
-            "stop" => self.leave(desk, now, None),
+            "stop" => self.stop_requested(desk, now),
             "context_action" => {
                 if !self.started || self.busy() || !desk.prompt.press(&self.order_id, text(&asked["value"])) {
                     return Err("This action is no longer available.");
                 }
             }
+            "play_next" if yes(&self.open["shuffle"]) => return Err("Use the shuffle controls on the TV."),
             "play_next" => if !self.next() { return Err("There's no next episode.") },
             "select_audio_track" => {
-                let at = track.filter(|at| super::sound(&self.file, *at).is_some()).ok_or("That audio track isn't available.")?;
-                if Some(at) != self.sound { self.pick(desk, now, Some(at), self.subtitle) }
+                let at = track.ok_or("That audio track isn't available.")?;
+                if asked["trackId"].as_f64() != Some(at as f64) || super::pick::audio_row(&self.file, at).is_none()
+                    || !self.order.as_ref().is_some_and(|o| o.audio.iter().any(|a| a.id == order::sound_id(at))) {
+                    return Err("That audio track isn't available.")
+                }
+                if Some(at) != self.sound {
+                    if self.started { self.phone_audio.request(at); }
+                    self.pick(desk, now, Some(at), self.subtitle)
+                }
             }
             "select_subtitle_track" => {
                 let at = track.filter(|at| *at >= 0);
@@ -57,8 +74,14 @@ impl Play {
                     if order::unplayable(there) { return Err("The TV can't show that subtitle format.") }
                     if !self.order.as_ref().is_some_and(|o| o.subtitles.iter().any(|s| s.id == order::subtitle_id(at))) { return Err("That subtitle track isn't available.") }
                 }
-                if at != self.subtitle { self.pick(desk, now, self.sound, at) }
-                else if at.is_none() { self.subtitles_off() }
+                // Off and an explicit re-selection must reach the player even
+                // when the underlying track is unchanged beneath a preview.
+                // Omitting audio distinguishes Off from an audio-only change.
+                if at.is_none() && self.subtitle.is_none() {
+                    self.subtitles_off(desk)
+                } else if at != self.subtitle || self.started && self.order.as_ref().is_some_and(|o| o.caption_tools.is_some()) {
+                    self.pick(desk, now, None, at)
+                }
             }
             "set_quality" => {
                 let wanted = text(&asked["value"]);
@@ -66,7 +89,9 @@ impl Play {
                 if wanted.eq_ignore_ascii_case("auto") || wanted.eq_ignore_ascii_case("original") { return Ok(()) }
                 // A lower step would be a conversion, which is never asked for.
                 let file = self.files().into_iter().find(|f| quality(f) == wanted).cloned().ok_or("Only original files play here.")?;
-                if id(&file["file_id"]) != id(&self.file["file_id"]) { self.switch(desk, now, file) }
+                if id(&file["file_id"]) != id(&self.file["file_id"]) {
+                    self.switch(desk, now, file)?
+                }
             }
             _ => return Err("Not available in this player."),
         }
@@ -76,8 +101,38 @@ impl Play {
     fn pick(&mut self, desk: &mut Desk, now: u64, sound: Option<i64>, subtitle: Option<i64>) {
         let (audio, subtitle) = (sound.map(order::sound_id), subtitle.map(order::subtitle_id));
         self.tracks(desk, audio.as_deref(), subtitle.as_deref());
-        if self.started { desk.player(Command::Tracks { order_id: self.order_id.clone(), audio, subtitle }) } else { self.order_again(desk, now) }
+        if self.started { desk.player(Command::Tracks { order_id: self.order_id.clone(), audio, subtitle, secondary_subtitle: self.secondary_subtitle() }) } else { self.order_again(desk, now) }
     }
 }
 /// A file of the title, as a phone names a quality.
 fn quality(file: &Value) -> String { format!("file-{}", id(&file["file_id"])) }
+
+pub(super) const NO_MIX: &str = "That audio mix isn't available. Choose audio in Options.";
+
+// Plyn reports the observed tracks after a command, possibly coalescing
+// several commands into a single frame. A superseded echo must not become
+// a new local pick. Discard the fence on acknowledgement or a new order.
+#[derive(Default)]
+pub(super) struct PhoneAudio {
+    wanted: Option<i64>,
+    earlier: Vec<i64>,
+}
+
+impl PhoneAudio {
+    fn request(&mut self, at: i64) {
+        if let Some(old) = self.wanted.replace(at) {
+            if !self.earlier.contains(&old) { self.earlier.push(old); }
+        }
+    }
+
+    pub(super) fn superseded(&mut self, at: i64) -> bool {
+        if self.wanted != Some(at) {
+            if let Some(i) = self.earlier.iter().position(|old| *old == at) {
+                self.earlier.swap_remove(i);
+                return true
+            }
+        }
+        *self = Self::default();
+        false
+    }
+}

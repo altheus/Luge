@@ -186,11 +186,11 @@ fn outgoing_tracks_cannot_replace_the_new_mix_while_the_page_is_dressing_it() {
     let request = t.asked("/replan");
     t.answer(&request, 200, next("s1"));
     let messages = t.pages.len();
-    t.event(Event::Tracks { order_id: old, audio: Some("a0".into()), subtitle: Some("s2".into()) });
+    t.event(Event::Tracks { order_id: old, audio: Some("a0".into()), subtitle: Some("s2".into()), secondary_subtitle:None });
     assert_eq!(t.pages.len(), messages);
     changed(&mut t, "truehd");
     let current = t.order().id.clone();
-    t.event(Event::Tracks { order_id: current, audio: Some("a0".into()), subtitle: None });
+    t.event(Event::Tracks { order_id: current, audio: Some("a0".into()), subtitle: None, secondary_subtitle:None });
     assert_eq!(t.pages.last().unwrap()["is"], "sound");
     assert_eq!(t.pages.last().unwrap()["index"], 0);
 }

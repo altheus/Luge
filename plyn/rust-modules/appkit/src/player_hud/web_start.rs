@@ -52,6 +52,18 @@ enum Phase {
     Fading { since: u32 },
 }
 
+/// A failed decoder has released its plane. Never read it back or reuse the
+/// previous page's still. Only this order's artwork can cover the gap.
+pub fn recovery_backdrop(p: Painter, sid: u16, order: &str) {
+    let ground = spool::CARD_GROUND;
+    p.rect(Rect::FULL, 0.0, ground, ground, 0.0);
+    let Some(film) = plx_media::spool::about().filter(|f| f.id == order && !f.backdrop.is_empty()) else { return };
+    let (tex, w, h) = resolve_tex_wh_on(sid, &film.backdrop, 1920, 1080, 0);
+    if tex != 0 {
+        p.tex_uv(tex, Rect::FULL.cover_uv(w, h, Crop::Centre), Rect::FULL, 0.0, [DIM, DIM, DIM, 1.0]);
+    }
+}
+
 /// The start screen's state, stepped once a frame by the player's page.
 #[derive(Default)]
 pub struct Start {
@@ -75,10 +87,16 @@ pub struct Start {
 impl Start {
     /// `loading`: where the start is, `None` when nothing starts. `failed`: a sentence has the screen instead.
     pub fn step(&mut self, loading: Option<Loading>, failed: bool, about: Option<&Arc<About>>, now: u32, dt: f32) {
+        let goes_on = |film: &About, about: &About| !film.id.is_empty() && film.id == about.id;
         let Some(loading) = loading.filter(|_| !failed) else {
+            // A cancellation can replace the words on the very frame that
+            // begins the fade. Keep its original timing and artwork.
+            if let (Some((film, _)), Some(about)) = (&mut self.film, about) {
+                if goes_on(film, about) && !Arc::ptr_eq(film, about) { *film = about.clone(); }
+            }
             self.phase = match self.phase {
                 Phase::Covering if !failed && !self.calm() => Phase::Fading { since: now },
-                Phase::Fading { since } if !failed && now.wrapping_sub(since) < FADE_MS => self.phase,
+                Phase::Fading { since } if !failed && !self.calm() && now.wrapping_sub(since) < FADE_MS => self.phase,
                 _ => Phase::Away,
             };
             if self.phase == Phase::Away {
@@ -92,7 +110,6 @@ impl Start {
             // the web app's bar stands there already
             self.bar = done(Loading::Order);
         }
-        let goes_on = |film: &About, about: &About| !film.id.is_empty() && film.id == about.id;
         match (&mut self.film, about) {
             // the order of the title that was announced: its picture and words are on the screen already
             (Some((film, _)), Some(about)) if goes_on(film, about) => *film = about.clone(),
@@ -112,7 +129,7 @@ impl Start {
 
     /// The viewer wants no motion: everything is where it goes at once, as in the web app.
     fn calm(&self) -> bool {
-        self.film.as_ref().is_some_and(|(film, _)| film.reduce_motion)
+        plx_base::motion::reduced() || self.film.as_ref().is_some_and(|(film, _)| film.reduce_motion)
     }
 
     /// The whole screen is this one's: the controls wait, as they have nothing to control yet.
@@ -316,6 +333,17 @@ mod tests {
         assert_eq!(start.word(3_500).map(|(word, _)| word), Some("Two…"));
         start.step(Some(Loading::Opening), false, Some(&about("b")), 4_000, 0.016);
         assert_eq!(start.word(4_000).map(|(word, _)| word), Some("One…"), "another title");
+    }
+
+    #[test]
+    fn cancelling_loading_words_on_the_first_picture_also_removes_them_from_the_fade() {
+        let mut about = Arc::new(About { id: "film".into(), ..(*film(&["Unavailable"])).clone() });
+        let mut start = Start::default();
+        start.step(Some(Loading::Opening), false, Some(&about), 1_000, 0.016);
+        assert!(start.word(1_000).is_some());
+        Arc::make_mut(&mut about).loading.clear();
+        start.step(None, false, Some(&about), 1_200, 0.016);
+        assert!(start.alpha(1_200) > 0.0 && start.word(1_200).is_none());
     }
 
     #[test]

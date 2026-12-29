@@ -37,6 +37,9 @@ pub(crate) fn audio_place(id: i64) -> Option<usize> {
     usize::try_from(id.checked_sub(1)?).ok()
 }
 
+/// The player's number for the subtitle at this place in a Luge order.
+pub(crate) fn subtitle_id(place: usize) -> i64 { SUBTITLES_FROM + place as i64 }
+
 /// The order's own name of the subtitle the player calls `id`, `None` for off.
 pub fn subtitle_name(order: &Order, id: i64) -> Option<String> {
     Some(order.subtitles.get(subtitle_place(id)?)?.id.clone())
@@ -58,7 +61,7 @@ pub fn ordered_tracks(order: &Order) -> (Option<String>, Option<String>) {
 /// The player's number for the order's subtitle `name`, if the player can show it. 0 for off.
 pub fn subtitle_to_show(order: &Order, item: &PlayingItem, name: Option<&str>) -> Option<i64> {
     let Some(name) = name else { return Some(0) };
-    let id = SUBTITLES_FROM + order.subtitles.iter().position(|s| s.id == name)? as i64;
+    let id = subtitle_id(order.subtitles.iter().position(|s| s.id == name)?);
     let s = item.subs.iter().find(|s| s.id == id)?;
     (s.sidecar_renderable() || !s.external && embedded_subtitle_renderable(&s.codec)).then_some(id)
 }
@@ -163,7 +166,7 @@ fn subtitles(order: &Order) -> Vec<Stream> {
             forced: s.forced,
             default: s.default,
             sdh: s.hearing_impaired,
-            ..stream(SUBTITLES_FROM + i as i64, ordinal.unwrap_or(0), &s.codec, &s.language, &s.title)
+            ..stream(subtitle_id(i), ordinal.unwrap_or(0), &s.codec, &s.language, &s.title)
         });
     }
     fill_gaps(&mut out, -1_000);
@@ -319,6 +322,39 @@ pub(super) fn message(message: &str) -> Plan {
     }
 }
 
+// A renewed address or a restarted feed must declare the same approved
+// conversion, even if the native parser has recovered since the original.
+fn local_p81_declaration(dovi: Dovi, presentation: &mut plx_data::metadata::DvPresentation) -> bool {
+    use plx_data::metadata::DvPresentation;
+    if !dovi.present || dovi.profile != 7 || !dovi.el_present || !matches!(dovi.bl_compat, 1 | 6) {
+        return false
+    }
+    let DvPresentation::Declare(info) = presentation else { return false };
+    if !matches!(info.profile_id, 7 | 8) { return false }
+    info.profile_id = 8;
+    info.track_type = "single";
+    true
+}
+
+#[test]
+fn p7load_renewal_declares_only_the_approved_compatible_layer() {
+    use plx_data::metadata::{DolbyHdrInfo, DvPresentation};
+    let dovi = Dovi { present: true, profile: 7, el_present: true, bl_compat: 6, ..Dovi::NONE };
+    let declare = |profile_id| DvPresentation::Declare(DolbyHdrInfo {
+        profile_id, track_type: "single", encryption_type: "clear",
+    });
+    for profile in [7, 8] {
+        let mut presentation = declare(profile);
+        assert!(local_p81_declaration(dovi, &mut presentation));
+        assert_eq!(presentation, declare(8));
+    }
+    assert!(!local_p81_declaration(dovi, &mut DvPresentation::NotDv));
+    assert!(!local_p81_declaration(dovi, &mut declare(5)));
+    for source in [Dovi::NONE, Dovi { el_present: false, ..dovi }, Dovi { bl_compat: 0, ..dovi }] {
+        assert!(!local_p81_declaration(source, &mut declare(7)));
+    }
+}
+
 /// The order as a plan. One without an address was refused, and its verdict says why.
 pub fn plan(order: &Order, tv: &Television) -> Plan {
     let item = item(order);
@@ -329,7 +365,12 @@ pub fn plan(order: &Order, tv: &Television) -> Plan {
         return Plan { playing: Some(item), ..message("Unsupported HLS stream.") };
     }
     let vcodec = order.video.codec.to_ascii_lowercase();
-    let dv = frozen_dv_decision(tv.dolby_vision_mode, tv.dolby_vision, item.dovi, &vcodec);
+    let mut dv = frozen_dv_decision(tv.dolby_vision_mode, tv.dolby_vision, item.dovi, &vcodec);
+    if order.local_p81 && (order.delivery != Delivery::File || order.id.is_empty() || vcodec != "hevc"
+        || order.settings.as_ref().is_some_and(|s| !s.dolby_vision)
+        || !local_p81_declaration(item.dovi, &mut dv.presentation)) {
+        return refused(item, PlayVerdict::Forced(ForcedFailure::Video));
+    }
     if !video_feed_supported(&vcodec, dv.presentation, tv.caps) {
         return refused(item, PlayVerdict::Forced(ForcedFailure::Video));
     }

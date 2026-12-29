@@ -14,7 +14,7 @@ impl Change {
     }
 }
 
-enum Choice { Remove(String), Launch(Rc<dyn Fn()>), Change(Change) }
+enum Choice { Together, Remove(String), Launch(Rc<dyn Fn()>), Change(Change) }
 
 impl Browse {
     pub(super) fn title_menu(&self, id: &str) {
@@ -71,10 +71,15 @@ impl Browse {
             lines.push(json!({"label":if liked { "Remove from Favorites" } else { "Add to Favorites" }}));
             actions.push(Choice::Change(Change::Favorite(!liked)));
         }
+        if matches!(text(&item["Type"]), "Movie" | "Episode") && crate::runtime::rooms::eligible(&p.who) {
+            lines.push(json!({"label":"Watch Together","more":true}));
+            actions.push(Choice::Together);
+        }
         let (this,p,item) = (self.clone(),p.clone(),item.clone());
         self.ui.panel(json!({"title":item["Name"],"text":meta(&item,false),"lines":lines}), move |n| {
             if !this.current(&p) { return }
             match actions.get(n) {
+                Some(Choice::Together) => crate::runtime::rooms::menu(&this.ui, item.clone(), json!({})),
                 Some(Choice::Launch(run)) => run(),
                 Some(Choice::Remove(title)) => { this.ui.close(); this.remove(&p, &item, title); }
                 Some(Choice::Change(action)) => { this.ui.close(); this.change(&p, &item, *action); }
@@ -89,6 +94,7 @@ impl Browse {
             _ => None,
         };
         // Even a press on Home can settle after leaving and returning to it.
+        let press = mark.as_ref().map(|mark| self.ui.watch_press(&p.who, mark));
         let home = mark.as_ref().and_then(|mark| self.ui.prepare_home_mark(&p.who, mark));
         let (this,p,item) = (self.clone(),p.clone(),item.clone());
         self.ui.spawn(async move {
@@ -101,6 +107,7 @@ impl Browse {
                 Change::Favorite(on) => titles::set_favorite(client, &p.who, id, on).await,
             };
             if !this.live(&p) { return }
+            if press.is_some_and(|ticket| ticket.upgrade().is_none()) { return }
             let current = this.ui.visit() == p.visit;
             if let (Ok(_), Some(mark)) = (&result, mark) {
                 this.ui.watches().invalidate_mark(&p.who, p.visit, &mark);

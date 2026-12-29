@@ -154,7 +154,10 @@ pub(crate) fn apply_watched_state(item: &Value, watched: bool) -> Value {
 
 /// Apply one confirmed server write to the copies already in memory. A new
 /// server read can replace them, including with a later rewatch position.
+#[derive(Clone)]
 pub(crate) struct WatchMark {
+    // Membership orders overlapping presses. It does not expand the write.
+    member_of: Option<String>,
     pub ids: BTreeSet<String>,
     series: Option<String>,
     parent: bool,
@@ -165,9 +168,20 @@ impl WatchMark {
     pub fn new(source: &Value, id: &str, watched: bool) -> Self {
         let series = (source["Type"] == "Series" && source["Id"] == id).then(|| id.to_owned());
         Self {
+            member_of: if source["Type"] == "Series" {
+                source["Id"].as_str()
+            } else {
+                source["SeriesId"].as_str()
+            }.map(str::to_owned),
             ids: BTreeSet::from([id.to_owned()]),
             parent: series.is_some(), series, watched,
         }
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        !self.ids.is_disjoint(&other.ids)
+            || self.series.as_ref().is_some_and(|id| other.member_of.as_ref() == Some(id))
+            || other.series.as_ref().is_some_and(|id| self.member_of.as_ref() == Some(id))
     }
 
     pub fn include_season(&mut self, id: &str) {

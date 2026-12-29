@@ -22,7 +22,7 @@ struct Reply {
 
 fn collection_card(row: &Value, library: u64) -> Value {
     let source = if row["kind"] == "user_collection" { "user" } else { "library" };
-    let mut item = json!({"Id":key(&row["id"]),"Name":row["name"],
+    let mut item = json!({"Id":key(&row["id"]),"Name":row["name"],"Group":row["group"],"GroupIndex":row["groupIndex"],
         "CollectionCard":{"source":source,"libraryId":library,"itemCount":row["itemCount"].as_u64().unwrap_or(0)}});
     for (from,to) in [("posterUrl","PosterUrl"),("posterThumbhash","PosterThumbhash")] {
         if let Some(value) = row.get(from) { item[to] = value.clone(); }
@@ -136,7 +136,12 @@ impl Browse {
                         grid.title = key(&reply.page["title"]);
                     }
                     if read.mode != Mode::More { grid.items.clear(); }
-                    if read.mode == Mode::Tab { grid.items = items; }
+                    if grid.scope.is_object() && read.mode == Mode::First {
+                        let effective = &reply.page["effectiveSort"];
+                        grid.sort = effective["field"].as_str().filter(|s| !s.is_empty()).unwrap_or("collection").into();
+                        grid.order = effective["order"].as_str().unwrap_or("asc").into();
+                    }
+                    if read.mode == Mode::Tab || matches!(read.source, Source::Collections(_)) { grid.items = items; }
                     else { append_distinct(&mut grid.items,items); }
                     grid.cursor = reply.page["nextCursor"].as_str().map(str::to_owned);
                     grid.rest = grid.cursor.clone();

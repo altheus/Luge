@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every face the text chain opens is shipped, staged and bundled wherever the others are.
 
-`rust-modules/gfx/src/text.rs` names the faces it opens out of the app directory (`appfont*.ttf`).
+`rust-modules/gfx/src/text.rs` names the faces it opens out of the app directory (`inter-*.otf` and `appfont*.ttf`).
 Each list below copies files into some install or bundle by name, so a face added to the chain but
 not to one of them is missing exactly there: on the television (the .ipk payload, and the package
 gate that grades it; the Tizen .tpk payload), in a simulator bundle, in the GPL source bundle, or in the inputs that decide
@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FACE = r"appfont[\w-]*\.ttf"
+FACE = r"(?:appfont[\w-]*\.ttf|inter-[a-z]+\.otf)"
 
 WEBOS_ONLY_PKG_FILES = {"appinfo.json", "icon.png", "largeIcon.png", "splash.png"}
 # THIRD-PARTY-NOTICES.md §2.8: "2.7 Public CA root certificates: does not apply. `le-roots.pem` is not staged."
@@ -95,6 +95,9 @@ LISTS = [
 class ShippedFaces(unittest.TestCase):
     def test_the_chain_is_read(self):
         self.assertIn("appfont-cjk.ttf", chain_faces())
+        self.assertEqual({name for name in chain_faces() if name.endswith(".otf")}, {
+            "inter-regular.otf", "inter-medium.otf", "inter-semibold.otf", "inter-bold.otf", "inter-black.otf",
+        })
 
     def test_every_list_names_every_face_the_chain_opens(self):
         faces = chain_faces()

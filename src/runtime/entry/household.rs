@@ -1,5 +1,7 @@
 //! Manager verification never changes the active profile. It is valid
 //! only within this chooser, for its original primary profile.
+#[path = "allowances.rs"]
+mod allowances;
 mod editor;
 mod save;
 
@@ -8,6 +10,7 @@ use crate::runtime::{account::access::{self, Limits}, catalog::browse, tasks::Sh
 
 #[derive(Default)]
 pub(super) struct Management {
+    pub(super) allowances: bool,
     proof: Option<Value>,
     mode: Mode,
     form: Option<Form>,

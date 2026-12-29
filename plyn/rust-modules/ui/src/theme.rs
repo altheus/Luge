@@ -1709,8 +1709,8 @@ pub const CARD_SHADOW_REST_A: f32 = 0.34;
 // (`shadow_ramp`) from a resting alpha of 0.
 
 /// **Spool's web player, for the HUD that stands in for it** (`appkit::player_hud::web_look`). The inks are the
-/// web's own (`#EDEDED` on `#0B0B0C`); the sizes are codes of faces cut for one pixel size
-/// ([`plx_gfx::text::fit`]), not rungs of [`size`]: a rung is hinted, these already stand on whole pixels.
+/// web's own (`#EDEDED` on `#0B0B0C`); each size encodes an Inter weight, a pixel size and
+/// optional fixed-width digits ([`plx_gfx::text::fit`]).
 pub mod spool {
     use plx_gfx::gfx::tokens::rgb8;
     use plx_gfx::text::fit::{clock, face};

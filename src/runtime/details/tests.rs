@@ -163,6 +163,39 @@ fn pick(pages: &Details, label: &str, occurrence: usize) {
 }
 
 #[test]
+fn franchise_is_profile_scoped_and_a_retired_read_cannot_publish() {
+    for stale in [false, true] {
+        let (mut f, pages) = setup(false);
+        let who = pages.ui.session().unwrap();
+        let library = pages.ui.library(&who).unwrap();
+        let pending = Shared::default();
+        library.bind_libraries(pending.clone());
+        let _watch = film_visit(&mut f, &pages, Some("7"));
+        assert!(last_page(&pages, "film")["franchise"].is_null());
+        pending.finish(Ok(json!([{"id":7,"boxSetsEnabled":true}])));
+        f.tasks.drain();
+        let (n, Work::Fetch { method, url, heads, body }) = f.fetch() else { unreachable!() };
+        assert_eq!(method, "GET");
+        assert!(body.is_empty() && heads.lines().any(|h| h == "x-profile-id: one"));
+        assert_eq!(url, format!("{HOME}/api/v2/catalog/items/m/box-set?library_id=7"));
+        if stale { library.bind_libraries(Shared::default()); }
+        f.answer(n, 200, json!({"box_set":{"id":"55","library_id":"7","title":"Story","movie_count":2,
+            "items":[{"content_id":"b","type":"movie","title":"Other"},
+                     {"content_id":"m","type":"movie","title":"Title"}]}}));
+        let page = last_page(&pages, "film");
+        let cards = pages.ui.cards(&who).unwrap();
+        assert_eq!(cards.borrow().item("b", Some("7")).unwrap().is_some(), !stale);
+        if stale {
+            assert!(page["franchise"].is_null());
+        } else {
+            assert_eq!(page["franchise"]["cards"][0]["open"], json!(["film","b"]));
+            assert_eq!(page["franchise"]["cards"][1]["meta"], "This film");
+            assert_eq!(page["similar"]["title"], "Related Movies");
+        }
+    }
+}
+
+#[test]
 fn film_reopens_with_fresh_progress_and_play_shares_it_despite_an_older_answer() {
     let (mut f, pages) = setup(false);
     let old = film_visit(&mut f, &pages, None);
@@ -721,6 +754,8 @@ fn mandatory_season_failure_is_sanitized_while_optional_title_failures_leave_the
 }
 
 mod review;
+mod collections;
+mod shuffle;
 
 mod recheck;
 

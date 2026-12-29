@@ -220,6 +220,51 @@ impl SubTracks {
         self.infos.iter().position(|info| info.stream_index == stream_index)
     }
 
+    /// Matroska can put a subtitle in the cluster immediately *before* the
+    /// video keyframe it covers. A normal video seek then never delivers
+    /// that cue, even with ample read-ahead. Look behind on this same
+    /// worker and format context. Only the current text choices may emit.
+    /// No access unit, image decoder, clock or first-audio anchor is fed.
+    ///
+    /// # Safety
+    /// The caller owns a live format and scratch packet, with video index
+    /// vi, and must perform the normal video seek on return, even on error.
+    pub unsafe fn seek_text(
+        &self, fmt: *mut AVFormatContext, pkt: *mut AVPacket, vi: i32,
+        target_ns: i64, subtitle: &mut dyn DemuxSubtitle, generation: u64,
+        cancelled: impl Fn() -> bool,
+    ) {
+        let picks = subtitle.seek_text_tracks(generation);
+        let wanted = |pos: usize| picks.contains(&(pos as i32))
+            && matches!(self.plan.get(pos), Some(DecodeKind::Text { .. } | DecodeKind::Ass { .. }));
+        if target_ns <= 0 || !(0..self.plan.len()).any(wanted) || cancelled() { return }
+        let Some(video) = live_stream(fmt, vi) else { return };
+        // Use the existing interruptible reader, which may reopen a Range.
+        // Check the time budget between reads. A single slow read still
+        // follows the normal IO timeout and cancellation policy.
+        let from = (target_ns - 2_000_000_000).max(0);
+        let ts = av_rescale_q(from, NS_TB, stream_time_base(video));
+        let began = std::time::Instant::now();
+        if av_seek_frame(fmt, vi, ts, AVSEEK_FLAG_BACKWARD) < 0 { return }
+        let mut bytes = 0usize;
+        for _ in 0..2048 {
+            if bytes >= 24 * 1024 * 1024 || began.elapsed().as_millis() >= 700 || cancelled() { break }
+            if av_read_frame(fmt, pkt) < 0 { break }
+            let si = (*pkt).stream_index;
+            bytes = bytes.saturating_add((*pkt).size.max(0) as usize);
+            let done = si == vi && pts_ns_opt(pkt, video).is_some_and(|pts| pts >= target_ns);
+            if let Some(pos) = self.position(si).filter(|&pos| wanted(pos)) {
+                if let Some(st) = live_stream(fmt, si) {
+                    if let Some(cue @ RawCue::Bytes { .. }) = self.decode(pos, pkt, st, false, 0) {
+                        subtitle.emit(generation, cue);
+                    }
+                }
+            }
+            av_packet_unref(pkt);
+            if done { break }
+        }
+    }
+
     /// Every text track is observed; image tracks are decoded while subtitles
     /// are enabled, matching live track-switch behavior. The demux loop reaches it through
     /// [`on_packet`](Self::on_packet), which holds an image packet instead while they are not.

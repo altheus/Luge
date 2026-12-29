@@ -55,6 +55,9 @@ impl Page {
             let name = if series { "Recommended Series" } else if movie { "Related Movies" } else { "Related" };
             similar = cards.borrow_mut().row(&json!({"id":"similar","title":name,"items":film.similar}), false)?;
         }
+        let franchise = if let Some(set) = &title.franchise {
+            set.row(&mut cards.borrow_mut(), &self.id)?
+        } else { Value::Null };
         let selected = title.choices_for(film.watch.as_ref(), self.ui().resolution());
         let mut choices = Vec::new();
         if series || movie || item["Type"] == "Episode" {
@@ -80,6 +83,7 @@ impl Page {
             "logo":media_logo_url(&self.who, &item, cards.borrow().display.title_art),
             "backdrop":backdrop_url(&self.who, &item), "overview":text(&item["Overview"]),
             "rating":rating, "choices":choices, "listed":film.listed, "options":film.watch.is_some(),
+            "franchise":franchise, "box_pending":title.box_pending,
             "cast":people, "trailers":trailers, "similar":similar, "facts":facts,
             "tagline":"", "resume":false, "left":null
         });

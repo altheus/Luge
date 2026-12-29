@@ -433,7 +433,7 @@ mod tests {
     #[test]
     fn a_preview_join_defers_only_for_a_load_stage_with_an_unfinished_thread() {
         let load = |stage, load_thread_finished| crate::feed::LoadRaw {
-            stage, load_thread_finished, route_actions_ready: false };
+            stage, load_thread_finished, route_actions_ready: false, ..crate::feed::LoadRaw::IDLE };
         for (raw, defers) in [
             (load(Some(SinkPhase::Opening), false), true),
             (load(Some(SinkPhase::Opening), true), false),

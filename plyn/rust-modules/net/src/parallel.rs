@@ -325,17 +325,39 @@ impl Transfer<'_> {
             || self.deadline.is_some_and(|limit| Instant::now() >= limit)
     }
 }
-unsafe extern "C" fn transfer_progress(state: *const Transfer<'_>, _: i64, _: i64, _: i64, _: i64) -> c_int {
+
+/// A retired subtitle must not delay the next one behind a stalled read.
+/// Keep the token borrowed for the synchronous transfer and all redirects.
+pub fn fetch_selected(url: &str, headers: Vec<String>, max: usize, cancelled: &AtomicBool) -> Result<Vec<u8>, i32> {
+    fetch_file(url, headers, max, Some(&Control::Selection(cancelled)))
+}
+
+enum Control<'a> {
+    Film(&'a Transfer<'a>),
+    Selection(&'a AtomicBool),
+}
+
+impl Control<'_> {
+    fn cancelled(&self) -> bool {
+        match self {
+            Self::Film(t) => t.cancelled(),
+            Self::Selection(flag) => flag.load(Ordering::Acquire),
+        }
+    }
+}
+
+unsafe extern "C" fn transfer_progress(state: *const Control<'_>, _: i64, _: i64, _: i64, _: i64) -> c_int {
     c_int::from((*state).cancelled())
 }
 
-fn fetch_file(url: &str, headers: Vec<String>, max: usize, transfer: Option<&Transfer<'_>>) -> Result<Vec<u8>, i32> {
+fn fetch_file(url: &str, headers: Vec<String>, max: usize, transfer: Option<&Control<'_>>) -> Result<Vec<u8>, i32> {
     use read_ahead::raw;
     let curl = read_ahead::curl().ok_or(0)?;
     let headers = clean(headers);
     let user_agent = crate::net::user_agent().unwrap_or("Mozilla/5.0");
     let mut to = url.to_string();
     for _ in 0..=read_ahead::HOPS {
+        if transfer.is_some_and(Control::cancelled) { return Err(0) }
         let mut body = Body { bytes: Vec::new(), max };
         let mut status: std::os::raw::c_long = 0;
         // Headers can hold a login: only the server it belongs to gets them.
@@ -351,8 +373,8 @@ fn fetch_file(url: &str, headers: Vec<String>, max: usize, transfer: Option<&Tra
             (curl.setopt)(easy, raw::WRITEDATA, &mut body as *mut Body);
             if let Some(state) = transfer {
                 // CURLOPT_XFERINFODATA, CURLOPT_XFERINFOFUNCTION, CURLOPT_NOPROGRESS.
-                (curl.setopt)(easy, 10057, state as *const Transfer);
-                (curl.setopt)(easy, 20219, transfer_progress as unsafe extern "C" fn(*const Transfer, i64, i64, i64, i64) -> c_int);
+                (curl.setopt)(easy, 10057, state as *const Control);
+                (curl.setopt)(easy, 20219, transfer_progress as unsafe extern "C" fn(*const Control, i64, i64, i64, i64) -> c_int);
                 (curl.setopt)(easy, 43, 0 as std::os::raw::c_long);
             }
             let rc = (curl.easy_perform)(easy);
@@ -593,7 +615,7 @@ impl<A: UrlAuthorizer + Send + Sync + 'static> RangeFactory for ParallelFactory<
             let transfer = Transfer { reservation: &reservation, deadline, held: link };
             if transfer.cancelled() { return Err(OpenErr::Aborted) }
             let limit = if url.split('?').next().unwrap_or("").ends_with(".m3u8") { 1 << 20 } else { 16 << 20 };
-            let data = fetch_file(url, Vec::new(), limit, Some(&transfer));
+            let data = fetch_file(url, Vec::new(), limit, Some(&Control::Film(&transfer)));
             if transfer.cancelled() { return Err(OpenErr::Aborted) }
             let bytes = data.map_err(|s| if s > 0 { OpenErr::Status(s) } else { OpenErr::Local })?;
             return Ok(Box::new(Segment { bytes, at: 0, reservation }))
@@ -909,6 +931,37 @@ mod tests {
         let t = answer(None);
         assert!(matches!(f.open_reserved("", 0, OpenReservation::private().unwrap()), Err(OpenErr::Status(410))));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn retiring_a_caption_interrupts_a_stalled_file_without_waiting_for_timeout() {
+        use std::{io::Read, net::TcpListener, sync::mpsc::channel};
+        let _factory = factory();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/subtitles", listener.local_addr().unwrap());
+        let stop = AtomicBool::new(true);
+        assert_eq!(fetch_selected(&url, Vec::new(), 128, &stop), Err(0));
+        stop.store(false, Ordering::Release);
+        std::thread::scope(|scope| {
+            let (started, wait) = channel();
+            let (release, hold) = channel();
+            scope.spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                assert!(socket.read(&mut [0; 128]).unwrap() > 0);
+                started.send(()).unwrap();
+                // Keep the connection open until the caller has actually returned.
+                let _ = hold.recv_timeout(Duration::from_secs(10));
+            });
+            let (complete, done) = channel();
+            let token = &stop;
+            scope.spawn(move || { let _ = complete.send(fetch_selected(&url, Vec::new(), 128, token)); });
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            stop.store(true, Ordering::Release);
+            let result = done.recv_timeout(Duration::from_secs(5));
+            let _ = release.send(());
+            assert_eq!(result, Ok(Err(0)));
+        });
     }
 
     /// Two servers: the first sends everything on to the second, which reports what it was sent.

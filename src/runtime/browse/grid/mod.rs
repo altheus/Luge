@@ -61,6 +61,7 @@ pub(super) struct Grid {
     scope: Value,
     keep: Option<String>,
     pending_search: bool,
+    saving_sort: bool,
 }
 
 impl Grid {
@@ -86,13 +87,13 @@ impl Grid {
             query:String::new(), words:vec![], person:None, view:json!({"sort":"newest"}),
             shown:json!({"sort":"newest"}), rest:None, counts:None, people:vec![], people_ticket:None, showing_people:false,
             library:Value::Null, kind:None, options:None, ratings:Value::Null, scope:Value::Null, keep:None,
-            pending_search:false,
+            pending_search:false, saving_sort:false,
         }
     }
 
     fn catalog_options(&self, cursor: Option<&str>) -> Value {
         let letter = (!self.letter.is_empty()).then_some(&self.letter);
-        json!({"type":self.kind,"sort":self.sort,"order":self.order,"limit":100,
+        json!({"type":self.kind,"sort":if self.scope.is_object() { "collection" } else { self.sort.as_str() },"order":self.order,"limit":100,
             "groups":query_groups(&self.filters),"match":if self.all { "all" } else { "any" },
             "scope":self.scope,"cursor":cursor,"letter":letter})
     }
@@ -131,6 +132,7 @@ impl Browse {
                 grid.library = library;
                 if kind == "collections" {
                     grid.look = "collections";
+                    grid.title = "Collections".into();
                     grid.empty = ["No collections yet","Collections of this library show here."];
                     Source::Collections(number.try_into().map_err(|_| Error::invalid())?)
                 } else {
@@ -160,7 +162,7 @@ impl Browse {
                     }
                 }
                 if let Some(n) = grid.library["id"].as_i64() { Source::Catalog(n) }
-                else { Source::Collection(json!({"id":first,"name":rest,"kind":"user_collection"})) }
+                else { Source::Collection(json!({"id":first,"name":rest,"source":a})) }
             }
             "section" => {
                 grid.title = rest.into();
@@ -229,6 +231,12 @@ impl Browse {
             }
             self.draw_grid(p,&handle);
             if handle.borrow().pending_search { self.read_grid(p,&handle,read::Mode::First); }
+            return Ok(())
+        }
+        // Membership or the viewer's saved order can change while Details is open.
+        // Never reuse a previous collection cursor or a card cached under another source.
+        if handle.borrow().here && (handle.borrow().scope.is_object() || matches!(handle.borrow().source, Source::Collections(_))) {
+            self.anew(p,&handle);
             return Ok(())
         }
         if handle.borrow().here {

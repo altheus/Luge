@@ -465,9 +465,10 @@ fn the_menu_pill_and_readouts_fit_in_every_shipped_language() {
             (state.sort, state.descending) = (sort, descending);
             let mut table = plx_ui::table::TableView::with_class(plx_ui::menu::Class::Action);
             table.open_sections(sections(&state));
-            if let Some(f) = table.menu_cap_failure(&ShippedMeasure, &format!("{tag} sort & filter menu, {sort:?} desc {descending}")) {
-                bad.push(f);
-            }
+            let context = format!("{tag} sort & filter menu, {sort:?} desc {descending}");
+            bad.extend(table.menu_cap_failure(&ShippedMeasure, &context));
+            // Exercise the columns the viewer actually gets, including the direction word.
+            bad.extend(table.app_fit_failures_hugged(&context));
         }
         // The pill with the longest summary the menu can compose: the longest sort label.
         // The title's plate must end a cluster gap before the right cluster's first text edge, for

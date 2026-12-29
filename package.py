@@ -1,4 +1,5 @@
 """Build the Luge IPK from the exported tree and its compiled output."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -8,8 +9,10 @@ import sys
 import tempfile
 
 root = Path(__file__).resolve().parent
+sys.path.insert(0, str(root))
 sys.path.insert(0, str(root / "plyn/ci"))
 import mkipk
+from brand import make as artwork
 
 APP_ID = "io.github.altheus.luge"
 CAPTION = "Luge for LG webOS TVs"
@@ -17,7 +20,9 @@ version = (root / "brand/version").read_text().strip()
 player = root / "plyn"
 pkg = player / "pkg"
 
-def build(out, upstream, work):
+def build(out, legacy, modern, work, *, icon_style=artwork.DEFAULT_STYLE,
+          icon_color=artwork.DEFAULT_COLOR):
+    icons = artwork.launcher(icon_style, icon_color)
     tree = work / "root"
     app = tree / "usr/palm/applications" / APP_ID
     app.mkdir(parents=True)
@@ -33,7 +38,7 @@ def build(out, upstream, work):
     (app / "plxnative").chmod(0o755)
     for name in ("libass-plx.so.0","libavcodec-plx.so.63","libavformat-plx.so.63","libavutil-plx.so.61"):
         copy(out / name)
-    subprocess.run([sys.executable,"-I",root/"fel/plugin.py",upstream,app/"libgstdovifel.so"],check=True)
+    subprocess.run([sys.executable, "-IB", root / "fel/plugin.py", legacy, modern, app], check=True)
     for name in ("LICENSE","LUGE-NOTICES.md","FEL-NOTICE.md"):
         copy(root/name)
     for name in ("LICENSING.md","THIRD-PARTY-NOTICES.md"):
@@ -45,19 +50,21 @@ def build(out, upstream, work):
     for font in sorted((root/"app").glob("appfont*.ttf")):
         copy(font)
     copy(pkg/"fonts/subs/manifest.json","fonts/subs/manifest.json")
-    for directory in (root/"app/fit",pkg/"fit",pkg/"fonts/subs"):
-        for font in sorted(directory.glob("*.ttf")):
-            copy(font, ("fit/" if directory.name=="fit" else "fonts/subs/")+font.name)
-    for name in ("icon.png","largeIcon.png","splash.png"):
-        copy(root/"brand/png"/name)
-    (app/"build.txt").write_text("v0.1.2-alpha.3\n")
+    for weight in ("regular", "medium", "semibold", "bold", "black"):
+        copy(pkg/f"inter-{weight}.otf")
+    for font in sorted((pkg/"fonts/subs").glob("*.ttf")):
+        copy(font, "fonts/subs/"+font.name)
+    for name, path in icons.items():
+        copy(path, name)
+    copy(root / "brand/png/splash.png")
+    (app/"build.txt").write_text(f"v{version}-rc.1\n")
     (app/"spool-storage.json").write_text(json.dumps({"silo-webos-local-settings":json.dumps({"player.native_player":True})}))
     info = dict(id=APP_ID,version=version,vendor="altheus",type="native",main="plxnative",
         title="Luge",appDescription=CAPTION,icon="icon.png",largeIcon="largeIcon.png",
-        iconColor="#1a4b2c",splashBackground="splash.png",nativeLifeCycleInterfaceVersion=2,
+        iconColor=artwork.COLORS[icon_color],splashBackground="splash.png",nativeLifeCycleInterfaceVersion=2,
         handlesRelaunch=False,transparent=True,requiredMemory=160,
         requiredPermissions=["database.operation","securitykey.operation"],visible=True,
-        noSplashOnLaunch=True,spinnerOnLaunch=False)
+        noSplashOnLaunch=False,spinnerOnLaunch=False)
     (app/"appinfo.json").write_text(json.dumps(info,indent=2))
     (package/"packageinfo.json").write_text(json.dumps(dict(app=APP_ID,services=[],
         requiredPermissions=info["requiredPermissions"],id=APP_ID,loc_name="Luge",
@@ -81,5 +88,15 @@ webOS-Package-Format-Version: 2
     print(hashlib.sha256(result.read_bytes()).hexdigest(),result.name)
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path, metavar="OUT")
+    parser.add_argument("legacy", type=Path, metavar="LEGACY_FEL")
+    parser.add_argument("modern", type=Path, metavar="MODERN_FEL")
+    parser.add_argument("--icon-style", choices=artwork.STYLES, default=artwork.DEFAULT_STYLE,
+                        help="Launcher lettering (default: %(default)s)")
+    parser.add_argument("--icon-color", choices=artwork.COLORS, default=artwork.DEFAULT_COLOR,
+                        help="Launcher background (default: %(default)s)")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
-        build(Path(sys.argv[1]),Path(sys.argv[2]),Path(work))
+        build(args.out, args.legacy, args.modern, Path(work),
+              icon_style=args.icon_style, icon_color=args.icon_color)

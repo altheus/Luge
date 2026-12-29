@@ -22,6 +22,18 @@ impl Play {
         let Some(n) = message["n"].as_u64() else { return };
         let Some(run) = self.runs.borrow().get(&n).cloned() else { return };
         match kind {
+            "captionTool" | "captionGone" | "captionTerminal" => self.caption_event(&run, message),
+            "upperPrefs" => self.upper_edit(&run, message),
+            "roomPress" if run.room.is_some() && self.current(&run) => {
+                let mut queue = run.press.borrow_mut();
+                if queue.len() < 8 {
+                    queue.push_back(message.clone());
+                } else {
+                    drop(queue);
+                    if let Some(key) = message["control"].as_str() { self.room_result(n, key, false); }
+                    self.ui.notice("Wait for Watch Together to catch up.");
+                }
+            }
             "stopped" => self.stopped(&run),
             "over" => self.over(&run, message),
             "ask" => {
@@ -34,7 +46,8 @@ impl Play {
                     self.host.details().stored_track_unavailable(&run.who, &run.item, pick);
                 }
             }
-            "sound" | "subtitle" if self.current(&run) => {
+            "sound" if self.current(&run) => self.remember_audio(&run, message),
+            "subtitle" if self.current(&run) => {
                 // A pick already sent to Silo can be acknowledged after Next.
                 // Its cache invalidation still belongs to the original viewer.
                 let (play, message) = (self.clone(), message.clone());
@@ -78,29 +91,44 @@ impl Play {
         self.host.film(reply);
     }
 
+    // Reserve the write while this event still owns the run. Back or
+    // Next can clear run.watch before the executor polls another task.
+    fn remember_audio(self: &Rc<Self>, run: &Rc<Run>, message: &Value) {
+        let Some(Some(watch)) = run.watch.ready() else { return };
+        let key = playback::audio::key(&run.item);
+        if key.is_empty() || !playback::audio::matches_watch(&run.item, &watch) {
+            self.ui.notice(playback::audio::FAILED);
+            return
+        }
+        let track = &message["track"];
+        let ordinal = message.get("ordinal").unwrap_or(&message["index"]);
+        let Some(index) = crate::runtime::prefs::tracks::audio_id(ordinal) else { return };
+        if !track.is_object() { return }
+        let details = self.host.details();
+        details.clear_audio_overrides(&run.who, key);
+        // The server stores an ordinal. A sparse player ID only identifies
+        // the stream on this particular mounted order.
+        let mut saved = track.clone();
+        saved["index"] = index.into();
+        let done = playback::save_audio_preference(&self.ui, &run.who, key, &saved);
+        let (play, run) = (self.clone(), run.clone());
+        self.ui.spawn(async move {
+            let result = done.await;
+            if !play.owns(&run) { return }
+            let key = playback::audio::key(&run.item);
+            if play.current(&run) {
+                if result.is_err() && matches!(play.ui.watches().audio_status(&run.who, key),
+                    Some(playback::audio::Status::Failed)) { play.ui.notice(playback::audio::FAILED); }
+            } else {
+                details.audio_finished(&run.who, key);
+            }
+        });
+    }
+
     async fn remember(&self, run: &Run, message: &Value) {
         let Some(watch) = run.watch.wait().await else { return };
-        let series = text(&watch["series_id"]);
-        if series.is_empty() || !self.current(run) { return }
-        if message["is"] == "sound" {
-            if !playback::audio::matches_watch(&run.item, &watch) {
-                self.ui.notice(playback::audio::FAILED);
-                return;
-            }
-            let mut track = message["track"].clone();
-            if !track.is_object() { return }
-            track["index"] = message["index"].clone();
-            let details = self.host.details();
-            details.clear_audio_overrides(&run.who, series);
-            let result = playback::save_audio_preference(&self.ui, &run.who, series, &track).await;
-            if !self.owns(run) { return }
-            if self.current(run) {
-                if result.is_err() && matches!(self.ui.watches().audio_status(&run.who, series),
-                    Some(playback::audio::Status::Failed)) { self.ui.notice(playback::audio::FAILED); }
-            } else {
-                details.audio_finished(&run.who, series);
-            }
-        } else if playback::audio::matches_watch(&run.item, &watch) {
+        if text(&watch["series_id"]).is_empty() || !self.current(run) { return }
+        if playback::audio::matches_watch(&run.item, &watch) {
             let track = message.get("track").filter(|v| !v.is_null());
             self.host.details().save_subtitle_preference(&run.who, playback::audio::key(&run.item), track);
         }
@@ -111,21 +139,49 @@ impl Play {
         self.close(run);
         if !self.owns(run) || self.count.get() != run.n { return }
         let how = text(&message["how"]);
-        if let Some(file) = message["offerConversion"].as_str().filter(|s| !s.is_empty()) {
+        if run.room.is_some() {
+            self.room_end.replace(Some((run.n, how.to_owned())));
+            self.ui.watches().invalidate(Some(run.id()));
+            self.host.outdate(&run.who);
+            if how == "cannot" { self.ui.notice("Couldn’t play the room’s version."); }
+            else if !text(&message["notice"]).is_empty() { self.ui.notice(text(&message["notice"])); }
+            return
+        }
+        let local = message["offerP81"].as_str();
+        if let Some(file) = local.or_else(|| message["offerConversion"].as_str()).filter(|s| !s.is_empty()) {
+            let shuffle = run.shuffle.clone();
             let play = Rc::downgrade(self);
             let (n, viewer, who, item) = (run.n, run.viewer.clone(), run.who.clone(), run.item.clone());
             let mut choices = run.choices.clone();
+            // Track numbers belong to a file. Silo may have selected a
+            // different copy before the decoder reported the failure.
+            let same_file = local.is_some() && choices["fileId"].is_null() || choices["storedSubtitle"]["fileId"] == file
+                || choices["fileId"] == file
+                || choices["fileId"].as_u64().is_some_and(|id| id.to_string() == file);
+            if let Some(fields) = choices.as_object_mut().filter(|_| !same_file) {
+                fields.remove("audioIndex");
+                if fields.remove("subtitleIndex").is_some() || fields.contains_key("storedSubtitle") {
+                    fields.insert("subtitleOff".into(), true.into());
+                }
+            }
+            if local.is_some() && message["sound"].is_i64() {
+                choices["audioIndex"] = message["sound"].clone();
+            }
             choices["fileId"] = file.into();
             choices["pinsVersion"] = true.into();
             let start = json!({"seek":message["at"]});
-            self.ui.ask("Try a compatible stream?",
-                "Conversion can reduce picture quality and won’t preserve lossless audio.",
-                "Ask Silo to convert", move || {
+            let local_p81 = local.map(|file| (file.to_owned(), message["p81Mix"].clone()));
+            let (title, body, accept) = if local_p81.is_some() {
+                ("Play in Dolby Vision 8.1?", "This TV can’t play Profile 7. For this play only, the TV can drop the enhancement layer and keep the original sound.", "Play in 8.1")
+            } else {
+                ("Try a compatible stream?", "Conversion can reduce picture quality and won’t preserve lossless audio.", "Ask Silo to convert")
+            };
+            self.ui.ask(title, body, accept, move || {
                     let Some(play) = play.upgrade() else { return };
                     if play.count.get() != n || play.active.get().is_some() || viewer != play.ui.viewer()
                         || play.ui.client().check(&who).is_err() { return }
                     play.open(who.clone(), item.clone(), start.clone(), choices.clone(),
-                        Launch { convert: true, ..Launch::default() });
+                        Launch { convert: local_p81.is_none(), local_p81: local_p81.clone(), shuffle: shuffle.clone(), ..Launch::default() });
                 }, "Cancel", false);
             return
         }
@@ -136,6 +192,7 @@ impl Play {
             self.ui.notice(&format!("{} can't play this file yet{detail}.", crate::APP.trim()));
             return
         }
+        if self.shuffle_exit(run, how, message) { return }
         if how == "next" {
             if let Some(next) = run.next.take() {
                 self.follow(run, next, message["count"].as_u64().unwrap_or_default());

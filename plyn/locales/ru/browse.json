@@ -217,7 +217,7 @@
   "browse.auth.discovery_trouble": "Plex не отвечает. Продолжаем попытки…",
   "browse.auth.signin_refused": "Plex отклонил вход. Повторите попытку.",
   "browse.auth.servers_unreachable": "Серверы из списка plex.tv не отвечают. Включите Plex Media Server, проверьте сеть и повторите попытку.",
-  "browse.auth.plex_tls": "Телевизору не удалось установить защищённое соединение с plex.tv. Проверьте дату и время на телевизоре и повторите попытку.",
+  "browse.auth.plex_tls": "Нет защищённого соединения с plex.tv. Проверьте дату и время на телевизоре и повторите попытку.",
   "browse.auth.plex_unavailable": "Сейчас на plex.tv неполадки, поэтому серверы не проверены. Повторите попытку через несколько минут.",
   "browse.auth.profile_signin_refused": "plex.tv отклонил вход для профиля {profile}. Повторите попытку.",
   "browse.auth.server_profile_refused": "Сервер {server} отказал профилю {profile} в доступе. Повторите попытку.",

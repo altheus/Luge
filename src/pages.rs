@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 pub enum Did {
     Nothing,
     Moved,
+    /// Repaint text without assigning focus to another control.
+    Scrolled,
     /// The focus leaves the page at its top, or the bar at its foot.
     Up,
     Down,
@@ -26,7 +28,24 @@ pub enum Did {
     Say(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusChange { Move, Keep, Replace }
+
 impl Did {
+    // A direction may ask for the next page of cards or the selected
+    // episode's options in the same step as moving the visible focus.
+    fn focus_change(&self) -> FocusChange {
+        match self {
+            Self::Moved | Self::Up | Self::Down => FocusChange::Move,
+            Self::Call(action) if matches!(action.name.as_str(), "gridMore" | "seriesOn") => FocusChange::Move,
+            Self::Scrolled | Self::Nothing => FocusChange::Keep,
+            _ => FocusChange::Replace,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn moves_focus(&self) -> bool { self.focus_change() == FocusChange::Move }
+
     /// Keep both targets from this press even if the row is reordered.
     pub fn card(card: &Card) -> Self {
         match &card.hold {
@@ -90,6 +109,25 @@ fn empty_series(data: &Data) -> bool {
         series.seasons.iter().all(|season| season.episodes.iter().all(|episode| episode.id.is_empty()))))
 }
 
+// A replacement may arrive during a reveal. Keep only the amount
+// already shown, never a snapshot or a reference to the outgoing page.
+struct SectionReveal {
+    amount: draw::Move,
+    shown: f32,
+}
+impl SectionReveal {
+    fn new() -> Self { Self { amount: draw::Move::at(1.0), shown: 1.0 } }
+    fn replace(&mut self) {
+        if self.shown == 1.0 { self.shown = 0.0 }
+        self.amount = draw::Move::at(self.shown);
+    }
+    fn shade(&mut self, now: Instant) -> f32 {
+        self.amount.go_smooth(1.0, 200, now);
+        self.shown = self.amount.now(now);
+        1.0 - self.shown
+    }
+}
+
 /// After an arrow the pointer counts again once it has come this far: a hand that presses also shakes.
 const WAKES: f32 = 120.0;
 /// So long OK is held for a card's menu, as in the web app.
@@ -110,6 +148,8 @@ pub struct App {
     /// The bar has the focus.
     up: bool,
     panel: Option<Panel>,
+    overlay: crate::panel::Overlay,
+    section_reveal: SectionReveal,
     /// The first is a section, each after it was opened from the one before.
     stack: Vec<Level>,
     /// The page that was asked for and isn't there yet.
@@ -118,6 +158,7 @@ pub struct App {
     notice: Option<(String, Instant, Option<Open>)>,
     /// Back at the very first page: the television's own Home is wanted.
     pub leave: bool,
+    focus_change: FocusChange,
     /// Where the pointer was, how far it came since the last arrow, and what it was on.
     pointer: Option<(f32, f32)>,
     came: f32,
@@ -127,7 +168,7 @@ pub struct App {
     spent: bool,
 }
 impl App {
-    pub fn new(core: Core) -> App { App { core, group: None, #[cfg(feature = "player")] recovery: None, start: None, bar: Bar::new(), up: false, panel: None, stack: vec![], asked: None, notice: None, leave: false, pointer: None, came: WAKES, on: None, hold: None, spent: false } }
+    pub fn new(core: Core) -> App { App { core, group: None, #[cfg(feature = "player")] recovery: None, start: None, bar: Bar::new(), up: false, panel: None, overlay: crate::panel::Overlay::new(), section_reveal: SectionReveal::new(), stack: vec![], asked: None, notice: None, leave: false, focus_change: FocusChange::Keep, pointer: None, came: WAKES, on: None, hold: None, spent: false } }
     fn top(&self) -> Option<&dyn Screen> { self.stack.last()?.screen.as_deref() }
     fn barred(&self) -> bool { self.top().map_or(self.stack.len() < 2, |s| s.barred()) }
     pub fn still(&self) -> Option<&str> { self.top()?.still() }
@@ -139,6 +180,16 @@ impl App {
     }
     #[cfg(any(feature = "player", test))]
     pub fn there(&self) -> bool { self.top().is_some() }
+    /// Leave the launch screen once a page can take over, including sign-in,
+    /// profile selection, an empty library or a recoverable connection error.
+    /// The intermediate sign-in wait and an empty Home request are still loading.
+    #[cfg(any(feature = "player", test))]
+    pub fn launch_ready(&self) -> bool {
+        if let Some(page) = &self.start {
+            return page.data.kind != start::Kind::Wait || !page.data.error.is_empty()
+        }
+        self.panel.is_some() || self.notice.is_some() || !self.waiting()
+    }
     pub fn mark_home(&self, reported: &mut bool) -> bool {
         if *reported || !self.home_visible() { return false }
         *reported = true;
@@ -157,6 +208,11 @@ impl App {
 
     /// The pointer moved, or was pressed: what is under it gets the focus, a press is OK there.
     pub fn point(&mut self, x: f32, y: f32, press: bool, now: Instant) -> bool {
+        let moved = self.point_action(x, y, press, now);
+        if moved { crate::perf::focus_replaced(false) }
+        moved
+    }
+    fn point_action(&mut self, x: f32, y: f32, press: bool, now: Instant) -> bool {
         if let Some((a, b)) = self.pointer.replace((x, y)) { self.came += (x - a).abs() + (y - b).abs() }
         if press { self.fresh() } else if let Some(h) = &self.hold {
             // The hand that holds also shakes; off the card it is no press any more.
@@ -202,13 +258,22 @@ impl App {
     pub fn wheel(&mut self, down: bool, now: Instant) -> bool {
         self.on = None;
         self.fresh();
-        self.press(if down { Key::Down } else { Key::Up }, now)
+        let moved = self.press(if down { Key::Down } else { Key::Up }, now);
+        if moved { crate::perf::focus_replaced(false) }
+        moved
     }
     pub fn key(&mut self, key: Key, now: Instant) -> bool {
         if !matches!(key, Key::Ok | Key::Back) { (self.came, self.on) = (0.0, None) }
         // A held arrow's repeats come here too, OK's are asked for with `spent`.
         self.fresh();
-        self.press(key, now)
+        self.focus_change = FocusChange::Replace;
+        let handled = self.press(key, now);
+        if handled && self.focus_change == FocusChange::Move && matches!(key, Key::Left | Key::Right | Key::Up | Key::Down) {
+            crate::perf::input(now, false);
+        } else if handled && self.focus_change != FocusChange::Keep {
+            crate::perf::focus_replaced(false);
+        }
+        handled
     }
     /// Another press: whatever was held is over, even where its release never came.
     fn fresh(&mut self) { (self.hold, self.spent) = (None, false) }
@@ -289,9 +354,10 @@ impl App {
         self.did(did, now)
     }
     fn did(&mut self, did: Did, now: Instant) -> bool {
+        self.focus_change = did.focus_change();
         match did {
             Did::Nothing => return false,
-            Did::Moved => {}
+            Did::Moved | Did::Scrolled => {}
             Did::Up if self.barred() => { self.up = true; self.bar.enter(&self.stack[0].open) }
             Did::Up => return false,
             Did::Back => return self.back(),
@@ -308,6 +374,8 @@ impl App {
     }
     /// Another section in place of all pages.
     fn section(&mut self, open: Open) {
+        crate::perf::focus_replaced(false);
+        crate::perf::hide_artwork();
         self.up = false;
         self.bar.leave();
         self.asked = None;
@@ -315,9 +383,12 @@ impl App {
         // Its page stays while it asks for news, as with Back.
         if self.stack.len() == 1 && self.stack[0].open == open { return self.core.show(&open, 1, true) }
         self.core.show(&open, 1, false);
+        // Wait for the replacement page to have something to draw.
+        self.section_reveal.replace();
         self.stack = vec![Level::new(open)];
     }
     fn back(&mut self) -> bool {
+        crate::perf::focus_replaced(false);
         // A pending destination has no level on the stack yet. One Back
         // cancels that request and leaves its source on screen.
         if self.asked.take().is_none() {
@@ -351,10 +422,13 @@ impl App {
         match message {
             Message::Start(step) if step.kind == start::Kind::None => { self.start = None; if self.stack.is_empty() { self.stack.push(Level::new(first())) } }
             Message::Start(step) => {
+                crate::perf::reset();
                 // The overlay can arrive and leave between two frames.
                 self.covered();
                 say(&format!("start page: {:?}{}", step.kind, if step.error.is_empty() { String::new() } else { format!(", {}", step.error) }));
                 // Whoever comes next sees nothing of the one before.
+                self.overlay = crate::panel::Overlay::new();
+                self.section_reveal = SectionReveal::new();
                 if step.over { self.panel = None } else {
                     self.stack.clear();
                     (self.asked, self.panel, self.up, self.bar) = (None, None, false, Bar::new());
@@ -365,8 +439,11 @@ impl App {
             #[cfg(feature = "player")]
             Message::Recovery(message) => crate::inside::update_offer(&mut self.recovery, &message),
             Message::Bar(data) => self.bar.renew(data),
-            Message::Panel(None) => self.panel = None,
+            Message::Panel(None) => {
+                if self.panel.take().is_some() { crate::perf::focus_replaced(false) }
+            }
             Message::Panel(Some(list)) => {
+                crate::perf::focus_replaced(false);
                 self.covered();
                 match &mut self.panel { Some(p) => p.renew(list, now), None => self.panel = Some(Panel::new(list)) }
             }
@@ -374,6 +451,8 @@ impl App {
                 let empty_series = empty_series(&data);
                 // The one asked for goes on top, even where the same title is further down.
                 if let Some((_, at)) = self.asked.take_if(|a| a.0 == open) {
+                    crate::perf::focus_replaced(false);
+                    crate::perf::hide_artwork();
                     say(&format!("{} page there after {:.1} ms", open.0, (Instant::now() - at).as_secs_f64() * 1e3));
                     self.stack.push(Level { screen: Some(screen(&open, data, now)), open, words: String::new(), empty_series });
                     return;
@@ -434,13 +513,17 @@ impl App {
         }
     }
     pub fn draw(&mut self, ui: &mut Ui) {
+        if crate::perf::ticket() != 0 && (self.start.is_some() ||
+            !self.stack.last().and_then(|l| l.screen.as_ref()).is_some_and(|s| s.has_rails())) {
+            crate::perf::hide_artwork();
+        }
+        ui.begin_motion(self.hold.is_some());
         self.expire_notice(ui.now);
         ui.notice = self.notice.is_some();
         gfx::frame_clear(7.0 / 255.0, 8.0 / 255.0, 9.0 / 255.0);
         draw::no_spots();
         if let Some(s) = &mut self.start {
             s.draw(ui);
-            if let Some(p) = &self.panel { draw::no_spots(); p.draw(ui) }
         } else {
             ui.away = self.up || self.panel.is_some();
             let barred = self.barred();
@@ -454,15 +537,22 @@ impl App {
                     None => {}
                 }
             }
+            if self.stack.len() == 1 && (self.there() || !self.stack[0].words.is_empty()) {
+                let shade = self.section_reveal.shade(ui.now);
+                if shade > 0.0 {
+                    draw::fill(0.0, 0.0, 1920.0, 1080.0, 0.0, draw::faint(draw::rgb(7, 8, 9), shade));
+                }
+            }
             if barred && !self.stack.is_empty() { self.bar.draw(ui, &self.stack[0].open, self.up && self.panel.is_none()) }
-            if let Some(p) = &self.panel { draw::no_spots(); p.draw(ui) }
         }
+        self.overlay.draw(ui, self.panel.as_ref());
         if let Some((words, _, _)) = &self.notice {
             let words = draw::cut(words, 1600.0, draw::face(24, 500));
             let w = (draw::wide(&words, draw::face(24, 500)) / 2.0).ceil() * 2.0 + 56.0;
             draw::outline(960.0 - w / 2.0, 976.0, w, 60.0, 30.0, 1.0, white(0.12), draw::rgb(38, 39, 42));
             draw::centred(&words, 960.0, 991.0, draw::face(24, 500), draw::TEXT);
         }
+        ui.end_motion();
     }
 }
 
@@ -485,6 +575,39 @@ mod tests {
         assert!(app.key(Key::Ok, now));
         assert!(app.spent(Key::Ok));
         app
+    }
+
+    #[test]
+    fn launch_waits_for_a_page_but_never_covers_login_or_recovery() {
+        let now = Instant::now();
+        let mut app = App::new(Core::fixture());
+        assert!(!app.launch_ready());
+        for kind in [Kind::Wait, Kind::Server, Kind::Code, Kind::Profiles, Kind::Pin, Kind::Type, Kind::Ask, Kind::None] {
+            app.take(Message::Start(Step { kind, ..Default::default() }), now);
+            assert_eq!(app.launch_ready(), !matches!(kind, Kind::Wait | Kind::None));
+        }
+        app.take(Message::Failed(first(), "Try again".into()), now);
+        assert!(app.launch_ready());
+        app.take(Message::Page(first(), Data::Rails(Default::default())), now);
+        assert!(app.launch_ready());
+        assert!(!app.home_visible());
+        assert!(press(now).launch_ready());
+    }
+
+    #[test]
+    fn section_replacement_waits_for_content_and_resumes_at_the_last_frame() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut reveal = SectionReveal::new();
+        assert_eq!(reveal.shade(start), 0.0);
+        reveal.replace();
+        assert_eq!(reveal.shade(ms(500)), 1.0);
+        let halfway = reveal.shade(ms(600));
+        assert!(halfway > 0.0 && halfway < 1.0);
+        reveal.replace();
+        assert_eq!(reveal.shade(ms(900)), halfway);
+        assert_eq!(reveal.shade(ms(1100)), 0.0);
+        assert!(!reveal.amount.moving(ms(1100)));
     }
 
     #[test]

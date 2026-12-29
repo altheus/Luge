@@ -1509,6 +1509,7 @@ fn every_kind_is_listed_once() {
         OverlayKind::Tracks { .. }
         | OverlayKind::More { .. }
         | OverlayKind::Timing
+        | OverlayKind::SecondaryTiming { .. }
         | OverlayKind::WatchParty => OverlayKind::ALL.iter().any(|a| a.slot() == k.slot()),
     };
     let mut slots: Vec<u8> = OverlayKind::ALL.iter().map(|k| k.slot()).collect();
@@ -1637,4 +1638,44 @@ fn the_room_panel_sends_its_rows_and_hands_confirmations_to_the_player() {
     assert_eq!(press(&mut host, RoomRow::Person(1)), [Err(RoomAsk::MakeHost { peer: "p1".to_owned(), name: "P1".to_owned() })]);
     assert_eq!(press(&mut host, RoomRow::Control), [Ok(WatchPartyReq::EveryoneControls(true))]);
     assert_eq!(press(&mut host, RoomRow::End), [Ok(WatchPartyReq::End)]);
+}
+
+#[test]
+fn upper_menu_missing_capsule_target_cannot_commit_a_primary_step() {
+    let _g = plx_base::testlock::serial();
+    let ps = plx_media::route::PlaybackSession::IDLE;
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let kind = OverlayKind::SecondaryTiming { generation: 77 };
+    assert_ne!(kind.slot(), OverlayKind::Timing.slot());
+    assert!(!kind.extends_hud() && !kind.survives_failure());
+    for key in [plx_ui::consts::SDLK_LEFT, plx_ui::consts::SDLK_RIGHT, SDLK_DOWN] {
+        let mut page = PlayerOverlayScreen::new(&ps, meta.view(), ENTRY, kind);
+        let (handled, reqs, dismissed) = press(&mut page, key, 0, Edge::Down);
+        assert_eq!(handled, Handled::Yes);
+        assert!(reqs.is_empty() && dismissed);
+    }
+}
+
+#[test]
+fn picker_receipts_consume_only_an_initial_direction_delivery() {
+    use plx_machine::machine::{Edge, InputEvent, InputKind, Key, Source, Tick};
+    use plx_base::motion::{observe_moves, moved, take_moves};
+    let now = plx_base::clock::monotonic_now();
+    let later = now + std::time::Duration::from_micros(400);
+    observe_moves(now, 17);
+    observe_moves(later, 17);
+    let send = |source, key, edge, at_edge| {
+        super::note_direction(&InputEvent::<u32> {
+            at: Tick { ms: 17, dt_us: 0 }, source,
+            kind: InputKind::Key { key, edge, at_edge, sym: 0, wcode: 0 },
+        });
+    };
+    send(Source::Sdl, Key::Down, Edge::Down, false);
+    send(Source::Sdl, Key::Down, Edge::Down, true);
+    send(Source::Sdl, Key::Down, Edge::Up, false);
+    send(Source::Sdl, Key::Other, Edge::Down, false);
+    send(Source::Replay, Key::Left, Edge::Down, false);
+    send(Source::Sdl, Key::Up, Edge::Repeat, false);
+    moved();
+    assert_eq!(take_moves(), (1, Some(later)));
 }

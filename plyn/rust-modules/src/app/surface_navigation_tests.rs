@@ -1210,6 +1210,16 @@ fn a_player_panel_is_a_surface_on_the_players_own_page_and_leaves_the_instance_a
     for kind in plx_screens::player::overlay::OverlayKind::ALL {
         open_player_overlay(&ps, plx_data::stores::metadata::MetadataStore::default().view(), &mut d, kind);
         frame(&mut d, &mut rig, AppArg::Player, tick(1), vec![]);
+        if matches!(kind, plx_screens::player::overlay::OverlayKind::SecondaryTiming { .. }) {
+            // With no film there is no authorized upper selection. An
+            // obsolete capsule request must dismiss without retargeting.
+            frame(&mut d, &mut rig, AppArg::Player, tick(2), vec![]);
+            frame(&mut d, &mut rig, AppArg::Player, tick(3), vec![]);
+            assert_eq!(player_overlay_kind(&d), None);
+            assert_eq!(d.nav.input_owner(), Some(InputOwner::Entry(page)));
+            assert_eq!(d.nav.top_page().and_then(|e| e.inst.as_ref()).map(|i| i.id), instance);
+            continue;
+        }
         assert_eq!(player_overlay_kind(&d), Some(kind), "{kind:?} is up");
         assert_eq!(
             overlay_word(&d),

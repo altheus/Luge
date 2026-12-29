@@ -227,6 +227,10 @@ pub trait DemuxSubtitle {
     fn begin_sources(&mut self, media_key: &str, manifest: Manifest) -> Option<u64>;
     fn record_tracks(&self);
     fn selected_track(&self) -> i32;
+    /// Ordinals of active embedded captions on the original timeline. Side
+    /// readers, server replacements and other implementations stay on their
+    /// existing seek path.
+    fn seek_text_tracks(&self, _generation: u64) -> [i32; 2] { [-1; 2] }
     fn bitmap_budget(&self) -> usize;
     fn emit(&mut self, generation: u64, cue: RawCue);
     fn seek(&mut self, generation: u64);

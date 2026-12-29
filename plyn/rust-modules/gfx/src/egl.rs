@@ -640,6 +640,11 @@ pub fn late_probe() {
 }
 
 fn log_gl_extensions() {
+    // Desktop core requires indexed extension queries. The legacy call
+    // would leave GL_INVALID_ENUM pending for the next renderer.
+    if !crate::gfx::gl_is_es() {
+        return;
+    }
     let p = unsafe { glGetString(GL_EXTENSIONS) };
     if p.is_null() {
         plx_base::eventlog::log("gl extensions: <null>");

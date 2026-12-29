@@ -62,6 +62,18 @@ use plx_ui::Rect;
 
 use input::{HudNav, HudState, Scrub, Sections};
 
+// A repeated delivery at an edge belongs to the same input. Releases,
+// pointer activity and alternate transport keys own no direction receipt.
+fn note_direction<K>(input: &plx_machine::machine::InputEvent<K>) {
+    use plx_machine::machine::{Key, Source};
+    if input.source == Source::Sdl && matches!(input.kind, InputKind::Key {
+        key: Key::Left | Key::Right | Key::Up | Key::Down,
+        edge: Edge::Down | Edge::Repeat, at_edge: false, ..
+    }) {
+        plx_base::motion::delivering(input.at.ms);
+    }
+}
+
 /// The player's heartbeat word — byte-identical to `app::words::route_word(&AppArg::Player)`, and
 /// what `tests/run.py` selects fps samples by (`tests/manifest.json`'s `route` field).
 ///
@@ -378,7 +390,7 @@ impl PlayerScreen {
         subs_lift: bool,
         band: plx_media::player::text_style::HudBand,
     ) {
-        self.render.ass.draw(subs_lift, band, &self.model);
+        self.render.ass.draw(ps, subs_lift, band, &self.model);
         if let Some(message) = self.render.ass.error() {
             plx_appkit::player_hud::draw_subtitle_message(message, subs_lift, band, &self.model, measure);
         }
@@ -650,7 +662,10 @@ impl PlayerScreen {
         // the sidecar failure notice lapsing on the wall clock: nothing else on the screen moves
         // then, so the instant it expires still owes a frame
         mix(u64::from(plx_media::player::sidecar::notice_shown()));
-        mix(u64::from(plx_media::spool::notice().is_some()));
+        // Consecutive notices can change words without an empty frame between them.
+        if let Some(text) = plx_media::spool::notice() {
+            for byte in text.bytes() { mix(u64::from(byte)); }
+        }
         mix(pos.and_then(plx_media::player::active_bitmap_key).unwrap_or(0) as u64);
         mix(u64::from(hud_up));
         mix(u64::from(
@@ -1057,6 +1072,11 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
             // scrub target, and any travel is a fresh interaction that re-arms the linger.
             // A move inside a group (the row's Left/Right) keeps its own key handling's extend.
             ScreenEvent::FocusMoved { from, to, by } if let Some(group) = Self::hud_group_of(to.elem) => {
+                if matches!(by, plx_machine::machine::By::Dir)
+                    && from.is_some_and(|old| old.entry == to.entry && old.elem != to.elem)
+                {
+                    plx_base::motion::moved();
+                }
                 if let Some(btn) = player_hud::row_index(to.elem) {
                     if self.row_enabled(btn) {
                         self.hud.nav.focus = GROUP_ROW;
@@ -1221,6 +1241,7 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 let ps = H::session(cx);
                 match &input.kind {
                     InputKind::Key { key, sym, wcode, edge, at_edge } => {
+                        note_direction(input);
                         // The ENGINE's focus decides what OK means and which group a re-delivered
                         // edge belongs to; `hud.nav` only mirrors it.
                         let focused = cx.focus.current.map(|k| k.elem);

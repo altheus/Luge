@@ -35,7 +35,7 @@
 //! * **Fit is the TV's call; the price is the model's.** A package that parses and passes the invariants can still not
 //!   fit this language (`lint_fit` with the television's measurer, errors only: the TV applies no margin), or cost more
 //!   than a ceiling allows (`lint_price`, `HUD-E1401`). The price is NEVER the television's measure: the ceilings are numbers
-//!   taken with one model, the whole-pixel advances of `appfont.ttf` and `appfont-bold.ttf` and a line height of 1.21 x size
+//!   taken with one model, the whole-pixel advances of `inter-regular.otf` and `inter-bold.otf` and a line height of 1.21 x size
 //!   (`WholePixelMeasure`), because this app runs on many firmwares whose SDL_ttf builds hint differently, and a ceiling
 //!   priced by each firmware's measure would refuse, on one of them, a package that sits exactly at it. Either failure draws
 //!   as classic in that language, one `hud: fallback` line is logged per (package, language, cause) so a failed read does not
@@ -1128,7 +1128,7 @@ mod tests {
     /// `plx_gfx::text::app_font_path`, the installed directory's, which a unit test has no copy of.
     fn pkg_faces() -> [PathBuf; 2] {
         let pkg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pkg");
-        [pkg.join("appfont.ttf"), pkg.join("appfont-bold.ttf")]
+        [pkg.join("inter-regular.otf"), pkg.join("inter-bold.otf")]
     }
 
     fn driver(dir: &Dir) -> HudDriver {

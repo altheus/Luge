@@ -1,10 +1,15 @@
 //! Core-side owner of a native film. A closed film no longer accepts commands,
 //! but its original sign-in belongs to it until Desk releases its final stop.
+#[path = "../rooms/play.rs"]
+mod room_play;
 mod events;
 mod extras;
+mod shuffle;
 mod loading;
 mod phone;
 mod title;
+mod upper;
+mod captions;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +41,9 @@ fn list(v: &Value) -> &[Value] { v.as_array().map(Vec::as_slice).unwrap_or_defau
 type Reading = Shared<Option<Rc<Value>>>;
 
 struct Run {
+    shuffle: Option<super::details::shuffle::Shuffle>,
+    room: Option<u64>,
+    press: RefCell<std::collections::VecDeque<Value>>,
     n: u64,
     viewer: u64,
     who: Session,
@@ -51,6 +59,7 @@ struct Run {
     seen: RefCell<Value>,
     info: RefCell<phone::Info>,
     settle: Cell<bool>,
+    captions: RefCell<captions::Screen>,
 }
 
 impl Run {
@@ -60,7 +69,10 @@ impl Run {
 
 #[derive(Default)]
 struct Launch {
+    shuffle: Option<super::details::shuffle::Shuffle>,
+    room: Option<u64>,
     convert: bool,
+    local_p81: Option<(String, Value)>,
     watch: Option<Value>,
     remote: Option<Value>,
     played: u64,
@@ -68,6 +80,7 @@ struct Launch {
 }
 
 pub(crate) struct Play {
+    room_end: RefCell<Option<(u64, String)>>,
     ui: Ui,
     host: Rc<dyn Host>,
     count: Cell<u64>,
@@ -77,7 +90,7 @@ pub(crate) struct Play {
 
 impl Play {
     pub(crate) fn new(ui: Ui, host: Rc<dyn Host>) -> Rc<Self> {
-        Rc::new(Self { ui, host, count: Cell::new(0), active: Cell::new(None), runs: RefCell::default() })
+        Rc::new(Self { room_end: RefCell::default(), ui, host, count: Cell::new(0), active: Cell::new(None), runs: RefCell::default() })
     }
 
     fn on(&self) -> Option<Rc<Run>> { self.runs.borrow().get(&self.active.get()?).cloned() }
@@ -99,6 +112,14 @@ impl Play {
                 else { work.as_mut().poll(cx) }
             }).await;
         });
+    }
+
+    // A competing film that both opens and closes during a background
+    // selection still owns that interaction. Never replace it on completion.
+    pub(crate) fn idle_generation(&self) -> Option<u64> {
+        // A closed run still owns its last position until Films confirms
+        // stopped. A Home read started before then can return stale progress.
+        (self.active.get().is_none() && self.runs.borrow().is_empty()).then(|| self.count.get())
     }
 
     pub(crate) fn playing(&self) -> Option<Session> {
@@ -144,6 +165,15 @@ impl Play {
                     choices.as_object_mut().unwrap().remove("storedSubtitle");
                     choices["subtitleOff"] = true.into();
                 }
+            } else if launch.convert || launch.local_p81.is_some() {
+                // Only the current run's verified local choice can reach this
+                // callback. Recheck its file before fetching fresh watch data.
+                let requested = text(&choices["storedSubtitle"]["fileId"]);
+                if who.temporary() || childs_app(who.fields()) || requested.is_empty()
+                    || requested != text(&choices["fileId"]) {
+                    choices.as_object_mut().unwrap().remove("storedSubtitle");
+                    choices["subtitleOff"] = true.into();
+                }
             } else {
                 choices.as_object_mut().unwrap().remove("storedSubtitle");
             }
@@ -152,7 +182,9 @@ impl Play {
         self.count.set(n);
         let info = phone::Info::new(&who, &item, self.ui.now());
         let run = Rc::new(Run {
+            room: launch.room, press: RefCell::default(),
             n, cap: self.ui.resolution_for(&who), who, item, choices, viewer: self.ui.viewer(),
+            shuffle: launch.shuffle, captions: RefCell::default(),
             info: RefCell::new(info), settle: Cell::new(false), watch: Reading::default(), closed: Shared::default(),
             facts: RefCell::default(), cast: RefCell::default(), next: RefCell::default(),
             previous: RefCell::default(), seen: RefCell::default(),
@@ -176,8 +208,17 @@ impl Play {
             "reduce_motion":reduced, "guided":local::audio_guidance_on(), "explicit":explicit,
             "choices":run.choices, "cap":run.cap, "count":launch.played, "goes_on":launch.goes_on,
         });
+        message["captionTools"] = self.caption_eligible(&run).into();
+        message["upperPrefs"] = self.upper_seed(&run);
+        if run.shuffle.is_some() { message["shuffle"] = true.into(); }
+        if let Some(rev) = launch.room { message["room"] = rev.into(); }
+        if let Some((file, mix)) = launch.local_p81 {
+            message["localP81"] = file.into();
+            message["p81Mix"] = mix;
+        }
         if launch.convert { message["convert"] = true.into(); }
         if !start.is_null() { message["start"] = if explicit { start["seek"].clone() } else { start }; }
+        let local_audio = (launch.remote.is_none() || run.room.is_some()) && !launch.convert;
         if let Some(remote) = launch.remote { message["remote"] = remote; }
         for (key, value) in [("series_id", run.item.get("SeriesId")), ("profile", fields.get("profileId")),
             ("sleep", run.choices.get("sleep")), ("wash", display.get("BackdropThumbhash"))] {
@@ -197,7 +238,17 @@ impl Play {
             mine.watch.finish(watch.clone());
             if !play.current(&mine) { return }
             if let Some(detail) = watch.as_deref() { mine.facts.replace(title::facts(detail, &mine)); }
-            play.host.film(json!({"do":"watch", "n":n, "watch":watch.as_deref()}));
+            let mut message = json!({"do":"watch", "n":n, "watch":watch.as_deref()});
+            if let Some(detail) = watch.as_deref().filter(|_| local_audio) {
+                let saved = playback::audio::replay(&play.ui, &mine.who, &mine.item, detail, &mine.choices, mine.cap).await;
+                if !play.current(&mine) { return }
+                match saved {
+                    Ok(Some(at)) => message["savedAudio"] = at.into(),
+                    Err(_) => message["audioUnavailable"] = true.into(),
+                    Ok(None) => {}
+                }
+            }
+            play.host.film(message);
         });
         self.extras(&run);
     }

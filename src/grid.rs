@@ -146,8 +146,8 @@ impl Page {
             (Key::Ok, Zone::Pills) => return self.data.pills.get(self.pill).map_or(Did::Nothing, |p| Did::Call(Action::one("gridPill", p.what.as_str()))),
             (Key::Ok, Zone::Bio) => { self.whole = !self.whole; self.read = 0.0 }
             // Whole words taller than the screen are read on before they are left.
-            (Key::Down, Zone::Bio) if self.heading() - self.read > 1080.0 => self.read += 350.0,
-            (Key::Up, Zone::Bio) if self.read > 0.0 => self.read = (self.read - 350.0).max(0.0),
+            (Key::Down, Zone::Bio) if self.heading() - self.read > 1080.0 => { self.read += 350.0; return Did::Scrolled }
+            (Key::Up, Zone::Bio) if self.read > 0.0 => { self.read = (self.read - 350.0).max(0.0); return Did::Scrolled }
             (Key::Ok, Zone::Tabs) => return self.data.tabs.iter().flatten().nth(self.tab).map_or(Did::Nothing, |t| Did::Call(Action::one("gridTab", t.what.as_str()))),
             (Key::Left, Zone::Tabs) if self.tab > 0 => self.tab -= 1,
             (Key::Right, Zone::Tabs) if self.tab + 1 < self.data.tabs.iter().flatten().count() => self.tab += 1,
@@ -428,9 +428,9 @@ impl Screen for Page {
             let (x, y) = (s.x + (n % COLUMNS) as f32 * s.step, s.y + (n / COLUMNS) as f32 * s.row - up);
             // One row more on each side is asked for, so it is there when it comes in.
             if y + s.row < -s.row || y > 1080.0 + s.row { continue }
-            if y + s.row < 0.0 || y > 1080.0 { ui.art.get(c.image.as_deref().unwrap_or(""), s.size.0 as u32, s.size.1 as u32, crate::pictures::Fit::Cover, ui.now); continue }
+            if y + s.row < 0.0 || y > 1080.0 { ui.art.ready(c.image.as_deref().unwrap_or(""), s.size.0 as u32, s.size.1 as u32, crate::pictures::Fit::Cover, ui.now); continue }
             spot(x, y, s.size.0, s.size.1 + 80.0, on(Zone::Cards, n));
-            card(ui, c, x, y, s.size, s.grow, !ui.away && self.zone == Zone::Cards && n == self.at);
+            card(ui, on(Zone::Cards, n), c, x, y, s.size, s.grow, !ui.away && self.zone == Zone::Cards && n == self.at);
         }
         unclip();
         let d = &self.data;
@@ -481,7 +481,10 @@ mod tests {
         let now = Instant::now();
         let mut p = Page::new(wall(Look::Browse, 26), true);
         assert_eq!(p.key(Key::Down, now), Did::Moved);
-        assert_eq!(p.key(Key::Down, now), Did::Call(Action::new("gridMore")));
+        let next = p.key(Key::Down, now);
+        assert_eq!(next, Did::Call(Action::new("gridMore")));
+        assert!(next.moves_focus());
+        assert_eq!(p.at, 2 * COLUMNS);
         assert_eq!(p.key(Key::Right, now), Did::Moved);
         for _ in 0..2 { p.key(Key::Down, now); }
         assert_eq!(p.at, 25, "a short last row takes the focus at its end");
@@ -510,6 +513,26 @@ mod tests {
         assert_eq!(p.at, 100);
         assert_eq!(p.key(Key::Ok, now), Did::Open(("film".into(), "100".into())));
     }
+    #[test]
+    fn reading_a_long_biography_keeps_focus_while_the_page_scrolls() {
+        let now = Instant::now();
+        let data = Grid {
+            person: Some(crate::view::Who { photo: String::new(), initial: String::new(), facts: String::new(), bio: "Long".into() }),
+            ..wall(Look::Person, 0)
+        };
+        let mut p = Page::new(data, false);
+        p.bio = Some((vec!["Short".into()], vec!["Long".into(); 33]));
+        p.key(Key::Ok, now);
+        for (key, offset) in [(Key::Down, 350.0), (Key::Up, 0.0)] {
+            let did = p.key(key, now);
+            assert_eq!(did, Did::Scrolled);
+            assert!(!did.moves_focus());
+            assert_eq!(p.zone, Zone::Bio);
+            assert_eq!(p.read, offset);
+        }
+        assert_eq!(p.key(Key::Up, now), Did::Up);
+    }
+
     #[test]
     fn a_persons_page_opens_on_its_choices_however_late_they_come() {
         let now = Instant::now();

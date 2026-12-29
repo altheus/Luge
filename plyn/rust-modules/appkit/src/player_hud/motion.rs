@@ -134,6 +134,7 @@ fn row_pops(slot: ControlSlot) -> usize {
 /// edge is a per-SESSION clock — so they live on `PlayerScreen` and are stepped from its `Tick`,
 /// exactly where [`step`](Self::step)'s doc says they must be.
 pub struct HudMotion {
+    pub(super) presentation: super::presentation::Presentation,
     pub(super) pop: RowPop,
     /// An open section's own buttons' focus pop ([`super::geometry::GROUP_SECTION`]), one spring per button
     /// (the pop the Info card's buttons have always had). It is stepped while the screen focuses `GROUP_SECTION`
@@ -217,6 +218,7 @@ fn faded(spring: &PopoverMotion) -> bool {
 impl HudMotion {
     pub fn new() -> Self {
         Self {
+            presentation: Default::default(),
             pop: RowPop::new(),
             section_pop: RowPop::new(),
             title_clock: plx_ui::marquee::Clock::new(),
@@ -357,6 +359,19 @@ impl HudMotion {
     /// every machine and its surfaces alike, so no fingerprint term is needed. The Chapters strip's Shelf is
     /// forgotten once its section has faded out.
     pub fn step_appear(&mut self, t: Tick, present: &mut PresentHandle<'_>) {
+        // The last draw owes a successor, including the frame landing exactly at rest.
+        if std::mem::take(&mut self.presentation.active) {
+            present.note(plx_machine::present::PresentEvent::Motion);
+        }
+        if plx_base::motion::reduced() {
+            for section in SECTIONS {
+                let open = self.wants & section.open_bit() != 0;
+                self.appear[section_index(section)] = PopoverMotion::at(if open { 1.0 } else { 0.0 });
+            }
+            self.page = PopoverMotion::at(if self.wants != 0 { 1.0 } else { 0.0 });
+            self.dismissed = [None; 2];
+            self.caption.settle();
+        }
         for (spring, dismissed) in self.appear.iter_mut().zip(self.dismissed) {
             if dismissed == Some(t.ms) {
                 present.note(plx_machine::present::PresentEvent::Motion);
@@ -517,8 +532,13 @@ impl HudMotion {
         if !live {
             self.preview.release();
         }
-        self.preview.motion.step_live(live, now);
-        self.spring.step(scrub_ns, now);
+        let reduced = plx_base::motion::reduced();
+        self.preview.motion.step_with_motion(live, now, reduced);
+        if reduced {
+            self.spring = KnobSpring::new();
+        } else {
+            self.spring.step(scrub_ns, now);
+        }
         let f = (focus == GROUP_ROW)
             .then(|| usize::try_from(btn).ok())
             .flatten()
@@ -566,19 +586,32 @@ impl HudMotion {
         self.play_at = Some(at);
     }
 
-    pub fn reset_title(&self) {
+    /// Sample after drawing the visible HUD. Never count dwell or the playback clock.
+    pub fn visual_motion_active(&self, now: u32) -> bool {
+        let moving = |spring: &PopoverMotion| !spring.held() && !spring.settled();
+        self.presentation.active
+            || self.presentation.bar_drawn && (self.preview.motion.changing(now) || self.spring.busy(now))
+            || self.presentation.mounted && !self.dismissed.contains(&Some(now))
+                && (moving(&self.page) || self.appear.iter().any(moving))
+    }
+
+    /// The player calls this on hidden frames and session reset.
+    pub fn reset_title(&mut self) {
+        if self.presentation.mounted {
+            self.presentation = Default::default();
+        }
         self.title_clock.release();
     }
 
     pub fn note_transport(&mut self, now: u32, started: Option<bool>, paused: bool) {
         if started != Some(true) {
-            self.reset_title();
+            self.title_clock.release();
             self.play_at = None;
             self.pause_seen = None;
             return;
         }
         if !paused {
-            self.reset_title();
+            self.title_clock.release();
         }
         if self.pause_seen == Some(true) && !paused {
             self.play_at = Some(now);

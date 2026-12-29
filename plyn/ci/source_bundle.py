@@ -22,6 +22,7 @@ ROOT_FILES = {'Makefile', 'LICENSE', 'LICENSING.md', 'THIRD-PARTY-NOTICES.md',
               'TRADEMARKS.md', '.gitignore', '.gitmodules', 'AGENTS.md', 'CLAUDE.md'}
 ROOT_DIRS = {'src', 'include', 'rust-modules', 'assets', 'ci', 'tools', 'docs', 'tests', 'licenses', 'locales', '.agents', 'mk', 'tizen', 'store'}
 PKG_FILES = {'OFL.txt', 'OFL-subtitle-fonts.txt', 'appfont.ttf', 'appfont-bold.ttf', 'appfont-cjk.ttf', 'appfont-emoji.ttf', 'le-roots.pem', 'plyn-roots.pem',
+             'inter-regular.otf', 'inter-medium.otf', 'inter-semibold.otf', 'inter-bold.otf', 'inter-black.otf',
              'appfont-arabic.ttf', 'appfont-arabic-bold.ttf', 'appfont-hebrew.ttf', 'appfont-hebrew-bold.ttf',
              'subfont-arimo-bold.ttf', 'subscene-day.jpg', 'subscene-night.jpg', 'subscene-dusk.jpg',
              'appinfo.json', 'icon.png', 'icon160.png', 'icon320.png', 'icon400.png',
@@ -85,7 +86,6 @@ def allowed(name):
                 (len(p.parts) == 4 and p.parts[1:3] == ('fonts', 'subs') and
                  (p.suffix == '.ttf' or p.name == 'manifest.json')) or
                 (len(p.parts) == 4 and p.parts[1] == 'resources' and p.name == 'appinfo.json') or
-                re.fullmatch(r'pkg/fit/[0-9]+-[0-9]{3}t?\.ttf', name) is not None or
                 name in {'pkg/spool/icon.png', 'pkg/spool/largeIcon.png', 'pkg/spool/splash.png',
                          'pkg/dev/icon.png', 'pkg/dev/largeIcon.png',
                          'pkg/nightly/icon.png', 'pkg/nightly/largeIcon.png'})

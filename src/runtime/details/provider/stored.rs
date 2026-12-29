@@ -54,6 +54,26 @@ fn caption(raw: &str, limit: usize, fallback: &str) -> String {
     display(raw, limit, fallback)
 }
 
+// Number only collisions in the safe text the viewer sees. Sort references so
+// the list, focus and selection still follow the server's original positions.
+fn distinguish_copies(tracks: &mut [Track]) {
+    // positive() already requires canonical decimal IDs. Length then digits
+    // gives the exact numeric order, even beyond floating-point precision.
+    fn key(track: &Track) -> (&str, &str, usize, &str) {
+        (&track.label, &track.detail, track.id.len(), &track.id)
+    }
+
+    let mut ranked: Vec<_> = tracks.iter_mut().collect();
+    ranked.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
+    for group in ranked.chunk_by_mut(|a, b| a.label == b.label && a.detail == b.detail) {
+        if group.len() > 1 {
+            for (i, track) in group.iter_mut().enumerate() {
+                track.detail.insert_str(0, &format!("Copy {} · ", i + 1));
+            }
+        }
+    }
+}
+
 pub(in crate::runtime::details) async fn list(client: &Client, who: &Session, file: &str)
     -> client::Result<Inventory> {
     if !positive(file) { return Err(Error::invalid()) }
@@ -84,6 +104,7 @@ pub(in crate::runtime::details) async fn list(client: &Client, who: &Session, fi
             label: caption(&row.release_name, 80, "Subtitle"), detail: parts.join(" · "),
         });
     }
+    distinguish_copies(&mut tracks);
     Ok(Inventory { owner: who.clone(), file: file.into(), tracks })
 }
 
@@ -123,6 +144,40 @@ mod tests {
         }
         let found = read(&mut f, 200, data).unwrap();
         assert_eq!(found.tracks.iter().map(|t| t.language.as_str()).collect::<Vec<_>>(), ["en", "und", "mul"]);
+    }
+
+    #[test]
+    fn stored_copy_numbers_follow_exact_ids_after_reversal() {
+        let mut f = Fixture::new(viewer());
+        let row = fixture()["subtitles"][0].clone();
+        let make = |id: &str, label: &str, sdh: bool| {
+            let mut item = row.clone();
+            item["id"] = id.into();
+            item["release_name"] = label.into();
+            item["hearing_impaired"] = sdh.into();
+            item
+        };
+        // These adjacent IDs round to the same f64. The first is the larger.
+        let mut cases = [
+            (make("9007199254740996", "Festival", false), "Festival", "Copy 2 · English · example · SRT"),
+            (make("8", "Festival", true), "Festival", "English · SDH · example · SRT"),
+            (make("9007199254740995", "Festival", false), "Festival", "Copy 1 · English · example · SRT"),
+            (make("7", "Encore", false), "Encore", "English · example · SRT"),
+            // Distinct unsafe names collapse to the same safe label.
+            (make("10", "bad/name", false), "Subtitle", "Copy 2 · English · example · SRT"),
+            (make("9", "bad:name", false), "Subtitle", "Copy 1 · English · example · SRT"),
+        ];
+        for _ in 0..2 {
+            let rows: Vec<_> = cases.iter().map(|(item, _, _)| item).collect();
+            let inventory = read(&mut f, 200, json!({"subtitles":rows})).unwrap();
+            assert_eq!(inventory.tracks.len(), cases.len());
+            for (track, (item, label, detail)) in inventory.tracks.iter().zip(&cases) {
+                assert_eq!(track.id, item["id"].as_str().unwrap());
+                assert_eq!(track.label, *label);
+                assert_eq!(track.detail, *detail);
+            }
+            cases.reverse();
+        }
     }
 
     #[test]

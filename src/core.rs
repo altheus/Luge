@@ -20,6 +20,8 @@ enum In {
     Show(Open, usize, bool),
     Foreground(bool, bool),
     Event(Event),
+    #[cfg(feature = "player")]
+    ReaderStopped { final_close: bool },
     Group(Value),
     #[cfg(feature = "player")]
     Retry(Value),
@@ -113,6 +115,8 @@ impl Core {
     }
     pub fn event(&self, event: &Event) { enqueue(&self.tx, In::Event(event.clone())); }
     #[cfg(feature = "player")]
+    pub(crate) fn reader_stopped(&self, final_close: bool) { enqueue(&self.tx, In::ReaderStopped { final_close }); }
+    #[cfg(feature = "player")]
     pub fn foreground(&self, visible: bool, free: bool) { enqueue(&self.tx, In::Foreground(visible, free)); }
     #[cfg(feature = "player")]
     pub fn retry(&self, offer: &plxnative_modules::host::Recovery) {
@@ -129,6 +133,15 @@ impl Core {
         };
         enqueue(&self.tx, In::Group(json!({"order":order, "name":name, "seconds":seconds})));
     }
+}
+
+// Keep the bounded shutdown wait open while the reader stops.
+struct ReaderPending;
+impl ReaderPending {
+    fn new() -> Self { OPEN.fetch_add(1, SeqCst); Self }
+}
+impl Drop for ReaderPending {
+    fn drop(&mut self) { OPEN.fetch_sub(1, SeqCst); }
 }
 
 fn enqueue<T>(tx: &Sender<T>, event: T) {
@@ -169,7 +182,11 @@ fn preference(key: &str, value: Option<&str>) {
 
 /// Reduce Motion on this television.
 const STILL: &str = "luge-reduce-motion-v1";
-fn still(value: Option<&str>) { crate::draw::STILL.store(value == Some("1"), std::sync::atomic::Ordering::Relaxed) }
+fn still(value: Option<&str>) {
+    let reduced = value == Some("1");
+    crate::draw::STILL.store(reduced, std::sync::atomic::Ordering::Relaxed);
+    plx_base::motion::set_reduced(reduced);
+}
 
 /// Force Audio Passthrough. The empty value means it has never been chosen.
 static PASSTHROUGH: Mutex<String> = Mutex::new(String::new());
@@ -194,6 +211,7 @@ struct Loop {
     timers: BTreeMap<(Instant, u64), ()>,
     socket: crate::socket::Socket,
     remote: Option<Remote>,
+    retiring: Option<ReaderPending>,
 }
 
 impl Loop {
@@ -278,6 +296,13 @@ impl Loop {
             if requests.is_empty() { break }
             for output in requests { self.from_phone(output); }
         }
+        // Cover the short gap before the native receipt or its timeout.
+        // Release only after the resulting HTTP work has been dispatched.
+        if self.native.films.borrow().desk.waiting_for_reader() {
+            self.retiring.get_or_insert_with(ReaderPending::new);
+        } else {
+            self.retiring = None;
+        }
     }
 
     fn receive(&mut self, event: In, at: Instant) {
@@ -290,11 +315,18 @@ impl Loop {
             In::Foreground(visible, free) => {
                 films.borrow_mut().foreground(clock, visible, free);
                 self.driver.action(Action::two("profileVisibility", visible, free));
+                if !visible { self.driver.background(); }
             }
             #[cfg(feature = "player")]
             In::Retry(intent) => { self.native.film(intent); }
             In::Group(press) => films.borrow_mut().group_press(clock, &press),
             In::Event(event) => films.borrow_mut().event(clock, &event),
+            #[cfg(feature = "player")]
+            In::ReaderStopped { final_close } => {
+                let mut films = films.borrow_mut();
+                if final_close { films.desk.readers_gone(); } else { films.desk.reader_stopped(); }
+                films.tick(clock);
+            }
             In::Socket(event) => films.borrow_mut().socket(clock, event.key, &event.news),
             In::Phone(message) => self.native.phones.borrow_mut().heard(message, at),
             In::Fetched(Recipient::Phone(id), answer) => {
@@ -348,10 +380,12 @@ impl Loop {
 
 fn run(store: Store, rx: Receiver<In>, events: Sender<In>, pages: Sender<Message>, orders: Sender<Command>, prompt: crate::prompt::Prompt) {
     let native = Native::new(store, prompt);
+    #[cfg(feature = "player")]
+    native.films.borrow_mut().desk.use_reader_receipts();
     let driver = Driver::new(native.clone(), pages.clone());
     Loop {
         native, driver, ask: askers(events.clone()), events, pages, orders,
-        timers: BTreeMap::new(), socket: Default::default(), remote: None,
+        timers: BTreeMap::new(), socket: Default::default(), remote: None, retiring: None,
     }.listen(rx);
 }
 

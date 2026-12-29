@@ -53,6 +53,7 @@ impl Driver {
                 entry, browse, details,
             }
         });
+        ui.bind_room_player(&owners.play);
         let home = Rc::downgrade(&owners);
         ui.bind_recent(move |who| home.upgrade().map(|o| o.browse.recent_home_rails(who)).unwrap_or_default());
         Self { owners, tasks, ui, io, out }
@@ -103,6 +104,8 @@ impl Driver {
         }
     }
 
+    pub fn background(&self) { self.ui.cancel_room(); }
+
     pub fn wire(&self, message: &Value) { self.owners.phone.wire(message); }
 
     pub fn film(&self, message: &Value) {
@@ -143,7 +146,9 @@ impl Driver {
             Effect::Action(name, args) => self.action(Action { name, args }),
             Effect::Play(who, item, start, choices) => c.play.start(who, item, start, choices),
             Effect::PlayReady(who, item, start, choices, watch) => c.play.start_ready(who, item, start, choices, watch),
+            Effect::ShuffleReady(who, pick, watch, count) => c.play.start_shuffle(who, pick, watch, count),
             Effect::Forget => {
+                self.ui.cancel_room();
                 c.entry.forget();
                 c.phone.forget();
                 c.play.forget();
@@ -153,7 +158,10 @@ impl Driver {
                 c.details.forget();
             }
             Effect::Bar => c.browse.bar(),
-            Effect::RestrictViewer => c.entry.restrict_viewer(),
+            Effect::RestrictViewer => {
+                crate::perf::reset();
+                c.entry.restrict_viewer();
+            }
             Effect::PhonesAway => c.phone.away(),
             Effect::PhonesFor => {
                 if c.entry.allows_phone_rebind() { c.phone.viewer_for(); }

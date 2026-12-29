@@ -546,3 +546,106 @@ fn late_home_mark_play_protects_a_newer_popped_title() {
     tv.pages("");
     assert_eq!(global_play(&mut tv, &details, None), 93.0);
 }
+
+#[test]
+fn home_followup_two_delayed_unwatches_survive_an_older_read_in_either_order() {
+    for reverse in [false, true] {
+        let mut tv = Tv::new();
+        let layout = json!({"sections":[{"id":"recent","title":"Recent","section_type":"latest"}]});
+        let mut items = vec![];
+        for id in ["a", "b", "c"] {
+            let mut item = episode(id)["items"][0].clone();
+            item["content_id"] = json!(id);
+            item["series_id"] = json!(format!("series-{id}"));
+            item["user_data"] = json!({"played":true,"duration_seconds":900,"position_seconds":64});
+            items.push(item);
+        }
+        let reply = json!({"items":items});
+        tv.show("rails", "home");
+        tv.answer("/images/capabilities", json!({}));
+        tv.answer("/home/layout", layout.clone());
+        tv.answer("/home/sections/recent/items", reply.clone());
+        tv.last("rails");
+        let a = tv.request_unwatch("a");
+        let b = tv.request_unwatch("b");
+        // A new visit paints the old cache while its own item read is in flight.
+        tv.show("rails", "home");
+        tv.answer("/home/layout", layout);
+        let read = tv.fetch("/home/sections/recent/items");
+        tv.last("rails");
+        let visit = tv.app.ui.visit();
+        let check = |frame: Value, watched: [bool; 3]| {
+            let cards = frame["rows"][0]["cards"].as_array().unwrap();
+            assert_eq!(cards.len(), 3);
+            for (i, id) in ["a", "b", "c"].iter().enumerate() {
+                assert_eq!(cards[i]["id"], *id);
+                assert_eq!(cards[i]["watched"], watched[i]);
+            }
+        };
+        let (first, last) = if reverse { (b, a) } else { (a, b) };
+        tv.f.reply(first, json!({"ok":null}));
+        check(tv.last("rails"), [reverse, !reverse, true]);
+        tv.f.reply(last, json!({"ok":null}));
+        check(tv.last("rails"), [false, false, true]);
+        tv.f.answer(read, 200, reply);
+        check(tv.last("rails"), [false, false, true]);
+        assert_eq!(tv.app.ui.visit(), visit);
+    }
+}
+
+#[test]
+fn home_recheck_current_reply_cannot_retire_a_newer_press_before_back() {
+    for (first, last) in [("e", "e"), ("s", "e"), ("e", "s")] {
+        for newest_first in [false, true] {
+            let mut tv = Tv::new();
+            show_rewatch(&mut tv, 64, true);
+            let ui = tv.app.ui.clone();
+            let who = ui.session().unwrap();
+            let cards = ui.cards(&who).unwrap();
+            // The series is selectable elsewhere. Only its episode is on Home.
+            let series = json!({"Id":"s","Type":"Series","Name":"Show","UserData":{"Played":true}});
+            cards.borrow_mut().card(&series, false, false).unwrap();
+            let older = tv.request_unwatch(first);
+            let newer = tv.request_unwatch(last);
+            if newest_first {
+                tv.f.reply(newer, json!({"ok":null}));
+                // Hold the queued redraw, so the older reply is also current.
+                tv.pages("");
+                tv.f.reply(older, json!({"ok":null}));
+                assert!(ui.take().is_none(), "a superseded press requested another redraw");
+            } else {
+                tv.f.reply(older, json!({"ok":null}));
+                assert!(ui.take().is_none(), "an older current reply must not publish");
+                assert_eq!(tv.app.cached_home_rails(&who).unwrap()[0]["items"][0]["UserData"]["Played"], true);
+                assert_eq!(cards.borrow().latest("e").unwrap().unwrap()["UserData"]["Played"], true);
+                // The newer confirmation now takes the delayed Home path.
+                tv.show("rails", "home");
+                assert_eq!(tv.last("rails")["rows"][0]["cards"][0]["watched"], true);
+                let visit = ui.visit();
+                tv.f.reply(newer, json!({"ok":null}));
+                assert_eq!(tv.last("rails")["rows"][0]["cards"][0]["watched"], false);
+                assert_eq!(ui.visit(), visit);
+            }
+            assert_eq!(tv.app.cached_home_rails(&who).unwrap()[0]["items"][0]["UserData"]["Played"], false);
+            assert_eq!(cards.borrow().latest("e").unwrap().unwrap()["UserData"]["Played"], false);
+        }
+    }
+}
+
+#[test]
+fn home_recheck_uncached_current_mark_still_updates_the_selected_card() {
+    let mut tv = Tv::new();
+    show_rewatch(&mut tv, 64, true);
+    let who = tv.app.ui.session().unwrap();
+    let cards = tv.app.ui.cards(&who).unwrap();
+    let other = json!({"Id":"other","SeriesId":"s","Type":"Episode","Name":"Other","UserData":{"Played":true}});
+    cards.borrow_mut().card(&other, false, false).unwrap();
+    let held = tv.request_unwatch("e");
+    let uncached = tv.request_unwatch("other");
+    tv.f.reply(uncached, json!({"ok":null}));
+    assert_eq!(cards.borrow().latest("other").unwrap().unwrap()["UserData"]["Played"], false);
+    tv.redraw_after_unwatch();
+    assert_eq!(tv.last("rails")["rows"][0]["cards"][0]["watched"], true);
+    tv.f.reply(held, json!({"ok":null}));
+    assert_eq!(tv.last("rails")["rows"][0]["cards"][0]["watched"], false);
+}

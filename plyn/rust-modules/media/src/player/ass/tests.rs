@@ -2248,6 +2248,85 @@ fn native_a_text_script_past_the_whole_script_bound_renders_through_its_windows(
 
 mod synth;
 
+/// Sample both real engines at the same paused clock. The upper is text only.
+/// The authored sign retains its own colour and coverage before overlay gain.
+#[test]
+#[ignore = "requires the pinned native host libass artifact and packaged fonts"]
+fn native_caption_pair_seek_keeps_authored_alpha_and_independent_text() {
+    use crate::player::text_ass::{upper_script, TextDialect};
+    use crate::player::text_style::TextStyle;
+
+    let sign = r"{\an7\pos(20,120)\c&HFF0000&\alpha&H80&\p1}m 0 0 l 40 0 40 40 0 40";
+    let lower = script(&format!(
+        "Dialogue: 0,0:01:14.00,0:01:16.00,Default,,0,0,0,,{sign}\n"
+    ));
+    let upper = upper_script("1\n00:01:14,000 --> 00:01:15,000\nAbove\n", TextDialect::Srt);
+    let mut bottom = Engine::default();
+    let mut top = super::upper::UpperRenderer::default();
+    assert!(top.embedded(&lower, TextStyle::default(), 74023).is_none());
+    let mut original = None;
+    for (at, below, above) in [
+        (73999, false, false),
+        (74023, true, true),
+        (75000, true, false),
+        (76000, false, false),
+        (74023, true, true),
+    ] {
+        let a = render(&mut bottom, &lower, at);
+        assert_eq!(pixel(&a, 35, 135), if below { [0, 0, 127, 127] } else { [0; 4] });
+        let (b, validity) = top.render(&upper, TextStyle::default(), at);
+        assert_eq!(b.error, None);
+        assert!(validity.contains(at));
+        assert_eq!(!b.rects.is_empty(), above);
+        assert!(b.rects.iter().all(|r| b.output_edges(r).3 < 540.0));
+        if above {
+            let pair = (canvas(&a), canvas(&b));
+            if let Some(first) = &original {
+                assert!(first == &pair, "backward seek must restore both pixel masks");
+            } else {
+                original = Some(pair);
+            }
+        }
+    }
+}
+
+/// The order already contains range-adjusted RGB. Check the actual Inter fill
+/// before upload, including alpha, with no outline, box or shadow behind it.
+#[test]
+#[ignore = "requires the pinned native host libass artifact and packaged fonts"]
+fn native_caption_ordered_hdr_text_preserves_independent_coverage() {
+    use crate::player::{text_ass, text_style::TextStyle};
+    use spool_handoff::{Paint, SubtitleLook};
+
+    let text = text_ass::script_from_srt("1\n00:01:14,000 --> 00:01:16,000\nMMMM\n");
+    let mut engine = Engine::default();
+    for level in [255, 128] {
+        let style = TextStyle::ordered(SubtitleLook {
+            size_px: 54, gap_px: 90, top: false,
+            text: Paint { rgb: [level; 3], alpha: 128 },
+            outline: None, shadow: false, boxed: None,
+        }, None);
+        let source = Arc::new(Source {
+            id: next_source_id(), revision: 1, origin: Origin::Text(style),
+            content: Content::Script {
+                bytes: text.assemble(&style).into_bytes().into(), fonts: Arc::from([]),
+            },
+        });
+        for (at, visible) in [(74023, true), (76000, false), (74500, true)] {
+            let frame = engine.render(&job(&source, at, 1920, 1080, 1920, 1080)).frame;
+            assert_eq!(frame.error, None);
+            assert_eq!(!frame.rects.is_empty(), visible);
+            if visible {
+                let fill = frame.rects.iter().flat_map(|r| r.rgba.chunks_exact(4))
+                    .max_by_key(|px| px[3]).unwrap();
+                assert!(fill[3].abs_diff(128) <= 1);
+                let expected = if level == 255 { 128 } else { 64 };
+                assert!(fill[..3].iter().all(|c| c.abs_diff(expected) <= 1), "{fill:?}");
+            }
+        }
+    }
+}
+
 /// A paused playhead whose subtitle offset moves both ways (2 s cues back to back: 20-22, 22-24,
 /// 24-26): every new clock gets the frame for ITS cue, whatever the worker was doing (an
 /// ahead render armed by the previous frame, or nothing) when the offset changed.

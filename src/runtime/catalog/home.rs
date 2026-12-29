@@ -4,12 +4,28 @@ use crate::store::Store;
 use serde_json::{json, Value};
 use std::{collections::HashMap, rc::{Rc, Weak}};
 
+// One reply may cover a series and its episodes. Keep their identities even
+// when a layout edit hides the row while a write is in flight.
+struct PendingMark {
+    targets: Vec<(String, Option<String>)>,
+    ticket: Rc<()>,
+}
+
 struct Snapshot {
     owner: String,
     rows: Vec<Value>,
     read_ms: Option<i64>,
-    pending_mark: Option<Rc<()>>,
+    pending_marks: Vec<PendingMark>,
     marked_during: Option<u64>,
+}
+
+impl Snapshot {
+    fn retire_conflicts(&mut self, change: &super::episodes::WatchMark) {
+        self.pending_marks.retain(|pending| {
+            Rc::weak_count(&pending.ticket) != 0 && !pending.targets.iter()
+                .any(|(id, series)| change.includes(id, series.as_deref()))
+        });
+    }
 }
 
 #[derive(Default)]
@@ -30,20 +46,30 @@ impl HomeCache {
         self.cached(who)
     }
 
-    // A replacement snapshot or a new edit retires a delayed confirmation,
-    // even if the new item has the same ID, position and read time.
+    // A newer press supersedes only overlapping writes in this snapshot.
     pub(crate) fn prepare_mark(&mut self, who: &Value, change: &super::episodes::WatchMark) -> Option<Weak<()>> {
-        let matches = self.cached(who)?.iter().flat_map(|row| list(&row["items"]))
-            .any(|item| change.includes(text(&item["Id"]), item["SeriesId"].as_str()));
-        if !matches { return None }
-        let ticket = self.0.as_mut()?.pending_mark.insert(Rc::new(()));
-        Some(Rc::downgrade(ticket))
+        if !self.owns(who) { return None }
+        let s = self.0.as_mut()?;
+        s.retire_conflicts(change);
+        let mut targets = Vec::new();
+        for item in s.rows.iter().flat_map(|row| list(&row["items"])) {
+            let id = text(&item["Id"]);
+            let series = item["SeriesId"].as_str();
+            if change.includes(id, series) {
+                targets.push((id.to_owned(), series.map(str::to_owned)));
+            }
+        }
+        if targets.is_empty() { return None }
+        let ticket = Rc::new(());
+        let reply = Rc::downgrade(&ticket);
+        s.pending_marks.push(PendingMark { targets, ticket });
+        Some(reply)
     }
 
     fn edit(&mut self, who: &Value) -> Option<&mut Snapshot> {
         if !self.owns(who) { return None }
         let snapshot = self.0.as_mut()?;
-        snapshot.pending_mark = None;
+        snapshot.pending_marks.clear();
         snapshot.marked_during = None;
         Some(snapshot)
     }
@@ -53,9 +79,13 @@ impl HomeCache {
     }
 
     pub(crate) fn mark(&mut self, who: &Value, change: &super::episodes::WatchMark, read: Option<u64>) {
-        if let Some(s) = self.edit(who) {
+        if !self.owns(who) { return }
+        if let Some(s) = &mut self.0 {
+            s.retire_conflicts(change);
             change.apply_rails(&mut s.rows);
-            s.marked_during = read;
+            // A current-page confirmation has no ticket of its own. It
+            // cannot retire protection for another change in this read.
+            s.marked_during = read.or(s.marked_during);
         }
     }
 
@@ -117,7 +147,7 @@ impl HomeCache {
         let rows = layout::arrange_home_rails(&incoming, &layout::read_local(store, who), false);
         self.0 = Some(Snapshot {
             owner: home_rails_key(who), rows: rows.clone(), read_ms: Some(now_ms),
-            pending_mark: None, marked_during: None,
+            pending_marks: Vec::new(), marked_during: None,
         });
         rows
     }

@@ -106,7 +106,10 @@ impl Devices {
     }
     pub fn tick(&mut self, now: u64, mut play: Option<&mut Play>, desk: &mut Desk) {
         let mut order = None;
-        if let Some(v) = self.viewer.as_mut() {
+        if play.as_ref().is_some_and(|p| p.in_room()) {
+            if let Some(v) = self.viewer.as_mut() { v.wake = None; }
+            order = play.as_ref().map(|p| p.order_id.as_str());
+        } else if let Some(v) = self.viewer.as_mut() {
             v.wake = None;
             if self.visible && !v.disabled {
                 v.tick(now, self.free, play.as_deref_mut(), desk);

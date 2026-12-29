@@ -146,6 +146,7 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
         plx_telemetry::telemetry::session::tick(matches!(app.route(), AppArg::Player));
         self.pace = app.frame_pacing.then(app.frame.pacer.begin);
         self.fr = begin_product_frame(app);
+        super::spool::begin_measurement(app);
         let fr = &mut self.fr;
         app.instr.mark(plx_base::diag::heartbeat::Phase::Top); // also starts the visit's hang interval
         // The frame index the LANDING SCHEDULE stamps against (§3.3 step 3, `plx_machine::landgate`),
@@ -1084,6 +1085,8 @@ unsafe fn present_and_swap(app: &mut App, fr: &mut Frame, pace: Option<u64>) {
         #[cfg(any(feature = "sim", feature = "devtriggers"))]
         let shot_last_change = app.pages.present.last_change_ms();
         let (_vx, _vy, _vw, _vh) = draw(app, fr);
+        super::spool::launch::overlay(app);
+        let measurement = super::spool::after_draw(app, fr.player, fr.now);
         app.runtime.bridge(&mut app.bridge).observe_plex_visual_inputs(&mut app.pages.present);
         plx_machine::motion::report::collect_into(&mut app.pages.present, fr.now);
         app.instr.mark(plx_base::diag::heartbeat::Phase::Draw); // draw
@@ -1165,6 +1168,9 @@ unsafe fn present_and_swap(app: &mut App, fr: &mut Frame, pace: Option<u64>) {
             // the swap that commits it. One latched bool unarmed.
             app.platform.diag.request();
             app.surface.swap();
+        }
+        if let Some(frame) = measurement {
+            super::spool::submitted(app, frame, plx_base::clock::monotonic_now());
         }
         app.window_activity.presented(fr.player);
         // dev diagnostic, OFF unless `/tmp/plxnative-eglage` was present at boot: re-ask EGL for
@@ -1264,6 +1270,12 @@ pub(crate) unsafe fn ingest(app: &mut App, fr: &mut Frame) {
 }
 
 unsafe fn drain_sdl(app: &mut App, fr: &mut Frame) {
+    if let Some(spool) = app.spool.as_mut().filter(|s| !s.boot_events.is_empty()) {
+        for event in std::mem::take(&mut spool.boot_events) {
+            app.ev = event;
+            ingest_sdl_event(app, fr);
+        }
+    }
     while app.surface.poll(&mut app.ev) {
         ingest_sdl_event(app, fr);
     }
@@ -1416,7 +1428,14 @@ unsafe fn ingest_host_event(app: &mut App, fr: &mut Frame, event: HostEvent,
         // The window gate, telemetry's crash steps and session, and the tape (below) are all
         // SDL-coded: they read the event type this edge arrived as.
         let code = edge.sdl_code();
+        let was_visible = app.window_activity.allow_present(true);
         app.window_activity.event(code);
+        if !app.window_activity.allow_present(true) {
+            super::spool::launch::cancel(app);
+        }
+        if was_visible != app.window_activity.allow_present(true) {
+            super::spool::check_window(app);
+        }
         plx_telemetry::telemetry::window::lifecycle(code, playing);
         // Release health: the foreground edge begins a session (the background edge ends it in
         // `host_background`, after the player's park; `telemetry::session`, consent-gated inside,
@@ -1672,6 +1691,7 @@ unsafe fn ingest_key(app: &mut App, press: KeyPress) {
     // ones that forward them to a screen's own `move_focus`/`key`, and the modal
     // panels and the CH▲/CH▼ pager, which still spell their own key tests.
     let key = classify(sym, wcode);
+    let received = super::spool::received(app, key);
     if key != Key::PointerHidden && super::spool::page_key(app, sym, wcode, state) {
         return;
     }
@@ -1746,6 +1766,7 @@ unsafe fn ingest_key(app: &mut App, press: KeyPress) {
             // looks like a lost key-up and springs back without activating.
             let ok = is_ok(sym);
             if ok || admit_held_repeat(&mut app.modal_repeat, &app.pages, tree_tick.ms) {
+                super::spool::direction(app, received, tree_tick.ms);
                 app.inputs.push(super::bridge::key_input(sym, wcode, state, tree_tick, plx_machine::machine::Source::Sdl));
             }
             return;
@@ -1846,6 +1867,7 @@ unsafe fn ingest_key(app: &mut App, press: KeyPress) {
         if held_direction_takes(app, key, press.pair(), plx_machine::machine::Edge::Down, tree_tick.ms) {
             return;
         }
+        super::spool::direction(app, received, tree_tick.ms);
         // Ingress already resolved the driver's repeat-marked fresh press.
         let state = if ordered_player_key { state & !0x100 } else { state };
         app.inputs.push(super::bridge::key_input(sym, wcode, state, tree_tick, plx_machine::machine::Source::Sdl));
@@ -2076,6 +2098,9 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         return;
     }
     let et = rd_u32(&app.ev, 0);
+    if et == 0x200 { // SDL_WINDOWEVENT: recheck the actual window after hide or restore.
+        super::spool::check_window(app);
+    }
     // The IME's pre-edit is input like a key: the activity that keeps a release-health session open
     // (`telemetry::session`; consent-gated inside, a no-op while crash reports are off).
     if is_input_event(et) { plx_telemetry::telemetry::session::input(); }
@@ -4898,7 +4923,7 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
                         let gain = plx_media::route::overlay_gain(&player.session, source_hdr);
                         plx_ui::output_gain(gain, || {
                             pages.draw(&mut bridge, true);
-                            if let Some(host) = spool.as_ref() { host.draw_recovery(); }
+                            if let Some(host) = spool.as_ref() { host.draw_recovery(&player.session); }
                         });
                         // Skipped rather than drawn while one of the player's own panels is
                         // up — `More` carries this very panel's own toggle, and the panel's

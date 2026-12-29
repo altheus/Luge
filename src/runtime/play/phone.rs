@@ -26,8 +26,12 @@ pub(super) struct Info {
 
 impl Info {
     pub(super) fn new(who: &Session, item: &Value, now: u64) -> Self {
-        let picture = if item["Type"] == "Episode" { None } else { poster(image_url(who, item)) };
-        let due = picture.as_ref().map_or(0, |p| p.due(now));
+        // Use the viewer's known portrait immediately. A fresh series read is
+        // still due on the first authorised request. Never send an episode still.
+        let episode = item["Type"] == "Episode";
+        let art = if episode { &item["EpisodePosterUrl"] } else { item };
+        let picture = poster(image_url(who, art));
+        let due = if episode { 0 } else { picture.as_ref().map_or(0, |p| p.due(now)) };
         Self { source: None, picture, busy: false, retry: 0, due }
     }
 
@@ -75,7 +79,11 @@ impl Play {
                 let Ok(fresh) = result else { return };
                 if text(&fresh["Id"]) != key || (episode && fresh["Type"] != "Series") { return }
                 let now = play.ui.now();
-                info.picture = poster(image_url(&mine.who, &fresh));
+                info.picture = poster(image_url(&mine.who, &fresh)).or_else(|| {
+                    if !episode { return None }
+                    poster(image_url(&mine.who, &mine.item["EpisodePosterUrl"]))
+                        .filter(|art| art.until.is_none_or(|at| at > now))
+                });
                 info.due = info.picture.as_ref().map_or(now + 30 * MINUTE, |p| p.due(now));
                 info.source = Some(fresh);
             });

@@ -124,6 +124,10 @@ impl Entry {
             s.chooser_owner.take().filter(|_| !s.pad.active())
         };
         self.retire_child_pin_edit();
+        if self.state.borrow().managing.allowances {
+            self.ui.close();
+            return self.choose("Profile access changed.");
+        }
         // The sidebar can invalidate a pending read or the tiles already
         // on screen. Never replace a newer question or reuse adult tiles.
         if self.ui.current_panel() == 0 && chooser.is_some_and(|owner| owner == self.departure())

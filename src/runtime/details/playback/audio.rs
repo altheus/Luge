@@ -88,6 +88,7 @@ impl Watches {
     pub(crate) fn write_audio(self: &Rc<Self>, ui: &Ui, who: &Session, id: &str,
         choice: Option<(Value, i64)>) -> Shared<Result<()>>
     {
+        self.audio_revision.set(self.audio_revision.get().wrapping_add(1));
         let done = Shared::default();
         let previous = {
             let mut lanes = self.audio.borrow_mut();
@@ -121,4 +122,39 @@ impl Watches {
         });
         done
     }
+}
+
+// A fresh Watch only gives us the server's default. Reopen a saved pick
+// using its probe signature and ordinal when that default can be ambiguous.
+// The catalog, never the Watch response, supplies the preference scope.
+pub(crate) async fn replay(ui: &Ui, who: &Session, item: &Value, watch: &Value,
+    choices: &Value, cap: u32) -> Result<Option<i64>>
+{
+    use super::Error;
+    let cache = ui.watches();
+    let id = key(item);
+    if let Some(words) = cache.audio_refusal(who, item) { return Err(Error::Plain(words)) }
+    if !choices["audioIndex"].is_null() || who.temporary() || !matches_watch(item, watch) {
+        return Ok(None)
+    }
+    let Some(file) = super::select_playback_version(watch, choices, cap) else { return Ok(None) };
+    if !crate::silo::needs_audio_preference(file) { return Ok(None) }
+    if matches!(id, "" | "." | "..") || id.chars().any(char::is_control) { return Err(Error::invalid()) }
+    let revision = cache.audio_revision.get();
+    let path = format!("/audio-prefs/{}", crate::silo::encoded(id));
+    let reply = ui.client().get(who, path).await;
+    ui.client().check(who)?;
+    if revision != cache.audio_revision.get() { return Err(Error::Changed) }
+    let pref = match reply {
+        Ok(pref) => pref,
+        Err(e) if e.answered(404) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !matches_id(&pref["series_id"], id) || !matches_id(&pref["profile_id"], text(&who.fields()["profileId"])) {
+        return Err(Error::invalid())
+    }
+    // Legacy rows can predate signatures. A bare ordinal from another
+    // episode is not a stream ID on this one.
+    if pref["audio_track_index"] == -1 || pref["track_signature"].is_null() { return Ok(None) }
+    crate::silo::saved_sound(file, &pref).map(Some).ok_or(Error::Plain("Choose audio in Options."))
 }

@@ -2195,11 +2195,11 @@ mod classic_placement_tests {
 
     #[test]
     fn classic_more_panels_settle_where_they_always_did() {
-        // captured from the constants-placed panels (`CTRL_RIGHT - pw`, bottom 764): (right, bottom, width, height)
+        // Original Inter widths, retaining the classic anchors (`CTRL_RIGHT - pw`, bottom 764): (right, bottom, width, height)
         assert_eq!(
             settled(),
             [
-                ("root", [1824.0, 764.0, 470.0, 262.0]),
+                ("root", [1824.0, 764.0, 476.0, 262.0]),
                 ("quality page", [1824.0, 764.0, 440.0, 502.0]),
                 ("quality entry", [1824.0, 764.0, 440.0, 502.0]),
             ],

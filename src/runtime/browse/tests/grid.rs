@@ -565,3 +565,35 @@ fn unwatch_search_redraw_cannot_restore_the_original_result() {
     let current = cards.item("same", None).unwrap().unwrap();
     assert_eq!(current["UserData"]["PlaybackPositionTicks"], 0);
 }
+
+#[test]
+fn collection_panel_navigation_from_groups_pushes_the_selected_source() {
+    for (index, route) in [
+        (1, "collection:library_collection:1:7:Weekend"),
+        (3, "collection:user_collection:1:7:Weekend"),
+    ] {
+        let mut tv = Tv::new();
+        tv.show("grid", "collections:movies:1");
+        tv.reply("libraries", json!([{"id":1,"type":"movies"}]));
+        tv.reply("collections", json!([
+            {"id":"7","kind":"regular","name":"Weekend","group":"Studio","groupIndex":0},
+            {"id":"7","kind":"user_collection","name":"Weekend","group":"Mine","groupIndex":1}
+        ]));
+        tv.act("gridPill", &[json!("groups")]);
+        let panel = tv.last("panel");
+        assert_eq!(panel["lines"][0]["label"], "Studio");
+        assert_eq!(panel["lines"][2]["label"], "Personal · Mine");
+        assert_eq!(panel["lines"][index]["label"], "Weekend");
+        tv.choose(index);
+        let ui = &tv.app.ui;
+        // A direct Effect::Show can fetch the grid but leaves App::asked unset.
+        assert!(matches!(ui.take(), Some(Effect::Page(k, _, Value::Null)) if k == "panel"));
+        let Some(Effect::Page(kind, id, body)) = ui.take() else {
+            panic!("expected a renderer navigation request after closing Collections")
+        };
+        assert_eq!(kind, "go");
+        assert!(matches!(crate::view::Message::read(&kind, id, &body.to_string()).unwrap(),
+            crate::view::Message::Go((page, target)) if page == "grid" && target == route));
+        assert!(ui.take().is_none(), "must not also start a direct load");
+    }
+}

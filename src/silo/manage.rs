@@ -22,6 +22,9 @@ pub(super) enum Operation {
 
 fn editable(item: &Value) -> Result<Value> {
     let mut row = profile(item)?;
+    if let Some(age @ 1..=21) = item["max_advisory_age"].as_u64() {
+        row["maxAdvisoryAge"] = age.into();
+    }
     for (field, key) in [
         ("max_content_rating", "maxContentRating"), ("quality_preference", "qualityPreference"),
         ("subtitle_mode", "subtitleMode")

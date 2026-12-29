@@ -72,6 +72,7 @@ mod tests {
             Box::new(|| { let _ = crate::task::assert_may_block(const { &crate::task::BlockingLabel::new("PMS HTTP") }); }),
             Box::new(|| { crate::clock::vclock_ms(); }),
             Box::new(|| { crate::clock::vclock_us(); }),
+            Box::new(|| { crate::clock::monotonic_now(); }),
             Box::new(|| { crate::clock::wall_now(); }),
         ];
         for check in checks { assert!(catch_unwind(AssertUnwindSafe(check)).is_err()); }
@@ -80,6 +81,7 @@ mod tests {
         assert_eq!(executor.submit(|| 42).unwrap().wait_blocking().unwrap(), 42);
         assert_eq!(writer.submit_ticket(7).ok().unwrap().wait_blocking().unwrap(), 7);
         crate::clock::vclock_ms();
+        crate::clock::monotonic_now();
         crate::clock::wall_now();
     }
 }

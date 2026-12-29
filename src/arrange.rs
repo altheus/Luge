@@ -23,10 +23,21 @@ const EDIT: u8 = 1;
 const DONE: u8 = 2;
 const ROW: u8 = 3;
 
-pub struct Page { data: Arrange, at: At, editing: bool, slide: Move, shelves: Move, /** The pointer chose what has the focus: nothing moves under it. */ pointed: bool }
+struct RowMotion {
+    position: Move,
+    grab: Move,
+}
+impl RowMotion {
+    fn new(index: usize) -> Self {
+        Self { position: Move::at(index as f32 * STEP), grab: Move::at(0.0) }
+    }
+}
+
+pub struct Page { data: Arrange, motion: Vec<RowMotion>, at: At, editing: bool, slide: Move, shelves: Move, /** The pointer chose what has the focus: nothing moves under it. */ pointed: bool }
 impl Page {
     pub fn new(data: Arrange) -> Page {
-        let mut p = Page { at: At::Done, editing: false, slide: Move::at(0.0), shelves: Move::at(0.0), pointed: false, data };
+        let motion = (0..data.rows.len()).map(RowMotion::new).collect();
+        let mut p = Page { motion, at: At::Done, editing: false, slide: Move::at(0.0), shelves: Move::at(0.0), pointed: false, data };
         p.at = p.shelf();
         p
     }
@@ -44,6 +55,11 @@ impl Page {
         Did::Moved
     }
     fn follow(&mut self, now: Instant) {
+        // The move arrows are this editor's equivalent of holding a row.
+        for (i, row) in self.motion.iter_mut().enumerate() {
+            let held = self.editing && matches!(self.at, At::Row(n, What::Up | What::Down) if n == i);
+            row.grab.go_smooth(if held { 1.0 } else { 0.0 }, 160, now);
+        }
         if self.pointed { return }
         match self.at {
             At::Row(n, _) => {
@@ -101,11 +117,27 @@ impl Screen for Page {
         self.pointed = true;
         self.go(match part { SHELF => At::Shelf(n), EDIT => At::Edit, DONE => At::Done, _ => At::Row(n, [What::Up, What::Down, What::Eye][(part - ROW).min(2) as usize]) }, now)
     }
-    fn moving(&self, now: Instant) -> bool { self.slide.moving(now) || self.shelves.moving(now) }
+    fn moving(&self, now: Instant) -> bool { self.slide.moving(now) || self.shelves.moving(now)
+        || self.motion.iter().any(|r| r.position.moving(now) || r.grab.moving(now)) }
     fn renew(&mut self, data: Data, now: Instant) {
         let Data::Arrange(data) = data else { return };
         let was = match self.at { At::Row(n, what) => self.data.rows.get(n).map(|r| (r.id.clone(), n, what)), _ => None };
         let begun = self.at == At::Done && self.data.pages.is_empty() && !data.pages.is_empty();
+        // A save acknowledgement can arrive during another swap. Keep both
+        // trajectories by row identity, never by the slot now underneath.
+        let same_page = self.data.pages.iter().position(|p| p.on) == data.pages.iter().position(|p| p.on);
+        let mut previous: std::collections::HashMap<_, _> = self.data.rows.iter()
+            .map(|r| r.id.as_str()).zip(self.motion.drain(..)).collect();
+        self.motion = data.rows.iter().enumerate().map(|(i, row)| {
+            if same_page {
+                if let Some(mut m) = previous.remove(row.id.as_str()) {
+                    let target = i as f32 * STEP;
+                    if m.position.to != target { m.position.go_spring(target, 280, now) }
+                    return m;
+                }
+            }
+            RowMotion::new(i)
+        }).collect();
         self.data = data;
         self.editing &= self.edits();
         if let Some((id, n, what)) = was {
@@ -144,9 +176,20 @@ impl Screen for Page {
             put(&cut(&d.message, 1020.0, face(27, 400)), 680.0, TOP + 35.0, face(27, 400), white(0.6));
         }
         clip(X - 24.0, TOP - 24.0, 1130.0, FOOT - TOP + 24.0);
-        for (n, row) in d.rows.iter().enumerate() {
-            let y = TOP + STEP * n as f32 - self.slide.px(ui.now);
-            if (TOP - 130.0..FOOT).contains(&y) { self.row(ui, row, n, y, at) }
+        let by = self.slide.px(ui.now);
+        let swapping = self.motion.iter().any(|m| m.position.moving(ui.now));
+        let front = match self.at { At::Row(n, _) if swapping => Some(n), _ => None };
+        // During a crossing draw the selected row last. The opaque backing
+        // also masks hit targets behind a disabled arrow or a gap.
+        for n in (0..d.rows.len()).filter(|&n| Some(n) != front).chain(front) {
+            let Some(row) = d.rows.get(n) else { continue };
+            let y = TOP + self.motion[n].position.px(ui.now) - by;
+            if !(TOP - 130.0..FOOT).contains(&y) { continue }
+            if swapping {
+                fill(X, y, 1072.0, 104.0, 14.0, rgb(0, 0, 0));
+                spot(X, y, 1072.0, 104.0, WALL);
+            }
+            self.row(ui, row, n, y, at);
         }
         unclip();
         let notice = if !d.notice.is_empty() { &d.notice } else if self.editing { "Use arrows to move rows." } else { "A crossed eye means hidden." };
@@ -159,9 +202,20 @@ impl Page {
         let (a, room) = (if row.shown { 1.0 } else { 0.42 }, if self.editing { 750.0 } else { 930.0 });
         put(&cut(&row.title, room, face(32, 500)), 680.0, y + 14.0, face(32, 500), white(a));
         put(&cut(&row.detail, room, face(27, 400)), 680.0, y + 54.0, face(27, 400), white(0.6 * a));
+        let grab = if ui.away { 0.0 } else { self.motion[n].grab.now(ui.now) };
         let mut one = |what, x: f32, icon, can: bool| {
             if can { spot(x, y + 14.0, 76.0, 76.0, (ROW + what as u8, n)) }
-            let ink = key(x, y + 14.0, 76.0, at == Some(At::Row(n, what)), if can { 0.09 } else { 0.04 });
+            let on = at == Some(At::Row(n, what));
+            let inset = if on && what != What::Eye { (6.0 * (1.0 - grab)).round() } else { 0.0 };
+            let ink = if inset > 0.0 {
+                let side = 76.0 - inset * 2.0;
+                ring(x + inset, y + 14.0 + inset, side, side, 12.0);
+                fill(x + inset, y + 14.0 + inset, side, side, 12.0, rgb(237, 237, 237));
+                rgb(17, 17, 17)
+            } else { key(x, y + 14.0, 76.0, on, if can { 0.09 } else { 0.04 }) };
+            if !on && can && what != What::Eye && grab > 0.0 && self.motion[n].grab.to == 0.0 {
+                outline(x, y + 14.0, 76.0, 76.0, 12.0, 2.0, white(0.35 * grab), white(0.0));
+            }
             ui.icon(icon, x + 20.0, y + 34.0, 36, 36, faint(ink, if can { 1.0 } else { 0.28 }));
         };
         if self.editing {
@@ -185,6 +239,46 @@ mod tests {
     fn data(rows: &[&str]) -> Arrange {
         Arrange { pages: vec![Shelf { name: "Home".into(), on: true }], title: "Home".into(), about: String::new(), rows: rows.iter().map(|r| Shown { id: r.to_string(), title: r.to_string(), shown: true, detail: String::new() }).collect(), message: String::new(), notice: String::new(), note: String::new() }
     }
+    #[test]
+    fn grab_and_reorder_follow_identity_even_on_an_immediate_reverse() {
+        let (mut p, t) = (Page::new(data(&["a", "b"])), Instant::now());
+        let at = |ms| t + std::time::Duration::from_millis(ms);
+        for k in [Key::Right, Key::Ok, Key::Down] { p.key(k, t); }
+        assert!(p.motion[0].grab.moving(at(159)));
+        assert_eq!(p.motion[0].grab.now(at(160)), 1.0);
+        assert_eq!(p.key(Key::Ok, at(160)), Did::Call(Action::two("arrangeMove", "a", 1)));
+        p.renew(Data::Arrange(data(&["b", "a"])), at(160));
+        assert_eq!(p.motion[1].position.px(at(160)), 0.0);
+        assert_eq!(p.motion[0].position.px(at(160)), STEP);
+        let y = p.motion[1].position.px(at(230));
+        assert!(y > 0.0 && y < STEP && y.fract() == 0.0);
+        assert_eq!(p.motion[1].grab.now(at(230)), 1.0);
+        p.renew(Data::Arrange(data(&["b", "a"])), at(230));
+        assert_eq!(p.motion[1].position.px(at(230)), y);
+        assert_eq!(p.key(Key::Ok, at(230)), Did::Call(Action::two("arrangeMove", "a", -1)));
+        p.renew(Data::Arrange(data(&["a", "b"])), at(230));
+        assert_eq!(p.motion[0].position.px(at(230)), y);
+        assert_eq!(p.motion[0].position.px(at(2230)), 0.0);
+        assert!(!p.moving(at(2230)));
+    }
+
+    #[test]
+    fn pointer_grab_retargets_and_removed_rows_leave_no_motion() {
+        let (mut p, t) = (Page::new(data(&["a", "b"])), Instant::now());
+        p.key(Key::Right, t);
+        p.key(Key::Ok, t);
+        p.point((ROW + What::Down as u8, 0), false, t);
+        let mid = t + std::time::Duration::from_millis(80);
+        let lift = p.motion[0].grab.now(mid);
+        assert!(lift > 0.0 && lift < 1.0);
+        p.point((ROW + What::Eye as u8, 0), false, mid);
+        assert_eq!(p.motion[0].grab.now(mid), lift);
+        assert_eq!(p.motion[0].grab.to, 0.0);
+        p.renew(Data::Arrange(data(&[])), mid);
+        assert!(p.motion.is_empty());
+        assert!(!p.moving(mid));
+    }
+
     #[test]
     fn movement_keeps_the_row_id_and_signed_direction_separate() {
         let now = Instant::now();

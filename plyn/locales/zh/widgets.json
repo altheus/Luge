@@ -210,6 +210,7 @@
   "widgets.badge.sdh": "SDH",
   "widgets.badge.ad": "AD",
   "widgets.tracks.other_languages": "其他语言",
+  "widgets.tracks.secondary": "第二字幕",
   "widgets.tracks.search.open": "搜索字幕",
   "widgets.tracks.search.language": "语言",
   "widgets.tracks.search.results": "结果",

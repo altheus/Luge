@@ -76,7 +76,9 @@ impl Play {
                 dress["subtitle"] = at.into();
             }
         }
-        self.host.film(json!({"do":"dress", "n":run.n, "dress":dress}));
+        let mut reply = json!({"do":"dress", "n":run.n, "dress":dress});
+        if let Some(request) = message["savedRequest"].as_str() { reply["savedRequest"] = request.into(); }
+        self.host.film(reply);
     }
 
     // Pause and Info share one read for this film. After failure the next

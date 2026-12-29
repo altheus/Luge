@@ -13,7 +13,7 @@
 //!
 //! # The fallback chain, and why the unit of work is a RUN
 //!
-//! Inter carries 2853 codepoints — Latin, Cyrillic, Greek — and no Hangul, Kana or Han at all, so
+//! Inter carries 2852 codepoints — Latin, Cyrillic, Greek — and no Hangul, Kana or Han at all, so
 //! a Korean, Japanese or Chinese Plex library used to render as tofu end to end. SDL2_ttf 2.0.x
 //! has **no fallback-font API**: one `TTF_Font` is one face, and `TTF_RenderUTF8_Blended` draws
 //! whatever that one face has, box glyphs included. So the chain has to be built here, and
@@ -31,7 +31,7 @@
 //! surface before upload, while `text_cap_band` and `text_height` measure `"H"` via `glyph_band` /
 //! `TCACHE_CAP_MEMO` without creating a texture.
 //!
-//! **The chain, in order:** Inter (`appfont.ttf`) → the **bundled** `appfont-cjk.ttf` → the
+//! **The chain, in order:** Inter (`inter-regular.otf`) → the **bundled** `appfont-cjk.ttf` → the
 //! bundled monochrome emoji face `appfont-emoji.ttf` (see [`run_text`] for how its runs reach a
 //! renderer that cannot address a glyph above U+FFFF) → the bundled Arabic and Hebrew faces
 //! (`appfont-arabic.ttf`, `appfont-hebrew.ttf`, each with a bold cut; shaped, see below) → the
@@ -99,38 +99,31 @@ use crate::overdraw::{gate, Class};
 /// Last resort only. Reaching this is a DEFECT, not a graceful degradation — see `font_at`.
 const DROIDSANS: &CStr = c"/usr/share/fonts/DroidSans.ttf";
 
-/// The shipped fonts, addressed relative to wherever the ipk actually got installed
-/// (`plx_base::paths` explains why this cannot be a literal). Built once; `TTF_OpenFont` wants a
-/// `*const c_char` that outlives the call, so these are leaked `CString`s rather than temporaries.
-fn app_font(bold: bool) -> &'static CStr {
-    static REG: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
-    static BOLD: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
-    let slot = if bold { &BOLD } else { &REG };
-    slot.get_or_init(|| {
-        let name = if bold {
-            "appfont-bold.ttf"
-        } else {
-            "appfont.ttf"
-        };
-        CString::new(
-            plx_base::paths::in_app_dir(name)
-                .into_os_string()
-                .into_encoded_bytes(),
-        )
-        .unwrap_or_else(|_| CString::new("/nonexistent").expect("literal has no NUL"))
+/// Static upstream Inter faces, shared by ordinary labels and encoded theme sizes.
+const UI_FONTS: [&str; 5] = [
+    "inter-regular.otf", "inter-medium.otf", "inter-semibold.otf", "inter-bold.otf", "inter-black.otf",
+];
+const REGULAR: usize = 0;
+const BOLD: usize = 3;
+
+fn ui_font(index: usize) -> &'static CStr {
+    static PATHS: [std::sync::OnceLock<CString>; UI_FONTS.len()] =
+        [const { std::sync::OnceLock::new() }; UI_FONTS.len()];
+    PATHS[index].get_or_init(|| {
+        let path = plx_base::paths::in_app_dir(UI_FONTS[index]);
+        CString::new(path.into_os_string().into_encoded_bytes())
+            .unwrap_or_else(|_| CString::new("/nonexistent").expect("literal has no NUL"))
     })
 }
 
-/// The path [`app_font`] opens, as a path: for a caller that reads the face file itself and must read the
-/// one SDL_ttf opens (the HUD cost model's two faces, [`read_price_model`]).
+/// The HUD price model reads the same regular and bold files as the renderer.
 pub fn app_font_path(bold: bool) -> std::path::PathBuf {
-    use std::os::unix::ffi::OsStrExt;
-    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(app_font(bold).to_bytes()))
+    plx_base::paths::in_app_dir(UI_FONTS[if bold { BOLD } else { REGULAR }])
 }
 
 /// **The HUD price model, read from the faces the renderer uses**: the whole-pixel advances of the
-/// font files `regular` and `bold` name (the paths [`app_font_path`] returns, `appfont.ttf` and
-/// `appfont-bold.ttf`), with the bundled CJK face behind them for a character Inter has no glyph
+/// font files `regular` and `bold` name (the paths [`app_font_path`] returns, `inter-regular.otf` and
+/// `inter-bold.otf`), with the bundled CJK face behind them for a character Inter has no glyph
 /// for, as the one [`WholePixelMeasure`](plx_base::fontcov::advances::WholePixelMeasure) every side
 /// of the HUD lint prices with. A host with no bundled CJK face simply measures the base faces'
 /// own advances. Blocking file IO and three parses, so a frame never calls it: `hud_cli` reads the
@@ -160,9 +153,7 @@ const FS_TEXT_INK: &CStr = crate::gfx::glsl!("shaders/fs_text_ink.frag");
 // GL enums
 const GL_TEXTURE_2D: c_uint = 0x0DE1;
 const GL_TRIANGLE_STRIP: c_uint = 0x0005;
-const TTF_STYLE_BOLD: c_int = 0x01;
 const TTF_HINTING_LIGHT: c_int = 1;
-const TTF_HINTING_NONE: c_int = 3;
 
 enum TtfFont {}
 
@@ -228,7 +219,6 @@ extern "C" {
     /// question rather than a device one.
     fn TTF_FontAscent(font: *mut TtfFont) -> c_int;
     fn TTF_FontHeight(font: *mut TtfFont) -> c_int;
-    fn TTF_SetFontStyle(font: *mut TtfFont, style: c_int);
     fn TTF_SetFontHinting(font: *mut TtfFont, hinting: c_int);
     fn SDL_FreeSurface(surf: *mut SdlSurface);
 }
@@ -391,13 +381,10 @@ pub fn draw_mask_inked(tex: c_uint, x: f32, y: f32, w: f32, h: f32, tint: *const
     true
 }
 
-/// One opened face per pixel size, per array. 80 covers the whole `theme::size` ladder; the
-/// simulator's supersampled rendering (`surface::render_scale`, up to 4x) rasterises at up to 4x it.
-const FONT_SLOTS: usize = if cfg!(feature = "sim") { 320 } else { 80 };
-static FONTS: [AtomicPtr<TtfFont>; FONT_SLOTS] =
-    [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS];
-static FONTS_B: [AtomicPtr<TtfFont>; FONT_SLOTS] =
-    [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS];
+/// The largest title is 86 px. Desktop supersampling can also scale plain labels.
+const FONT_SLOTS: usize = if cfg!(feature = "sim") { 320 } else { 100 };
+static FONTS: [[AtomicPtr<TtfFont>; FONT_SLOTS]; UI_FONTS.len()] =
+    [const { [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS] }; UI_FONTS.len()];
 static mut TEXT_OK: c_int = 0;
 
 #[derive(Clone, Copy)]
@@ -732,7 +719,7 @@ pub fn queue_prewarm(s: *const c_char, sz: c_int, bold: c_int) {
             runs.push(String::from_utf8_lossy(bytes).into_owned());
         }
     });
-    let (sz, bold) = fit_or_plain(bytes, sz, bold);
+    let bold = fallback_bold(sz, bold);
     if bytes.is_empty() || cache_has(bytes, sz, bold) {
         return;
     }
@@ -1088,21 +1075,15 @@ fn log_font_fallback_once() {
     });
 }
 
-/// **Faces drawn for one size.** A size of 400 and up is not a pixel size but a CODE that names one file of
-/// `fit/`: `weight + px` (627 is weight 600 at 27 px), plus 1000 for the cut whose digits share one width, which
-/// clocks and episode codes take. The strokes, heights and advances of these files already stand on whole pixels
-/// (`tools/pack-fit-faces.py`), so they are drawn with no hinting at all, and only ever at their own size.
-///
-/// The code travels in the size argument on purpose: every cache here is keyed on it already, so a fitted run is
-/// measured, warmed, elided and drawn through the one path every other string takes. A string with a character
-/// the file has no glyph for is measured and drawn whole in the plain face of that size ([`fit_or_plain`]).
+/// Theme codes carry weight and pixels (627 means semibold at 27 px). The clock flag
+/// requests fixed digit cells in layout. All three are part of the text cache key.
 pub mod fit {
     use std::os::raw::c_int;
     const FIRST: c_int = 400;
     const TABULAR: c_int = 1000;
     /// One past the largest code.
     pub(super) const CODES: usize = 2000;
-    /// The code of the `weight` cut drawn for `px`.
+    /// Encode a UI weight and pixel size.
     pub const fn face(px: c_int, weight: c_int) -> c_int {
         weight + px
     }
@@ -1122,94 +1103,48 @@ pub mod fit {
     pub(super) const fn cut(sz: c_int) -> (c_int, bool) {
         (sz % TABULAR / 100 * 100, sz >= TABULAR)
     }
-    /// Has the file a glyph for `c`? What `scripts/fit-fonts.py` and `tools/pack-fit-faces.py` put in one.
-    pub(super) fn covers(sz: c_int, c: char) -> bool {
-        let c = c as u32;
-        if cut(sz).1 {
-            return matches!(c, 0x20..=0x7E | 0xB7 | 0xD7 | 0x2026 | 0x2212);
-        }
-        matches!(c, 0x20..=0x7E | 0xA0..=0xAC | 0xAE..=0x148 | 0x14A..=0x17F | 0x391..=0x3A1 | 0x3A3..=0x3CE | 0x400..=0x45F | 0x2013 | 0x2014 | 0x2018 | 0x2019
-            | 0x201C | 0x201D | 0x2022 | 0x2026 | 0x2039 | 0x203A | 0x20AC | 0x2190..=0x2193 | 0x2212 | 0x2605 | 0x2713)
+    pub(super) const fn tabular(sz: c_int) -> bool {
+        is(sz) && cut(sz).1
     }
 }
 
-static FONTS_FIT: [AtomicPtr<TtfFont>; fit::CODES] = [const { AtomicPtr::new(std::ptr::null_mut()) }; fit::CODES];
-
-/// The face `s` is measured and drawn in: a fitted code as it is while its file has every glyph of `s`, else the
-/// plain face of that size, bold from weight 600. A weight is part of a code, so `bold` says nothing beside one.
-fn fit_or_plain(s: &[u8], sz: c_int, bold: c_int) -> (c_int, c_int) {
-    if !fit::is(sz) {
-        return (sz, bold);
-    }
-    match std::str::from_utf8(s) {
-        Ok(s) if s.chars().all(|c| fit::covers(sz, c)) => (sz, 0),
-        _ => plain_of(sz),
-    }
+/// Non-Inter runs need the corresponding regular or bold fallback at the actual pixel size.
+fn fallback_bold(sz: c_int, bold: c_int) -> c_int {
+    if fit::is(sz) { (fit::cut(sz).0 >= 600) as c_int } else { bold }
 }
 
-fn plain_of(sz: c_int) -> (c_int, c_int) {
-    (fit::px(sz), (fit::cut(sz).0 >= 600) as c_int)
-}
-
-/// The fitted face `sz` names; the plain one where the install has no such file.
-unsafe fn fitted_font(sz: c_int) -> *mut TtfFont {
-    let slot = &FONTS_FIT[sz as usize];
-    let mut f = slot.load(Ordering::Relaxed);
-    if f.is_null() {
-        let (weight, tabular) = fit::cut(sz);
-        let name = format!("fit/{}-{weight}{}.ttf", fit::px(sz), if tabular { "t" } else { "" });
-        let path = plx_base::paths::in_app_dir(&name);
-        f = CString::new(path.into_os_string().into_encoded_bytes()).map_or(std::ptr::null_mut(), |c| TTF_OpenFont(c.as_ptr(), fit::px(sz)));
-        if f.is_null() {
-            log(&format!("font: no {name}, the plain face draws"));
-            let (px, bold) = plain_of(sz);
-            f = font_at(px, bold);
-        } else {
-            TTF_SetFontHinting(f, TTF_HINTING_NONE);
-        }
-        slot.store(f, Ordering::Relaxed);
-    }
-    f
+fn ui_face(sz: c_int, bold: c_int) -> (usize, usize) {
+    let index = match fit::is(sz).then(|| fit::cut(sz).0) {
+        Some(400) => REGULAR,
+        Some(500) => 1,
+        Some(600) => 2,
+        Some(700) => BOLD,
+        Some(900) => 4,
+        _ if fallback_bold(sz, bold) != 0 => BOLD,
+        _ => REGULAR,
+    };
+    (index, fit::px(sz).clamp(8, FONT_SLOTS as c_int - 1) as usize)
 }
 
 unsafe fn font_at(sz: c_int, bold: c_int) -> *mut TtfFont {
-    if fit::is(sz) {
-        return fitted_font(sz);
-    }
-    let sz = sz.clamp(8, FONT_SLOTS as c_int - 1) as usize;
-    // Rendering is main-thread-only, so `Relaxed` is all the slot needs; it is an `AtomicPtr` so
-    // the table is not a `static mut` that every access reborrows through a raw pointer.
-    let slot = if bold != 0 { &FONTS_B[sz] } else { &FONTS[sz] };
+    let (index, px) = ui_face(sz, bold);
+    // The main thread owns rendering. Labels and clocks share one open face per weight and size.
+    let slot = &FONTS[index][px];
     let mut f = slot.load(Ordering::Relaxed);
     if f.is_null() {
-        f = TTF_OpenFont(app_font(bold != 0).as_ptr(), sz as c_int);
+        f = TTF_OpenFont(ui_font(index).as_ptr(), px as c_int);
+        if f.is_null() && index != REGULAR {
+            log(&format!("font: missing {}, using regular Inter", UI_FONTS[index]));
+            f = TTF_OpenFont(ui_font(REGULAR).as_ptr(), px as c_int);
+        }
         if f.is_null() {
-            f = TTF_OpenFont(app_font(false).as_ptr(), sz as c_int);
-            if f.is_null() {
-                // DroidSans is NOT an acceptable outcome, and it used to be an invisible one: the
-                // app booted looking plausible while every rung of the theme::size ladder rendered
-                // in a face the light-hinting/pixel-snapping contract was never tuned for — and
-                // with no bold companion, so each bold rung became synthetic emboldening applied
-                // AFTER grid-fitting. `init_text` still logged `ok=1`. Measured against the shipped
-                // face: -4.67% mean advance (-45.8% on `J`), +4.2% line box, 2792 -> 873 codepoints.
-                // tools/font-hint-audit.py reads HOST files, so it structurally cannot catch this.
-                // Say so once, loudly, so it is a reportable bug rather than a mystery.
-                log_font_fallback_once();
-                f = TTF_OpenFont(DROIDSANS.as_ptr(), sz as c_int);
-            }
-            if !f.is_null() && bold != 0 {
-                TTF_SetFontStyle(f, TTF_STYLE_BOLD);
-            }
+            log_font_fallback_once();
+            f = TTF_OpenFont(DROIDSANS.as_ptr(), px as c_int);
         }
         if !f.is_null() {
-            // Light hinting y-snaps strokes to the NEAREST pixel. Arial's own bytecode (default
-            // NORMAL hinting) rounds horizontal bars UP — at bold 26 that draws 4px bars over
-            // 3px stems, inverting the design's stem>bar weight — so every size token had to
-            // dodge "unlucky" px values. Light keeps the whole theme::size scale design-true.
             TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+            slot.store(f, Ordering::Relaxed);
         }
-        // A failed open stores null, so the next call retries.
-        slot.store(f, Ordering::Relaxed);
     }
     f
 }
@@ -1222,8 +1157,8 @@ unsafe fn font_at(sz: c_int, bold: c_int) -> *mut TtfFont {
 /// the discriminants are load-bearing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Link {
-    /// Inter — `appfont.ttf` / `appfont-bold.ttf`. The app's typeface, and with [`Link::Arabic`] and
-    /// [`Link::Hebrew`] one of three links with a real bold cut. 2853 codepoints.
+    /// Inter — `inter-regular.otf` / `inter-bold.otf`. The app's typeface, and with [`Link::Arabic`] and
+    /// [`Link::Hebrew`] one of three links with a real bold cut. 2852 codepoints.
     Base = 0,
     /// The bundled `appfont-cjk.ttf` (Noto Sans CJK KR, `tools/cut-noto-cjk.py`). 44810
     /// codepoints: all of Hangul, Kana, Han and CJK punctuation. Shipped rather than borrowed
@@ -1306,10 +1241,8 @@ static COV: [std::sync::OnceLock<Option<plx_base::fontcov::Coverage>>; 6] =
 /// through it, so the two can never disagree about which file a link is.
 fn link_file(link: Link) -> std::path::PathBuf {
     match link {
-        // Coverage is read from the REGULAR face only. That is sound because `fontcov`'s
-        // `bold_face_covers_exactly_what_the_regular_one_does` asserts the two are identical in
-        // `make check` — the gate is not decoration here, it is what makes one read enough.
-        Link::Base => plx_base::paths::in_app_dir("appfont.ttf"),
+        // All five original weights have the same coverage.
+        Link::Base => app_font_path(false),
         Link::Cjk => plx_base::paths::in_app_dir(CJK_FONT),
         Link::Emoji => plx_base::paths::in_app_dir(EMOJI_FONT),
         Link::Arabic => plx_base::paths::in_app_dir(ARABIC_FONT),
@@ -1331,7 +1264,7 @@ fn shaped_file(link: Link, bold: bool) -> std::path::PathBuf {
 /// Can `link` draw `cp`? Loads that link's coverage on first ask.
 ///
 /// The BASE link answers `true` for everything when its own cmap cannot be read. That is
-/// deliberate: an install whose `appfont.ttf` is missing has already fallen through to
+/// deliberate: an install whose `inter-regular.otf` is missing has already fallen through to
 /// `font_at`'s DroidSans branch and logged loudly, and in that state the useful behaviour is the
 /// pre-chain one — render the whole string in one call with whatever face opened — not to split
 /// every string into runs against a coverage set of nothing.
@@ -1391,7 +1324,7 @@ fn open_cached_font<T>(slot: &AtomicPtr<T>, open: impl FnOnce() -> *mut T) -> *m
 /// `None` if the face will not open (cached so subsequent frames do not retry disk I/O), which
 /// the callers treat by falling back to the base face and its boxes rather than an unshaped face.
 unsafe fn shaped_face(link: Link, sz: c_int, bold: c_int) -> Option<std::mem::ManuallyDrop<crate::rtl::Face>> {
-    let sz = sz.clamp(8, FONT_SLOTS as c_int - 1) as usize;
+    let sz = fit::px(sz).clamp(8, FONT_SLOTS as c_int - 1) as usize;
     let slot = match (link, bold != 0) {
         (Link::Hebrew, false) => &FACES_HEBREW[sz],
         (Link::Hebrew, true) => &FACES_HEBREW_B[sz],
@@ -1429,7 +1362,7 @@ unsafe fn link_font(link: Link, sz: c_int, bold: c_int) -> *mut TtfFont {
     if link == Link::Base || link.shaped() {
         return font_at(sz, bold);
     }
-    let sz = sz.clamp(8, FONT_SLOTS as c_int - 1) as usize;
+    let sz = fit::px(sz).clamp(8, FONT_SLOTS as c_int - 1) as usize;
     let slot = match link {
         Link::Cjk => &FONTS_CJK[sz],
         Link::Emoji => &FONTS_EMOJI[sz],
@@ -1779,16 +1712,63 @@ impl Layout {
     }
 }
 
-/// THE layout decision, shared by the measure and the render so the width a label is laid out
-/// with is the width its texture has.
-fn layout(s: &str) -> Option<Layout> {
+/// Split only numeric labels that ask for tabular digits, after resolving script fallbacks.
+/// Group punctuation and words so ordinary labels retain their natural letter spacing.
+fn clock_runs(s: &str, sz: c_int) -> Option<Runs> {
+    if !fit::tabular(sz) || !s.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut runs = Runs { n: 0, at: [(Link::Base, 0, 0); MAX_RUNS] };
+    let mut start = 0;
+    for (i, _) in s.match_indices(|c: char| c.is_ascii_digit()) {
+        if runs.n + 2 >= MAX_RUNS {
+            break;
+        }
+        if start < i {
+            runs.at[runs.n] = (Link::Base, start, i);
+            runs.n += 1;
+        }
+        runs.at[runs.n] = (Link::Base, i, i + 1);
+        runs.n += 1;
+        start = i + 1;
+    }
+    if start < s.len() {
+        runs.at[runs.n] = (Link::Base, start, s.len());
+        runs.n += 1;
+    }
+    Some(runs)
+}
+
+/// SDL2_ttf on the TV cannot select the OpenType tabular feature. Measure the widest
+/// digit once per clock style. Centre the original glyph in that many whole pixels.
+unsafe fn run_advance(sz: c_int, f: *mut TtfFont, text: &str, width: c_int) -> c_int {
+    if !fit::tabular(sz) || text.len() != 1 || !text.as_bytes()[0].is_ascii_digit() {
+        return width;
+    }
+    static WIDTHS: [std::sync::OnceLock<c_int>; 1000] =
+        [const { std::sync::OnceLock::new() }; 1000];
+    let cell = WIDTHS[sz as usize % 1000].get_or_init(|| {
+        let mut widest = 0;
+        for digit in b'0'..=b'9' {
+            let (mut w, mut h) = (0, 0);
+            if TTF_SizeUTF8(f, [digit, 0].as_ptr().cast(), &mut w, &mut h) == 0 {
+                widest = widest.max(w);
+            }
+        }
+        widest
+    });
+    width.max(*cell)
+}
+
+/// Layout is shared by measurement and rendering.
+fn layout(s: &str, sz: c_int) -> Option<Layout> {
     if let Some(b) = crate::rtl::bidi(s) {
         let spans = bidi_spans_with(s, &b, link_covers);
         if !spans.is_empty() {
             return Some(Layout::Bidi(spans, b));
         }
     }
-    split_runs(s).map(Layout::Faces)
+    split_runs(s).or_else(|| clock_runs(s, sz)).map(Layout::Faces)
 }
 
 /// The tracking a string is drawn with. Tracked text is drawn cluster by cluster in logical order,
@@ -1981,8 +1961,10 @@ unsafe fn render_runs(
         }
         let asc = TTF_FontAscent(f);
         below = below.max((*surf).h - asc);
-        parts.push((Part::Sdl(surf), w, asc, weight));
-        w += (*surf).w;
+        let advance = run_advance(sz, f, &text, (*surf).w);
+        let x = w + (advance - (*surf).w) / 2;
+        parts.push((Part::Sdl(surf), x, asc, weight));
+        w += advance;
     }
     let h = rise + base_asc + below;
     if w <= 0 || h <= 0 {
@@ -2169,7 +2151,7 @@ pub fn init_fonts_headless() -> Result<(), String> {
     unreadable_face(&faces).map_err(|reason| {
         format!(
             "{reason} (the faces are read from {}; set PLXNATIVE_APP_DIR to the directory holding \
-             appfont.ttf and appfont-bold.ttf, pkg/ in the repository)",
+             inter-regular.otf and inter-bold.otf, pkg/ in the repository)",
             plx_base::paths::app_dir().display()
         )
     })?;
@@ -2244,7 +2226,7 @@ unsafe fn text_tex(
     sz: c_int,
     bold: c_int,
 ) -> (c_uint, c_int, c_int, c_int, c_int, c_int) {
-    let (sz, bold) = fit_or_plain(s_bytes, sz, bold);
+    let bold = fallback_bold(sz, bold);
     let hash = key_hash(s_bytes, sz, bold);
     {
         let cache = &mut *addr_of_mut!(TCACHE_A);
@@ -2309,7 +2291,7 @@ unsafe fn text_tex_miss(
     // boxes: the pre-chain result, which is a worse picture but never a missing one.
     let composed = std::str::from_utf8(s_bytes)
         .ok()
-        .and_then(|st| Some((st, layout(st)?)))
+        .and_then(|st| Some((st, layout(st, sz)?)))
         .and_then(|(st, l)| render_runs(st, &l, sz, bold));
     if let Some((px, w, h, rise)) = composed {
         let (ink_t, ink_b) = buf_ink_v(&px, w, h);
@@ -2580,7 +2562,7 @@ pub fn text_bounds(s: *const c_char, sz: c_int, bold: c_int) -> (f32,f32) {
             return (unmeasured_width(CStr::from_ptr(s).to_bytes().len(), sz), fit::px(sz) as f32);
         }
         let text = CStr::from_ptr(s);
-        let (sz, bold) = fit_or_plain(text.to_bytes(), sz, bold);
+        let bold = fallback_bold(sz, bold);
         MEASURED_BOUNDS.with(|cache| cache.borrow_mut().bounds(text, sz, bold,
             || measure_native_bounds(text, sz, bold)))
     }
@@ -2592,7 +2574,7 @@ fn measure_native_bounds(s: &CStr, sz: c_int, bold: c_int) -> ((f32, f32), bool)
         let bytes = s.to_bytes();
         if let Some((st, l)) = std::str::from_utf8(bytes)
             .ok()
-            .and_then(|st| Some((st, layout(st)?)))
+            .and_then(|st| Some((st, layout(st, sz)?)))
         {
             let mut total = 0.0f32;
             let base=font_at(sz,bold);
@@ -2630,7 +2612,7 @@ fn measure_native_bounds(s: &CStr, sz: c_int, bold: c_int) -> ((f32, f32), bool)
                 };
                 let (mut w, mut h): (c_int, c_int) = (0, 0);
                 if !f.is_null() && TTF_SizeUTF8(f, c.as_ptr(), &mut w, &mut h) == 0 {
-                    total += w as f32;
+                    total += run_advance(sz, f, &text, w) as f32;
                     below = below.max(h - TTF_FontAscent(f));
                 } else {
                     complete = false;
@@ -3218,7 +3200,7 @@ unsafe fn drawn_tex(
     #[cfg(feature = "sim")]
     {
         let n = plx_base::surface::render_scale();
-        // a fitted face has the one size it was drawn for
+        // Encoded sizes carry the weight. Scaling the integer would also change that weight.
         if n > 1 && !fit::is(sz) {
             let (t, w, h, _, _, rise) = text_tex(s_bytes, s, sz * n, bold);
             if t != 0 {
@@ -3575,6 +3557,63 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn original_ui_weights_share_coverage_and_keep_the_requested_pixel_size() {
+        let pkg = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../pkg"));
+        let regular = fontcov::of_file(&pkg.join(UI_FONTS[REGULAR])).unwrap();
+        for (index, weight) in [400, 500, 600, 700, 900].into_iter().enumerate() {
+            let face = fontcov::of_file(&pkg.join(UI_FONTS[index])).unwrap();
+            assert_eq!(face.len(), regular.len());
+            assert!((0..=0x10ffff).all(|cp| face.contains(cp) == regular.contains(cp)));
+            for px in [22, 24, 27, 32, 36, 40, 44, 46, 48, 52, 54, 58, 72, 74, 76, 86] {
+                for code in [fit::face(px, weight), fit::clock(px, weight)] {
+                    assert_eq!(ui_face(code, 0), (index, px as usize));
+                    assert_eq!(ui_face(code, 1), (index, px as usize));
+                    assert_eq!(fallback_bold(code, 0), (weight >= 600) as c_int);
+                    assert_eq!(fit::px(code), px);
+                }
+            }
+        }
+        assert_eq!(ui_face(24, 0), (REGULAR, 24));
+        assert_eq!(ui_face(24, 1), (BOLD, 24));
+    }
+
+    #[test]
+    fn original_ui_clock_digits_hold_their_places_in_measurement_and_paint() {
+        let _guard = plx_base::testlock::serial();
+        let pkg = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../pkg"));
+        assert!(clock_runs("Movie 2018", fit::face(24, 400)).is_none());
+        assert!(clock_runs("Movie", fit::clock(24, 500)).is_none());
+        unsafe {
+            extern "C" { fn TTF_CloseFont(font: *mut TtfFont); }
+            assert!(ttf_init());
+            for (px, weight) in [(22,500), (22,600), (24,500), (27,500), (27,600), (44,400), (58,600)] {
+                let code = fit::clock(px, weight);
+                let (index, size) = ui_face(code, 0);
+                let path = CString::new(pkg.join(UI_FONTS[index]).into_os_string().into_encoded_bytes()).unwrap();
+                let font = TTF_OpenFont(path.as_ptr(), px);
+                assert!(!font.is_null());
+                TTF_SetFontHinting(font, TTF_HINTING_LIGHT);
+                let slot = &FONTS[index][size];
+                let prior = slot.swap(font, Ordering::Relaxed);
+                let mut widths = Vec::new();
+                for label in ["11:11:11", "88:88:88", "02:37:49", "56:59:01"] {
+                    let text = CString::new(label).unwrap();
+                    let ((w, h), ok) = measure_native_bounds(&text, code, 0);
+                    assert!(ok);
+                    let layout = layout(label, code).unwrap();
+                    let (pixels, width, height, _) = render_runs(label, &layout, code, 0).unwrap();
+                    assert!(pixels.chunks_exact(4).any(|p| p[3] != 0));
+                    assert_eq!((w, h), (width as f32, height as f32));
+                    widths.push(width);
+                }
+                slot.store(prior, Ordering::Relaxed);
+                TTF_CloseFont(font);
+                assert!(widths.windows(2).all(|w| w[0] == w[1]), "{px} {weight} {widths:?}");
+            }
+        }
+    }
+
     /// **A bold run of a one-weight fallback face gets ONE raster pixel of union**, not SDL_ttf's
     /// `ppem/10` expansion: a counter narrows by the shift instead of closing (unless it is
     /// already one pixel wide), the run's own width does not grow — so the advance sum the label
@@ -3917,7 +3956,7 @@ mod tests {
     /// build host, so this is also the "the chain is SHORT" configuration under test.
     fn chain() -> [Option<&'static fontcov::Coverage>; 6] {
         [
-            fontcov::shipped("appfont.ttf").as_ref().ok(),
+            fontcov::shipped("inter-regular.otf").as_ref().ok(),
             fontcov::shipped("appfont-cjk.ttf").as_ref().ok(),
             None,
             fontcov::shipped("appfont-emoji.ttf").as_ref().ok(),
@@ -4121,7 +4160,7 @@ mod tests {
     #[test]
     fn the_headless_font_init_refuses_a_face_it_cannot_read_and_names_it() {
         let pkg = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../pkg"));
-        let shipped = [pkg.join("appfont.ttf"), pkg.join("appfont-bold.ttf")];
+        let shipped = [pkg.join("inter-regular.otf"), pkg.join("inter-bold.otf")];
         assert_eq!(unreadable_face(&shipped), Ok(()));
         let gone = pkg.join("no-such-face.ttf");
         let err = unreadable_face(&[shipped[0].clone(), gone.clone()]).unwrap_err();
@@ -4144,7 +4183,7 @@ mod rtl_layout_tests {
 
     fn covers(link: Link, cp: u32) -> bool {
         let name = match link {
-            Link::Base => "appfont.ttf",
+            Link::Base => "inter-regular.otf",
             Link::Cjk => "appfont-cjk.ttf",
             Link::Emoji => "appfont-emoji.ttf",
             Link::Arabic => "appfont-arabic.ttf",
@@ -4683,7 +4722,7 @@ mod cache_policy_tests {
     fn text_height_and_cap_band_share_cap_memo_without_touching_tcache() {
         let _g = plx_base::testlock::serial();
         let pkg = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../pkg"));
-        let path = CString::new(pkg.join("appfont.ttf").into_os_string().into_encoded_bytes()).unwrap();
+        let path = CString::new(pkg.join("inter-regular.otf").into_os_string().into_encoded_bytes()).unwrap();
         unsafe {
             assert!(ttf_init(), "SDL_ttf must initialize on host");
             let prev_ok = *addr_of!(TEXT_OK);
@@ -4691,10 +4730,10 @@ mod cache_policy_tests {
             let prev_memo = *addr_of!(TCACHE_CAP_MEMO);
             let prev_clock = *addr_of!(TCLOCK);
             let before_tex = (&*addr_of!(TCACHE_A)).iter().filter(|e| e.tex != 0).count();
-            let prev_font = FONTS[22].load(Ordering::Relaxed);
+            let prev_font = FONTS[REGULAR][22].load(Ordering::Relaxed);
             let f = TTF_OpenFont(path.as_ptr(), 22);
-            assert!(!f.is_null(), "shipped appfont.ttf opens at size 22");
-            FONTS[22].store(f, Ordering::Relaxed);
+            assert!(!f.is_null(), "shipped inter-regular.otf opens at size 22");
+            FONTS[REGULAR][22].store(f, Ordering::Relaxed);
             TEXT_OK = 1;
             TPROG = 1; // Simulate active GL renderer; metrics must still stay off text_tex / TCACHE_A.
             (&mut *addr_of_mut!(TCACHE_CAP_MEMO)).clear();
@@ -4714,10 +4753,10 @@ mod cache_policy_tests {
 
             // Warm idle populates TCACHE_CAP_MEMO on a face's first chunk.
             let warm_sz = WARM_SIZES[0];
-            let prev_warm_font = FONTS[warm_sz as usize].load(Ordering::Relaxed);
+            let prev_warm_font = FONTS[REGULAR][warm_sz as usize].load(Ordering::Relaxed);
             let wf = TTF_OpenFont(path.as_ptr(), warm_sz);
             assert!(!wf.is_null());
-            FONTS[warm_sz as usize].store(wf, Ordering::Relaxed);
+            FONTS[REGULAR][warm_sz as usize].store(wf, Ordering::Relaxed);
             (&mut *addr_of_mut!(TCACHE_CAP_MEMO)).clear();
             reset_font_warm_for_test();
             assert_eq!(warm_fonts_idle(0, || 0), 1);
@@ -4727,8 +4766,8 @@ mod cache_policy_tests {
             );
             reset_font_warm_for_test();
 
-            FONTS[warm_sz as usize].store(prev_warm_font, Ordering::Relaxed);
-            FONTS[22].store(prev_font, Ordering::Relaxed);
+            FONTS[REGULAR][warm_sz as usize].store(prev_warm_font, Ordering::Relaxed);
+            FONTS[REGULAR][22].store(prev_font, Ordering::Relaxed);
             TEXT_OK = prev_ok;
             TPROG = prev_tprog;
             TCACHE_CAP_MEMO = prev_memo;
@@ -4748,7 +4787,7 @@ mod price_model_tests {
         fn is_send<T: Send>() {}
         is_send::<plx_base::fontcov::advances::WholePixelMeasure>();
         let pkg = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../pkg"));
-        let (regular, bold) = (pkg.join("appfont.ttf"), pkg.join("appfont-bold.ttf"));
+        let (regular, bold) = (pkg.join("inter-regular.otf"), pkg.join("inter-bold.otf"));
         let model = read_price_model(&regular, &bold).expect("the shipped faces parse");
         assert!(model.face(false).width("Watchlist", 20) > 0.0 && model.face(true).width("Watchlist", 20) > 0.0);
 

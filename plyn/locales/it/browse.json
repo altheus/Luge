@@ -183,7 +183,7 @@
   "browse.auth.plex_unreachable": "Plex non raggiungibile. Controlla la connessione internet, necessaria per accedere.",
   "browse.auth.switch_failed": "Cambio profilo non riuscito: controlla la connessione.",
   "browse.auth.offline_profile": "Nessuna connessione a Internet. Seleziona questo profilo almeno una volta online e funzionerà offline.",
-  "browse.auth.insecure": "Trovato il tuo server Plex, ma è impossibile connettersi in modo sicuro (HTTPS). Controlla che il server consenta connessioni sicure e riprova.",
+  "browse.auth.insecure": "Server Plex trovato, ma non raggiungibile via HTTPS. Verifica che accetti connessioni sicure e riprova.",
   "browse.auth.no_access": "{profile} non ha accesso al server",
   "browse.auth.no_source_access": "{profile} non ha accesso a questo server",
   "browse.auth.tls_untrusted": "La TV non considera attendibile il certificato di sicurezza del server. Aggiorna Plyn e riprova.",
@@ -213,14 +213,14 @@
   "browse.auth.server_profile_refused": "{server} ha rifiutato {profile}. Riprova.",
   "browse.auth.switch_invalid": "Cambio profilo non riuscito: risposta del server non valida.",
   "browse.auth.plex_dns_retry": {
-    "one": "La TV non ha trovato plex.tv, quindi i server non sono stati controllati. Tentativo effettuato 1 volta. Controlla la connessione Internet e riprova.",
+    "one": "La TV non ha trovato plex.tv dopo un tentativo. Server non verificati. Controlla la connessione Internet e riprova.",
     "many": "La TV non ha trovato plex.tv, quindi i server non sono stati controllati. Tentativi effettuati: {count}. Controlla la connessione Internet e riprova.",
     "other": "La TV non ha trovato plex.tv, quindi i server non sono stati controllati. Tentativi effettuati: {count}. Controlla la connessione Internet e riprova."
   },
   "browse.auth.plex_connect_retry": {
-    "one": "La TV non ha raggiunto plex.tv, quindi i server non sono stati controllati. Tentativo effettuato 1 volta. Controlla la connessione Internet e riprova.",
-    "many": "La TV non ha raggiunto plex.tv, quindi i server non sono stati controllati. Tentativi effettuati: {count}. Controlla la connessione Internet e riprova.",
-    "other": "La TV non ha raggiunto plex.tv, quindi i server non sono stati controllati. Tentativi effettuati: {count}. Controlla la connessione Internet e riprova."
+    "one": "La TV non ha raggiunto plex.tv dopo un tentativo. Server non verificati. Controlla la connessione Internet e riprova.",
+    "many": "La TV non ha raggiunto plex.tv dopo {count} tentativi. Server non verificati. Controlla la connessione Internet e riprova.",
+    "other": "La TV non ha raggiunto plex.tv dopo {count} tentativi. Server non verificati. Controlla la connessione Internet e riprova."
   },
   "browse.auth.plaintext_offer": "Il tuo server Plex è su questa rete ma non può essere raggiunto in modo sicuro. Seleziona Connetti per collegarti senza crittografia.",
   "browse.auth.plaintext_allowed": "Il tuo server Plex è su questa rete ma non può essere raggiunto in modo sicuro. Seleziona Riprova per collegarti senza crittografia.",
@@ -228,8 +228,8 @@
   "browse.auth.plaintext_revoked_signin": "Le connessioni non crittografate al tuo server Plex sono disattivate. Seleziona Riprova per ricevere nuovamente la richiesta.",
   "browse.auth.plaintext_declined_signed_in": "Hai scelto di non connetterti al tuo server Plex senza crittografia. Abilitalo in Impostazioni → Connessioni non crittografate.",
   "browse.auth.plaintext_revoked_signed_in": "Le connessioni non crittografate al tuo server Plex sono disattivate. Attivale in Impostazioni → Connessioni non crittografate.",
-  "browse.auth.plaintext_shared_offer": "Il server di {owner} è in questa rete, ma non è raggiungibile in modo sicuro. Seleziona Connetti per collegarti senza cifratura.",
-  "browse.auth.plaintext_shared_allowed": "Il server di {owner} è in questa rete, ma non è raggiungibile in modo sicuro. Seleziona Riprova per collegarti senza cifratura.",
+  "browse.auth.plaintext_shared_offer": "Il server di {owner} è su questa rete ma HTTPS non funziona. Scegli Connetti per connetterti senza cifratura.",
+  "browse.auth.plaintext_shared_allowed": "Il server di {owner} è su questa rete ma HTTPS non funziona. Scegli Riprova per connetterti senza cifratura.",
   "browse.auth.plaintext_shared_declined_signin": "Hai scelto di non connetterti al server di {owner} senza crittografia. Seleziona Riprova per ricevere nuovamente la richiesta.",
   "browse.auth.plaintext_shared_revoked_signin": "Le connessioni non crittografate al server di {owner} sono disattivate. Seleziona Riprova per ricevere nuovamente la richiesta.",
   "browse.auth.plaintext_shared_declined_signed_in": "Hai scelto di non connetterti al server di {owner} senza crittografia. Abilitalo in Impostazioni → Connessioni non crittografate.",

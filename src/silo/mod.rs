@@ -3,7 +3,10 @@
 //! Starting and following a film, in Silo's playback protocol 3 (the server's docs/playback-api.md). Nothing here waits or
 //! asks by itself: `play.rs` is told what happened and what time it is, and says what to do. `core.rs` does it.
 //! What the server sends is read as it is (`Value`): a field that is missing or new is no fault.
+mod rooms;
+pub(crate) use desk::name as room_uuid;
 mod control;
+mod live;
 mod desk;
 mod devices;
 mod order;
@@ -11,6 +14,7 @@ pub(crate) use order::catalog_caption_supported;
 mod parts;
 mod phone;
 mod pick;
+pub(crate) use pick::{needs_audio_preference, saved_sound};
 mod plan;
 mod transcode;
 mod play;
@@ -22,6 +26,7 @@ mod catalog;
 mod household;
 mod library;
 mod manage;
+mod allowances;
 mod people;
 mod personal;
 mod signin;
@@ -192,6 +197,7 @@ enum Operation {
     Household(household::Operation),
     Library(library::Operation),
     Manage(manage::Operation),
+    Allowance(allowances::Operation),
     Personal(personal::Operation),
     People(people::Operation),
     Catalog(catalog::Operation),
@@ -208,6 +214,7 @@ pub fn run(server: &str, command: &str) -> String {
             Operation::Household(op) => client.household(op),
             Operation::Library(op) => client.library(op),
             Operation::Manage(op) => client.manage(op),
+            Operation::Allowance(op) => client.profile_allowance(op),
             Operation::Personal(op) => client.personal(op),
             Operation::People(op) => client.people(op),
             Operation::Catalog(op) => client.catalog(op),

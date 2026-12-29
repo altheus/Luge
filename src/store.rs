@@ -51,9 +51,18 @@ fn forget_removed(before: &str, after: &str, values: &mut BTreeMap<String, Strin
     }
     let (Some(old), Some(new)) = (owners(before), owners(after)) else { return };
     let removed: Vec<_> = old.difference(&new).collect();
-    values.retain(|key, _| match history_owner(key) {
-        Some((url, user)) => !removed.iter().any(|(server, id)| server == url && id == user),
-        None => true,
+    if removed.is_empty() { return }
+    values.retain(|key, _| {
+        if let Some((url, user)) = history_owner(key) {
+            return !removed.iter().any(|(server, id)| server == url && id == user);
+        }
+        // Both keys contain an exact [mount, user, profile] tuple.
+        // Removal retires every profile, even for an expired login.
+        let Some(scope) = key.strip_prefix("luge-home-sections-v2|")
+            .or_else(|| key.strip_prefix("luge-upper-v1|")) else { return true };
+        let Ok([url, owner, _]) = serde_json::from_str::<[String; 3]>(scope) else { return true };
+        let mount = url.trim().trim_end_matches('/');
+        mount.is_empty() || owner.is_empty() || !removed.iter().any(|(server, user)| server == mount && user == &owner)
     });
 }
 
@@ -254,6 +263,12 @@ impl Store {
     /// The page can commit only its own account keys. Never accept a whole
     /// replacement snapshot from JS, which cannot see native phone records.
     pub fn commit_account(&mut self, json: &str) -> bool {
+        self.commit_account_with(json, |_| true)
+    }
+
+    // The page still supplies only the allowlisted edits below. Native
+    // removal can retire profile data on a detached, observer-free copy.
+    pub(crate) fn commit_account_with(&mut self, json: &str, prepare: impl FnOnce(&mut Store) -> bool) -> bool {
         let Ok(changes) = serde_json::from_str::<Vec<(String, Option<String>)>>(json) else { return false };
         if changes.is_empty() { return false }
         let mut next = self.all.clone();
@@ -266,7 +281,9 @@ impl Store {
             let new = next.get(REGISTRY).map(String::as_str).unwrap_or("[]");
             if old != new { forget_removed(old, &new.to_owned(), &mut next); }
         }
-        self.commit(next)
+        let mut candidate = Store { all: next, ..Store::default() };
+        if !prepare(&mut candidate) { return false }
+        self.commit(candidate.all)
     }
 
     /// A phone can keep the old key until this succeeds. Commit revocation
@@ -512,6 +529,24 @@ mod tests {
         forget_removed(&old.to_string(), &serde_json::json!([row]).to_string(), &mut values);
         assert!(!values.contains_key(key));
         assert!(values.contains_key(other));
+    }
+
+    #[test]
+    fn upper_preferences_follow_exact_account_removal_only() {
+        let registry = |accounts: &[&str]| serde_json::json!([{
+            "url":"https://silo.test/apps./", "accounts":accounts.iter().map(|user|
+                serde_json::json!({"userId":user})).collect::<Vec<_>>(),
+        }]).to_string();
+        let key = |mount, user, profile| format!("luge-upper-v1|{}", serde_json::json!([mount,user,profile]));
+        let first = key("https://silo.test/apps.", "a.b", "c");
+        let second = key("https://silo.test/apps./", "a.b", "d");
+        let other_user = key("https://silo.test/apps.", "a", "b.c");
+        let other_mount = key("https://silo.test/apps", "a.b", "c");
+        let mut values: BTreeMap<_,_> = [&first, &second, &other_user, &other_mount].into_iter()
+            .map(|s| (s.to_string(), "prefs".to_owned())).collect();
+        forget_removed(&registry(&["a.b","a"]), &registry(&["a"]), &mut values);
+        assert_eq!(values.len(), 2);
+        assert!(values.contains_key(&other_user) && values.contains_key(&other_mount));
     }
 
     #[test]

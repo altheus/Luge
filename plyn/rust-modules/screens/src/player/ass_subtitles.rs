@@ -3,7 +3,7 @@
 //! Authored placement is retained even while the transport HUD is visible; a text subtitle's
 //! bottom-anchored regions rise clear of it (plan `libass-text-subs` §2.4).
 use plx_media::player::{
-    ass, ass_source,
+    ass, ass_source, secondary,
     text_style::{self, HudBand},
     video_geometry::Viewport,
 };
@@ -15,6 +15,71 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct AssSubtitles {
+    primary: Layer,
+    upper: Layer,
+}
+
+impl AssSubtitles {
+    pub fn update(&mut self, ps: &plx_media::route::PlaybackSession, now: u32) {
+        self.primary.update(ps, now);
+        if let Some((frame, origin)) = secondary::sample(ps, now) {
+            self.upper.source = frame.source_id;
+            self.upper.viewport = Viewport { x: 0, y: 0, width: frame.width, height: frame.height };
+            self.upper.frame_origin = origin;
+            self.upper.frame = Some(frame);
+        } else {
+            self.upper.frame = None;
+            self.upper.source = 0;
+        }
+    }
+
+    pub fn fingerprint(&self) -> u64 {
+        self.primary.fingerprint() ^ self.upper.fingerprint().rotate_left(32)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_frame_serial_for_test(&mut self, serial: u64) {
+        self.primary.set_frame_serial_for_test(serial);
+    }
+
+    pub fn draw(&mut self, ps: &plx_media::route::PlaybackSession, lift: bool, band: HudBand,
+                model: &plx_appkit::player_hud::model::HudModel) {
+        self.primary.draw(lift, band, model, None);
+        if self.upper.frame.as_ref().is_some_and(|f| !secondary::visible(ps, f.serial)) {
+            self.upper.release();
+            return;
+        }
+        let mut top = text_style::TOP_MARGIN_V;
+        if self.primary.frame.is_some() {
+            for (&(y, h), &dy) in self.primary.spans.iter().zip(&self.primary.dys) {
+                if y as f32 + dy < SCR_H * 0.5 {
+                    top = top.max((y + h) as f32 + dy + 12.0);
+                }
+            }
+        }
+        self.upper.draw(false, band, model, Some(top));
+    }
+
+    pub fn error(&self) -> Option<&'static str> { self.primary.error() }
+
+    pub fn release(&mut self) {
+        secondary::clear();
+        self.upper.release();
+        self.primary.release();
+        ass::clear();
+    }
+
+    pub fn render_report(&self) -> plx_ui::frame::RenderReport {
+        let mut report = self.primary.render_report();
+        let other = self.upper.render_report();
+        report.textures += other.textures;
+        report.bytes += other.bytes;
+        report
+    }
+}
+
+#[derive(Default)]
+struct Layer {
     frame: Option<Arc<ass::Frame>>,
     source: u64,
     clock: ass_source::Clock,
@@ -39,7 +104,7 @@ pub struct AssSubtitles {
 /// top or middle cue and still lifts a normal bottom block by the band's full `lift`.
 const UNKNOWN_ALIGNS: ass::AlignSet = ass::AlignSet { bottom: true, middle: true, top: true };
 
-impl AssSubtitles {
+impl Layer {
     pub fn update(&mut self, ps: &plx_media::route::PlaybackSession, now: u32) {
         let Some((source, position_ns)) = plx_media::player::subtitle_draw(ps) else {
             if self.source != 0 {
@@ -115,7 +180,7 @@ impl AssSubtitles {
     /// `lift_dys`). It moves a text subtitle's bottom regions
     /// and nothing else: an authored script keeps its own placement. `model` is the frame's HUD
     /// snapshot, which the caption ink's tone is read from.
-    pub fn draw(&mut self, lift: bool, band: HudBand, model: &plx_appkit::player_hud::model::HudModel) {
+    fn draw(&mut self, lift: bool, band: HudBand, model: &plx_appkit::player_hud::model::HudModel, upper: Option<f32>) {
         let Some(frame) = self.frame.clone() else {
             if self.source == 0 {
                 clear_textures(&mut self.textures);
@@ -170,13 +235,22 @@ impl AssSubtitles {
         self.spans.clear();
         self.spans.extend(frame.rects.iter().map(|r| output_span(&frame, r)));
         lift_dys(origin, lift, band, &self.spans, aligns, &mut self.dys);
-        let ink = plx_appkit::player_hud::subtitle_tint(model);
+        let placement = upper.map(|top| upper_placement(top, &self.spans));
+        let ink = if upper.is_some() { [1.0; 4] } else { plx_appkit::player_hud::subtitle_tint(model) };
         for (i, (texture, rect)) in self.textures.iter().zip(&frame.rects).enumerate() {
             // The facade composes the regions premultiplied (`ass::Rect::rgba`), so they take the
             // premultiplied draw: the same ink rung, no straight-alpha conversion on the CPU. The
             // texture is sampled linearly (`upload_rgba`), so a region drawn smaller (`frame.scale`)
             // is drawn up to the rectangle it covers on the output.
-            let draw = || Painter::root().tex_premultiplied(texture.id, region_rect(self.viewport, &frame, rect, self.dys[i]), ink);
+            let area = if let Some((start, top, scale)) = placement {
+                if scale <= 0.0 { return }
+                let (x, y, right, bottom) = frame.output_edges(rect);
+                Rect::new(SCR_W * 0.5 + (x - SCR_W * 0.5) * scale, top + (y - start) * scale,
+                    (right - x) * scale, (bottom - y) * scale)
+            } else {
+                region_rect(self.viewport, &frame, rect, self.dys[i])
+            };
+            let draw = || Painter::root().tex_premultiplied(texture.id, area, ink);
             // The colours of Spool's order are for this picture already, HDR or not.
             match origin {
                 ass::Origin::Text(style) if style.look.is_some() => plx_ui::output_gain(1.0, draw),
@@ -195,7 +269,6 @@ impl AssSubtitles {
         self.frame = None;
         self.aligns = None;
         self.source = 0;
-        ass::clear();
     }
 
     pub fn render_report(&self) -> plx_ui::frame::RenderReport {
@@ -204,6 +277,14 @@ impl AssSubtitles {
             bytes: self.textures.iter().map(|t| t.pixels.len()).sum(),
         }
     }
+}
+
+/// Fit the whole block as one unit. Leave a top-aligned primary where it is.
+fn upper_placement(top: f32, spans: &[(i32, i32)]) -> (f32, f32, f32) {
+    let first = spans.iter().map(|s| s.0).min().unwrap_or(0);
+    let last = spans.iter().map(|&(y, h)| y + h).max().unwrap_or(first);
+    let scale = ((SCR_H * 0.5 - top) / (last - first).max(1) as f32).clamp(0.0, 1.0);
+    (first as f32, top, scale)
 }
 
 /// Where a region of `frame` is drawn on the screen: the rectangle it covers on the output canvas
@@ -383,6 +464,26 @@ mod tests {
     use super::*;
     use plx_media::player::text_style::TextStyle;
     use plx_plex::plex::session::{SubtitlePosition, SubtitleSize};
+
+    #[test]
+    fn upper_text_fits_above_midpoint_without_enlarging_short_cues() {
+        let (first, top, scale) = upper_placement(100.0, &[(80, 40), (120, 40)]);
+        assert_eq!((first, top, scale), (80.0, 100.0, 1.0));
+        let (_, top, scale) = upper_placement(200.0, &[(50, 500), (550, 500)]);
+        assert!(scale > 0.0 && top + 1000.0 * scale <= SCR_H * 0.5);
+        assert_eq!(upper_placement(SCR_H, &[(50, 100)]).2, 0.0);
+    }
+
+    #[test]
+    fn second_text_changes_the_fingerprint_independently() {
+        let mut captions = AssSubtitles::default();
+        captions.set_frame_serial_for_test(9);
+        let one = captions.fingerprint();
+        captions.upper.set_frame_serial_for_test(10);
+        assert_ne!(one, captions.fingerprint());
+        captions.upper.frame = None;
+        assert_eq!(one, captions.fingerprint());
+    }
 
     const BOTTOM: ass::AlignSet = ass::AlignSet { bottom: true, middle: false, top: false };
     const TOP_AND_BOTTOM: ass::AlignSet = ass::AlignSet { bottom: true, middle: false, top: true };

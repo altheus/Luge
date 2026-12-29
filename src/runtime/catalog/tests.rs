@@ -826,3 +826,77 @@ fn synced_layout_does_not_retire_a_watch_mark_during_home_refresh() {
     cache.reconcile_mark(&who, 9, &before, &mut incoming);
     assert!(is_watched(&incoming[0]["items"][0]));
 }
+
+#[test]
+fn home_followup_layout_keeps_independent_marks_but_retires_conflicts_and_old_profiles() {
+    let owner = viewer("first");
+    let other = viewer("second");
+    let mut store = Store::default();
+    let mut cache = HomeCache::default();
+    let before = cache.store(&store, &owner, vec![rail("a"), rail("new"), rail("b")], 1);
+    let a = WatchMark::new(&before[0]["items"][0], "a", true);
+    let b = WatchMark::new(&before[2]["items"][0], "b", true);
+    let old_a = cache.prepare_mark(&owner, &a).unwrap();
+    let pending_b = cache.prepare_mark(&owner, &b).unwrap();
+    assert!(old_a.upgrade().is_some());
+    let latest_a = cache.prepare_mark(&owner, &a).unwrap();
+    assert!(old_a.upgrade().is_none());
+    assert!(cache.prepare_mark(&other, &b).is_none());
+    let order = json!({"order":["b","new","a"],"hidden":[]});
+    write_local(&mut store, &owner, &order);
+    cache.update_local(&owner, &order);
+    assert!(pending_b.upgrade().is_some());
+    cache.mark(&owner, &b, Some(4));
+    assert!(latest_a.upgrade().is_some());
+    cache.update_synced(&owner, &[rail("a"), rail("b")]);
+    assert_eq!(cache.cached(&owner).unwrap()[1]["id"], "new");
+    cache.mark(&owner, &a, Some(4));
+    let mut late = before.clone();
+    late[2]["items"][0]["Name"] = json!("Fresh");
+    cache.reconcile_mark(&owner, 4, &before, &mut late);
+    assert_eq!(late[2]["items"][0]["Name"], "Fresh");
+    let saved = cache.store(&store, &owner, late, 2);
+    assert_eq!(saved[0]["id"], "b");
+    assert_eq!(saved[1]["id"], "new");
+    assert_eq!(saved[2]["id"], "a");
+    assert!(is_watched(&saved[0]["items"][0]) && is_watched(&saved[2]["items"][0]));
+    let pending = cache.prepare_mark(&owner, &a).unwrap();
+    assert_eq!(cache.store(&store, &other, before.clone(), 3), before);
+    assert!(pending.upgrade().is_none());
+    assert!(cache.cached(&owner).is_none());
+}
+
+#[test]
+fn home_followup_series_and_episode_conflict_even_after_layout_hides_the_copy() {
+    let owner = viewer("first");
+    let mut cache = HomeCache::default();
+    let episode = json!({"Id":"e","Type":"Episode","SeriesId":"s"});
+    let series = json!({"Id":"s","Type":"Series"});
+    let rows = vec![json!({"id":"one","items":[episode,series]}), rail("other")];
+    cache.store(&Store::default(), &owner, rows, 1);
+    let child = WatchMark::new(&episode, "e", false);
+    let parent = WatchMark::new(&series, "s", true);
+    let old = cache.prepare_mark(&owner, &parent).unwrap();
+    let next = cache.prepare_mark(&owner, &child).unwrap();
+    assert!(old.upgrade().is_none());
+    cache.update_local(&owner, &json!({"order":[],"hidden":["one"]}));
+    assert!(next.upgrade().is_some());
+    cache.mark(&owner, &parent, None);
+    assert!(next.upgrade().is_none());
+}
+
+#[test]
+fn home_followup_current_confirmation_keeps_the_earlier_reads_guard() {
+    let owner = viewer("first");
+    let mut cache = HomeCache::default();
+    let before = cache.store(&Store::default(), &owner, vec![rail("a"), rail("b")], 1);
+    let mark = |id| WatchMark::new(&movie(id, 90), id, true);
+    cache.mark(&owner, &mark("a"), Some(8));
+    cache.mark(&owner, &mark("b"), None);
+    let mut incoming = before.clone();
+    cache.reconcile_mark(&owner, 8, &before, &mut incoming);
+    assert!(incoming.iter().all(|row| is_watched(&row["items"][0])));
+    let mut newer = before.clone();
+    cache.reconcile_mark(&owner, 9, &before, &mut newer);
+    assert_eq!(newer, before);
+}

@@ -8,6 +8,7 @@ use crate::{
 use std::{cell::Cell, fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 
 mod viewer_pages;
+mod allowances;
 
 const PIN: &str = "silo-webos-child-pin-v1";
 const HELD: &str = "silo-webos-child-held-v1";

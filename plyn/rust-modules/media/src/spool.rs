@@ -11,6 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+mod captions;
+pub use captions::{accepts_saved, caption_event, caption_menu, caption_page, choose_caption, dismiss_captions,
+    live_text, previewing, CaptionMenu, CaptionOffer, CaptionRow};
+pub(crate) use captions::{live_source, replaces_primary};
+mod paired;
+pub use paired::{choose_secondary, ordered_secondary, poll_secondary, secondary_choices, temporary_subtitle, SecondaryChoices, SecondaryRow};
+pub(crate) use paired::{embedded_order, upper_kind, owns_secondary, primary_kind, read_secondary, EmbeddedOrder, PrimaryKind};
+
 /// Stands for the film wherever the player wants an address. It leads nowhere on purpose: a request
 /// that reaches the network with it is a fault.
 pub const FILM_URL: &str = "http://spool.invalid/film";
@@ -32,11 +40,19 @@ static TIMING: Mutex<Option<i32>> = Mutex::new(None);
 const NOTICE_TIME: Duration = Duration::from_secs(6);
 
 struct Film {
+    captions: captions::Captions,
     playlist: Option<String>,
+    // (local P8.1 grant, viewer wants Dolby Vision), only for a P7 original.
+    p7: Option<(bool, bool)>,
+    p7_granted_at_open: bool,
     link: Arc<RenewableLink>,
     files: Vec<(String, Link)>,
     /// The order's name of each subtitle with a file of its own, and its [`key`].
     subtitles: Vec<(String, String)>,
+    embedded: EmbeddedOrder,
+    paired: Vec<usize>,
+    upper: Vec<usize>,
+    temporary_subtitle: bool,
     /// The server refused a subtitle's address, and its reader waits for a new one.
     waiting: bool,
     /// How many answers there were to that, new addresses or none.
@@ -48,6 +64,8 @@ struct Film {
     cast: Option<Arc<Vec<Person>>>,
     /// Info is open and has no cast to show, until [`wants_cast`] takes it.
     asks_cast: bool,
+    /// Owned by this film, so a replacement or a closed order can never inherit it.
+    subtitle_notice: Option<(String, Instant)>,
 }
 
 /// What the web app says about the film, ready to show. A field it left out is empty.
@@ -201,8 +219,33 @@ fn named(id: &str, file: File, link: Option<Link>) -> Option<(String, Link)> {
     Some((key(id, file), link.filter(|l| !l.url.0.is_empty())?))
 }
 
+// Number collisions in the displayed text once, before a second-track menu
+// can hide the primary. Keep both the order and the actual stream keys intact.
+fn distinguish<'a>(rows: impl Iterator<Item = ((&'a str, &'a str, &'a str), &'a mut String)>) {
+    let mut groups = BTreeMap::new();
+    for (key, field) in rows {
+        groups.entry(key).or_insert_with(Vec::new).push(field);
+    }
+    for group in groups.into_values().filter(|g| g.len() > 1) {
+        for (i, field) in group.into_iter().enumerate() {
+            let number = plx_os::i18n::msg::widgets_tracks_track_ordinal(i as i64 + 1);
+            if field.is_empty() {
+                field.push_str(&number);
+            } else {
+                field.insert_str(0, &format!("{number} · "));
+            }
+        }
+    }
+}
+
 pub fn about_of(order: &Order) -> About {
     let picture = |file, link: &Option<Link>| named(&order.id, file, link.clone()).map(|(key, _)| key).unwrap_or_default();
+    let mut audio = order.audio.clone();
+    let mut subtitles = order.subtitles.clone();
+    distinguish(order.audio.iter().zip(&mut audio).filter(|(a, _)| !a.row.is_empty())
+        .map(|(a, shown)| ((a.row.as_str(), "", ""), &mut shown.row)));
+    distinguish(order.subtitles.iter().zip(&mut subtitles).filter(|(s, _)| !s.name.is_empty())
+        .map(|(s, shown)| ((s.name.as_str(), s.second.as_str(), s.detail.as_str()), &mut shown.second)));
     About {
         id: order.id.clone(),
         words: order.words.clone(),
@@ -214,8 +257,8 @@ pub fn about_of(order: &Order) -> About {
         wash: String::new(),
         reduce_motion: order.settings.as_ref().is_some_and(|s| s.reduce_motion),
         video: order.video.clone(),
-        audio: order.audio.clone(),
-        subtitles: order.subtitles.clone(),
+        audio,
+        subtitles,
     }
 }
 
@@ -285,8 +328,8 @@ pub fn still() -> Option<Still> {
 /// An order with nothing to play: what is known of a title while the server is asked for it.
 pub fn announced(id: String, title: Title, loading: Vec<String>) -> Order {
     Order {
-        id, title, loading, media: Link::default(), delivery: Delivery::File, container: String::new(), bitrate_kbps: 0, duration_ms: None, start_ms: 0,
-        video: Video::default(), audio: Vec::new(), selected_audio: None, subtitles: Vec::new(), selected_subtitle: None, chapters: Vec::new(),
+        id, title, loading, local_p81: false, subtitle_notice: None, media: Link::default(), delivery: Delivery::File, container: String::new(), bitrate_kbps: 0, duration_ms: None, start_ms: 0,
+        video: Video::default(), audio: Vec::new(), selected_audio: None, subtitles: Vec::new(), selected_subtitle: None, secondary_candidates: Vec::new(), embedded_primaries: Vec::new(), embedded_secondaries: Vec::new(), secondary_subtitle: None, secondary_settings: None, caption_tools: None, chapters: Vec::new(),
         markers: Vec::new(), previous: None, next: None, up_next: None, settings: None, words: Words::default(),
     }
 }
@@ -304,6 +347,12 @@ pub fn announce(order: &Order, wash: Option<String>, reduce_motion: bool) {
 
 /// Makes `order` the film that is read from here on. A reader of the film before it gives up.
 pub fn open(order: &Order) {
+    let paired = paired::candidates(order);
+    let embedded = paired::embedded(order);
+    let upper = paired::upper_places(order, &embedded);
+    let mut eligible = paired.clone();
+    eligible.extend_from_slice(&upper);
+    crate::player::secondary::begin_order(order, &eligible);
     let link = Arc::new(RenewableLink::for_film(order.media.url.0.clone(), headers(&order.media), order.media.monitor_node));
     let mut about = about_of(order);
     // The order of a title that was announced: its screen goes on.
@@ -311,9 +360,20 @@ pub fn open(order: &Order) {
         about.wash = before.about.wash.clone();
     }
     let new = Film {
+        captions: captions::Captions::new(order.caption_tools.as_ref()),
+        embedded, upper,
+        paired, temporary_subtitle: false,
+        // The native failure latch is reset by a fresh Load. The checked
+        // order keeps its own choice through renewals and feed reopens.
+        p7_granted_at_open: order.local_p81 && order.delivery == Delivery::File && !order.id.is_empty()
+            && order.video.codec.eq_ignore_ascii_case("hevc"),
+        p7: order.video.dolby_vision.filter(|d| order.delivery == Delivery::File
+            && d.profile == 7 && d.enhancement_layer && matches!(d.bl_compat_id, 1 | 6))
+            .map(|_| (order.local_p81, order.settings.as_ref().is_none_or(|s| s.dolby_vision))),
         playlist: (order.delivery == Delivery::Hls).then(|| order.media.url.0.clone()),
         link, files: files(order), subtitles: own_files(order), waiting: false, answers: 0, closed: false, up_next: order.up_next,
         id: order.id.clone(), about: Arc::new(about), cast: None, asks_cast: false,
+        subtitle_notice: None,
     };
     let before = film().replace(new);
     // A retiring film's handle belongs to Retirement, even across a deferred stop.
@@ -433,6 +493,7 @@ impl Retirement {
     /// queue abort before link closure, or FFmpeg interprets cancellation as a cut.
     pub fn stop(&mut self, retire: impl FnOnce() -> bool) -> bool {
         if self.0.is_none() {
+            crate::player::secondary::end_order();
             if let Some(old) = film().as_mut().filter(|f| !f.closed) {
                 old.closed = true;
                 old.answered();
@@ -455,15 +516,58 @@ pub fn give_up_subtitle() {
 
 /// Shows `message` over the film for a few seconds.
 pub fn say(message: String) {
-    *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some((message, Instant::now()));
+    let now = Instant::now();
+    *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some((message, now));
+    // A sound warning may arrive just after the first picture. Give the
+    // displaced explanation a full turn, without reviving an expired one.
+    if let Some((_, since)) = film().as_mut().and_then(|f| f.subtitle_notice.as_mut()) {
+        if now < *since + NOTICE_TIME { *since = now + NOTICE_TIME; }
+    }
+}
+
+/// Cancel the explanation both before activation and while the order opens.
+pub fn cancel_subtitle_notice(order: &mut Order) {
+    // Loading uses the same two lines on one line. An unrelated loading
+    // sequence from another sender is still its own.
+    let paired = order.subtitle_notice.take().is_some_and(|text|
+        order.loading.len() == 1 && order.loading[0] == text.replace('\n', " "));
+    if let Some(current) = film().as_mut().filter(|f| f.id == order.id && !f.closed) {
+        current.subtitle_notice = None;
+        if paired && current.about.loading == order.loading {
+            Arc::make_mut(&mut current.about).loading.clear();
+        }
+    }
+    if paired { order.loading.clear(); }
+}
+
+/// Only the first picture starts the reading time. A new subtitle selection
+/// or a terminal failure cancels it without disturbing a sound or error notice.
+pub fn subtitle_notice(order: &str, message: Option<String>) {
+    let notice = message.map(|text| {
+        let now = Instant::now();
+        let other = NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+        (text, other.as_ref().map_or(now, |(_, since)| now.max(*since + NOTICE_TIME)))
+    });
+    if let Some(current) = film().as_mut().filter(|f| f.id == order && !f.closed) {
+        current.subtitle_notice = notice;
+    }
 }
 
 pub fn notice() -> Option<String> {
+    notice_at(Instant::now())
+}
+
+fn notice_at(now: Instant) -> Option<String> {
     if !on() {
         return None;
     }
-    let notice = NOTICE.lock().unwrap_or_else(|e| e.into_inner());
-    notice.as_ref().filter(|(_, since)| since.elapsed() < NOTICE_TIME).map(|(text, _)| text.clone())
+    let visible = |(_, since): &&(String, Instant)| now >= *since && now < *since + NOTICE_TIME;
+    if let Some((text, _)) = NOTICE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(visible) {
+        return Some(text.clone());
+    }
+    let guard = film();
+    let current = guard.as_ref().filter(|f| !f.closed)?;
+    current.subtitle_notice.as_ref().filter(visible).map(|(text, _)| text.clone())
 }
 
 /// One of the film's small files, by [`key`]. Blocks, for a subtitle whose address the server
@@ -513,6 +617,16 @@ pub fn playlist() -> Option<String> {
     film().as_ref().filter(|f| !f.closed)?.playlist.clone()
 }
 
+/// Snapshotted at worker creation. A closed film cannot lend its permission.
+pub fn p7_open() -> (Option<(bool, bool)>, bool) {
+    let guard = film();
+    let Some(f) = guard.as_ref().filter(|f| !f.closed) else { return (None, false) };
+    (f.p7, f.p7 == Some((true, true)) && f.p7_granted_at_open)
+}
+
+#[cfg(test)]
+fn p7_choice() -> Option<(bool, bool)> { p7_open().0 }
+
 struct PlaylistOnly;
 impl plx_net::range_io::UrlAuthorizer for PlaylistOnly {
     fn allows(url: &str) -> bool {
@@ -551,6 +665,31 @@ mod tests {
     }
 
     #[test]
+    fn p7load_choice_belongs_only_to_the_open_file() {
+        let _serial = plx_base::testlock::serial();
+        let _on = OnForTest::new();
+        let spool_handoff::Command::Play { mut order } =
+            serde_json::from_str(include_str!("../../../../handoff/examples/order.json")).unwrap()
+        else { panic!("expected a play order") };
+        for (local, enabled) in [(true, true), (true, false), (false, false), (false, true)] {
+            order.local_p81 = local;
+            order.settings.as_mut().unwrap().dolby_vision = enabled;
+            open(&order);
+            assert_eq!(p7_open(), (Some((local, enabled)), local && enabled));
+            let mut retiring = Retirement::default();
+            assert!(!retiring.stop(|| false));
+            assert_eq!(p7_open(), (None, false));
+            assert!(retiring.stop(|| true));
+        }
+        order.video.dolby_vision = None;
+        order.local_p81 = true;
+        open(&order);
+        assert_eq!(p7_choice(), None);
+        assert!(Retirement::default().stop(|| true));
+        film().take();
+    }
+
+    #[test]
     fn the_viewers_settings_hold_until_the_next_order() {
         let _serial = plx_base::testlock::serial();
         let spool_handoff::Command::Play { order } = serde_json::from_str(include_str!("../../../../handoff/examples/order.json")).unwrap() else {
@@ -576,6 +715,57 @@ mod tests {
     }
 
     #[test]
+    fn only_identical_visible_tracks_get_localized_numbers_in_file_order() {
+        let spool_handoff::Command::Play { mut order } =
+            serde_json::from_str(include_str!("../../../../handoff/examples/order.json")).unwrap()
+        else { panic!("the example plays something") };
+        let mut first = order.subtitles[1].clone();
+        first.id = "private-z".into();
+        first.name = "French".into();
+        first.second = "Festival".into();
+        first.detail = "SRT · Downloaded".into();
+        let mut last = first.clone();
+        last.id = "private-a".into();
+        let mut distinct = first.clone();
+        distinct.id = "private-b".into();
+        distinct.detail = "ASS".into();
+        order.subtitles = vec![first, distinct, last];
+        let row = order.audio[0].row.clone();
+        order.audio[1].row = row.clone();
+        let about = about_of(&order);
+        for (i, n) in [(0, 1), (2, 2)] {
+            let shown = about.subtitle(10_001 + i as i64).unwrap();
+            let number = plx_os::i18n::msg::widgets_tracks_track_ordinal(n);
+            assert_eq!(shown.id, order.subtitles[i].id);
+            assert_eq!(shown.name, "French");
+            assert_eq!(shown.second, format!("{number} · Festival"));
+            assert_eq!(shown.detail, "SRT · Downloaded");
+            assert_eq!(order.subtitles[i].second, "Festival");
+            assert_eq!(order.subtitles[i].detail, "SRT · Downloaded");
+            let audio = about.sound(n).unwrap();
+            assert_eq!(audio.id, order.audio[n as usize - 1].id);
+            assert_eq!(audio.row, format!("{number} · {row}"));
+        }
+        assert_eq!(about.subtitle(10_002).unwrap().detail, "ASS");
+        assert_eq!(about.subtitle(10_002).unwrap().second, "Festival");
+
+        // The menu elides the tail of the second line. Keep the ordinal first,
+        // even when a release is long or the file supplied no second line.
+        for release in ["", "Festival international du film · version longue sous-titrée pour malentendants"] {
+            for track in &mut order.subtitles { track.second = release.into(); }
+            let about = about_of(&order);
+            for (i, n) in [(0, 1), (2, 2)] {
+                let shown = about.subtitle(10_001 + i).unwrap();
+                let number = plx_os::i18n::msg::widgets_tracks_track_ordinal(n);
+                let expected = if release.is_empty() { number.to_string() } else { format!("{number} · {release}") };
+                assert_eq!(shown.second, expected);
+                assert_eq!(shown.detail, "SRT · Downloaded");
+            }
+            assert_eq!(about.subtitle(10_002).unwrap().second, release);
+        }
+    }
+
+    #[test]
     fn a_track_is_found_by_the_players_number_with_the_web_apps_words() {
         let spool_handoff::Command::Play { order } = serde_json::from_str(include_str!("../../../../handoff/examples/order.json")).unwrap() else {
             panic!("the example plays something")
@@ -586,6 +776,68 @@ mod tests {
         assert_eq!((first.name.as_str(), first.second.as_str(), first.detail.as_str()), ("English", "Signs & Songs", "PGS · Forced"));
         assert_eq!(said.subtitle(10_002).unwrap().name, "", "an older web app says nothing");
         assert!([i64::MIN, -1, 0, 1, 10_000, 10_003].iter().all(|&id| said.subtitle(id).is_none()), "off, and no track");
+    }
+
+    #[test]
+    fn a_sound_warning_does_not_spend_the_subtitle_reading_time() {
+        let _serial = plx_base::testlock::serial();
+        let _on = OnForTest::new();
+        open(&announced("one".into(), Title::default(), vec![]));
+        for sound_first in [true, false] {
+            if sound_first { say("Sound".into()); }
+            subtitle_notice("one", Some("Unavailable".into()));
+            if !sound_first { say("Sound".into()); }
+            let start = NOTICE.lock().unwrap().as_ref().unwrap().1;
+            let end = start + NOTICE_TIME;
+            let samples = [end - Duration::from_millis(1), end, end + Duration::from_millis(5999), end + NOTICE_TIME].map(notice_at);
+            *NOTICE.lock().unwrap() = None;
+            subtitle_notice("one", None);
+            assert_eq!(samples.each_ref().map(Option::as_deref), [Some("Sound"), Some("Unavailable"), Some("Unavailable"), None]);
+        }
+        Retirement::default().stop(|| true);
+    }
+
+    #[test]
+    fn cancelling_before_picture_removes_only_the_associated_loading_words() {
+        let _serial = plx_base::testlock::serial();
+        let _on = OnForTest::new();
+        for active in [false, true] {
+            for related in [true, false] {
+                let word = if related { "Unavailable. Off." } else { "Finding the film" };
+                let mut order = announced("one".into(), Title::default(), vec![word.into()]);
+                order.subtitle_notice = Some("Unavailable.\nOff.".into());
+                if active { open(&order); }
+                cancel_subtitle_notice(&mut order);
+                if !active { open(&order); }
+                assert!(order.subtitle_notice.is_none());
+                assert_eq!(about().unwrap().loading.is_empty(), related, "already active: {active}");
+                assert_eq!(about().unwrap().loading, order.loading);
+                Retirement::default().stop(|| true);
+            }
+        }
+    }
+
+    #[test]
+    fn lost_subtitle_explanation_belongs_to_one_open_film() {
+        let _serial = plx_base::testlock::serial();
+        let _on = OnForTest::new();
+        let order = announced("one".into(), Title::default(), vec![]);
+        open(&order);
+        assert!(notice().is_none());
+        subtitle_notice("other", Some("stale".into()));
+        assert!(notice().is_none());
+        subtitle_notice("one", Some("Unavailable".into()));
+        let start = film().as_ref().unwrap().subtitle_notice.as_ref().unwrap().1;
+        assert_eq!(notice_at(start + Duration::from_millis(5999)).as_deref(), Some("Unavailable"));
+        assert!(notice_at(start + NOTICE_TIME).is_none());
+        subtitle_notice("one", None);
+        assert!(notice().is_none());
+        subtitle_notice("one", Some("Unavailable".into()));
+        open(&announced("two".into(), Title::default(), vec![]));
+        assert!(notice().is_none());
+        subtitle_notice("two", Some("Unavailable".into()));
+        Retirement::default().stop(|| true);
+        assert!(notice().is_none());
     }
 
     #[test]

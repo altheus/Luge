@@ -59,8 +59,19 @@ impl Saved {
         Ok(())
     }
 
+    // The local commit already retired the disk data. Notify Home only
+    // after success and only when no alias still owns this account.
+    pub(crate) fn removed(&self, server: &str, user: &str) -> Result<()> {
+        if !self.edit(|reg, store| reg.owns_account(store, server, user)).map_err(|_| Error::Changed)? {
+            self.consequences.borrow_mut().push_back(AccountEvent::ForgetHomeRails {
+                server: server.into(), user: user.into(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn cleanup(&self, server: &str, user: &str, ids: &[&str]) -> Result<()> {
-        match self.edit(|reg, store| reg.forget_account_data(store, server, user, ids)) {
+        match self.edit(|reg, store| reg.cleanup_departure(store, server, user, ids)) {
             Ok(account::Cleanup::StillSignedIn) => (),
             Ok(account::Cleanup::ForgetHomeRails) => self.consequences.borrow_mut().push_back(
                 AccountEvent::ForgetHomeRails { server: server.into(), user: user.into() }

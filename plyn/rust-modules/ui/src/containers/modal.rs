@@ -88,7 +88,11 @@ pub enum EntryMotion {
     /// the page transition every other route already has, as a surface's entry. It is the entry
     /// only: a dismissal runs the appear spring back down from wherever the surface is.
     Dip,
+    /// The on-demand player's flat picker fades in place on both edges.
+    PlayerPicker,
 }
+
+const PICKER_US: u32 = 120_000;
 
 /// The appear spring (the `Popover` choreography's first half, pure).
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +121,8 @@ pub struct PopoverMotion {
     /// How the surface arrives; chosen from the mounted screen on its first ticks
     /// ([`PopoverMotion::choose`]) and fixed once a real step has run.
     entry: EntryMotion,
+    picker_from: f32,
+    picker_us: u32,
     /// Milliseconds of the entry dip stepped so far (`EntryMotion::Dip` only).
     dip_ms: f32,
     /// A real (non-held) step has run: `entry` is fixed.
@@ -149,6 +155,8 @@ impl PopoverMotion {
             held_ms: 0.0,
             held_ticks: 0,
             entry: EntryMotion::Spring,
+            picker_from: v,
+            picker_us: 0,
             dip_ms: 0.0,
             begun: false,
         }
@@ -187,13 +195,23 @@ impl PopoverMotion {
         self.hold || (self.holding && self.held_ticks <= 1)
     }
     pub fn to(&mut self, target: f32) {
+        if target != self.target {
+            self.picker_from = self.appear;
+            self.picker_us = 0;
+        }
         self.target = target;
     }
     /// Fading out and already below [`CLOSING_GONE`]: the surface is treated as gone.
     pub fn gone(&self) -> bool {
+        if self.entry == EntryMotion::PlayerPicker {
+            return self.target == 0.0 && self.settled();
+        }
         !self.holding && self.target <= 0.0 && self.appear < CLOSING_GONE
     }
     pub fn settled(&self) -> bool {
+        if self.entry == EntryMotion::PlayerPicker {
+            return !self.held() && self.appear == self.target;
+        }
         !self.holding && (self.appear - self.target).abs() < 0.002 && self.vel.abs() < 0.02
     }
     pub fn tick(&mut self, t: Tick, present: &mut PresentHandle<'_>) {
@@ -214,6 +232,12 @@ impl PopoverMotion {
             return;
         }
         self.begun = true;
+        if self.entry == EntryMotion::PlayerPicker {
+            if self.step_picker(t.dt_us, plx_base::motion::reduced()) {
+                present.note(plx_machine::present::PresentEvent::Motion);
+            }
+            return;
+        }
         if self.entry == EntryMotion::Dip && self.target > 0.0 && self.dip_ms < DIP_OUT_MS + DIP_IN_MS {
             self.step_dip(t, present);
             return;
@@ -233,6 +257,25 @@ impl PopoverMotion {
 }
 
 impl PopoverMotion {
+    /// Read after ticking a visible surface. Snapshot and prewarm holds are idle.
+    pub fn picker_motion_active(&self) -> bool {
+        self.entry == EntryMotion::PlayerPicker && !self.held() && !self.settled()
+    }
+
+    fn step_picker(&mut self, dt_us: u32, reduced: bool) -> bool {
+        if self.appear == self.target {
+            return false;
+        }
+        self.picker_us = self.picker_us.saturating_add(dt_us);
+        self.appear = if reduced || self.picker_us >= PICKER_US {
+            self.target
+        } else {
+            let left = 1.0 - self.picker_us as f32 / PICKER_US as f32;
+            self.target + (self.picker_from - self.target) * left * left * left
+        };
+        true
+    }
+
     /// One frame of the entry dip: the host dips for [`DIP_OUT_MS`] with the surface still at
     /// appear 0, then `appear` rises over [`DIP_IN_MS`] on the dip's smoothstep and lands exactly on
     /// its target. Time-driven, so a frame dump and a replay see the same curve.
@@ -1467,6 +1510,49 @@ mod entry_dip_tests {
         }
         assert_eq!(rig.motion.appear, 0.0);
         assert!(rig.motion.settled());
+    }
+
+    #[test]
+    fn picker_holds_then_reverses_from_the_last_painted_value() {
+        let mut rig = Rig::opening(EntryMotion::PlayerPicker);
+        assert!(!rig.motion.picker_motion_active());
+        assert_eq!(rig.to(60).0, 0.875);
+        rig.motion.to(0.0);
+        assert_eq!(rig.motion.appear, 0.875);
+        assert_eq!(rig.to(120).0, 0.109375);
+        rig.motion.to(0.0);
+        rig.to(170);
+        assert!(rig.motion.picker_motion_active() && !rig.motion.gone());
+        assert_eq!(rig.to(180).0, 0.0);
+        assert!(rig.motion.gone() && !rig.motion.picker_motion_active());
+        assert!(!rig.motion.step_picker(10_000, false));
+    }
+
+    #[test]
+    fn picker_lands_on_the_last_step_and_rests_until_dismissed() {
+        let mut rig = Rig::opening(EntryMotion::PlayerPicker);
+        assert!(rig.to(110).0 < 1.0);
+        assert_eq!(rig.to(120).0, 1.0);
+        assert!(rig.motion.settled());
+        assert!(!rig.motion.step_picker(10_000, false));
+        rig.motion.to(0.0);
+        assert_eq!(rig.to(180).0, 0.125);
+        assert_eq!(rig.to(240).0, 0.0);
+        assert!(rig.motion.gone());
+    }
+
+    #[test]
+    fn picker_reduces_mid_entry_and_closes_without_a_tail() {
+        let mut rig = Rig::opening(EntryMotion::PlayerPicker);
+        rig.step();
+        assert!(rig.motion.picker_motion_active());
+        assert!(rig.motion.step_picker(1, true));
+        assert_eq!(rig.motion.appear, 1.0);
+        assert!(rig.motion.settled());
+        rig.motion.to(0.0);
+        assert!(rig.motion.step_picker(1, true));
+        assert!(rig.motion.gone());
+        assert!(!rig.motion.step_picker(1, false));
     }
 
     /// **Every other surface is unchanged**: with `EntryMotion::Spring` (the default) the motion is

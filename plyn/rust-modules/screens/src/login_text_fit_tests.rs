@@ -162,8 +162,11 @@ fn the_signed_in_reason_names_the_account_on_one_line_for_every_name_length() {
         assert!(cut.lines().next().unwrap().contains('\u{2026}'), "{language:?}: {cut:?}");
         // Cut from the middle, both ends of the name kept, the period left alone.
         if language == Preference::En {
+            // The previous cut would itself wrap with original Inter.
+            let previous = "Signed in as Maximilian.Wolfgang.….MMWWMMWWMMWWMMWWAB.";
+            assert!(ShippedMeasure.width_str(previous, plx_ui::theme::size::BODY, false) > column);
             assert_eq!(super::signed_in_reason("Maximilian.Wolfgang.Kowalczyk.MMWWMMWWMMWWMMWWAB", &ShippedMeasure).as_deref(),
-                Some("Signed in as Maximilian.Wolfgang.\u{2026}.MMWWMMWWMMWWMMWWAB.\nThis Plex account has no server yet."),
+                Some("Signed in as Maximilian.Wolfgan\u{2026}MMWWMMWWMMWWMMWWAB.\nThis Plex account has no server yet."),
                 "a 48-character name is cut in the middle, not before the sentence's period");
         }
         assert_eq!(super::signed_in_reason("", &ShippedMeasure), None);

@@ -1266,8 +1266,8 @@ mod tests {
     fn the_margin_is_strict_at_the_skew() {
         let slack = slack_en(REFERENCE, FALLBACK);
         assert_eq!(
-            slack, 48.0,
-            "the reference's chapter fallback leaves 48 px in a 192 px card"
+            slack, 46.0,
+            "the reference's chapter fallback leaves 46 px in a 192 px card"
         );
         let warned = |skew: f32| {
             let langs = [LintLang::for_tag("en").unwrap()];
@@ -1296,7 +1296,7 @@ mod tests {
         for f in kicker {
             assert_eq!(f.code, "HUD-E0601");
             let fact = f.ctx.text.clone().unwrap();
-            assert_eq!(fact.string, "S11, E111 \u{b7} ");
+            assert_eq!(fact.string, "S44, E444 \u{b7} ");
             assert_eq!(fact.room, 100.0);
             assert!(fact.measured > 100.0);
             assert_eq!(f.ctx.lang.as_deref(), Some("en"));

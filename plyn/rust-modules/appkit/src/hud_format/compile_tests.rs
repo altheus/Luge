@@ -1,7 +1,7 @@
 //! **The layout compiler's tests** (`compile.rs`).
 //!
 //! The headline is `compiled_classic_matches_the_hand_written_layout`: the shipped classic package,
-//! compiled, reports the SAME rects as the hand-written layout (`classic::geometry`, since deleted) reported, field for field and
+//! compiled, follows the hand-written layout with original Inter and the current offer padding, field for field and
 //! to the exact `f32`, in every compact slot, for a movie and an episode, with and without chapters, in
 //! the eleven historical languages and under both measurers (`FixtureMeasure`, whose advances are arithmetic, and
 //! `ShippedMeasure`, the real fonts' advances, which is headless here). A mismatch means the compiler or
@@ -93,7 +93,10 @@ fn diff(got: &HudGeometry, want: &HudGeometry) -> Vec<String> {
     out
 }
 
-/// **The hand-written classic layout's numbers, frozen.** `fixtures/classic-geometry.golden.tsv` is what
+/// **Classic geometry baseline.** The original cases and fixed geometry come from the deleted layout.
+/// Recalculate the label-dependent columns from original Inter whole-pixel advances (arithmetic
+/// widths for FixtureMeasure), with 44 px tab padding, 68 px Skip padding and flexible offer padding.
+/// Historical provenance follows. `fixtures/classic-geometry.golden.tsv` is what
 /// `classic::geometry(..)` reported for every case the golden below covers (11 languages x 2 measurers x
 /// movie/episode x without/with chapters x Discs, Up Next, Skip at each label), written from the
 /// HAND-WRITTEN side at 70a7aa66a's layout and re-confirmed at 93fc5091d (the head the freeze commit sits
@@ -192,7 +195,9 @@ fn compiled_classic_matches_the_hand_written_layout() {
     assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
 }
 
-/// **The hand-written title's right edge, frozen.** `fixtures/classic-title-right.golden.tsv` is what
+/// **Classic title baseline.** Reserve the focused edge at 107%, then round the available
+/// width down to a whole pixel. The Skip widths use the original Inter advances.
+/// Historical provenance follows. `fixtures/classic-title-right.golden.tsv` is what
 /// `classic::title_right(..)` reported for the cases the two tests below cover, written from the
 /// HAND-WRITTEN side on 0768cf4a1 (the layout PR5c's golden held at 70a7aa66a, unchanged since), before that function was deleted:
 /// one line per case, `key TAB right edge` (`f32` `{:?}`, which round-trips exactly). Keys are
@@ -1100,7 +1105,7 @@ fn widest_printed(measure: &dyn Measure, size: i32, bold: bool, remaining: bool)
     let mut widest = 0.0f32;
     for hours in 0..=99i64 {
         for minutes in 0..60i64 {
-            for seconds in (0..60i64).step_by(3) {
+            for seconds in 0..60i64 {
                 let ns = ((hours * 60 + minutes) * 60 + seconds) * 1_000_000_000;
                 widest = widest.max(measure.width_str(&classic::fmt_time(ns, remaining), size, bold));
             }
@@ -1372,4 +1377,41 @@ fn a_section_only_a_fold_row_opens_is_compiled() {
     // modal: one at a time
     let modal = build(&bare.replace("\"sections\": \"inline\"", "\"sections\": \"modal\""), &FM);
     assert_eq!(open_states(&modal), [0, OPEN_CHAPTERS, OPEN_INFO]);
+}
+
+#[test]
+fn offer_padding_yields_before_text_and_oversize_labels_still_cost_their_full_rect() {
+    for language in SHIPPED {
+        let _language = language_on_this_thread_for_test(language);
+        let c = build(CLASSIC, &ShippedMeasure);
+        let u = compact(&c, Slot::UpNext).standin.up_next.unwrap();
+        for (r, label) in [(u.next, msg::widgets_next_episode()), (u.credits, msg::widgets_next_credits())] {
+            let advance = ShippedMeasure.width_str(label, theme::size::BODY, true);
+            assert!(r.w >= advance + 44.0, "{language:?} {label}: {r:?}");
+            assert_eq!((r.x.fract(), r.w.fract()), (0.0, 0.0));
+        }
+        let actions = c.lookup(OPEN_INFO, Slot::Discs, true, true, false).unwrap();
+        let labels = labels();
+        let widest = [&labels.from_beginning, &labels.go_to_show, &labels.go_to_movie]
+            .into_iter().map(|text| ShippedMeasure.width_str(text, theme::size::BODY, true))
+            .fold(0.0f32, f32::max);
+        for id in ["from_beginning", "go_to_detail"] {
+            let r = actions.control(id).unwrap().rect;
+            // 28 px icon at 115%, 12 px gap and 28 px on either side.
+            assert_eq!(r.w, (widest + 28.0 * 1.15 + 12.0 + 56.0).ceil().max(352.0), "{language:?} {id}");
+            assert_eq!(r.x.fract(), 0.0);
+        }
+        let still = u.still.unwrap();
+        assert_eq!((still.x, still.w, still.h), (u.next.x, u.next.w, (u.next.w * 9.0 / 16.0).round()));
+    }
+
+    let mut labels = labels();
+    labels.next_episode = "W".repeat(20);
+    let advance = ShippedMeasure.width_str(&labels.next_episode, theme::size::BODY, true);
+    let c = compile(&package(CLASSIC), &ShippedMeasure, CompileCtx { labels });
+    let state = compact(&c, Slot::UpNext);
+    let still = state.standin.up_next.unwrap().still.unwrap();
+    assert!(still.w >= advance + 44.0);
+    assert_eq!(state.cost.texture_bytes, 4 * (still.w * still.h) as u64);
+    assert!(state.cost.texture_bytes > super::lint_cost::MAX_COMPACT_TEXTURE_BYTES);
 }

@@ -100,6 +100,7 @@ fn demux_transport() -> plx_play_feed::DemuxTransport {
         plx_media::curlio::CREDENTIAL_GATE,
     );
     transport.silo_playlist = plx_media::spool::playlist();
+    (transport.p7_choice, transport.p7_granted_at_open) = plx_media::spool::p7_open();
     transport
 }
 

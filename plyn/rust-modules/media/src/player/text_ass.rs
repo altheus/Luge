@@ -592,6 +592,12 @@ fn number(x: f64) -> String {
 /// 1920x1080, `WrapStyle 1`, one style per numpad alignment, ending after the `[Events]` format
 /// line so events can be appended.
 pub fn header(style: &TextStyle) -> String {
+    aligned_header(style, false)
+}
+
+// Embedded SubRip packets already name one of the nine synthesized styles.
+// Keep those names so their immutable payloads need no copying or rewriting.
+pub(super) fn aligned_header(style: &TextStyle, upper: bool) -> String {
     let scale = style.scale();
     let face = text_style::FontFace::of(style.font);
     let fs = number(text_style::font_size_for(scale, style.font));
@@ -614,6 +620,7 @@ pub fn header(style: &TextStyle) -> String {
          BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
     );
     for (align, margin_v) in style_margins(style) {
+        let margin_v = if upper { text_style::TOP_MARGIN_V.round() as u32 } else { margin_v };
         h.push_str(&format!(
             "Style: {name},{family},{fs},{primary},{primary},{outline_colour},{back},\
              {bold},0,0,0,100,100,0,0,{border_style},{outline},{shadow},{align},{margin},{margin},{margin_v},-1\n",
@@ -621,7 +628,7 @@ pub fn header(style: &TextStyle) -> String {
             family = face.family,
             bold = if face.bold { -1 } else { 0 },
             // the styles of plain lines keep their names, and stand at the top when they shall
-            align = if style.at_top() && align <= 3 { align + 6 } else { align },
+            align = if upper { 8 } else if style.at_top() && align <= 3 { align + 6 } else { align },
             outline = number(edges.outline),
             shadow = number(edges.style_shadow()),
         ));
@@ -804,6 +811,15 @@ pub fn script_from_vtt(text: &str) -> TextScript {
 }
 
 fn script_from(text: &str, dialect: TextDialect) -> TextScript {
+    file_script(text, dialect, None)
+}
+
+/// Keep every secondary cue in one upper band, including explicit SRT placement.
+pub(super) fn upper_script(text: &str, dialect: TextDialect) -> TextScript {
+    file_script(text, dialect, Some(8))
+}
+
+fn file_script(text: &str, dialect: TextDialect, placement: Option<Align>) -> TextScript {
     let mut cues = Vec::new();
     let mut converted = Vec::new();
     for cue in file_cues(text) {
@@ -811,9 +827,10 @@ fn script_from(text: &str, dialect: TextDialect) -> TextScript {
             continue;
         }
         let top = dialect == TextDialect::WebVtt && vtt_line_is_top(&cue.settings);
-        let Some(c) = convert_aligned(&cue.text, dialect, top.then_some(8)) else {
+        let Some(mut c) = convert_aligned(&cue.text, dialect, top.then_some(8)) else {
             continue;
         };
+        if let Some(align) = placement { c.align = align; }
         cues.push(ClipCue { start: cue.start_ns, end: cue.end_ns, class: c.class(), seq: cues.len() as u32 });
         converted.push(c);
     }

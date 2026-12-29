@@ -342,6 +342,9 @@ impl Ramp {
     pub const fn new(from: f32, to: f32, start: u32, dur: u32, ease: Ease) -> Self {
         Self { from, to, start, dur, ease }
     }
+    pub(crate) fn destination(&self) -> f32 {
+        self.to
+    }
     fn dt(&self, now: u32) -> i32 {
         now.wrapping_sub(self.start) as i32
     }
@@ -392,6 +395,7 @@ pub struct Show {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Motion {
+    reduced: bool,
     live: bool,
     live_since: u32,
     chrome: Ramp,
@@ -428,6 +432,7 @@ impl Default for Motion {
 impl Motion {
     pub const fn new() -> Self {
         Self {
+            reduced: false,
             live: false,
             live_since: 0,
             chrome: Ramp::rest(1.0),
@@ -450,6 +455,11 @@ impl Motion {
     /// Once per frame: the scrub's edges, the chrome, the knob clock. `live` is
     /// `TX.scrub_ns >= 0`.
     pub fn step_live(&mut self, live: bool, now: u32) {
+        self.step_with_motion(live, now, false);
+    }
+
+    pub(crate) fn step_with_motion(&mut self, live: bool, now: u32, reduced: bool) {
+        self.reduced = reduced;
         if live && !self.live {
             self.live = true;
             self.live_since = now;
@@ -487,7 +497,24 @@ impl Motion {
             let (to, ms) = if up { (1.0, CLOCK_UP_MS) } else { (0.0, CLOCK_DOWN_MS) };
             self.clock = Ramp::new(self.clock.at(now), to, now, ms, Ease::Out);
         }
+        self.settle_if_reduced();
         self.chrome_seen = self.chrome.at(now);
+    }
+
+    fn settle_if_reduced(&mut self) {
+        if self.reduced {
+            for ramp in [&mut self.chrome, &mut self.clock, &mut self.card, &mut self.pop] {
+                *ramp = Ramp::rest(ramp.to);
+            }
+            self.swap = None;
+        }
+    }
+
+    /// The dressed bar does not draw the classic clock crossfade. Exclude it and
+    /// delayed restoration, grace and stale-image deadlines from measured motion.
+    pub(crate) fn changing(&self, now: u32) -> bool {
+        [self.chrome, self.card, self.pop].iter().any(|r| r.dt(now) >= 0 && r.busy(now))
+            || self.swap.is_some_and(|(_, at)| now.wrapping_sub(at) < SWAP_MS)
     }
 
     /// The title block, control row and tabs' opacity.
@@ -567,6 +594,7 @@ impl Motion {
                 self.swap = Some((prev, now));
             }
         }
+        self.settle_if_reduced();
         self.last_shown = shown;
         let ms = shown?;
         let alpha = self.card.at(now);

@@ -1,8 +1,11 @@
 //! Film and series pages keep their source items on the core. Only the
 //! display projection crosses to the renderer. Each async read has a visit.
 mod actions;
+mod collections;
 mod alignment;
 mod binding;
+pub(crate) use binding::RoomMix;
+mod franchise;
 mod captions;
 mod options;
 mod provider;
@@ -10,6 +13,7 @@ pub(crate) mod playback;
 pub(crate) mod render;
 mod search;
 mod series;
+pub(crate) mod shuffle;
 mod stored;
 #[cfg(test)]
 mod tests;
@@ -50,6 +54,8 @@ struct Title {
     confirmed: Vec<Rc<episodes::WatchMark>>,
     rated: bool,
     film: Film,
+    franchise: Option<franchise::BoxSet>,
+    box_pending: bool,
     track_file: Option<binding::Binding>,
     stored: stored::Status,
     options_revision: Option<u64>,
@@ -62,6 +68,9 @@ impl Title {
     fn mark(&mut self, change: &episodes::WatchMark) {
         let film = change.apply(&mut self.film.detail);
         for item in &mut self.film.similar { change.apply(item); }
+        if let Some(set) = &mut self.franchise {
+            for item in &mut set.movies { change.apply(item); }
+        }
         let mut selected = film && self.show.is_none();
         if let Some(show) = &mut self.show {
             for (_, rows) in &mut show.episodes {
@@ -111,6 +120,7 @@ pub(crate) struct Details {
     ui: Ui,
     pages: Rc<RefCell<Cache>>,
     play_revision: Rc<Cell<u64>>,
+    shuffle_panel: Rc<Cell<u64>>,
     focus: Rc<Cell<u64>>,
     captions: Rc<captions::Captions>,
     aligning: Rc<Cell<bool>>,
@@ -160,12 +170,13 @@ impl Details {
                 }
             }))
         });
-        Self { ui, pages, play_revision: Rc::default(), focus: Rc::default(), captions: Rc::default(),
+        Self { ui, pages, shuffle_panel: Rc::default(), play_revision: Rc::default(), focus: Rc::default(), captions: Rc::default(),
             aligning: Rc::default() }
     }
 
     pub(crate) fn cancel_pending(&self) {
         self.play_revision.set(self.play_revision.get() + 1);
+        self.cancel_shuffle();
         self.ui.cancel_play_ready();
     }
 
@@ -260,6 +271,7 @@ impl Details {
                 });
                 Rc::new(RefCell::new(Title {
                     owner: who.clone(), visit: self.ui.visit(), marks: Vec::new(),
+                    franchise: None, box_pending: false,
                     confirmed: Vec::new(), rated: false, track_file: None,
                     stored: stored::Status::None, options_revision: None,
                     film: Film { detail, watch: None, extras: None, similar: vec![], listed: false, choices: json!({}) },
@@ -283,6 +295,9 @@ impl Details {
             active.visit = self.ui.visit();
             active.marks.clear();
             active.confirmed.clear();
+            // Back restores the cursor by identity, never stale movie data.
+            active.franchise = None;
+            active.box_pending = kind == "film" && self.ui.library(&who)?.viewer_libraries().is_some();
             active.rated = false;
             if entering { active.film.watch = None; }
         }
@@ -347,11 +362,17 @@ impl Page {
             if page.current() {
                 let read = titles::get_title_details(page.ui().client(), &page.who, &photos,
                     &page.id, scope.as_deref(), titles::Place::Page).await;
-                if let Ok(data) = read {
-                    if page.current() {
+                if page.current() {
+                    let movie = page.title.borrow().box_pending && read.as_ref().is_ok_and(|data|
+                        data["item"]["Type"] == "Movie" && data["item"]["Id"] == page.id);
+                    if !movie { page.title.borrow_mut().box_pending = false; }
+                    if let Ok(data) = read {
                         page.merge(data);
                         page.draw();
+                    } else if page.kind == "film" {
+                        page.draw();
                     }
+                    if movie { page.read_franchise(scope); }
                 }
             }
             done.finish(());

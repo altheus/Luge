@@ -49,6 +49,10 @@ impl Play {
     }
 
     async fn read(&self, run: &Run, extra: Extra, enabled: &Cell<Option<bool>>) -> Option<Value> {
+        // The room owns episode transitions, seeks and skips. Keep local caption and display preferences.
+        if run.room.is_some() && !matches!(extra, Extra::Setting("look" | "bright" | "skip_back" | "skip_forward", _)) {
+            return None
+        }
         match extra {
             Extra::Setting(name, key) => {
                 let rows = self.ui.effective(&run.who, &[key]).await.ok();
@@ -85,6 +89,9 @@ impl Play {
     }
 
     async fn neighbour(&self, run: &Run, next: bool) -> Option<Value> {
+        if let Some(pick) = &run.shuffle {
+            return if next { pick.upcoming(&self.ui, &run.who).await } else { None };
+        }
         let series = text(&run.item["SeriesId"]);
         let season = run.item["ParentIndexNumber"].as_i64()?;
         let number = run.item["IndexNumber"].as_i64()?;

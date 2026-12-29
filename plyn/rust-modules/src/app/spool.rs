@@ -4,7 +4,10 @@
 //! The web app sends [`Command`]s and gets [`Event`]s, both through a [`Peer`]. [`tick`] does both
 //! once a frame. What the viewer does that only the web app can answer arrives through [`ask`].
 use super::events::PointerEdge;
+pub(super) mod launch;
 mod recovery;
+mod submission;
+pub(super) use submission::{after_draw, begin_measurement, check_window, direction, received, submitted};
 pub use recovery::Recovery;
 use super::playback;
 use super::App;
@@ -43,6 +46,9 @@ const QUIT_FINISH: Duration = Duration::from_millis(400);
 /// [`Pages::peer`] as the web app does from outside, and draw in the player's window with `plx_gfx`.
 pub trait Pages: Send {
     fn peer(&mut self) -> Box<dyn Peer>;
+    /// One receipt for each Stop consumed from the embedded peer, in order.
+    /// Final close covers any undelivered commands once the reader is gone.
+    fn reader_stopped(&mut self, _final_close: bool) {}
     /// A key while they are in front: pressed, repeated because it is held, or released. A release
     /// comes only for a press they were given, and not at all when a film took the screen between the two.
     fn key(&mut self, key: plx_ui::consts::Key, edge: Edge);
@@ -57,16 +63,38 @@ pub trait Pages: Send {
     fn text(&mut self, _text: Option<&str>) {}
     /// Whether this app may present anything, including a film.
     fn foreground(&mut self, _visible: bool) {}
-    /// The host coordinates Play, Pause and Seek across a group of screens.
-    fn recovery(&self, _order: &str) -> Option<&Recovery> { None }
+    /// Local measurement only. Hosts opt in explicitly.
+    fn measuring(&self) -> bool { false }
+    /// After a real window swap returns. The panel's presentation time is unknown.
+    fn submitted(&mut self, _now: std::time::Instant, _interval: Option<Duration>, _hud_active: bool) {}
+    /// Discard any partial frame on loss or restoration of visibility.
+    fn suspended(&mut self, _hidden: bool) {}
+    /// The previously drawn player focus was covered or displaced.
+    fn player_interrupted(&mut self) {}
+    /// Committed directional moves that were replaced before submission.
+    fn player_displaced(&mut self, _count: u32) {}
+    /// Receipt time of a player direction confirmed to change visible HUD focus.
+    /// Delivered immediately before the corresponding submitted callback.
+    fn player_direction(&mut self, _received: std::time::Instant) {}
+    /// Return the host's raw offer. Only the player knows if its corresponding
+    /// order has arrived yet. None clears an acknowledged recovery.
+    fn recovery(&self) -> Option<&Recovery> { None }
     fn retry(&self, _offer: &Recovery) {}
-    fn draw_recovery(&self, _offer: &Recovery) {}
+    /// A pending handoff has no actionable offer yet.
+    fn draw_recovery(&self, _offer: Option<&Recovery>) {}
     fn retry_hit(&self, _x: f32, _y: f32) -> bool { false }
+    /// The host coordinates Play, Pause and Seek across a group of screens.
     fn grouped(&self, _order: &str) -> bool { false }
     fn group_press(&self, _order: &str, _press: Command) {}
     /// Once a frame. True: they want to be drawn. `front`: they are the ones on the screen.
     fn tick(&mut self, front: bool) -> bool;
     fn draw(&mut self);
+    /// After drawing, is the host ready to replace the launch artwork?
+    fn launch_ready(&self) -> bool { true }
+    /// The first launch frame has been submitted to the window.
+    fn launch_presented(&mut self) {}
+    /// Only phase timing and aggregate frame counts. No viewer data.
+    fn launch_marker(&mut self, _phase: &'static str, _frames: u32, _stalls: u32, _worst_ms: u32) {}
     /// The picture behind the page on the screen, for the start screen to begin with. It keeps it until it is drawn again.
     fn still(&self) -> Option<plx_media::spool::Still>;
     /// The button the player shows, with its segment boundaries and any countdown
@@ -92,11 +120,39 @@ pub fn set_pages(pages: Box<dyn Pages>) {
 pub(super) fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool {
     let Some(spool) = app.spool.as_mut() else { return false };
     if !spool.pages_in_front() {
-        if spool.recovery.current.is_some() && plx_ui::consts::classify(sym, wcode) == plx_ui::consts::Key::Ok {
+        use plx_ui::consts::Key;
+        let key = plx_ui::consts::classify(sym, wcode);
+        if spool.recovery.covers() {
+            // Back leaves in one press even if the hidden transport was up.
+            match key {
+                Key::Back | Key::Stop => {
+                    if state & 0x1ff == 1 { ask(Ask::Leave); }
+                    return true;
+                }
+                Key::Up | Key::Down | Key::Left { .. } | Key::Right { .. } => return true,
+                _ => {}
+            }
+        }
+        if (spool.recovery.current.is_some() || spool.recovery.covers()) && key == Key::Ok {
             if state & 0x1ff == 1 { spool.retry_recovery(); }
             return true;
         }
         return false;
+    }
+    use plx_ui::consts::Key;
+    let key = plx_ui::consts::classify(sym, wcode);
+    if key == Key::Ok && spool.skipped_ok {
+        spool.skipped_ok = state & 0x100 != 0;
+        if state & 0x1ff != 1 { return true; }
+    }
+    if state & 0xff == 1 && key != Key::PointerHidden && spool.launch.take().is_some() {
+        // Navigation and Back reach their normal owners. A blind OK
+        // dismisses the animation without selecting an unseen item.
+        spool.skipped_ok = key == Key::Ok;
+        if spool.skipped_ok {
+            damage(app);
+            return true;
+        }
     }
     let Some(edge) = page_edge(&mut spool.held, sym, state) else { return false };
     if sym == plx_ui::consts::SDLK_BACKSPACE {
@@ -123,12 +179,16 @@ fn page_edge(held: &mut Option<u32>, sym: u32, state: u32) -> Option<Edge> {
 
 /// The pointer is the pages'. They say themselves when they have to be drawn again.
 pub(super) fn page_point(app: &mut App, x: f32, y: f32, edge: PointerEdge) -> bool {
-    if let Some(spool) = app.spool.as_mut().filter(|s| s.recovery.current.is_some()) {
+    if let Some(spool) = app.spool.as_mut().filter(|s| s.recovery.current.is_some() || s.recovery.covers()) {
         app.ptr.note_cursor_motion(app.platform.shell);
         if edge != PointerEdge::Move {
             let hit = spool.pages.as_ref().is_some_and(|p| p.retry_hit(x, y));
             if spool.recovery.pointer(hit, edge == PointerEdge::Down) { spool.retry_recovery(); }
         }
+        return true;
+    }
+    if edge == PointerEdge::Down && app.spool.as_mut().and_then(|s| s.launch.take()).is_some() {
+        damage(app);
         return true;
     }
     let Some(pages) = app.spool.as_mut().filter(|spool| spool.pages_in_front()).and_then(|spool| spool.pages.as_mut()) else { return false };
@@ -141,6 +201,8 @@ pub(super) fn page_point(app: &mut App, x: f32, y: f32, edge: PointerEdge) -> bo
 }
 
 pub(super) fn page_wheel(app: &mut App, dy: i32) -> bool {
+    launch::cancel(app);
+    if app.spool.as_ref().is_some_and(|s| s.recovery.covers()) { return true }
     let Some(pages) = app.spool.as_mut().filter(|spool| spool.pages_in_front()).and_then(|spool| spool.pages.as_mut()) else { return false };
     app.last_input = super::clock::now();
     // One turn of the wheel is many of these.
@@ -161,6 +223,9 @@ pub(super) fn page_text(app: &mut App, text: &str) -> bool {
 
 /// Draws the pages, when they have the screen.
 pub(super) fn draw_pages(spool: &mut Option<Spool>) -> bool {
+    if spool.as_ref().is_some_and(|s| s.pages_in_front() && s.launch.as_ref().is_some_and(launch::Launch::covers_pages)) {
+        return true;
+    }
     match spool.as_mut().filter(|spool| spool.pages_in_front()).and_then(|spool| spool.pages.as_mut()) {
         Some(pages) => {
             pages.draw();
@@ -263,7 +328,9 @@ fn why(kind: FailureKind) -> Failure {
     }
 }
 
-type Tracks = (Option<String>, Option<String>);
+// Audio, primary subtitle and the session-only secondary. A change to
+// either subtitle must produce a complete, order-scoped acknowledgement.
+type Tracks = (Option<String>, Option<String>, Option<String>);
 
 /// The player in one frame.
 #[derive(Clone, Debug, Default)]
@@ -274,6 +341,7 @@ struct Seen {
     /// `None` when nothing plays.
     state: Option<State>,
     tracks: Tracks,
+    restoring: bool,
     failure: Option<(Failure, String)>,
     /// The film's, or that of a subtitle.
     link_refused: bool,
@@ -365,7 +433,9 @@ struct Report {
 
 impl Report {
     fn new(order: &Order) -> Report {
-        Report { id: order.id.clone(), at_ms: order.start_ms, tracks: Some(silo::ordered_tracks(order)), ..Report::default() }
+        let (audio, primary) = silo::ordered_tracks(order);
+        Report { id: order.id.clone(), at_ms: order.start_ms,
+            tracks: Some((audio, primary, order.secondary_subtitle.clone())), ..Report::default() }
     }
 
     /// Where the start is by now, and notes when it got there.
@@ -403,6 +473,15 @@ impl Report {
         }
         self.wish = Some((what, auto, now));
         Some(Event::Wanted { order_id: self.id.clone(), at_ms: self.at_ms, what, auto, reason: None })
+    }
+
+    // The host can already know the opening pair from its own order.
+    // Later choices must pass the same Tracks gate as normal reporting.
+    fn confirmed_pair<'a>(&self, seen: &'a Seen) -> Option<(&'a str, &'a str)> {
+        if !self.started || self.failed || seen.restoring || !matches!(seen.state, Some(State::Playing | State::Paused))
+            || self.tracks.as_ref() != Some(&seen.tracks)
+        { return None }
+        Some((seen.tracks.1.as_deref()?, seen.tracks.2.as_deref()?))
     }
 
     fn frame(&mut self, now: u32, seen: &Seen) -> Vec<Event> {
@@ -451,10 +530,10 @@ impl Report {
         if tell {
             out.push(self.progress(now, state));
         }
-        if self.started && state != State::Buffering && self.tracks.as_ref() != Some(&seen.tracks) {
+        if self.started && !seen.restoring && state != State::Buffering && self.tracks.as_ref() != Some(&seen.tracks) {
             self.tracks = Some(seen.tracks.clone());
-            let (audio, subtitle) = seen.tracks.clone();
-            out.push(Event::Tracks { order_id: self.id.clone(), audio, subtitle });
+            let (audio, subtitle, secondary_subtitle) = seen.tracks.clone();
+            out.push(Event::Tracks { order_id: self.id.clone(), audio, subtitle, secondary_subtitle });
         }
         out
     }
@@ -481,10 +560,14 @@ struct Sentence {
 }
 
 pub(crate) struct Spool {
+    launch: Option<launch::Launch>,
+    pub(super) boot_events: Vec<[u8; 128]>,
+    skipped_ok: bool,
     /// `None`: nobody to talk to.
     peer: Option<Box<dyn Peer>>,
     server: Option<Server>,
     pages: Option<Box<dyn Pages>>,
+    measurement: submission::Measurement,
     /// The key that went down in the pages and is still down.
     held: Option<u32>,
     recovery: recovery::Overlay,
@@ -551,9 +634,13 @@ impl Start {
     /// Opens the way to the web app. Without one the screen says why, and the player closes.
     pub(super) fn begin(self) -> Spool {
         let mut spool = Spool {
+            launch: None,
+            boot_events: Vec::new(),
+            skipped_ok: false,
             peer: None,
             server: None,
             pages: None,
+            measurement: submission::Measurement::default(),
             held: None,
             recovery: recovery::Overlay::default(),
             coming: None,
@@ -607,12 +694,18 @@ impl Start {
 pub(super) fn tick(app: &mut App, now: u32) {
     let Some(mut spool) = app.spool.take() else { return };
     spool.frame(app, now);
+    if launch::needs_frame(&spool) {
+        damage(app);
+    }
     app.spool = Some(spool);
 }
 
 /// The system closes the app.
 pub(super) fn quit(app: &mut App) {
     let Some(mut spool) = app.spool.take() else { return };
+    // Firmware can tear down the context concurrently with a close. Leave any
+    // incomplete launch resources to process cleanup, like the glass surfaces.
+    if let Some(launch) = spool.launch.take() { std::mem::forget(launch); }
     if let Some(server) = spool.server.take() {
         spool.close(false);
         server.finish(QUIT_FINISH);
@@ -620,11 +713,15 @@ pub(super) fn quit(app: &mut App) {
         std::mem::forget(server);
     }
     if spool.pages.is_some() && !matches!(spool.phase, Phase::Pages | Phase::Leaving { .. }) {
+        spool.stop(app);
         spool.close(false);
     }
     // The last frame has already run. Bound the final reports with the same
     // monotonic clock as the rest of run_and_shutdown, even during replay.
     let start = plx_base::clock::vclock_ms();
+    if let Some(pages) = spool.pages.as_mut() {
+        pages.reader_stopped(true);
+    }
     while spool.pages.as_ref().is_some_and(|pages| !pages.settled())
         && plx_base::clock::vclock_ms().wrapping_sub(start) < QUIT_FINISH.as_millis() as u32
     {
@@ -638,6 +735,9 @@ fn damage(app: &mut App) {
 
 impl Spool {
     fn emit(&mut self, event: Event) {
+        // The decoder and a failed link renewal both report here. A live
+        // reader requesting an address still owns its real picture.
+        if self.pages.is_some() { self.recovery.observe(&self.report, &event); }
         if let Some(peer) = &mut self.peer {
             peer.emit(event);
         }
@@ -655,6 +755,7 @@ impl Spool {
 
     /// Ends whatever plays. The page stays and shows that it waits.
     fn stop(&mut self, app: &mut App) {
+        plx_media::player::secondary::abandon_restore();
         self.retiring.stop(|| {
             playback::stop_player_resources(&mut app.player, &mut app.adapters.player, &mut app.repause_at, &mut app.pages);
             // Film teardown joins the demuxer synchronously. Native Unload may finish later.
@@ -670,9 +771,14 @@ impl Spool {
         }
     }
 
-    pub(super) fn draw_recovery(&self) {
-        if let (Some(pages), Some(offer)) = (&self.pages, &self.recovery.current) {
-            pages.draw_recovery(offer);
+    pub(super) fn draw_recovery(&self, ps: &plx_media::route::PlaybackSession) {
+        let Some(pages) = &self.pages else { return };
+        if let Some(order) = self.recovery.artwork_order() {
+            let sid = plx_media::route::item_sid(plx_media::route::cur_sid(ps)).raw();
+            plx_appkit::player_hud::web_start::recovery_backdrop(plx_ui::Painter::root(), sid, order);
+        }
+        if self.recovery.covers() || self.recovery.current.is_some() {
+            pages.draw_recovery(self.recovery.current.as_ref());
         }
     }
 
@@ -683,6 +789,10 @@ impl Spool {
     /// The film is over and the pages are in front again, as they were left.
     fn to_pages(&mut self, app: &mut App) {
         self.stop(app);
+        self.show_pages();
+    }
+
+    fn show_pages(&mut self) {
         self.order = None;
         self.coming = None;
         self.later.clear();
@@ -697,13 +807,15 @@ impl Spool {
     }
 
     fn leave(&mut self, app: &mut App, now: u32, exit_app: bool) {
+        // Preserve the closing order and position until the reader has
+        // joined. Its last partial range must not retry a retired session.
+        self.stop(app);
         if !self.pages_in_front() {
             self.close(exit_app);
         }
         if self.pages.is_some() && !exit_app {
-            return self.to_pages(app);
+            return self.show_pages();
         }
-        self.stop(app);
         let told = Arc::new(AtomicBool::new(self.server.is_none()));
         if let Some(server) = self.server.take() {
             let told = told.clone();
@@ -735,7 +847,7 @@ impl Spool {
         if !front {
             self.held = None;
         }
-        if self.pages.as_mut().is_some_and(|pages| pages.tick(front)) && front {
+        if self.pages.as_mut().is_some_and(|pages| pages.tick(front)) && front && self.launch.is_none() {
             damage(app);
         }
         // Each does nothing when it is so already. Spool has no other page with a keyboard.
@@ -745,7 +857,11 @@ impl Spool {
             crate::textinput::stop(app.platform.shell);
         }
         while let Some(command) = self.peer.as_mut().and_then(|p| p.next_command()) {
+            let stopping = matches!(command, Command::Stop);
             self.obey(app, now, command);
+            if stopping {
+                if let Some(pages) = self.pages.as_mut() { pages.reader_stopped(false); }
+            }
             if matches!(self.phase, Phase::Leaving { .. }) {
                 return;
             }
@@ -759,7 +875,7 @@ impl Spool {
         self.sound.frame();
         self.start(app, now);
         let id = self.coming.as_ref().map_or(self.report.id.as_str(), |o| o.id.as_str());
-        let next = self.pages.as_ref().and_then(|p| p.recovery(id));
+        let next = self.pages.as_ref().and_then(|p| p.recovery());
         if self.recovery.update(id, next) { damage(app); }
         self.watch(app, now);
         self.phone_offer(app, now);
@@ -767,7 +883,8 @@ impl Spool {
             let playing = self.report.started && self.coming.is_none() && matches!(self.phase, Phase::Playing);
             app.bridge.group.frame(pages, playing.then_some(self.report.id.as_str()));
         }
-        let loading = self.loading(app, now);
+        // Continue timing the replacement without restarting the opening animation.
+        let loading = self.loading(app, now).filter(|_| !self.recovery.covers());
         if plx_media::spool::set_loading(loading) {
             super::log(&format!("spool: loading {loading:?}"));
             damage(app);
@@ -862,6 +979,7 @@ impl Spool {
     fn announce(&mut self, app: &mut App, now: u32, order: Order, wash: Option<String>, reduce_motion: bool) {
         // Another film may still play: this is where it ends.
         self.stop(app);
+        self.recovery = recovery::Overlay::default();
         (self.order, self.coming, self.sentence) = (None, None, None);
         self.later.clear();
         plx_media::spool::announce(&order, wash, reduce_motion);
@@ -883,6 +1001,21 @@ impl Spool {
             Command::Opening { order_id, title, loading, wash, reduce_motion } => {
                 self.announce(app, now, plx_media::spool::announced(order_id, title, loading), wash, reduce_motion);
             }
+            Command::PlaySaved { order_id, epoch, order, paused } => {
+                let accepted = matches!(self.phase, Phase::Playing) && self.coming.is_none()
+                    && self.report.started && !self.report.failed && self.report.id == order_id
+                    && !order.id.is_empty() && order.id != order_id
+                    && self.order.as_ref().is_some_and(|old| old.id == order_id
+                        && silo::audio_name(old, plx_media::route::cur_audio_sid(&app.player.session)) == order.selected_audio)
+                    && plx_media::spool::accepts_saved(&order_id, epoch);
+                let replacement = order.id.clone();
+                if accepted {
+                    self.obey(app, now, Command::Play { order });
+                    if paused { self.later.push(Command::Pause); }
+                }
+                // Queued before start() can publish any new-order progress.
+                self.emit(Event::SavedResponse { order_id, epoch, replacement, accepted });
+            }
             Command::Play { order } => {
                 self.later.clear();
                 self.sentence = None;
@@ -896,6 +1029,17 @@ impl Spool {
                     self.report.link = None;
                 }
             }
+            Command::CaptionTools { order_id, epoch, menu } => {
+                if self.report.id == order_id && plx_media::spool::caption_page(&order_id, epoch, menu) {
+                    damage(app);
+                }
+            }
+            Command::LiveText { order_id, epoch, instance, update } => {
+                if self.report.id == order_id && self.report.started && !self.report.failed
+                    && plx_media::spool::live_text(&order_id, epoch, instance, update) {
+                    damage(app);
+                }
+            }
             Command::Cast { order_id, people, logo } => {
                 plx_media::spool::set_cast(&order_id, people, logo);
                 damage(app);
@@ -904,6 +1048,7 @@ impl Spool {
                 if order_id != self.report.id || self.coming.is_some() {
                     return;
                 }
+                if self.report.failed { self.recovery = recovery::Overlay::default(); }
                 let message = if message.is_empty() { "Spool can't do that.".to_owned() } else { message };
                 if self.report.link.is_some() && plx_media::spool::link_refused() {
                     self.no_link(app, message);
@@ -922,17 +1067,42 @@ impl Spool {
                     damage(app);
                 }
             }
-            Command::Tracks { ref order_id, ref audio, ref subtitle } => match &mut self.coming {
+            Command::Tracks { ref order_id, ref audio, ref subtitle, ref secondary_subtitle } => match &mut self.coming {
                 Some(order) if order.id == *order_id => {
                     // It starts with them, and says so then.
                     order.selected_audio = audio.clone().or(order.selected_audio.take());
                     order.selected_subtitle = subtitle.clone();
+                    order.secondary_subtitle = secondary_subtitle.clone();
+                    if audio.is_none() || subtitle.is_some() { plx_media::spool::cancel_subtitle_notice(order); }
                     self.later.push(command);
                 }
-                None if *order_id == self.report.id && self.report.started => {
-                    self.change_tracks(app, audio.as_deref(), subtitle.as_deref());
+                None if *order_id == self.report.id => {
+                    if audio.is_none() || subtitle.is_some() {
+                        if let Some(order) = &mut self.order { plx_media::spool::cancel_subtitle_notice(order); }
+                    }
+                    if self.report.started {
+                        if audio.is_none() || subtitle.is_some() {
+                            plx_media::spool::dismiss_captions();
+                        }
+                        // A phone can choose the very stream already visible for a short replay.
+                        // Only the explicit command claims it. Automatic show/restore bypass this
+                        // branch, and a request for a pair must still meet the temporary guard.
+                        if let (Phase::Playing, Some(order), Some((_, shown)), Some(wanted), None) =
+                            (&self.phase, &self.order, &self.replay.shows, subtitle, secondary_subtitle)
+                        {
+                            let live = plx_media::route::cur_sub_sid(&app.player.session);
+                            if !self.report.failed && order.id == *order_id && wanted == shown
+                                && silo::subtitle_name(order, live).as_ref() == Some(wanted)
+                            {
+                                self.replay = Replay::default();
+                                plx_media::spool::temporary_subtitle(order_id, false);
+                            }
+                        }
+                        self.change_tracks(app, audio.as_deref(), subtitle.as_deref(), secondary_subtitle.as_deref());
+                    } else {
+                        self.later.push(command);
+                    }
                 }
-                None if *order_id == self.report.id => self.later.push(command),
                 _ => {}
             },
             Command::Pause | Command::Resume | Command::Seek { .. } if self.coming.is_some() || !self.report.started => {
@@ -951,7 +1121,7 @@ impl Spool {
         }
     }
 
-    fn change_tracks(&mut self, app: &mut App, audio: Option<&str>, subtitle: Option<&str>) {
+    fn change_tracks(&mut self, app: &mut App, audio: Option<&str>, subtitle: Option<&str>, other: Option<&str>) {
         use plx_appkit::track_menu::TrackCommit;
         let (Phase::Playing, Some(order), false) = (&self.phase, &self.order, self.report.failed) else { return };
         let App { player, adapters, runtime, .. } = &mut *app;
@@ -965,6 +1135,10 @@ impl Spool {
         ];
         for commit in commits.into_iter().flatten() {
             playback::commit_track(ps, pa, runtime.metadata_mut(), commit);
+        }
+        if !plx_media::spool::ordered_secondary(ps, order, plx_media::route::cur_sub_sid(ps), subtitle, other) {
+            plx_media::player::secondary::clear();
+            plx_media::spool::say("Second subtitle unavailable.".into());
         }
         if sound == Some(None) {
             plx_media::spool::say("This TV can't play that sound track.".into());
@@ -1034,14 +1208,38 @@ impl Spool {
         let shown = app.window_activity.allow_present(true);
         let held = !shown || super::lifecycle::viewer_paused_for(ps, &app.adapters.player);
         let (node_lost, reopen) = plx_media::spool::observe_link(held, self.report.link.is_none() && !self.report.failed);
+        let primary = plx_media::route::cur_sub_sid(ps);
+        let picture = plx_media::player::seen_frame(ps) == Some(true);
+        let can_restore = !self.report.failed && !reopen && plx_media::route::failure(ps).is_none();
+        if picture && !self.report.started && can_restore && order.secondary_subtitle.is_some()
+            && !plx_media::spool::ordered_secondary(ps, order, primary,
+                order.selected_subtitle.as_deref(), order.secondary_subtitle.as_deref())
+        {
+            plx_media::spool::say("Second subtitle unavailable.".into());
+        }
+        let restoring = if !can_restore {
+            plx_media::player::secondary::abandon_restore();
+            false
+        } else if self.report.started {
+            plx_media::player::secondary::retry(ps, &order.id, primary)
+        } else {
+            plx_media::player::secondary::restoring()
+        };
+        let mut other = plx_media::player::secondary::selected(&order.id, primary);
+        if other.is_some() && plx_media::player::secondary::primary_failed(ps, &order.id, primary) {
+            plx_media::player::secondary::clear();
+            other = None;
+        }
         let mut seen = Seen {
+            restoring,
             node_lost,
             at_ms: plx_media::player::intended_pos_known_ns(ps).filter(|_| shown).map(|ns| (ns.max(0) / 1_000_000) as u64),
-            picture: plx_media::player::seen_frame(ps) == Some(true),
+            picture,
             state: state_of(plx_media::player::state(ps), held),
             tracks: (
                 silo::audio_name(order, plx_media::route::cur_audio_sid(ps)),
-                silo::subtitle_name(order, plx_media::route::cur_sub_sid(ps)),
+                silo::subtitle_name(order, primary),
+                other.and_then(|id| silo::subtitle_name(order, id)),
             ),
             reopen,
             failure: plx_media::route::failure(ps).map(|f| (why(f.kind()), f.shape().readout.to_owned())),
@@ -1049,12 +1247,28 @@ impl Spool {
         };
         // The moment's subtitle is not the viewer's choice, unless they chose another meanwhile.
         match &self.replay.shows {
-            Some((before, now)) if seen.tracks.1.as_ref() == Some(now) => seen.tracks.1 = before.clone(),
-            Some(_) => self.replay = Replay::default(),
+            Some((before, now)) if seen.tracks.1.as_ref() == Some(now) => {
+                seen.tracks.1 = before.clone();
+                seen.tracks.2 = None;
+            }
+            Some(_) => {
+                self.replay = Replay::default();
+                plx_media::spool::temporary_subtitle(&order.id, false);
+            }
             None => {}
         }
         let chosen = seen.tracks.1.clone();
         let sound = if self.sound_told || !seen.picture { None } else { plx_media::route::not_taken(ps, order, &self.sound, !self.report.started) };
+        let secondary_failed = plx_media::player::secondary::take_failure(&order.id, primary);
+        if secondary_failed {
+            seen.restoring = false;
+            seen.tracks.2 = None;
+            plx_media::spool::say("Second subtitle unavailable.".into());
+            damage(app);
+        }
+        if !seen.restoring && self.report.tracks.as_ref().is_some_and(|t| t.1 != chosen) && other.is_none() {
+            plx_media::player::secondary::clear();
+        }
         if let Some(ms) = plx_media::spool::new_timing() {
             let order_id = self.report.id.clone();
             self.emit(Event::SubtitleTiming { order_id, ms });
@@ -1065,8 +1279,26 @@ impl Spool {
             self.emit(Event::Wanted { order_id, at_ms, what: Want::Cast, auto: false, reason: None });
         }
         let was_started = self.report.started;
+        let changed_text = !seen.restoring && self.report.tracks.as_ref().is_some_and(|t| t.1 != chosen || t.2 != seen.tracks.2);
+        let was_failed = self.report.failed;
         for event in self.report.frame(now, &seen) {
             self.emit(event);
+        }
+        if self.report.started && !self.report.failed && !seen.restoring {
+            if let Some(event) = plx_media::spool::caption_event(&self.report.id, self.report.at_ms) {
+                self.emit(event);
+            }
+        }
+        if let Some((first, second)) = self.report.confirmed_pair(&seen) {
+            if let Some(event) = plx_media::player::secondary::take_adjustment(
+                &app.player.session, &self.report.id, primary, first, second,
+            ) {
+                self.emit(event);
+            }
+        }
+        if !was_failed && self.report.failed { damage(app); }
+        if changed_text || (!was_failed && self.report.failed) {
+            plx_media::spool::subtitle_notice(&self.report.id, None);
         }
         if let Some(words) = sound {
             super::log(&format!("spool: {words}"));
@@ -1074,7 +1306,32 @@ impl Spool {
             self.sound_told = true;
             damage(app);
         }
+        if self.report.started && !self.report.failed && (!was_started || self.recovery.waiting_for_frame()) {
+            #[cfg(all(feature = "sim", feature = "play-feed"))]
+            let reveal = !self.recovery.covers() || {
+                use super::adapters::hostsim::{recovery_picture, RecoveryPicture};
+                let elapsed = now.wrapping_sub(self.report.came).saturating_sub(self.report.took.picture_ms);
+                match recovery_picture(app.player.video_plane_bound, elapsed) {
+                    RecoveryPicture::Ready => true,
+                    RecoveryPicture::Waiting => false,
+                    RecoveryPicture::Unavailable => {
+                        let words = "Simulator video unavailable";
+                        super::log(words);
+                        plx_media::spool::say(words.into());
+                        true
+                    }
+                }
+            };
+            #[cfg(not(all(feature = "sim", feature = "play-feed")))]
+            let reveal = true;
+            if self.recovery.picture(&self.report.id, reveal) { damage(app); }
+        }
         if self.report.started && !was_started {
+            if let Some(message) = self.order.as_mut().filter(|o| !seen.restoring && o.selected_subtitle == chosen && seen.tracks.2.is_none())
+                .and_then(|o| o.subtitle_notice.take()) {
+                plx_media::spool::subtitle_notice(&self.report.id, Some(message));
+                damage(app);
+            }
             for command in std::mem::take(&mut self.later) {
                 self.obey(app, now, command);
             }
@@ -1101,14 +1358,16 @@ impl Spool {
         let steady = matches!(self.report.told, Some((.., State::Playing | State::Paused)));
         // A forced one steps aside for the moment. Any other has the words already.
         let off = chosen.as_ref().is_none_or(|id| order.subtitles.iter().any(|s| s.id == *id && s.forced));
-        let show = self.replay.frame(self.report.at_ms, steady) && off;
+        let paired = plx_media::player::secondary::restoring() || self.report.tracks.as_ref().is_some_and(|t| t.2.is_some());
+        let show = self.replay.frame(self.report.at_ms, steady) && off && !paired && !plx_media::spool::previewing();
         let to = match (&self.replay.shows, show) {
             (None, true) if chosen.as_ref() != Some(&words) => Some(words.clone()),
             (Some((before, _)), false) => before.clone(),
             _ => return,
         };
+        plx_media::spool::temporary_subtitle(&order.id, show);
         let told = self.report.tracks.clone();
-        self.change_tracks(app, None, to.as_deref());
+        self.change_tracks(app, None, to.as_deref(), None);
         self.report.tracks = told;
         self.replay.shows = show.then_some((chosen, words));
     }
@@ -1321,8 +1580,8 @@ mod tests {
     #[test]
     fn a_track_is_told_when_the_viewer_changed_it_and_it_plays() {
         let mut report = Report::new(&order());
-        report.tracks = Some((Some("a1".into()), None));
-        let with = |audio: &str, state| Seen { tracks: (Some(audio.into()), None), state: Some(state), ..playing(1) };
+        report.tracks = Some((Some("a1".into()), None, None));
+        let with = |audio: &str, state| Seen { tracks: (Some(audio.into()), None, None), state: Some(state), ..playing(1) };
         assert!(!report.frame(0, &with("a1", State::Playing)).iter().any(|e| matches!(e, Event::Tracks { .. })));
         assert!(!report.frame(1, &with("a2", State::Buffering)).iter().any(|e| matches!(e, Event::Tracks { .. })));
         let told = |events: Vec<Event>| events.into_iter().filter(|e| matches!(e, Event::Tracks { audio: Some(a), subtitle: None, .. } if a == "a2")).count();
@@ -1333,10 +1592,71 @@ mod tests {
     }
 
     #[test]
+    fn upper_adjustment_waits_for_matching_tracks_even_while_paused() {
+        let mut report = Report::new(&order());
+        let mut seen = Seen { tracks: (None, Some("s1".into()), Some("s42".into())),
+            state: Some(State::Buffering), ..playing(7) };
+        assert!(report.confirmed_pair(&seen).is_none());
+        report.frame(1, &seen);
+        assert!(report.confirmed_pair(&seen).is_none());
+        seen.state = Some(State::Paused);
+        assert!(report.confirmed_pair(&seen).is_none());
+        let events = report.frame(2, &seen);
+        assert!(matches!(events.last(), Some(Event::Tracks { secondary_subtitle: Some(id), .. }) if id == "s42"));
+        assert_eq!(report.confirmed_pair(&seen), Some(("s1", "s42")));
+        seen.restoring = true;
+        assert!(report.confirmed_pair(&seen).is_none());
+        seen.restoring = false;
+        seen.tracks.2 = Some("s7".into());
+        assert!(report.confirmed_pair(&seen).is_none());
+        seen.tracks.2 = None;
+        report.frame(3, &seen);
+        assert!(report.confirmed_pair(&seen).is_none());
+        seen.tracks.2 = Some("s42".into());
+        report.frame(4, &seen);
+        report.failed = true;
+        assert!(report.confirmed_pair(&seen).is_none());
+    }
+
+    #[test]
+    fn pending_secondary_is_neither_a_track_ack_nor_an_off_event() {
+        let mut report = Report::new(&order());
+        for active in [None, Some("old")] {
+            report.tracks = None;
+            let mut seen = Seen { restoring: true, tracks: (None, Some("s1".into()), active.map(str::to_owned)),
+                state: Some(State::Paused), ..playing(42) };
+            assert!(!report.frame(1, &seen).iter().any(|e| matches!(e, Event::Tracks { .. })));
+            assert!(report.tracks.is_none());
+            seen.restoring = false;
+            seen.tracks.2 = Some("s2".into());
+            assert!(matches!(report.frame(2, &seen).as_slice(),
+                [Event::Tracks { secondary_subtitle: Some(id), .. }] if id == "s2"));
+            assert!(report.frame(3, &seen).is_empty());
+        }
+    }
+
+    #[test]
+    fn only_the_secondary_changed_while_paused() {
+        let order = order();
+        let mut report = Report::new(&order);
+        let seen = |second: Option<&str>| Seen {
+            tracks: (Some("a1".into()), Some("s1".into()), second.map(str::to_owned)),
+            state: Some(State::Paused), ..playing(42)
+        };
+        report.frame(0, &seen(None));
+        let changed = report.frame(1, &seen(Some("s2")));
+        assert!(matches!(changed.as_slice(), [Event::Tracks { order_id, subtitle: Some(primary), secondary_subtitle: Some(other), .. }]
+            if *order_id == order.id && primary == "s1" && other == "s2"));
+        assert!(report.frame(2, &seen(Some("s2"))).is_empty());
+        assert!(matches!(report.frame(3, &seen(None)).as_slice(),
+            [Event::Tracks { subtitle: Some(primary), secondary_subtitle: None, .. }] if primary == "s1"));
+    }
+
+    #[test]
     fn another_track_than_the_ordered_one_is_told_after_the_start() {
         let order = order();
         assert_eq!(silo::ordered_tracks(&order), (Some("a1".into()), Some("s1".into())));
-        let with = |audio: &str| Seen { tracks: (Some(audio.into()), Some("s1".into())), ..playing(1) };
+        let with = |audio: &str| Seen { tracks: (Some(audio.into()), Some("s1".into()), None), ..playing(1) };
         let told = |seen| Report::new(&order).frame(0, &seen).iter().map(|e| matches!(e, Event::Tracks { .. })).collect::<Vec<_>>();
         assert_eq!(told(with("a1")), [false, false]);
         assert_eq!(told(with("a2")), [false, false, true]);
@@ -1402,6 +1722,117 @@ mod tests {
         assert_eq!(forward.frame(&parts[1..], 40, true), None);
         assert_eq!(forward.frame(&parts[1..], 20_000, false), None);
         assert_eq!(forward.frame(&parts[1..], 18_500, true), Some(0), "a seek forward is no wish to see it");
+    }
+
+    #[cfg(all(feature = "sim", feature = "play-feed"))]
+    #[test]
+    fn saved_replacement_checks_local_selection_before_dismissal_is_reported() {
+        let _serial = plx_base::testlock::serial();
+        let mut app = crate::app::run::lifecycle_rig_support::app();
+        for changed in [false, true] {
+            let mut spool = Start::Alone.begin();
+            let mut film = order();
+            film.caption_tools = Some(spool_handoff::CaptionMenu {
+                revision: 1, title: "Captions".into(), rows: vec![],
+            });
+            let id = film.id.clone();
+            spool.phase = Phase::Playing;
+            spool.sentence = None;
+            spool.report = Report::new(&film);
+            spool.report.started = true;
+            plx_media::spool::open(&film);
+            spool.order = Some(Box::new(film));
+            let replace = |order_id: String, epoch| {
+                let mut next = order();
+                next.id = "saved".into();
+                next.selected_audio = None;
+                Command::PlaySaved { order_id, epoch, order: Box::new(next), paused: true }
+            };
+            spool.obey(&mut app, 1, replace("other".into(), 0));
+            spool.obey(&mut app, 2, replace(id.clone(), 1));
+            let mut wrong = replace(id.clone(), 0);
+            if let Command::PlaySaved { order, .. } = &mut wrong { order.selected_audio = Some("different".into()); }
+            spool.obey(&mut app, 2, wrong);
+            assert!(spool.coming.is_none() && spool.later.is_empty());
+            if changed { plx_media::spool::dismiss_captions(); }
+            // The very next beat is processing host replies. No caption_event
+            // has yet transmitted this selection to the host.
+            spool.obey(&mut app, 3, replace(id.clone(), 0));
+            if changed {
+                assert!(spool.coming.is_none() && spool.later.is_empty());
+                assert!(matches!(plx_media::spool::caption_event(&id, 1),
+                    Some(Event::CaptionDismissed { epoch: 1, .. })));
+            } else {
+                assert_eq!(spool.coming.as_ref().unwrap().id, "saved");
+                assert!(matches!(spool.later.as_slice(), [Command::Pause]));
+            }
+            assert!(spool.retiring.stop(|| true));
+        }
+    }
+
+    #[cfg(all(feature = "sim", feature = "play-feed"))]
+    #[test]
+    fn phone_pick_keeps_the_live_skip_back_subtitle_only_on_explicit_selection() {
+        use plx_data::metadata::{PlayingItem, Stream};
+        use plx_data::stores::metadata::MetadataCmd;
+        let _serial = plx_base::testlock::serial();
+        let mut app = crate::app::run::lifecycle_rig_support::app();
+        let mut spool = Start::Alone.begin();
+        let mut film = order();
+        film.selected_subtitle = None;
+        let words = film.settings.as_ref().unwrap().skip_back_subtitle.clone().unwrap();
+        let sid = 10_002;
+        assert_eq!(silo::subtitle_name(&film, sid).as_ref(), Some(&words));
+        let item = PlayingItem::with_subs(vec![Stream {
+            id: sid, external: true, codec: "subrip".into(), key: "fixture".into(), ..Default::default()
+        }]);
+        spool.phase = Phase::Playing;
+        spool.sentence = None;
+        spool.report = Report::new(&film);
+        spool.report.started = true;
+        let id = film.id.clone();
+        spool.order = Some(Box::new(film));
+        plx_media::route::set_subtitle(&mut app.player.session, sid);
+        let temporary = || {
+            let mut r = Replay::default();
+            assert!(!r.frame(100_000, true));
+            assert!(r.frame(90_000, true));
+            r.shows = Some((None, words.clone()));
+            r
+        };
+        let pick = |order_id: &str, subtitle: Option<String>, secondary_subtitle: Option<String>| Command::Tracks {
+            order_id: order_id.into(), audio: Some("a1".into()), subtitle, secondary_subtitle,
+        };
+
+        // The same command for an old film or with a second track cannot claim this replay.
+        spool.replay = temporary();
+        spool.obey(&mut app, 1, pick("previous", Some(words.clone()), None));
+        assert!(spool.replay.shows.is_some());
+        spool.obey(&mut app, 2, pick(&id, Some(words.clone()), Some("s1".into())));
+        assert!(spool.replay.shows.is_some());
+        assert_eq!(spool.replay.shows.as_ref().unwrap().0, None);
+        spool.report.told = Some((2, 100_000, State::Playing));
+        spool.report.at_ms = 102_000;
+        spool.replay(&mut app, None);
+        assert!(spool.replay.shows.is_none(), "normal expiry consumed the pending restore");
+
+        spool.replay = temporary();
+        spool.obey(&mut app, 3, pick(&id, None, None));
+        assert!(spool.replay.shows.is_some(), "audio alone did not adopt the temporary text");
+
+        plx_media::route::set_subtitle(&mut app.player.session, sid);
+        spool.replay = temporary();
+        assert!(app.runtime.bridge(&mut app.bridge).metadata_run(MetadataCmd::InstallPlaying(Some(item))));
+        plx_media::spool::open(spool.order.as_deref().unwrap());
+        plx_media::spool::temporary_subtitle(&id, true);
+        spool.obey(&mut app, 4, Command::Tracks {
+            order_id: id, audio: None, subtitle: Some(words.clone()), secondary_subtitle: None,
+        });
+        assert!(spool.retiring.stop(|| true));
+        assert!(spool.replay.shows.is_none(), "no deferred return to Off");
+        spool.replay(&mut app, Some(words.clone()));
+        assert_eq!(plx_media::route::cur_sub_sid(&app.player.session), sid);
+        assert!(spool.report.tracks.is_none(), "the next observation reports the viewer's choice");
     }
 
     #[test]

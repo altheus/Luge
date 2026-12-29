@@ -518,6 +518,43 @@ fn mkvmerge_zlib_subtitle_tracks_decode_like_uncompressed_ones() {
     let (pgs_zlib, pgs_plain, vob_zlib, vob_plain) = (cues(0), cues(1), cues(2), cues(3));
     let pgs_canvas = canvas(0);
     drop(v);
+
+    // Exercise the same delayed lookup and straight RGBA expansion as the
+    // bitmap draw. The synthetic SUP has white letters over a 160-alpha plate.
+    {
+        use crate::player::{
+            active_bitmap_key, bitmap_by_key, request_subtitle, restore_subtitle_offset,
+            subtitle_offset_ms,
+        };
+        struct Restore(i32, i64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                request_subtitle(self.0);
+                restore_subtitle_offset(self.1);
+            }
+        }
+        let _restore = Restore(crate::player::desired_sub_idx(), subtitle_offset_ms());
+        restore_subtitle_offset(2_000);
+        let mut reference = None;
+        for track in [0, 1] {
+            request_subtitle(track);
+            assert_eq!(active_bitmap_key(1_999_999_999), None);
+            assert_eq!(active_bitmap_key(2_000_000_000), Some(0));
+            assert_eq!(active_bitmap_key(9_999_999_999), Some(0));
+            assert_eq!(active_bitmap_key(10_000_000_000), None);
+            let key = active_bitmap_key(6_000_000_000).expect("seek back into delayed PGS");
+            let (w, h, rects) = bitmap_by_key(key).unwrap();
+            assert_eq!((w, h, rects.len()), (1920, 1080, 1));
+            let rgba = rects[0].to_rgba();
+            assert!(rgba.chunks_exact(4).any(|p| p == [255, 255, 255, 255]));
+            assert!(rgba.chunks_exact(4).any(|p| p == [0, 0, 0, 160]));
+            if let Some(first) = &reference {
+                assert!(first == &rgba, "compression cannot change the uploaded pixels");
+            } else {
+                reference = Some(rgba);
+            }
+        }
+    }
     SHARED.sub_bitmaps.lock().unwrap().clear();
 
     // the controls: uncompressed tracks decode, so the fixture and the decode path are sound

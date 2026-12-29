@@ -18,7 +18,9 @@ pub(crate) fn font_hashes() -> Result<BTreeMap<String, String>, String> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with("appfont") && name.ends_with(".ttf") {
+        if (name.starts_with("appfont-") && name.ends_with(".ttf") && name != "appfont-bold.ttf")
+            || (name.starts_with("inter-") && name.ends_with(".otf"))
+        {
             let content = std::fs::read(&path).map_err(|e| e.to_string())?;
             let digest = plx_base::sha256::sha256(&content);
             hashes.insert(
@@ -27,7 +29,7 @@ pub(crate) fn font_hashes() -> Result<BTreeMap<String, String>, String> {
             );
         }
     }
-    if !hashes.contains_key("appfont.ttf") || !hashes.contains_key("appfont-bold.ttf") {
+    if !hashes.contains_key("inter-regular.otf") || !hashes.contains_key("inter-bold.otf") {
         return Err("the shipped regular and bold faces are required".into());
     }
     Ok(hashes)

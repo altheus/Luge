@@ -16,7 +16,7 @@ impl Grid {
         let kind = sort_relevance(&[self.library["type"].as_str().unwrap_or("movies")], self.kind.unwrap_or_default());
         let mut fields = sort_options(kind,&json!({"includePersonalized":true,"shownRatingSources":self.ratings,"keep":self.sort}));
         if self.scope.is_object() {
-            fields.insert(0,json!({"id":"collection","label":"Collection Order","order":"asc"}));
+            fields.insert(0,json!({"id":"collection","label":"Restore Default Order","order":"asc"}));
         }
         fields
     }
@@ -29,14 +29,20 @@ impl Grid {
                 {"what":"filter","icon":"filter","label":format!("Filter · {}",label(FILTER,filter)),"dim":""}
             ])
         }
-        if !matches!(self.source, Source::Catalog(_)) { return json!([]) }
+        if matches!(self.source, Source::Collections(_)) && !self.items.is_empty() {
+            return json!([{"what":"groups","label":"Browse by group","icon":"filter","dim":""}])
+        }
+        if !matches!(self.source, Source::Catalog(_) | Source::Collection(_)) { return json!([]) }
         let count = self.filters.as_object().into_iter().flat_map(|m| m.values()).filter(|v| !list(v).is_empty()).count();
         let fields = self.fields();
         let sort = fields.iter().find(|row| row["id"] == self.sort).map_or(self.sort.as_str(), |row| text(&row["label"]));
-        json!([
+        let sort = if self.sort == "collection" { "Collection Order" } else { sort };
+        let mut pills = json!([
             {"what":"sort","icon":"sort","label":format!("Sort · {sort}"),"dim":sort_direction_label(&self.sort,&self.order)},
             {"what":"filter","icon":"filter","label":if count > 0 { format!("Filter · {count}") } else { "Filter".into() },"dim":""}
-        ])
+        ]);
+        if matches!(self.source, Source::Collection(_)) { pills.as_array_mut().unwrap().truncate(1); }
+        pills
     }
 }
 
@@ -85,7 +91,35 @@ impl Browse {
     pub(super) fn pill(&self, p: &Page, handle: &Handle, what: &str) {
         let grid = handle.borrow();
         let (this,p,handle) = (self.clone(),p.clone(),handle.clone());
-        if grid.look == "personal" {
+        if grid.saving_sort { self.ui.notice("Saving the collection order…"); return }
+        if matches!(grid.source, Source::Collections(_)) {
+            let mut lines = vec![];
+            let mut routes = vec![];
+            let mut previous = None;
+            for item in &grid.items {
+                let card = &item["CollectionCard"];
+                let personal = card["source"] == "user";
+                let group = (item["GroupIndex"].as_u64(),personal);
+                if previous != Some(group) {
+                    let name = item["Group"].as_str().unwrap_or("Library");
+                    let label = if personal && name != "Personal" { format!("Personal · {name}") } else { name.into() };
+                    lines.push(json!({"label":label,"heading":true}));
+                    previous = Some(group);
+                }
+                let source = if personal { "user_collection" } else { "library_collection" };
+                let route = format!("collection:{source}:{}:{}:{}",key(&card["libraryId"]),key(&item["Id"]),key(&item["Name"]));
+                routes.push((lines.len(),route));
+                lines.push(json!({"label":item["Name"],"more":true}));
+            }
+            drop(grid);
+            self.ui.panel(json!({"title":"Collections","lines":lines}), move |i| {
+                if !this.current(&p) { return }
+                if let Some((_,route)) = routes.iter().find(|(n,_)| *n == i) {
+                    this.ui.close();
+                    this.ui.page("go", "", json!(["grid", route]));
+                }
+            },None);
+        } else if grid.look == "personal" {
             let sort = what == "sort";
             let pairs = if sort { SORT } else { FILTER };
             let now = if sort { grid.sort.as_str() } else { grid.filters["is"][0].as_str().unwrap_or("all") };
@@ -119,6 +153,32 @@ impl Browse {
             self.ui.panel(json!({"eyebrow":"SORT BY","title":"Sort","at":at,"lines":lines}),move |n| {
                 if !this.current(&p) { return }
                 let Some(field) = fields.get(n) else { return };
+                let scope = handle.borrow().scope.clone();
+                if scope.is_object() {
+                    let sort = key(&field["id"]);
+                    let order = {
+                        let grid = handle.borrow();
+                        if sort == grid.sort && sort != "collection" {
+                            if grid.order == "asc" { "desc".to_owned() } else { "asc".to_owned() }
+                        } else { key(&field["order"]) }
+                    };
+                    let (app,page,target) = (this.clone(),p.clone(),handle.clone());
+                    let Ok(api) = this.ui.library(&p.who) else { return };
+                    handle.borrow_mut().saving_sort = true;
+                    let revision = this.ui.panel(json!({"title":"Saving order…","lines":[{"label":"Back"}]}),
+                        { let ui = this.ui.clone(); move |_| ui.close() },None);
+                    this.ui.spawn(async move {
+                        let result = api.save_collection_sort(&scope,&sort,&order).await;
+                        target.borrow_mut().saving_sort = false;
+                        if !app.current(&page) { return }
+                        if app.ui.current_panel() == revision { app.ui.close(); }
+                        match result {
+                            Ok(()) => app.anew(&page,&target),
+                            Err(e) => app.ui.notice(&e.refusal("Couldn't save the order.")),
+                        }
+                    });
+                    return
+                }
                 {
                     let mut grid = handle.borrow_mut();
                     grid.order = if field["id"] == grid.sort && grid.sort != "collection" {

@@ -21,6 +21,7 @@ mod http;
 mod inside;
 mod pages;
 mod panel;
+mod perf;
 mod phones;
 mod pick;
 mod pictures;
@@ -33,6 +34,7 @@ mod start;
 mod store;
 #[cfg(feature = "tv")]
 mod tv;
+mod upper;
 mod view;
 mod voice;
 
@@ -170,7 +172,7 @@ pub fn main() {
         dirty |= app.held(now) | app.hear(now);
         ui.now = now;
         ui.art.begin(now);
-        let moving = app.moving(now) || ui.art.busy;
+        let moving = app.moving(now) || ui.art.busy || draw::another_frame();
         // The clock on Home.
         let m = unsafe { libc::time(std::ptr::null_mut()) } / 60;
         if m != minute { minute = m; dirty = true }
@@ -207,6 +209,7 @@ pub fn main() {
         frames.push(at.elapsed().as_secs_f64() * 1e3);
         if let Some(f) = save { shot(&f) }
         win.swap();
+        if perf::ticket() != 0 { perf::submitted(Instant::now(), None, false) }
         if let Some(p) = pressed.take() { say(&format!("key answered in {:.1} ms", p.elapsed().as_secs_f64() * 1e3)) }
         if app.mark_home(&mut whole) { say(&format!("Home drawn after {:.0} ms", began.elapsed().as_secs_f64() * 1e3)) }
         // Where the swap doesn't wait for a display.

@@ -200,7 +200,12 @@ impl Entry {
                     let target = target.clone();
                     next.authorize_removal(move |app| {
                         if !target.current(app) { return; }
-                        if app.ui.saved().edit(|r,s| r.remove(s, &target.id)).is_err() { return app.ui.notice(RETRY); }
+                        let saved = app.ui.saved();
+                        let Ok(departed) = saved.edit(|r,s| r.remove_household(s, &target.id, &target.url))
+                            else { return app.ui.notice(RETRY) };
+                        for (user, _) in departed {
+                            if saved.removed(&target.url, &user).is_err() { app.ui.notice(RETRY); }
+                        }
                         app.clear_unused_pin();
                         if here { app.forget_people(); }
                         app.accounts(root || here);
@@ -250,19 +255,12 @@ impl Entry {
         if server.is_empty() || user.is_empty() || self.ui.saved().saved(server, user).as_ref() != Some(gone) {
             return Err(Error::Changed);
         }
-        // A refresh may have retired every selectable tile. Only use
-        // cleanup IDs from this exact, still-active saved sign-in.
-        let known = if self.ui.saved().active().as_ref() == Some(gone) {
-            self.ui.saved().edit(|reg, store| reg.known_profiles(store))
-        } else { BTreeSet::new() };
         self.ui.saved().edit(|r,s| r.remove_account(s, server, Some(user))).map_err(|_| Error::Plain(RETRY))?;
         self.discard_stale_removal();
         let (ui, grant) = (self.ui.clone(), gone.clone());
         self.ui.spawn(async move { let _ = ui.client().logout(&grant, true).await; });
         self.clear_unused_pin();
-        let ids: Vec<_> = gone["profileId"].as_str().into_iter()
-            .chain(known.iter().map(String::as_str)).collect();
-        self.ui.saved().cleanup(server, user, &ids)
+        self.ui.saved().removed(server, user)
     }
 
     pub(super) fn leave_account(&self) {

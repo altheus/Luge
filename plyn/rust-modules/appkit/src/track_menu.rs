@@ -118,6 +118,8 @@
 use plx_data::metadata;
 use plx_data::metadata::sub_layout::{self, LangId, OtherLang, RowTarget, SubModel, SubRow};
 use plx_plex::plex::session::{SubtitleBackground, SubtitleEdge, SubtitleFont, SubtitlePosition, SubtitleSize, SubtitleTone};
+use plx_media::spool::{CaptionOffer, SecondaryChoices};
+use plx_media::player::{secondary::Adjustment, text_style::TextStyle};
 use plx_ui::a11y::{A11y, A11yPath};
 use plx_ui::geom::IndexElem;
 use plx_machine::machine::{Canon, GroupId};
@@ -191,6 +193,16 @@ pub enum TrackRow {
     SearchHit(usize),
     /// A language on the search's language page: the index into [`search_languages`].
     LangChoice(usize),
+    CaptionTools,
+    CaptionTool { revision: u64, index: usize, key: u32 },
+    OpenSecondary,
+    SecondaryOff,
+    /// Order-local stream id, checked before it becomes a focus key.
+    Secondary(u16),
+    UpperTiming,
+    UpperStyle,
+    UpperField(StyleField),
+    UpperChoice(StyleField, usize),
 }
 
 impl From<RowTarget> for TrackRow {
@@ -307,6 +319,10 @@ pub enum TrackPage {
     Search,
     /// The language list the search can use ([`search_languages`]), the current one checked.
     SearchLanguage,
+    CaptionTools,
+    Secondary,
+    UpperStyle,
+    UpperPicker(StyleField),
 }
 
 impl TrackPage {
@@ -319,6 +335,10 @@ impl TrackPage {
             Self::Language(stream) => 0x2000_0000 | (stream as u32 & 0x00FF_FFFF),
             Self::Search => 0x30,
             Self::SearchLanguage => 0x31,
+            Self::CaptionTools => 0x34,
+            Self::Secondary => 0x32,
+            Self::UpperStyle => 0x33,
+            Self::UpperPicker(field) => 0x40 + field.ordinal(),
         }
     }
 }
@@ -351,6 +371,15 @@ impl FormId for TrackRow {
             TrackRow::SearchLang => 0x000B_0000,
             TrackRow::SearchRetry => 0x000B_0001,
             TrackRow::SearchHit(i) => 0x000C_0000 + (i as u32).min(0xFFFF),
+            TrackRow::UpperTiming => 0x0010_0000,
+            TrackRow::UpperStyle => 0x0010_0001,
+            TrackRow::UpperField(f) => 0x0011_0000 + f.ordinal(),
+            TrackRow::UpperChoice(f, i) => 0x0012_0000 + f.ordinal() * 256 + i.min(255) as u32,
+            TrackRow::CaptionTools => 0x0013_0000,
+            TrackRow::CaptionTool { key, .. } => key,
+            TrackRow::OpenSecondary => 0x000E_0000,
+            TrackRow::SecondaryOff => 0x000E_0001,
+            TrackRow::Secondary(id) => 0x000F_0000 + u32::from(id),
             TrackRow::LangChoice(i) => 0x000D_0000 + (i as u32).min(0xFFFF),
         })
     }
@@ -379,6 +408,12 @@ impl TrackRow {
             | TrackRow::OpenSearch
             | TrackRow::SearchLang
             | TrackRow::SearchRetry
+            | TrackRow::UpperTiming | TrackRow::UpperStyle
+            | TrackRow::UpperField(_) | TrackRow::UpperChoice(..)
+            | TrackRow::CaptionTools | TrackRow::CaptionTool { .. }
+            | TrackRow::OpenSecondary
+            | TrackRow::SecondaryOff
+            | TrackRow::Secondary(_)
             | TrackRow::LangChoice(_) => false,
         }
     }
@@ -411,6 +446,15 @@ impl TrackRow {
             TrackRow::SearchLang => path.name("search_language"),
             TrackRow::SearchRetry => path.name("retry"),
             TrackRow::SearchHit(i) => path.name("hit").index(i),
+            TrackRow::UpperTiming => path.name("secondary").name("timing"),
+            TrackRow::UpperStyle => path.name("secondary").name("style"),
+            TrackRow::UpperField(f) => path.name("secondary").name("field").name(f.a11y_name()),
+            TrackRow::UpperChoice(f, i) => path.name("secondary").name(f.a11y_name()).index(i),
+            TrackRow::CaptionTools => path.name("caption_tools"),
+            TrackRow::CaptionTool { revision, index, .. } => path.name("caption_tool").index(revision as usize).index(index),
+            TrackRow::OpenSecondary => path.name("secondary"),
+            TrackRow::SecondaryOff => path.name("secondary_off"),
+            TrackRow::Secondary(id) => path.name("secondary").index(usize::from(id)),
             TrackRow::LangChoice(i) => path.name("language").index(i),
         }
     }
@@ -610,6 +654,9 @@ pub struct TrackCore {
     takes_colour: bool,
     /// What the Subtitles root was last built from; a live poll rebuilds when it moves.
     sub_sig: Option<SubSig>,
+    captions: CaptionTools,
+    /// The last published offer. A press must carry the order that drew its row.
+    secondary: Option<SecondaryChoices>,
     /// The Other languages page's model — one entry per language, as of the last root build or
     /// live poll. The Other languages and language pages draw from it, so what a page lists and
     /// what its opener promised cannot disagree, and a language whose entry is gone pops its page.
@@ -690,6 +737,9 @@ pub struct TrackCore {
 /// remembers nothing; a pick is written when the route applied it, or, for a rebuild, when the server accepted it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrackCommit {
+    /// This order only. None clears the second track without touching the primary.
+    SecondarySubtitle { order_id: String, primary: i64, stream_id: Option<i64> },
+    SecondaryAdjustment { order_id: String, primary: i64, expected: Adjustment, delay_ms: i32, style: TextStyle },
     /// The frozen `CarriedAudio` snapshot for the picked row (issue #266), built via
     /// `CarriedAudio::from_stream` from the exact `metadata::Stream` the row was drawn from.
     Audio { carried: plx_media::route::CarriedAudio, memo: Option<plx_plex::plex::session::prefs::AudioMemo> },
@@ -808,6 +858,7 @@ pub enum TrackOk {
     /// Open the Timing capsule overlay: `screens::player::overlay`'s `activate` dismisses the
     /// Tracks panel and asks for `OverlayKind::Timing` in its place.
     OpenTiming,
+    OpenUpperTiming { generation: u64 },
     /// OK does nothing and must not close the panel either: the dim Timing row while subtitles are
     /// Off, a locked Timing / Style row, a disabled Size / Position row, and a re-pick of the
     /// rung that is already checked.
@@ -1583,6 +1634,20 @@ impl TrackCore {
             }
             None => track_rows::subtitles_page(&self.cx(forced), &model, Some(&route)),
         };
+        if let Some(offer) = self.secondary.as_ref().filter(|s| !s.busy && s.primary == plx_media::route::cur_sub_sid(ps)) {
+            let value = offer.rows.iter().find(|row| Some(row.stream_id) == offer.selected)
+                .map(|row| row.name.as_str()).unwrap_or(plx_os::i18n::msg::widgets_tracks_off());
+            page.form = page.form.section(FormSection::new("").item(
+                TrackRow::OpenSecondary, RowKind::Nav(TrackPage::Secondary), (),
+                Row::new(plx_os::i18n::msg::widgets_tracks_secondary()).value(value),
+            ));
+        }
+        if let Some(offer) = &self.captions.offer {
+            page.form = page.form.section(FormSection::new("").item(
+                TrackRow::CaptionTools, RowKind::Nav(TrackPage::CaptionTools), (),
+                Row::new(offer.menu.title.clone()).checked(plx_media::spool::previewing()),
+            ));
+        }
         if self.search.is_some() {
             // offered on direct play AND during a transcode: a downloaded sidecar is drawn by the
             // client on one and burned by the server on the other, so it reaches the picture either way
@@ -1695,6 +1760,8 @@ impl TrackMenuState {
             renderer: SubRenderer::Text,
             takes_colour: true,
             sub_sig: None,
+            captions: CaptionTools::default(),
+            secondary: None,
             other: Vec::new(),
             root_tracks: Vec::new(),
             yours,
@@ -1815,6 +1882,45 @@ impl TrackMenuState {
     /// Style page never outlives the renderer or the lock its Size and Position rows were built for
     /// while a track list or enhancement change it does not read leaves it alone.
     fn poll_subtitle_state(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) {
+        let primary = plx_media::route::cur_sub_sid(ps);
+        // Consume only the published display snapshot here. No link lookup on a key press.
+        let open = self.secondary.as_ref().filter(|_| matches!(self.menu.top(),
+            Some(TrackPage::Secondary | TrackPage::UpperStyle | TrackPage::UpperPicker(_))));
+        let offer = plx_media::spool::poll_secondary(ps, primary, open);
+        self.poll_captions(ps, meta, caption_offer());
+        self.poll_with_secondary(ps, meta, offer);
+    }
+
+    fn poll_captions(
+        &mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>,
+        offer: Option<CaptionOffer>,
+    ) {
+        if self.captions.offer == offer {
+            return;
+        }
+        let same_order = matches!((&self.captions.offer, &offer), (Some(old), Some(new))
+            if old.order_id == new.order_id);
+        self.captions.install(offer);
+        match self.menu.top() {
+            Some(TrackPage::CaptionTools) if !same_order || self.captions.offer.is_none() => {
+                self.step_full(ps, meta, Event::ReplaceRoot { slide: None }, RootCtx::default());
+            }
+            Some(TrackPage::CaptionTools) => {
+                // Pending retains the exact row. A new page has disjoint IDs
+                // so the picker falls back to the host's safe first row.
+                self.step_pages(Event::Refresh { keep: None });
+            }
+            None => {
+                self.step_full(ps, meta, Event::Refresh { keep: None }, RootCtx::default());
+            }
+            Some(_) => {} // Back builds the root from the latest offer.
+        }
+    }
+
+    fn poll_with_secondary(
+        &mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>,
+        offer: Option<SecondaryChoices>,
+    ) {
         let live = (TrackCore::derive_active_sub(ps, meta), TrackCore::derive_forced_only(ps));
         self.awaiting &= live != (self.active_sub, self.forced_only);
         let (live_sub, live_forced) = if self.awaiting { (self.active_sub, self.forced_only) } else { live };
@@ -1823,12 +1929,34 @@ impl TrackMenuState {
             self.forced_lang = live_lang.to_string();
         }
         let sig = self.sub_sig_for(ps, meta, live_sub, TrackCore::forced_readout(ps, meta, live_sub, live_forced));
-        if self.sub_sig.as_ref() == Some(&sig) {
+        let offer = offer.filter(|s| {
+            !self.awaiting
+                && live_sub >= 0
+                && s.primary == plx_media::route::cur_sub_sid(ps)
+                && !s.rows.is_empty()
+                && s.rows.iter().all(|r| r.stream_id != s.primary && r.stream_id > 0 && u16::try_from(r.stream_id).is_ok())
+                && s.selected.is_none_or(|id| s.rows.iter().any(|r| r.stream_id == id))
+        });
+        if self.sub_sig.as_ref() == Some(&sig) && self.secondary == offer {
             return;
         }
+        // Stream ids can recur on the next file. Never carry an open picker across orders.
+        let editing = matches!(self.menu.top(), Some(TrackPage::UpperStyle | TrackPage::UpperPicker(_)));
+        let identity = |s: &SecondaryChoices| upper(s).map(|a| (a.generation, a.stream));
+        let adjusting = editing || matches!(self.menu.form().selected_id(),
+            Some(TrackRow::UpperTiming | TrackRow::UpperStyle));
+        let stale_edit = adjusting && self.secondary.as_ref().and_then(identity) != offer.as_ref().and_then(identity);
+        let stale_picker = (editing || self.menu.top() == Some(TrackPage::Secondary))
+            && !matches!((&self.secondary, &offer), (Some(old), Some(new))
+                if old.order_id == new.order_id && old.primary == new.primary && old.binding == new.binding);
+        self.secondary = offer;
         self.active_sub = live_sub;
         self.forced_only = live_forced;
         self.read_item_sidecars(meta);
+        if stale_picker || stale_edit {
+            self.step_full(ps, meta, Event::ReplaceRoot { slide: None }, RootCtx::default());
+            return;
+        }
         if self.menu.depth() == 0 {
             // a refresh in place: not the viewer's row any more (its track left the offered list), the checked row
             // (the root's `initial`, [`TrackCore::build`])
@@ -1869,6 +1997,9 @@ impl TrackMenuState {
     /// positions are now) still offered, with however many tracks it has left.
     fn pages_hold(&self) -> bool {
         self.menu.pages().all(|saved| match saved.page {
+            TrackPage::CaptionTools => self.captions.offer.is_some(),
+            TrackPage::Secondary => self.secondary.is_some(),
+            TrackPage::UpperStyle | TrackPage::UpperPicker(_) => self.secondary.as_ref().and_then(upper).is_some(),
             TrackPage::OtherLanguages => !self.other.is_empty(),
             TrackPage::Language(stream) => self.other_lang(stream).is_some(),
             TrackPage::Style | TrackPage::Picker(_) => true,
@@ -2005,6 +2136,20 @@ impl TrackMenuState {
         }
 
         let (Some(id), Some(key)) = (focused, cursor) else { return TrackOk::Inert };
+        let editing = matches!(id, TrackRow::UpperTiming | TrackRow::UpperStyle
+            | TrackRow::UpperField(_) | TrackRow::UpperChoice(..));
+        let mut actual = None;
+        if editing {
+            let Some(s) = self.secondary.as_ref() else { return TrackOk::Inert };
+            if self.awaiting || s.busy || s.restoring || s.primary != plx_media::route::cur_sub_sid(ps) { return TrackOk::Inert }
+            actual = plx_media::player::secondary::adjustment(ps, &s.order_id, s.primary);
+            if actual.is_none() || actual != upper(s) { return TrackOk::Inert }
+        }
+        if matches!(id, TrackRow::OpenSecondary | TrackRow::SecondaryOff | TrackRow::Secondary(_))
+            && (self.awaiting || self.secondary.as_ref().is_none_or(|s| s.busy || s.primary != plx_media::route::cur_sub_sid(ps)))
+        {
+            return TrackOk::Inert;
+        }
         match self.step_pages(Event::Ok(key)) {
             // M7 follow-up: while the live route is actually burning a subtitle into the picture,
             // Timing and Style are declared disabled (`Self::layout`) — the text is already in
@@ -2016,11 +2161,15 @@ impl TrackMenuState {
             Out::Picked(()) => {}
         }
         match id {
+            TrackRow::CaptionTool { .. } => self.pick_caption(id, plx_media::spool::choose_caption),
+            TrackRow::UpperTiming | TrackRow::UpperChoice(..) => self.upper_action(id, actual),
+            TrackRow::SecondaryOff => self.pick_secondary(None),
+            TrackRow::Secondary(stream) => self.pick_secondary(Some(i64::from(stream))),
             TrackRow::Choice(field, rung) => self.pick_style(field, rung),
             TrackRow::StyleEditor => TrackOk::OpenStyle,
             // Read LIVE, not from the form: a pick in this same open (`active_sub` written below,
             // no rebuild) must make the next OK on Timing open the capsule.
-            TrackRow::Timing if self.active_sub >= 0 => TrackOk::OpenTiming,
+            TrackRow::Timing if self.active_sub >= 0 || plx_media::spool::previewing() => TrackOk::OpenTiming,
             TrackRow::Timing => TrackOk::Inert, // dim and inert while subtitles are Off
             TrackRow::SubOff => self.commit_sub(-1, meta),
             TrackRow::SubForcedOnly => self.commit_forced_only(meta),
@@ -2029,6 +2178,36 @@ impl TrackMenuState {
             TrackRow::SearchRetry => TrackOk::Search(plx_data::subsearch::SubSearchCmd::Retry),
             TrackRow::LangChoice(i) => self.pick_search_language(i),
             _ => TrackOk::Inert,
+        }
+    }
+
+    fn pick_caption(&mut self, id: TrackRow, choose: impl FnOnce(&CaptionOffer, usize) -> bool) -> TrackOk {
+        if self.menu.top() != Some(TrackPage::CaptionTools) {
+            return TrackOk::Inert;
+        }
+        let TrackRow::CaptionTool { index, .. } = id else { return TrackOk::Inert };
+        let Some(offer) = self.captions.offer.as_ref() else { return TrackOk::Inert };
+        if !offer.pending && offer.menu.rows.get(index).is_some_and(|row| row.enabled)
+            && self.captions.row(offer, index) == id && choose(offer, index)
+        {
+            // Seal this action immediately, even before the next host poll.
+            if let Some(offer) = self.captions.offer.as_mut() {
+                offer.pending = true;
+            }
+            self.step_pages(Event::Refresh { keep: Some(id) });
+        }
+        TrackOk::Inert
+    }
+
+    /// Only playback can confirm a new checkmark. The request names the order that drew the row.
+    fn pick_secondary(&self, stream_id: Option<i64>) -> TrackOk {
+        let Some(s) = &self.secondary else { return TrackOk::Inert };
+        if s.busy || (!s.restoring && s.selected == stream_id) || stream_id.is_some_and(|id| !s.rows.iter().any(|r| r.stream_id == id)) {
+            return TrackOk::Inert;
+        }
+        TrackOk::Commit {
+            commit: TrackCommit::SecondarySubtitle { order_id: s.order_id.clone(), primary: s.primary, stream_id },
+            keep_open: true,
         }
     }
 
@@ -2173,6 +2352,7 @@ impl TrackMenuState {
             let (shown, route, disabled, subtitle_effect) = TrackCore::enh_state(ps);
             self.rebuild_audio(ps, shown, route, disabled, subtitle_effect, meta, true);
         } else {
+            self.captions.install(caption_offer());
             // the root lands on the checked row ([`TrackCore::build_root`])
             self.step_full(ps, meta, Event::ReplaceRoot { slide: None }, RootCtx::default());
         }
@@ -2365,7 +2545,175 @@ struct RootCtx {
     drop_pages: bool,
 }
 
+// Only named, independently renderable upper values. Keep the original
+// ladder index even when skipping the draw-time grey tint rungs.
+const UPPER_FIELDS: [StyleField; 5] = [
+    StyleField::Size, StyleField::Color, StyleField::Font, StyleField::Edge, StyleField::Background,
+];
+
+fn upper_choice(mut style: TextStyle, field: StyleField, rung: usize) -> Option<TextStyle> {
+    if rung >= field.rungs() { return None }
+    let i = rung as u8;
+    match field {
+        StyleField::Position => return None,
+        StyleField::Size => style.size = SubtitleSize::from_index(i),
+        StyleField::Color => {
+            let tone = SubtitleTone::from_index(i);
+            if tone != SubtitleTone::White && tone.text_rgb8().is_none() { return None }
+            style.tone = tone;
+        }
+        StyleField::Font => style.font = SubtitleFont::from_index(i),
+        StyleField::Edge => style.edge = SubtitleEdge::from_index(i),
+        StyleField::Background => style.background = SubtitleBackground::from_index(i),
+    }
+    Some(style)
+}
+
+fn upper(s: &SecondaryChoices) -> Option<Adjustment> {
+    if s.restoring { return None }
+    let a = s.adjustment?;
+    (s.selected == Some(a.stream) && a.stream != s.primary && s.rows.iter().any(|r| r.stream_id == a.stream)
+        && (-60_000..=60_000).contains(&a.delay_ms) && a.style.look.is_none()
+        && a.style.position == TextStyle::default().position
+        && (a.style.tone == SubtitleTone::White || a.style.tone.text_rgb8().is_some())).then_some(a)
+}
+
 impl TrackCore {
+    fn upper_page(&self, picker: Option<StyleField>) -> TrackPageOf {
+        let busy = self.secondary.as_ref().is_some_and(|s| s.busy);
+        let mut section = FormSection::new("");
+        let mut initial = None;
+        if let Some(a) = self.secondary.as_ref().and_then(upper) {
+            for field in UPPER_FIELDS {
+                if picker.is_some_and(|p| p != field) { continue }
+                if picker.is_some() {
+                    for i in 0..field.rungs() {
+                        let Some(value) = upper_choice(a.style, field, i) else { continue };
+                        let id = TrackRow::UpperChoice(field, i);
+                        let checked = value == a.style;
+                        if checked { initial = Some(id); }
+                        section = section.item(id, RowKind::Choice, (), Row::new(field.rung_label(i)).checked(checked)).disabled(busy);
+                    }
+                } else {
+                    let id = TrackRow::UpperField(field);
+                    let value = match field {
+                        StyleField::Size => subtitle_size_label(a.style.size),
+                        StyleField::Color => field.rung_label(a.style.tone.index() as usize),
+                        StyleField::Font => field.rung_label(a.style.font.index() as usize),
+                        StyleField::Edge => field.rung_label(a.style.edge.index() as usize),
+                        StyleField::Background => field.rung_label(a.style.background.index() as usize),
+                        StyleField::Position => continue,
+                    };
+                    initial.get_or_insert(id);
+                    section = section.item(id, RowKind::Nav(TrackPage::UpperPicker(field)), (),
+                        Row::new(field.label()).value(value)).disabled(busy);
+                }
+            }
+        }
+        let title = picker.map(StyleField::label).unwrap_or_else(plx_os::i18n::msg::widgets_tracks_style);
+        Page::new(Form::new().section(section), title).initial(initial)
+    }
+
+    fn upper_action(&self, row: TrackRow, actual: Option<Adjustment>) -> TrackOk {
+        let Some(s) = &self.secondary else { return TrackOk::Inert };
+        if s.busy || s.restoring { return TrackOk::Inert }
+        let Some(expected) = upper(s).filter(|a| Some(*a) == actual) else { return TrackOk::Inert };
+        match row {
+            TrackRow::UpperTiming => TrackOk::OpenUpperTiming { generation: expected.generation },
+            TrackRow::UpperChoice(field, i) => {
+                let Some(style) = upper_choice(expected.style, field, i).filter(|v| *v != expected.style)
+                    else { return TrackOk::Inert };
+                TrackOk::Commit { keep_open: true, commit: TrackCommit::SecondaryAdjustment {
+                    order_id: s.order_id.clone(), primary: s.primary, expected, delay_ms: expected.delay_ms, style,
+                }}
+            }
+            _ => TrackOk::Inert,
+        }
+    }
+}
+
+fn caption_offer() -> Option<CaptionOffer> {
+    if plx_media::spool::on() { plx_media::spool::caption_menu() } else { None }
+}
+
+#[derive(Default)]
+struct CaptionTools {
+    offer: Option<CaptionOffer>,
+    first: u32,
+    next: u32,
+}
+
+impl CaptionTools {
+    fn install(&mut self, offer: Option<CaptionOffer>) {
+        // The focus engine returns only a u32 key. Allocate fresh keys per
+        // snapshot in this panel, never truncate a revision or reuse a slot.
+        let previous = self.offer.take();
+        let Some(offer) = offer else { return };
+        if offer.order_id.is_empty() || offer.menu.rows.is_empty()
+            || usize::try_from(offer.menu.revision).is_err()
+        {
+            return;
+        }
+        if !previous.is_some_and(|old| old.order_id == offer.order_id && old.menu == offer.menu) {
+            let first = self.next.max(0x0013_0001);
+            let Ok(count) = u32::try_from(offer.menu.rows.len()) else { return };
+            let Some(next) = first.checked_add(count).filter(|n| *n <= BAND_BASE) else { return };
+            self.first = first;
+            self.next = next;
+        }
+        self.offer = Some(offer);
+    }
+
+    fn row(&self, offer: &CaptionOffer, index: usize) -> TrackRow {
+        TrackRow::CaptionTool {
+            revision: offer.menu.revision,
+            index,
+            key: self.first + index as u32,
+        }
+    }
+
+    fn page(&self) -> TrackPageOf {
+        let Some(offer) = &self.offer else { return Page::new(Form::new(), "") };
+        let mut section = FormSection::new("");
+        for (index, row) in offer.menu.rows.iter().enumerate() {
+            section = section.item(self.row(offer, index), RowKind::Button, (),
+                Row::new(row.label.clone()).detail(row.detail.clone()))
+                .disabled(offer.pending || !row.enabled);
+        }
+        Page::new(Form::new().section(section), offer.menu.title.clone()).initial(Some(self.row(offer, 0)))
+    }
+}
+
+impl TrackCore {
+    fn secondary_page(&self) -> TrackPageOf {
+        let mut initial = TrackRow::SecondaryOff;
+        let mut section = FormSection::new("").item(
+            initial, RowKind::Choice, (),
+            Row::new(plx_os::i18n::msg::widgets_tracks_off()).checked(self.secondary.as_ref().and_then(|s| s.selected).is_none()),
+        ).disabled(self.secondary.as_ref().is_some_and(|s| s.busy));
+        if let Some(s) = &self.secondary {
+            for r in &s.rows {
+                let Ok(stream) = u16::try_from(r.stream_id) else { continue };
+                let id = TrackRow::Secondary(stream);
+                let checked = s.selected == Some(r.stream_id);
+                if checked {
+                    initial = id;
+                }
+                let row = Row::new(r.name.clone()).detail(r.second.clone()).checked(checked);
+                section = section.item(id, RowKind::Choice, (), if r.detail.is_empty() { row } else { row.value(r.detail.clone()) })
+                    .disabled(s.busy);
+            }
+        }
+        if let Some(a) = self.secondary.as_ref().and_then(upper) {
+            use plx_os::i18n::msg;
+            let busy = self.secondary.as_ref().is_some_and(|s| s.busy);
+            section = section.item(TrackRow::UpperTiming, RowKind::Button, (),
+                Row::new(msg::widgets_tracks_timing()).value(format_offset(i64::from(a.delay_ms)))).disabled(busy)
+                .item(TrackRow::UpperStyle, RowKind::Nav(TrackPage::UpperStyle), (), Row::new(msg::widgets_tracks_style())).disabled(busy);
+        }
+        Page::new(Form::new().section(section), plx_os::i18n::msg::widgets_tracks_secondary()).initial(Some(initial))
+    }
+
     /// **A pushed page**, from the panel's own read-outs: its rows, its title band and where focus opens
     /// ([`plx_ui::menu::Page`]; the page builder of the one menu component). Other languages and a language page
     /// are [`crate::track_rows`]'s (the same pages Detail shows); Style, its pickers and the search are this
@@ -2374,6 +2722,10 @@ impl TrackCore {
         use plx_os::i18n::msg;
         let cx = self.cx(self.mode_readout());
         match page {
+            TrackPage::CaptionTools => self.captions.page(),
+            TrackPage::Secondary => self.secondary_page(),
+            TrackPage::UpperStyle => self.upper_page(None),
+            TrackPage::UpperPicker(field) => self.upper_page(Some(field)),
             TrackPage::OtherLanguages => track_rows::other_languages_page(&cx, &self.other),
             TrackPage::Language(stream) => track_rows::language_page(&cx, &self.other, stream),
             TrackPage::Style => {
@@ -5541,6 +5893,8 @@ mod focus_tests {
             renderer: SubRenderer::Text,
             takes_colour: true,
             sub_sig: None,
+            captions: CaptionTools::default(),
+            secondary: None,
             other: Vec::new(),
             root_tracks: Vec::new(),
             yours: Vec::new(),
@@ -5989,6 +6343,309 @@ mod style_page_tests {
     fn row_of(menu: &TrackMenuState, id: TrackRow) -> &Row {
         let i = menu.menu.form().index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"));
         menu.menu.form().table.sections.iter().flat_map(|s| &s.rows).nth(i).unwrap()
+    }
+
+    fn caption_fixture(order: &str, revision: u64) -> CaptionOffer {
+        use plx_media::spool::{CaptionMenu, CaptionRow};
+        CaptionOffer {
+            order_id: order.into(),
+            pending: false,
+            menu: std::sync::Arc::new(CaptionMenu {
+                revision,
+                title: "Translate or transcribe".into(),
+                rows: vec![
+                    CaptionRow { label: "Back".into(), detail: String::new(), enabled: true },
+                    CaptionRow { label: "French".into(), detail: "Français".into(), enabled: true },
+                    CaptionRow { label: "Unavailable".into(), detail: String::new(), enabled: false },
+                ],
+            }),
+        }
+    }
+
+    #[test]
+    fn caption_tools_back_never_submits_and_keeps_the_secondary_link() {
+        let _g = plx_base::testlock::serial();
+        let (mut menu, ps, store) = open_text();
+        menu.poll_with_secondary(&ps, store.view(), Some(linked_text("first", None)));
+        let original = menu.ids();
+        assert!(original.contains(&TrackRow::OpenSecondary));
+        menu.poll_captions(&ps, store.view(), Some(caption_fixture("first", 7)));
+        let link = TrackRow::CaptionTools;
+        assert_eq!(link.a11y_path().to_string(), "caption_tools");
+        assert_eq!(row_of(&menu, link).label, "Translate or transcribe");
+        focus_id(&mut menu, link);
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Navigated);
+        let rows = menu.ids();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(menu.selected_id(), Some(rows[0]));
+        assert_eq!(rows[1].a11y_path().to_string(), "caption_tool.7.1");
+        assert_eq!(row_of(&menu, rows[1]).detail, "Français");
+        assert!(menu.pop(&ps, store.view()));
+        assert_eq!(menu.selected_id(), Some(link));
+        assert_eq!(menu.pick_caption(rows[1], |_, _| unreachable!()), TrackOk::Inert);
+        menu.poll_captions(&ps, store.view(), None);
+        assert_eq!(menu.ids(), original);
+        teardown(&ps);
+    }
+
+    #[test]
+    fn caption_tools_pending_preserves_focus_and_new_revision_retires_keys() {
+        let _g = plx_base::testlock::serial();
+        let (mut menu, ps, store) = open_text();
+        let mut offer = caption_fixture("first", 7);
+        menu.poll_captions(&ps, store.view(), Some(offer.clone()));
+        focus_id(&mut menu, TrackRow::CaptionTools);
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Navigated);
+        let rows = menu.ids();
+        assert_eq!(menu.pick_caption(rows[2], |_, _| unreachable!()), TrackOk::Inert);
+        focus_id(&mut menu, rows[1]);
+        let mut calls = 0;
+        assert_eq!(menu.pick_caption(rows[1], |shown, index| {
+            assert_eq!(shown, &offer);
+            assert_eq!(index, 1);
+            calls += 1;
+            true
+        }), TrackOk::Inert);
+        assert_eq!(calls, 1);
+        assert_eq!(menu.pick_caption(rows[1], |_, _| unreachable!()), TrackOk::Inert);
+        offer.pending = true;
+        menu.poll_captions(&ps, store.view(), Some(offer.clone()));
+        assert_eq!(menu.selected_id(), Some(rows[1]));
+        offer.pending = false;
+        menu.poll_captions(&ps, store.view(), Some(offer));
+        assert_eq!(menu.selected_id(), Some(rows[1]));
+        menu.poll_captions(&ps, store.view(), Some(caption_fixture("first", 8)));
+        assert_eq!(menu.page_path(), [TrackPage::CaptionTools]);
+        assert_eq!(menu.selected_id(), Some(menu.ids()[0]));
+        assert_ne!(menu.ids()[1].key(), rows[1].key());
+        assert_eq!(menu.step(&ps, store.view(), Event::Ok(rows[1].key().0)), TrackOk::Inert);
+        assert_eq!(menu.pick_caption(rows[1], |_, _| unreachable!()), TrackOk::Inert);
+        teardown(&ps);
+    }
+
+    #[test]
+    fn caption_tools_order_change_or_withdrawal_closes_the_page() {
+        let _g = plx_base::testlock::serial();
+        let (mut menu, ps, store) = open_text();
+        let original = menu.ids();
+        menu.poll_captions(&ps, store.view(), Some(caption_fixture("first", 9)));
+        focus_id(&mut menu, TrackRow::CaptionTools);
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Navigated);
+        let old = menu.ids()[1];
+        menu.poll_captions(&ps, store.view(), Some(caption_fixture("next", 9)));
+        assert!(menu.page_path().is_empty());
+        focus_id(&mut menu, TrackRow::CaptionTools);
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Navigated);
+        assert_ne!(menu.ids()[1].key(), old.key());
+        assert_eq!(menu.pick_caption(old, |_, _| unreachable!()), TrackOk::Inert);
+        menu.poll_captions(&ps, store.view(), None);
+        assert!(menu.page_path().is_empty());
+        assert_eq!(menu.ids(), original);
+        teardown(&ps);
+    }
+
+    fn linked_text(order: &str, selected: Option<i64>) -> SecondaryChoices {
+        SecondaryChoices {
+            binding: None, busy: false, restoring: false,
+            order_id: order.into(),
+            primary: 999,
+            selected,
+            adjustment: None,
+            rows: [10002, 10003].into_iter().map(|stream_id| plx_media::spool::SecondaryRow {
+                stream_id, name: "French".into(), second: "Text".into(), detail: format!("Track {stream_id}"),
+            }).collect(),
+        }
+    }
+
+
+    fn upper_offer(generation: u64) -> SecondaryChoices {
+        let mut offer = linked_text("first", Some(10003));
+        offer.adjustment = Some(Adjustment { generation, stream: 10003, delay_ms: 1200, style: TextStyle::default() });
+        offer
+    }
+
+    #[test]
+    fn upper_menu_requires_a_matching_active_pick_and_rejects_late_answers() {
+        let _g = plx_base::testlock::serial();
+        let (mut menu, ps, store) = open_text();
+        let mut offer = upper_offer(7);
+        let expected = offer.adjustment.unwrap();
+        offer.adjustment = None;
+        menu.poll_with_secondary(&ps, store.view(), Some(offer.clone()));
+        focus_id(&mut menu, TrackRow::OpenSecondary);
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Navigated);
+        assert!(!menu.ids().contains(&TrackRow::UpperTiming));
+        offer.adjustment = Some(Adjustment { stream: 10002, ..expected });
+        menu.poll_with_secondary(&ps, store.view(), Some(offer));
+        assert!(!menu.ids().contains(&TrackRow::UpperStyle));
+        menu.poll_with_secondary(&ps, store.view(), Some(upper_offer(7)));
+        assert!(menu.ids().ends_with(&[TrackRow::UpperTiming, TrackRow::UpperStyle]));
+        assert_eq!(menu.upper_action(TrackRow::UpperTiming, Some(expected)), TrackOk::OpenUpperTiming { generation: 7 });
+        for late in [None, upper_offer(8).adjustment, Some(Adjustment { delay_ms: 99, ..expected })] {
+            assert_eq!(menu.upper_action(TrackRow::UpperTiming, late), TrackOk::Inert);
+            assert_eq!(menu.upper_action(TrackRow::UpperChoice(StyleField::Size, 0), late), TrackOk::Inert);
+        }
+        // No real order is installed by this fixture. A stale live activation is inert.
+        assert_eq!(menu.step(&ps, store.view(), Event::Ok(TrackRow::UpperTiming.key().0)), TrackOk::Inert);
+        focus_id(&mut menu, TrackRow::UpperTiming);
+        menu.poll_with_secondary(&ps, store.view(), Some(linked_text("first", None)));
+        assert!(menu.page_path().is_empty());
+        assert_eq!(menu.step(&ps, store.view(), Event::Ok(TrackRow::UpperTiming.key().0)), TrackOk::Inert);
+        teardown(&ps);
+    }
+
+    #[test]
+    fn upper_menu_keeps_focus_and_only_checks_accepted_values() {
+        let _g = plx_base::testlock::serial();
+        let (mut menu, ps, store) = open_text();
+        let mut offer = upper_offer(7);
+        let expected = offer.adjustment.unwrap();
+        let primary = (menu.size, menu.tone, menu.offset_ms);
+        menu.poll_with_secondary(&ps, store.view(), Some(offer.clone()));
+        focus_id(&mut menu, TrackRow::OpenSecondary);
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Navigated);
+        focus_id(&mut menu, TrackRow::UpperStyle);
+        menu.push(TrackPage::UpperStyle);
+        assert_eq!(menu.ids(), UPPER_FIELDS.map(TrackRow::UpperField).to_vec());
+        focus_id(&mut menu, TrackRow::UpperField(StyleField::Color));
+        menu.push(TrackPage::UpperPicker(StyleField::Color));
+        let color = |tone: SubtitleTone| TrackRow::UpperChoice(StyleField::Color, tone.index() as usize);
+        let yellow = color(SubtitleTone::Yellow);
+        assert!(!menu.ids().contains(&color(SubtitleTone::Grey)));
+        assert!(!yellow.writes_title());
+        focus_id(&mut menu, yellow);
+        offer.busy = true;
+        menu.poll_with_secondary(&ps, store.view(), Some(offer.clone()));
+        assert_eq!(menu.selected_id(), Some(yellow));
+        assert_eq!(menu.upper_action(yellow, Some(expected)), TrackOk::Inert);
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Inert);
+        offer.busy = false;
+        menu.poll_with_secondary(&ps, store.view(), Some(offer.clone()));
+        assert_eq!(menu.selected_id(), Some(yellow));
+        let style = TextStyle { tone: SubtitleTone::Yellow, ..expected.style };
+        assert_eq!(menu.upper_action(yellow, Some(expected)), TrackOk::Commit {
+            keep_open: true, commit: TrackCommit::SecondaryAdjustment {
+                order_id: "first".into(), primary: 999, expected, delay_ms: 1200, style,
+            },
+        });
+        assert!(!row_of(&menu, yellow).checked);
+        offer.adjustment = Some(Adjustment { style, ..expected });
+        menu.poll_with_secondary(&ps, store.view(), Some(offer));
+        assert_eq!(menu.selected_id(), Some(yellow));
+        assert!(row_of(&menu, yellow).checked);
+        assert_eq!((menu.size, menu.tone, menu.offset_ms), primary);
+        menu.poll_with_secondary(&ps, store.view(), Some(upper_offer(8)));
+        assert!(menu.page_path().is_empty());
+        assert_eq!(menu.step(&ps, store.view(), Event::Ok(yellow.key().0)), TrackOk::Inert);
+        teardown(&ps);
+    }
+
+    #[test]
+    fn upper_menu_filters_unsupported_rungs_and_retired_targets() {
+        let style = TextStyle::default();
+        for field in UPPER_FIELDS {
+            assert!(upper_choice(style, field, field.rungs()).is_none());
+            assert!((0..field.rungs()).any(|i| upper_choice(style, field, i).is_some_and(|s|
+                s != style && s.look.is_none() && s.position == style.position)));
+        }
+        assert!(upper_choice(style, StyleField::Position, 0).is_none());
+        let mut offer = upper_offer(1);
+        offer.selected = None;
+        assert!(upper(&offer).is_none());
+        offer.selected = Some(10003);
+        offer.rows.clear();
+        assert!(upper(&offer).is_none());
+    }
+
+    #[test]
+    fn busy_secondary_keeps_focus_without_committing_a_row() {
+        let _g = plx_base::testlock::serial();
+        let (mut menu, ps, store) = open_text();
+        let mut offer = linked_text("first", Some(10002));
+        menu.poll_with_secondary(&ps, store.view(), Some(offer.clone()));
+        focus_id(&mut menu, TrackRow::OpenSecondary);
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Navigated);
+        let row = TrackRow::Secondary(10003);
+        focus_id(&mut menu, row);
+        offer.busy = true;
+        menu.poll_with_secondary(&ps, store.view(), Some(offer.clone()));
+        assert_eq!(menu.selected_id(), Some(row));
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Inert);
+        assert_eq!(menu.step(&ps, store.view(), Event::Ok(TrackRow::SecondaryOff.key().0)), TrackOk::Inert);
+        offer.busy = false;
+        menu.poll_with_secondary(&ps, store.view(), Some(offer));
+        assert_eq!(menu.selected_id(), Some(row));
+        assert!(matches!(menu.ok_with(&ps, store.view()), TrackOk::Commit { .. }));
+    }
+
+    #[test]
+    fn second_subtitle_uses_pressed_stream_and_only_checks_accepted_choices() {
+        let _g = plx_base::testlock::serial();
+        let (mut menu, ps, store) = open_text();
+        let old = menu.ids();
+        menu.poll_with_secondary(&ps, store.view(), Some(linked_text("first", None)));
+        assert_eq!(menu.ids().strip_suffix(&[TrackRow::OpenSecondary]), Some(old.as_slice()));
+        focus_id(&mut menu, TrackRow::OpenSecondary);
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Navigated);
+        assert_eq!(menu.selected_id(), Some(TrackRow::SecondaryOff));
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Inert);
+        let picked = TrackRow::Secondary(10003);
+        assert!(!picked.writes_title());
+        focus_id(&mut menu, TrackRow::Secondary(10002));
+        let commit = |stream_id| TrackOk::Commit {
+            commit: TrackCommit::SecondarySubtitle { order_id: "first".into(), primary: 999, stream_id },
+            keep_open: true,
+        };
+        assert_eq!(menu.step(&ps, store.view(), Event::Ok(picked.key().0)), commit(Some(10003)));
+        assert!(row_of(&menu, TrackRow::SecondaryOff).checked);
+        let mut accepted = linked_text("first", Some(10003));
+        accepted.rows.reverse();
+        menu.poll_with_secondary(&ps, store.view(), Some(accepted));
+        assert!(row_of(&menu, picked).checked);
+        assert_eq!(menu.selected_id(), Some(picked));
+        assert_eq!(menu.step(&ps, store.view(), Event::Back), TrackOk::Navigated);
+        assert_eq!(menu.selected_id(), Some(TrackRow::OpenSecondary));
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Navigated);
+        assert_eq!(menu.selected_id(), Some(picked));
+        assert_eq!(menu.step(&ps, store.view(), Event::Ok(TrackRow::SecondaryOff.key().0)), commit(None));
+        assert!(row_of(&menu, picked).checked);
+        menu.poll_with_secondary(&ps, store.view(), Some(linked_text("first", None)));
+        assert!(row_of(&menu, TrackRow::SecondaryOff).checked);
+        assert_eq!(menu.step(&ps, store.view(), Event::Back), TrackOk::Navigated);
+        assert_eq!(menu.step(&ps, store.view(), Event::Back), TrackOk::Dismiss);
+        teardown(&ps);
+    }
+
+    #[test]
+    fn second_subtitle_never_retargets_a_press_on_a_replacement_order() {
+        let _g = plx_base::testlock::serial();
+        let (mut menu, ps, store) = open_text();
+        let old = menu.ids();
+        let mut invalid = linked_text("first", None);
+        invalid.rows[0].stream_id = invalid.primary;
+        menu.poll_with_secondary(&ps, store.view(), Some(invalid.clone()));
+        assert_eq!(menu.ids(), old);
+        invalid.rows[0].stream_id = i64::MAX;
+        menu.poll_with_secondary(&ps, store.view(), Some(invalid.clone()));
+        assert_eq!(menu.ids(), old);
+        invalid.rows.clear();
+        menu.poll_with_secondary(&ps, store.view(), Some(invalid));
+        assert_eq!(menu.ids(), old);
+        menu.poll_with_secondary(&ps, store.view(), Some(linked_text("first", None)));
+        focus_id(&mut menu, TrackRow::OpenSecondary);
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Navigated);
+        let key = TrackRow::Secondary(10002).key().0;
+        assert_eq!(menu.step(&plx_media::route::PlaybackSession::IDLE, store.view(), Event::Ok(key)), TrackOk::Inert);
+        menu.poll_with_secondary(&ps, store.view(), Some(linked_text("replacement", None)));
+        assert!(menu.page_path().is_empty());
+        assert_eq!(menu.step(&ps, store.view(), Event::Ok(key)), TrackOk::Inert);
+        focus_id(&mut menu, TrackRow::OpenSecondary);
+        assert_eq!(menu.ok_with(&ps, store.view()), TrackOk::Navigated);
+        menu.poll_with_secondary(&ps, store.view(), None);
+        assert!(menu.page_path().is_empty());
+        assert_eq!(menu.ids(), old);
+        assert_eq!(menu.selected_id(), Some(TrackRow::Sub(0)));
+        teardown(&ps);
     }
 
     /// OK on Style pushes the Style page, focus on Size by id; OK on Size pushes its picker with
@@ -7462,7 +8119,8 @@ mod motion_tests {
     fn the_search_keys_are_distinct_from_every_other_row() {
         let mut ids = vec![TrackRow::SubOff, TrackRow::Timing, TrackRow::Style, TrackRow::Boost,
             TrackRow::Loudness, TrackRow::OpenOther, TrackRow::OpenSearch, TrackRow::SearchLang,
-            TrackRow::SearchRetry];
+            TrackRow::SearchRetry, TrackRow::OpenSecondary, TrackRow::SecondaryOff,
+            TrackRow::Secondary(0), TrackRow::Secondary(u16::MAX)];
         ids.extend((0..300).flat_map(|i| [TrackRow::Sub(i), TrackRow::Audio(i), TrackRow::SearchHit(i),
             TrackRow::LangChoice(i)]));
         let keys: Vec<u32> = ids.iter().map(|i| i.key().0).collect();
@@ -7672,16 +8330,15 @@ mod classic_placement_tests {
         out
     }
 
-    /// Captured from the constants-placed panels (`CTRL_RIGHT - pw`, bottom 764) before the
-    /// placement came from an anchor: (right, bottom, width, height).
+    /// Original Inter widths at the classic anchors (`CTRL_RIGHT - pw`, bottom 764): (right, bottom, width, height).
     #[test]
     fn classic_tracks_panels_settle_where_they_always_did() {
         let got = settled(3);
         assert_eq!(
             got.iter().map(|(n, r)| (n.as_str(), *r)).collect::<Vec<_>>(),
             [
-                ("audio root (3 dubs)", [1824.0, 764.0, 468.0, 334.0]),
-                ("subtitles root (3 dubs)", [1824.0, 764.0, 447.0, 466.0]),
+                ("audio root (3 dubs)", [1824.0, 764.0, 472.0, 334.0]),
+                ("subtitles root (3 dubs)", [1824.0, 764.0, 445.0, 466.0]),
                 // Size, Position, Color, Font, Edge and Background, then the Style editor row in its own section
                 ("style page (3 dubs)", [1824.0, 764.0, 440.0, 526.0]),
             ],
@@ -7696,7 +8353,7 @@ mod classic_placement_tests {
         let got = settled(40);
         let (name, [right, bottom, w, h]) = &got[0];
         assert!(name.starts_with("audio root"));
-        assert_eq!((*right, *bottom, *w, *h), (1824.0, 764.0, 468.0, 710.0));
+        assert_eq!((*right, *bottom, *w, *h), (1824.0, 764.0, 472.0, 710.0));
         assert_eq!(*bottom - *h, plx_ui::consts::SAFE.y, "the room is what is left under SAFE's top");
     }
 

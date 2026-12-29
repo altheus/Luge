@@ -1730,9 +1730,10 @@ print("== shipped fonts ==")
 # Landed 2026-08-01: Inter (SIL OFL 1.1). This is now a REAL gate, not an XFAIL — its job is to
 # stop Monotype Arial coming back through a stale local copy, which is exactly how it would
 # return (the files are named appfont*.ttf, so nothing about the filename reveals the swap).
-ALLOWED = {"Inter", "Arimo", "Roboto", "Noto Sans", "Source Sans 3", "Noto Sans CJK KR", "Noto Emoji",
+ALLOWED = {"Inter", "Inter Medium", "Inter SemiBold", "Inter Black", "Arimo", "Roboto", "Noto Sans", "Source Sans 3", "Noto Sans CJK KR", "Noto Emoji",
            "Noto Kufi Arabic", "Noto Sans Hebrew"}
 for f in ("pkg/appfont.ttf", "pkg/appfont-bold.ttf", "pkg/appfont-cjk.ttf", "pkg/appfont-emoji.ttf",
+          "pkg/inter-regular.otf", "pkg/inter-medium.otf", "pkg/inter-semibold.otf", "pkg/inter-bold.otf", "pkg/inter-black.otf",
           "pkg/appfont-arabic.ttf", "pkg/appfont-arabic-bold.ttf", "pkg/appfont-hebrew.ttf", "pkg/appfont-hebrew-bold.ttf"):
     fam = font_family(ROOT / f)
     check(fam in ALLOWED, f"{f} family={fam!r} is redistributable (allowed: {sorted(ALLOWED)})")
@@ -1866,6 +1867,7 @@ expected = {
     "plxnative", "sentry-crash", "libass-plx.so.0", "appinfo.json", "icon.png", "largeIcon.png", "splash.png",
     # appfont-cjk.ttf is the fallback face. Its absence is not a cosmetic loss: every Korean,
     # Japanese and Chinese title in the library becomes tofu, which is LG checklist #6 and #48.
+    "inter-regular.otf", "inter-medium.otf", "inter-semibold.otf", "inter-bold.otf", "inter-black.otf",
     "appfont.ttf", "appfont-bold.ttf", "appfont-cjk.ttf", "OFL.txt",
     # appfont-emoji.ttf is the emoji face: without it an emoji in a library name is a box.
     "appfont-emoji.ttf",

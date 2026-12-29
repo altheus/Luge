@@ -13,7 +13,7 @@ pub const fn faint(c: Ink, a: f32) -> Ink { [c[0], c[1], c[2], a] }
 pub const TEXT: Ink = rgb(244, 244, 242);
 pub const GREY: Ink = rgb(146, 147, 152);
 
-/// A fitted face: weight and pixels (`app/fit/`).
+/// The original Inter weight and its pixel size.
 pub const fn face(px: i32, weight: i32) -> i32 { text::fit::face(px, weight) }
 pub const fn clock(px: i32, weight: i32) -> i32 { text::fit::clock(px, weight) }
 
@@ -93,22 +93,157 @@ pub fn glow(x: f32, y: f32, w: f32, h: f32, r: f32) { gfx::draw_shadow(x, y, w, 
 pub fn picture(p: Picture, x: f32, y: f32, w: f32, h: f32, r: f32, a: f32) { gfx::draw_tex(p.tex, x, y, w, h, r, white(a).as_ptr()) }
 
 pub fn ease(t: f32) -> f32 { 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3) }
-/// A value on its way somewhere; asked anew it goes on from where it is.
+/// A scalar animation. Reversals start at the value already reached,
+/// even on a frame that was skipped by the compositor.
 #[derive(Clone, Copy)]
-pub struct Move { from: f32, pub to: f32, since: Option<Instant>, took: Duration }
-/// Reduce Motion: everything is where it goes at once.
-pub static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-impl Move {
-    pub const fn at(v: f32) -> Move { Move { from: v, to: v, since: None, took: Duration::ZERO } }
-    pub fn go(&mut self, to: f32, ms: u64, now: Instant) {
-        let ms = if STILL.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { ms };
-        if to != self.to { *self = Move { from: self.now(now), to, since: Some(now), took: Duration::from_millis(ms) } }
+pub struct Move {
+    from: f32, pub to: f32, since: Option<Instant>, took: Duration, curve: Curve,
+}
+#[derive(Clone, Copy)]
+enum Curve { Out, Smooth, Spring }
+impl Curve {
+    fn sample(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::Out => ease(t),
+            Self::Smooth => t * t * (3.0 - 2.0 * t),
+            // Unit step of a critically damped spring, normalised so the
+            // last whole pixel arrives within the response window.
+            Self::Spring => {
+                let x = t * std::f32::consts::TAU;
+                let end = std::f32::consts::TAU;
+                (1.0 - (1.0 + x) * (-x).exp()) / (1.0 - (1.0 + end) * (-end).exp())
+            }
+        }
     }
-    pub fn moving(&self, now: Instant) -> bool { self.since.is_some_and(|s| now - s < self.took) }
-    /// Whole pixels at rest and on the way.
+}
+
+pub static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn reduced() -> bool { STILL.load(std::sync::atomic::Ordering::Relaxed) }
+
+// A pending lookup, menu dwell or toast needs another opportunity to draw,
+// but it is not an animated frame. Only values sampled during paint count.
+#[derive(Clone, Copy, Default)]
+struct Paint { drawing: bool, wake: bool, motion: bool, focus: bool }
+thread_local! { static PAINT: std::cell::Cell<Paint> = const { std::cell::Cell::new(Paint {
+    drawing: false, wake: false, motion: false, focus: false
+}) }; }
+fn mark(active: bool, focus: bool) {
+    PAINT.with(|clock| {
+        let mut frame = clock.get();
+        if frame.drawing {
+            frame.wake = true;
+            frame.motion |= active;
+            frame.focus |= focus;
+            clock.set(frame);
+        }
+    })
+}
+pub fn another_frame() -> bool { PAINT.with(|clock| clock.get().wake) }
+
+impl Move {
+    pub const fn at(v: f32) -> Move {
+        Move { from: v, to: v, since: None, took: Duration::ZERO, curve: Curve::Out }
+    }
+    pub fn go(&mut self, to: f32, ms: u64, now: Instant) { self.target(to, ms, now, Curve::Out) }
+    pub fn go_smooth(&mut self, to: f32, ms: u64, now: Instant) { self.target(to, ms, now, Curve::Smooth) }
+    pub fn go_spring(&mut self, to: f32, ms: u64, now: Instant) { self.target(to, ms, now, Curve::Spring) }
+    fn target(&mut self, to: f32, ms: u64, now: Instant, curve: Curve) {
+        if reduced() {
+            *self = Self::at(to);
+        } else if to != self.to {
+            let from = self.now(now);
+            *self = if from == to || ms == 0 { Self::at(to) }
+                else { Move { from, to, since: Some(now), took: Duration::from_millis(ms), curve } };
+        }
+    }
+    pub fn moving(&self, now: Instant) -> bool {
+        !reduced() && self.since.is_some_and(|s| now.saturating_duration_since(s) < self.took)
+    }
     pub fn px(&self, now: Instant) -> f32 { self.now(now).round() }
     pub fn now(&self, now: Instant) -> f32 {
-        match self.since { Some(s) if now - s < self.took => self.from + (self.to - self.from) * ease((now - s).as_secs_f32() / self.took.as_secs_f32()), _ => self.to }
+        if !self.moving(now) { return self.to }
+        mark(true, true);
+        let t = now.saturating_duration_since(self.since.unwrap()).as_secs_f32() / self.took.as_secs_f32();
+        self.from + (self.to - self.from) * self.curve.sample(t)
+    }
+}
+
+#[derive(Default)]
+struct Lifts {
+    // At most the visible cards that are growing or returning to rest.
+    active: Vec<(Spot, Move, bool)>,
+    pressed: bool,
+}
+impl Lifts {
+    fn sample(&mut self, slot: Spot, on: bool, now: Instant) -> f32 {
+        let target = if !on { 0.0 } else if self.pressed { -0.32 } else { 1.0 };
+        let idx = match self.active.iter().position(|v| v.0 == slot) {
+            Some(i) => i,
+            None if !on => return 0.0,
+            None => {
+                self.active.push((slot, Move::at(0.0), true));
+                self.active.len() - 1
+            }
+        };
+        let (_, lift, seen) = &mut self.active[idx];
+        *seen = true;
+        lift.go(target, 120, now);
+        lift.now(now)
+    }
+}
+
+impl Ui {
+    pub fn begin_motion(&mut self, pressed: bool) {
+        PAINT.with(|clock| clock.set(Paint { drawing: true, ..Paint::default() }));
+        self.lifts.pressed = pressed;
+        for lift in &mut self.lifts.active { lift.2 = false }
+    }
+    pub fn end_motion(&mut self) {
+        self.lifts.active.retain(|(_, lift, seen)| *seen && (lift.to != 0.0 || lift.moving(self.now)));
+        let frame = PAINT.with(|clock| {
+            let mut end = clock.get();
+            end.drawing = false;
+            clock.set(end);
+            end
+        });
+        crate::perf::drawn(frame.motion || self.art.animating(), frame.focus);
+    }
+    pub fn animate(&self) { mark(true, true) }
+    pub fn animate_art(&self) { mark(true, false) }
+    pub fn wake(&self) { mark(false, false) }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    #[test]
+    fn response_curves_land_and_reversals_keep_position() {
+        let zero = Instant::now();
+        for curve in [Curve::Out,Curve::Smooth,Curve::Spring] {
+            assert_eq!(curve.sample(0.0),0.0);
+            assert_eq!(curve.sample(1.0),1.0);
+            assert!((1..=100).all(|n|curve.sample(n as f32/100.0)>=curve.sample((n-1) as f32/100.0)));
+            let mut v = Move::at(0.0);
+            v.target(44.0,120,zero,curve);
+            let midway = zero + Duration::from_millis(45);
+            let old = v.now(midway);
+            v.target(-20.0,120,midway,curve);
+            assert_eq!(v.now(midway),old);
+            assert_eq!(v.now(midway + Duration::from_millis(120)),-20.0);
+        }
+    }
+    #[test]
+    fn press_and_focus_do_not_share_motion_across_cards() {
+        let mut lifts=Lifts::default();
+        let zero=Instant::now();
+        lifts.sample((1,2),true,zero);
+        let now=zero+Duration::from_millis(120);
+        assert_eq!(lifts.sample((1,2),true,now),1.0);
+        assert_eq!(lifts.sample((2,2),false,now),0.0);
+        lifts.pressed=true;
+        lifts.sample((1,2),true,now);
+        assert!(lifts.sample((1,2),true,now+Duration::from_millis(120))<0.0);
     }
 }
 
@@ -206,10 +341,11 @@ pub struct Ui {
     /// A temporary notice occupies the bottom of the screen.
     pub notice: bool,
     pub art: Pictures,
+    lifts: Lifts,
     icons: HashMap<(Icon, i32, i32), u32>,
 }
 impl Ui {
-    pub fn new() -> Ui { Ui { now: Instant::now(), away: false, notice: false, art: Pictures::start(), icons: HashMap::new() } }
+    pub fn new() -> Ui { Ui { now: Instant::now(), away: false, notice: false, art: Pictures::start(), lifts: Lifts::default(), icons: HashMap::new() } }
     pub fn icon(&mut self, icon: Icon, x: f32, y: f32, w: i32, h: i32, ink: Ink) {
         let tex = *self.icons.entry((icon, w, h)).or_insert_with(|| svg::rasterize(&icon.svg(), w, h).map_or(0, |px| gfx::upload_rgba(0, w, h, px.as_ptr())));
         gfx::draw_tex(tex, x.round(), y.round(), w as f32, h as f32, 0.0, ink.as_ptr());
@@ -226,11 +362,12 @@ impl Ui {
 /// How a card with the focus stands out: how far it grows on each side.
 pub type Grow = (f32, f32);
 /// A card's art, its marks and its two lines. A line without words takes no room of its own.
-pub fn card(ui: &mut Ui, card: &crate::view::Card, x: f32, top: f32, size: (f32, f32), grow: Grow, on: bool) {
+pub fn card(ui: &mut Ui, slot: Spot, card: &crate::view::Card, x: f32, top: f32, size: (f32, f32), grow: Grow, on: bool) {
     // Keep a portrait and its initial at the same size as focus moves.
     let portrait = card.open.0 == "grid" && card.open.1.starts_with("person:");
-    let ((w, h), (gx, gy)) = (size, if on && !portrait { grow } else { (0.0, 0.0) });
-    let (ax, ay, aw, ah) = (x - gx, top - gy, w + 2.0 * gx, h + if w > h { 1.8 * gy } else { 2.0 * gy });
+    let lift = if portrait { 0.0 } else { ui.lifts.sample(slot, on, ui.now) };
+    let ((w, h), (gx, gy)) = (size, ((grow.0 * lift).round(), (grow.1 * lift).round()));
+    let (ax, ay, aw, ah) = (x - gx, top - gy, w + 2.0 * gx, h + if w > h { (1.8 * gy).round() } else { 2.0 * gy });
     if on { fill(ax - 3.0, ay - 3.0, aw + 6.0, ah + 6.0, 16.0, white(0.92)) }
     ui.art(card.image.as_deref().unwrap_or(""), (w as u32, h as u32), (ax, ay, aw, ah), 13.0, rgb(26, 29, 39));
     if portrait {

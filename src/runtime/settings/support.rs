@@ -126,6 +126,9 @@ impl Editor {
             Row::value("privacy-policy", "Privacy and security", "", Action::Privacy),
             Row::value("source-code", "Source code", "", Action::Source),
         ]));
+        if s.adult {
+            groups.push(performance::group(crate::perf::enabled(), crate::perf::has_data()));
+        }
         groups
     }
 

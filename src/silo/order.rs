@@ -8,6 +8,8 @@ use serde_json::Value;
 use spool_handoff::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod paired;
+pub(super) use paired::{Pair, candidates, upper_settings};
 mod stored;
 pub(super) use stored::Stored;
 
@@ -193,10 +195,13 @@ pub(super) struct CaptionKey {
     row: Value,
     ordinal: Option<u32>,
     format: String,
-    stored: Option<u64>,
+    stored: Option<stored::Binding>,
     sync: Option<String>,
     stream: Option<u64>,
     sidecar: Option<[u8; 32]>,
+    // Part of fast-renewal equality. A changed binding invalidates the open menu.
+    pair_link: bool,
+    pair_stream: Option<paired::Embedded>,
 }
 
 impl CaptionKey {
@@ -221,13 +226,17 @@ impl CaptionKey {
             return (c.same_dialogue(was, &was["label"])
                 && c.format == self.format && c.row["label"] == was["label"]).then(|| c.index())
         }
+        if same_file && low(&was["source"]) == "downloaded" {
+            let binding = self.stored?;
+            let c = next.iter().find(|c| c.stored == Some(binding))?;
+            return c.same_dialogue(was, &was["label"]).then(|| c.index())
+        }
         if same_file && next.contains(self) { return Some(self.index()) }
         if !same_file && pick::language(&was["language"]).is_none() { return None }
         next.iter().filter(|c| {
             if !c.same_dialogue(was, &was["label"]) { return false }
             if !same_file { return true }
             if c.row["source"] != was["source"] { return false }
-            if self.stored.is_some() { return self.stored == c.stored }
             if self.sync.is_some() { return self.sync == c.sync }
             if self.stream.is_some() { return self.stream == c.stream }
             self.ordinal == c.ordinal && self.format == c.format && c.row["label"] == was["label"]
@@ -292,6 +301,7 @@ pub(super) fn caption_keys(plan: &Value, file: &Value) -> Vec<CaptionKey> {
     let sync = unique(rows.iter().filter_map(|r| r["sync_key"].as_str()));
     let streams = unique(rows.iter().filter_map(|r| r["stream_index"].as_u64()));
     let pins = unique(rows.iter().filter_map(external_pin));
+    let downloads = unique(rows.iter().filter_map(|r| stored::number(&r["stored_subtitle_id"])));
     let sidecar = |r: &Value| {
         if low(&r["source"]) != "external"
             || r.get("track_id").is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty() || !tracks.contains(s)))
@@ -300,15 +310,23 @@ pub(super) fn caption_keys(plan: &Value, file: &Value) -> Vec<CaptionKey> {
             || external_pin(r).is_some_and(|pin| !pins.contains(pin)) { return None }
         sidecar_key(plan, r)
     };
-    let mut keys: Vec<_> = captions(plan, file).into_iter().map(|c| CaptionKey {
-        sidecar: sidecar(c.track),
-        row: c.page(), ordinal: c.ordinal, format: c.format,
-        stored: stored::number(&c.track["stored_subtitle_id"]),
-        sync: c.track["sync_key"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned),
-        stream: c.track["stream_index"].as_u64(),
+    let mut keys: Vec<_> = captions(plan, file).into_iter().map(|c| {
+        let bound = paired::bound(plan, file, &c, &downloads, &tracks, &sync);
+        CaptionKey {
+            pair_link: bound && plan["delivery"] == "original_http" && matches!(c.format.as_str(), "subrip" | "webvtt"),
+            pair_stream: paired::embedded(plan, file, &c, &tracks, &streams),
+            sidecar: sidecar(c.track),
+            row: c.page(), ordinal: c.ordinal, format: c.format,
+            stored: stored::Binding::checked(c.track, bound, &downloads),
+            sync: c.track["sync_key"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned),
+            stream: c.track["stream_index"].as_u64(),
+        }
     }).collect();
     let identities = unique(keys.iter().filter_map(|c| c.sidecar));
-    for c in &mut keys { c.sidecar = c.sidecar.filter(|k| identities.contains(k)); }
+    for c in &mut keys {
+        c.sidecar = c.sidecar.filter(|k| identities.contains(k));
+        if c.sidecar.is_none() && c.stored.is_none() { c.pair_link = false }
+    }
     keys
 }
 
@@ -466,7 +484,7 @@ fn rate(said: &Value) -> f64 {
     let (over, under) = text(said).split_once('/').unwrap_or((text(said), "1"));
     num(said).or_else(|| Some(over.parse::<f64>().ok()? / under.parse::<f64>().ok()?)).filter(|r| r.is_finite() && *r > 0.0).unwrap_or(0.0)
 }
-fn video(plan: &Value, file: &Value) -> Video {
+pub(super) fn video(plan: &Value, file: &Value) -> Video {
     let (track, source) = (&file["video_tracks"][0], &plan["source"]);
     let profile = whole(either(&track["dv_profile"], &source["dolby_vision_profile"])) as u8;
     let layer = match low(either(&track["dv_enhancement_layer"], &source["dv_enhancement_layer"])).as_str() { "fel" => Some(Layer::Fel), "mel" => Some(Layer::Mel), _ => None };
@@ -478,7 +496,7 @@ fn video(plan: &Value, file: &Value) -> Video {
         hdr: profile > 0 || if range.is_empty() { yes(&file["hdr"]) } else { range != "sdr" },
         dolby_vision: (profile > 0).then(|| DolbyVision {
             profile, level: whole(either(&track["dv_level"], &source["dolby_vision_level"])) as u8, bl_compat_id: whole(either(&track["dv_bl_compat_id"], &source["dv_bl_compat_id"])) as u8,
-            enhancement_layer: track["dv_el_present"].as_bool().unwrap_or(layer.is_some()), layer,
+            enhancement_layer: track["dv_el_present"].as_bool().or_else(|| source["dv_el_present"].as_bool()).unwrap_or(layer.is_some()), layer,
         }),
     }
 }
@@ -633,10 +651,13 @@ pub fn order(p: Parts) -> Order {
     let duration = ms(either(&plan["source"]["duration_seconds"], &file["duration"]));
     let media = media(p.way, plan, p.sign_in);
     let mut order = Order {
-        id: p.id.into(), delivery: Delivery::File, container: container(plan, file), bitrate_kbps: whole(either(&plan["source"]["bitrate_kbps"], &file["bitrate"])),
+        id: p.id.into(), local_p81: false, delivery: Delivery::File, container: container(plan, file), bitrate_kbps: whole(either(&plan["source"]["bitrate_kbps"], &file["bitrate"])),
         duration_ms: (duration > 0).then_some(duration), start_ms: p.at_ms, words: words(p.active, file, &video, dolby_vision, media.monitor_node), media, video,
         selected_audio: p.sound.map(sound_id).filter(|id| audio.iter().any(|a| a.id == *id)), audio,
         selected_subtitle: p.subtitle.map(subtitle_id).and_then(known),
+        secondary_candidates: Vec::new(), embedded_primaries: Vec::new(), embedded_secondaries: Vec::new(),
+        secondary_subtitle: None, secondary_settings: None, caption_tools: None,
+        subtitle_notice: None,
         chapters: list(&file["chapters"]).iter().enumerate().map(|(n, c)| Chapter {
             start_ms: ms(&c["start_seconds"]), title: if text(&c["title"]).is_empty() { format!("Chapter {}", n + 1) } else { text(&c["title"]).into() }, image: p.way.maybe(&c["thumbnail_url"]),
         }).collect(),

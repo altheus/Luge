@@ -138,6 +138,26 @@ impl Client {
         }
     }
 
+    pub(crate) async fn room_response(&self, who: &Session, req: &Request, retired: &dyn Fn() -> bool) -> Result<Rc<Answer>> {
+        // A room proof must never opt into automatic replay. On reconnect
+        // only a snapshot may be fetched once more, after a successful
+        // rotation for this viewer. No second refresh or mutation retry.
+        let snapshot = req.method == "GET" && req.body.is_none() && !req.replay_after_refresh
+            && req.room_token.is_some() && req.path.strip_prefix("/watch-together/rooms/")
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')));
+        let before = who.bearer();
+        let reply = self.response(who, req, retired).await?;
+        if !snapshot || reply.status != 401 || before.is_empty() { return Ok(reply) }
+        self.check(who)?;
+        if retired() { return Err(Error::Changed) }
+        let fresh = who.bearer();
+        if fresh.is_empty() || fresh == before { return Ok(reply) }
+        let response = self.fetch(who, req, &fresh).await?;
+        self.check(who)?;
+        if retired() { return Err(Error::Changed) }
+        Ok(response)
+    }
+
     /// Terminal cleanup may stop an existing play as its original viewer.
     /// No new stream, bearer refresh or replay after a viewer change.
     pub async fn response(&self, who: &Session, req: &Request, retired: &dyn Fn() -> bool) -> Result<Rc<Answer>> {

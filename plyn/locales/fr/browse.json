@@ -234,7 +234,7 @@
   "browse.auth.plaintext_shared_revoked_signin": "Connexions non chiffrées au serveur de {owner} désactivées. Sélectionnez Réessayer pour qu’on vous le redemande.",
   "browse.auth.plaintext_shared_declined_signed_in": "Connexion sans chiffrement au serveur de {owner} refusée. Autorisez-la dans Paramètres → Connexions non chiffrées.",
   "browse.auth.plaintext_shared_revoked_signed_in": "Connexions non chiffrées au serveur de {owner} désactivées. Activez-les dans Paramètres → Connexions non chiffrées.",
-  "browse.auth.plaintext_remote": "Votre serveur Plex n’a répondu que sans chiffrement, depuis l’extérieur de ce réseau. Vérifiez l’accès à distance dans ses paramètres.",
+  "browse.auth.plaintext_remote": "Hors de ce réseau, votre serveur Plex a répondu uniquement sans chiffrement. Vérifiez ses paramètres d’accès à distance.",
   "browse.auth.plaintext_shared_remote": "Le serveur de {owner} n’a répondu que sans chiffrement, depuis l’extérieur de ce réseau. Son accès à distance doit être vérifié.",
   "browse.auth.plaintext_shared_insecure": "Le serveur de {owner} n’a répondu que sans chiffrement. Son propriétaire peut vérifier qu’il autorise les connexions sécurisées.",
   "browse.preferences.stale": "Votre profil ou vos préférences ont changé. Rechargez les paramètres et réessayez.",

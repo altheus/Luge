@@ -1077,44 +1077,33 @@ fn right_text(layout: &HeaderLayout, i: usize) -> Rect {
 /// divider ends 32 px (12 of margin and the 20 px plate overhang) before the icon box, the divider
 /// stands the row's gap less 8 after the last place (40 on the board, whose names stand 48 apart,
 /// the row's [`GAP`]), and the whole cluster slides by the criterion's width difference (40) with
-/// the sort's right edge fixed. **Every item's x is the board's**, within 2 px of the box the
-/// native render gives (Collections 971, Recommended 1251, divider 1517, sort icon 1551; on
-/// Duration 1011, 1291, 1557, 1591).
+/// the sort's right edge fixed. Original Inter changes the text advances. Pin the exact boxes for that
+/// face while retaining the board's gaps, icon sizes, count budget and right edge.
 #[test]
 fn the_board_cluster_stands_where_the_native_renders_have_it() {
     let (page, date) = board_row("Date added");
     let (_, duration) = board_row("Duration");
     let (collections, recommended, divider, sort) = (right_text(&date, 0), right_text(&date, 1), right_text(&date, 2), right_text(&date, 3));
-    let near = |got: f32, want: f32, what: &str| assert!((got - want).abs() <= 3.0, "{what}: {got} vs the board's {want}");
-    let at_the_boards = |layout: &HeaderLayout, boxes: [f32; 4], tolerance: f32, which: &str| {
-        for (i, (name, want)) in ["Collections", "Recommended", "the divider", "the sort icon"].into_iter().zip(boxes).enumerate() {
-            let got = right_text(layout, i).x;
-            assert!((got - want).abs() <= tolerance, "{which}: {name} stands at x {got}, the board's box starts at {want}");
-        }
-    };
-    at_the_boards(&date, [971.0, 1251.0, 1517.0, 1551.0], 2.0, "Date added");
-    // "Duration" is ~3 px wider in the device's font than in the board's render, which moves the
-    // whole cluster's left end by as much (the sort control is right-anchored): 4 px, not 2.
-    at_the_boards(&duration, [1011.0, 1291.0, 1557.0, 1591.0], 4.0, "Duration");
+    // BODY advances are 207 and 200 for the places, 152 and 114 for the criteria.
+    let boxes = |layout: &HeaderLayout| [0, 1, 2, 3].map(|i| {
+        let r = right_text(layout, i);
+        (r.x, r.w)
+    });
+    assert_eq!(boxes(&date), [(964.0, 235.0), (1247.0, 228.0), (1515.0, 2.0), (1549.0, 222.0)]);
+    assert_eq!(boxes(&duration), [(1002.0, 235.0), (1285.0, 228.0), (1553.0, 2.0), (1587.0, 184.0)]);
     // The sort control: icon + 12 + criterion + 12 + chevron, ending at the text edge.
     assert!((sort.x + sort.w - 1771.0).abs() < 0.01, "{sort:?}");
-    near(sort.w, 220.0, "the sort control's width on Date added");
-    near(right_text(&duration, 3).w, 180.0, "the sort control's width on Duration");
     // The divider: 2 px wide, its right edge 32 px before the icon box (the board's 1519 to 1551).
     assert_eq!(divider.w, DIVIDER_W);
     assert_eq!(divider.x + divider.w + DIVIDER_LEAD, sort.x);
-    near(sort.x - divider.x, 1551.0 - 1517.0, "the divider's distance to the icon");
     // The row's one gap: Collections to Recommended is `GAP`, the board's 48; the divider stands the
     // gap less 8 after the last place, the board's 40.
     assert_eq!(recommended.x - (collections.x + collections.w), GAP);
     assert_eq!(divider.x - (recommended.x + recommended.w), DIVIDER_TRAIL);
     assert_eq!(DIVIDER_TRAIL, 1517.0 - 1477.0, "the gap before the divider is the board's");
-    // The widths of the places: text + 8 + the 20 px chevron (board boxes 971..1205 and 1251..1477).
-    near(collections.w, 1205.0 - 971.0, "Collections");
-    near(recommended.w, 1477.0 - 1251.0, "Recommended");
     // Duration: the whole cluster moves right by the criterion's shorter width, the edge stays.
     let moved = |i: usize| right_text(&duration, i).x - right_text(&date, i).x;
-    for i in 0..4 { near(moved(i), 40.0, "the cluster's slide between Date added and Duration"); }
+    for i in 0..4 { assert_eq!(moved(i), 38.0); }
     for i in 1..4 { assert!((moved(i - 1) - moved(i)).abs() < 0.01, "the cluster slides as one"); }
     let end = |l: &HeaderLayout| { let r = right_text(l, 3); r.x + r.w };
     assert!((end(&date) - end(&duration)).abs() < 0.01);

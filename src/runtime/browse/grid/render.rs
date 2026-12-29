@@ -72,7 +72,10 @@ impl Grid {
             for item in shown {
                 let mut card = cache.card(item,false,false)?;
                 card.as_object_mut().unwrap().remove("hero");
-                if self.look == "collections" { card["meta"] = "".into(); }
+                if self.look == "collections" {
+                    card["meta"] = item["Group"].as_str().unwrap_or("Library").into();
+                    card["id"] = card["open"][1].clone();
+                }
                 else if matches!(self.look,"browse" | "collection" | "person") && item["Type"] != "Episode" {
                     card["meta"] = key(&item["ProductionYear"]).into();
                 }
@@ -84,7 +87,7 @@ impl Grid {
             self.empty
         } else { ["",""] };
         let mut data = json!({
-            "tabs":self.tabs(),"look":self.look,"eyebrow":self.eyebrow,"title":self.title,"pills":self.pills(),
+            "tabs":self.tabs(),"look":if self.look == "collections" { "collection" } else { self.look },"eyebrow":self.eyebrow,"title":self.title,"pills":self.pills(),
             "letters":if self.look == "browse" { LETTERS } else { &[] as &[&str] },
             "letter":letter,"query":self.query,"words":self.words,"note":note,
             "awaiting_search":self.pending_search,

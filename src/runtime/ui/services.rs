@@ -16,12 +16,14 @@ struct Resources {
     library: Library,
     caps: Rc<Capabilities>,
     cards: Rc<RefCell<Cards>>,
+    presses: RefCell<Vec<(WatchMark, Rc<()>)>>,
 }
 
 impl Resources {
     fn new(ui: &Ui, who: &Session) -> Self {
         Self {
             who: who.clone(),
+            presses: RefCell::default(),
             library: Library::new(ui.client().clone(), who.clone(), ui.spawner().clone()),
             caps: Rc::new(Capabilities::new(who, ui.spawner())),
             cards: Rc::new(RefCell::new(Cards::new(ui.client(), who))),
@@ -168,6 +170,18 @@ impl Ui {
 
     pub fn bind_home_mark(&self, prepare: impl Fn(&Session, &WatchMark, Option<HomeMark>) -> Option<HomeMark> + 'static) {
         self.0.services.home_mark.replace(Some(Box::new(prepare)));
+    }
+
+    // Press order belongs to the viewer, independent of visits and Home
+    // snapshots. A settled newer write must not revive the older ticket.
+    pub fn watch_press(&self, who: &Session, change: &WatchMark) -> Weak<()> {
+        let Ok(resources) = self.resources(who) else { return Weak::new() };
+        let mut presses = resources.presses.borrow_mut();
+        presses.retain(|(old, ticket)| Rc::weak_count(ticket) != 0 && !old.overlaps(change));
+        let ticket = Rc::new(());
+        let reply = Rc::downgrade(&ticket);
+        presses.push((change.clone(), ticket));
+        reply
     }
 
     pub fn prepare_home_mark(&self, who: &Session, change: &WatchMark) -> Option<HomeMark> {

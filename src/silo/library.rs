@@ -46,10 +46,18 @@ fn collections(tab: &Value) -> Result<Value> {
     if sections.is_empty() { sections.push(tab); } // Older servers only sent a flat list.
     sections.sort_by_key(|s| s["sort_order"].as_i64().unwrap_or_default());
     let mut cards = Vec::new();
-    for section in sections {
+    for (index, section) in sections.into_iter().enumerate() {
         let personal = section["kind"] == "user_collections";
         if let Some(items) = section["collections"].as_array() {
-            cards.extend(items.iter().filter_map(|item| collection(item, personal)));
+            let name = section["name"].as_str().filter(|s| !s.trim().is_empty())
+                .unwrap_or(if personal { "Personal" } else { "Library" });
+            for mut card in items.iter().filter_map(|item| collection(item, personal)) {
+                if section != tab {
+                    card["group"] = json!(name);
+                    card["groupIndex"] = json!(index);
+                }
+                cards.push(card);
+            }
         }
     }
     Ok(Value::Array(cards))
@@ -66,6 +74,7 @@ impl Client<'_> {
         let assignable = matches!(access, Access::Account(_));
         let mut rows: Vec<_> = items.iter().filter_map(|item| {
             let mut row = library(item)?;
+            if !assignable && item["box_sets_enabled"] == true { row["boxSetsEnabled"] = true.into(); }
             if assignable { row["sortOrder"] = json!(item["sort_order"].as_i64().unwrap_or_default()); }
             Some(row)
         }).collect();
@@ -99,7 +108,7 @@ mod tests {
                 assert!(heads.lines().any(|s| s == h));
             }
             let data = match url.strip_prefix("https://silo.test/sub/api/v2").unwrap() {
-                LIST => json!({"items":[{"id":"7","name":"Film","library_type":"MOVIES"},{"id":9,"type":"series"},{"id":0},{"id":"bad"}]}),
+                LIST => json!({"items":[{"id":"7","name":"Film","library_type":"MOVIES","box_sets_enabled":true},{"id":9,"type":"series"},{"id":0},{"id":"bad"}]}),
                 "/library/7/collections" => json!({"collections":[{"id":42,"title":"Stories","poster_url":"","item_count":0}]}),
                 _ => panic!("unexpected library route"),
             };
@@ -110,7 +119,7 @@ mod tests {
             let super::super::Operation::Library(request) = serde_json::from_value(command).unwrap() else { panic!("wrong client") };
             client.library(request).ok().unwrap()
         };
-        assert_eq!(get("libraries"), json!([{"id":7,"name":"Film","type":"movies"},{"id":9,"name":"Library","type":"series"}]));
+        assert_eq!(get("libraries"), json!([{"id":7,"name":"Film","type":"movies","boxSetsEnabled":true},{"id":9,"name":"Library","type":"series"}]));
         assert_eq!(get("collections"), json!([{"id":"42","name":"Stories","kind":"regular","itemCount":0}]));
     }
 
@@ -118,7 +127,7 @@ mod tests {
     fn grouped_collections_keep_their_source_and_stable_order_with_the_loose_cards() {
         let wall = collections(&json!({
             "groups":[
-                {"sort_order":4, "collections":[{"id":"late"}]},
+                {"sort_order":4, "name":"Themes", "collections":[{"id":"late"}]},
                 {"sort_order":1, "kind":"user_collections", "collections":[{"id":9,"poster_url":"/poster","poster_thumbhash":"hash"}]},
                 {"sort_order":0, "collections":[]}
             ],
@@ -126,9 +135,9 @@ mod tests {
             "collections":[{"id":"duplicate"}]
         })).ok().unwrap();
         assert_eq!(wall, json!([
-            {"id":"9","name":"Collection","posterUrl":"/poster","posterThumbhash":"hash","kind":"user_collection"},
-            {"id":"loose","name":"Collection","kind":"regular"},
-            {"id":"late","name":"Collection","kind":"regular"}
+            {"group":"Personal","groupIndex":1,"id":"9","name":"Collection","posterUrl":"/poster","posterThumbhash":"hash","kind":"user_collection"},
+            {"group":"Library","groupIndex":2,"id":"loose","name":"Collection","kind":"regular"},
+            {"group":"Themes","groupIndex":3,"id":"late","name":"Collection","kind":"regular"}
         ]));
     }
 

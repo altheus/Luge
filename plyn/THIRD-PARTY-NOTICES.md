@@ -198,6 +198,13 @@ for a trademark note that applies to some of them.
 
 ### 2.3 Fonts
 
+**Inter UI fonts** — `inter-regular.otf`, `inter-medium.otf`, `inter-semibold.otf`,
+`inter-bold.otf` and `inter-black.otf`.
+Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter).
+Unmodified static OpenType fonts, version 4.001 (git-9221beed3).
+The SIL Open Font License 1.1 text ships in `OFL.txt`. The copyright above
+is the one in these fonts.
+
 **Inter** — `appfont.ttf`, `appfont-bold.ttf`
 (`appfont-bold.ttf` also answers to the family name "PlxSubs", added as a name record.)
 Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter), per the fonts' own

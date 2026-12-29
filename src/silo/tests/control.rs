@@ -21,7 +21,7 @@ fn started() -> Trial {
     t
 }
 
-fn connect(t: &mut Trial) -> u64 {
+pub(super) fn connect(t: &mut Trial) -> u64 {
     let ticket = t.asked(TICKET);
     let key = ticket["id"].as_u64().unwrap();
     assert_eq!(ticket["method"], "POST");
@@ -203,4 +203,154 @@ fn only_the_current_connection_can_control_its_own_session() {
     }
     assert_eq!(t.over()["notice"], "That is enough.");
     assert_eq!(t.sockets.remove(0), Socket::Close(key));
+}
+
+fn started_room() -> Trial {
+    let mut t = Trial::new();
+    t.open(1, json!({"room": 1, "start":0, "explicit":true, "choices":{"fileId":"7","pinsVersion":true},
+        "remote":{"attempt":"webos:trial","paused":true}}));
+    t.watch(1);
+    let caps = t.asked("/capabilities");
+    t.answer(&caps, 200, json!({"installation_id":"i","features":["plan_invalidated_v1"]}));
+    let start = t.asked("/start");
+    assert!(start["body"]["client_features"].as_array().unwrap().contains(&json!("plan_invalidated_v1")));
+    t.answer(&start, 200, plan("s1", 7, "/movie"));
+    t.dress(1);
+    t.extras(1, json!({}));
+    t.picture();
+    t
+}
+
+#[test]
+fn room_socket_never_applies_a_private_pause_or_reports_early_success() {
+    let mut t = started_room();
+    let key = connect(&mut t);
+    t.player.clear();
+    t.socket(key, News::Received(json!({"type":"command","command_id":"press","name":"unpause","session_id":"s1"})));
+    t.status(key, "press", "accepted");
+    assert!(t.player.is_empty(), "room transport belongs to the group");
+    assert!(t.sockets.is_empty(), "wait for the room outcome");
+    assert!(t.pages.iter().any(|m|m["is"]=="roomPress" && m["name"]=="play"));
+}
+
+#[test]
+fn room_remote_termination_cannot_trigger_host_back() {
+    let mut t = started_room();
+    let key = connect(&mut t);
+    t.socket(key, News::Received(json!({"type":"command","command_id":"term","name":"terminate","session_id":"s1"})));
+    assert_ne!(t.over()["how"], "back");
+}
+
+#[test]
+fn room_socket_confirms_only_the_current_viewers_outcome() {
+    for accepted in [true, false] {
+        let mut t = started_room();
+        let key = connect(&mut t);
+        t.player.clear();
+        let send = |id:&str, session:&str| News::Received(json!({"type":"command","command_id":id,
+            "name":"unpause","session_id":session,"deadline_ms":2000}));
+        t.socket(key, send("press","retired"));
+        assert!(t.sockets.is_empty());
+        t.socket(key, send("press","s1"));
+        t.status(key, "press", "accepted");
+        t.socket(key, send("next","s1"));
+        t.status(key, "next", "accepted");
+        t.status(key, "next", "rejected");
+        t.socket(key, send("press","s1"));
+        t.status(key, "press", "accepted");
+        assert_eq!(t.pages.iter().filter(|p|p["is"]=="roomPress" && p["control"]=="press").count(), 1);
+        for (n,id) in [(2,"press"),(1,"next")] {
+            t.tell(json!({"do":"roomResult","n":n,"control":id,"ok":true}));
+            assert!(t.sockets.is_empty());
+        }
+        let sample=t.tell(json!({"do":"roomSample","n":1}));
+        assert_eq!(sample["control"],"press");
+        t.tell(json!({"do":"roomResult","n":1,"control":"press","ok":accepted}));
+        let expected=if accepted { "completed" } else { "rejected" };
+        t.status(key, "press", expected);
+        t.tell(json!({"do":"roomResult","n":1,"control":"press","ok":true}));
+        assert!(t.sockets.is_empty());
+        t.socket(key, send("press","s1"));
+        t.status(key, "press","accepted");
+        t.status(key, "press",expected);
+        assert!(t.player.is_empty());
+        assert!(t.tell(json!({"do":"roomSample","n":1}))["control"].is_null());
+    }
+}
+
+#[test]
+fn room_socket_deadline_prevents_a_late_success() {
+    let mut t = started_room();
+    let key = connect(&mut t);
+    t.player.clear();
+    t.socket(key, News::Received(json!({"type":"command","command_id":"press",
+        "name":"unpause","session_id":"s1","deadline_ms":900})));
+    t.status(key, "press", "accepted");
+    t.wait(899);
+    assert!(t.sockets.is_empty());
+    t.wait(1);
+    t.status(key, "press","rejected");
+    t.tell(json!({"do":"roomResult","n":1,"control":"press","ok":true}));
+    assert!(t.sockets.is_empty() && t.player.is_empty());
+    assert!(t.tell(json!({"do":"roomSample","n":1}))["control"].is_null());
+}
+
+#[test]
+fn room_stop_keeps_the_position_last_reported_to_the_group() {
+    for (state,expected) in [(State::Playing,41.5),(State::Paused,38.0)] {
+        let mut t = started_room();
+        t.progress(38_000, state);
+        t.wait(3500);
+        let sample=t.tell(json!({"do":"roomSample","n":1}));
+        assert_eq!(sample["at"],expected);
+        t.tell(json!({"do":"stop","n":1}));
+        assert_eq!(t.over()["how"],"local");
+        assert_eq!(t.over()["at"],expected);
+        let stop=t.asked("/playback/s1");
+        assert_eq!(stop["method"],"DELETE");
+        assert_eq!(stop["body"]["position"],expected);
+    }
+}
+
+#[test]
+fn room_stop_waits_for_the_local_reader_before_retiring_the_server_session() {
+    let mut t = started_room();
+    t.films.desk.use_reader_receipts();
+    t.progress(38_000, State::Playing);
+    t.wait(3500);
+    t.tell(json!({"do":"stop","n":1}));
+    assert!(matches!(t.player.last(), Some(Command::Stop)));
+    assert_eq!(t.over()["how"], "local");
+    assert!(t.quiet("/playback/s1"));
+    t.wait(75);
+    assert!(t.quiet("/playback/s1"));
+    t.films.desk.reader_stopped();
+    t.films.tick(t.now);
+    t.take();
+    let stop = t.asked("/playback/s1");
+    assert_eq!(stop["method"], "DELETE");
+    assert_eq!(stop["body"]["position"], 41.5);
+    t.wait(1200);
+    assert!(t.quiet("/playback/s1"));
+}
+
+#[test]
+fn room_stop_ignores_a_prior_receipt_and_falls_back_if_the_player_is_gone() {
+    let mut t = started_room();
+    t.films.desk.use_reader_receipts();
+    // A previous order timed out but is still in the FIFO.
+    t.films.desk.player(Command::Stop);
+    t.tell(json!({"do":"stop","n":1}));
+    t.films.desk.reader_stopped();
+    t.films.tick(t.now);
+    t.take();
+    t.wait(200);
+    assert!(t.quiet("/playback/s1"));
+    t.wait(800);
+    let request = t.asked("/playback/s1");
+    assert_eq!(request["method"], "DELETE");
+    t.films.desk.reader_stopped();
+    t.films.tick(t.now);
+    t.take();
+    assert!(t.quiet("/playback/s1"));
 }

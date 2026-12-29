@@ -133,6 +133,20 @@ fn nal_end_rejects_what_the_old_32bit_guard_accepted() {
 // -- packet_to_annexb ------------------------------------------------------------------
 
 #[test]
+fn length_prefixed_h264_skips_only_the_leading_dependent_pictures() {
+    let mut wait = VideoFraming::of_codec_id(AV_CODEC_ID_H264).unwrap().initial_keyframe_wait();
+    let mut held = Vec::new();
+    for nal in [0x21, 0x41, 0x65, 0x41] {
+        let (key, _) = to_annexb(&avcc(&[&[nal, 0x01]]), false, &[]);
+        held.push(hold_before_keyframe(&mut wait, key));
+    }
+    assert_eq!(held, [true, true, false, false]);
+    for codec in [AV_CODEC_ID_HEVC, AV_CODEC_ID_AV1, AV_CODEC_ID_VP9] {
+        assert_eq!(VideoFraming::of_codec_id(codec).unwrap().initial_keyframe_wait(), None);
+    }
+}
+
+#[test]
 fn h264_idr_is_a_keyframe_and_gets_the_parameter_set_prepended() {
     // nal_unit_type is the low 5 bits of byte 0; type 5 == IDR.
     let buf = avcc(&[&[0x65, 0xAA, 0xBB]]);
@@ -439,6 +453,38 @@ fn an_annexb_p_slice_is_never_a_keyframe_and_an_unflagged_bare_i_slice_is_not_ei
 // HEVC NAL header: F(1) type(6) layer_hi(1) | layer_lo(5) tid(3). A base-layer TRAIL_R slice is
 // `02 01`; an RPU (UNSPEC62) is `7C 01`; a single-track dual layer wraps each enhancement-layer
 // NAL in UNSPEC63, `7E 01`; the same slice carried in layer 1 instead is `02 09`.
+
+#[test]
+fn undeclared_p7_rpu_blocks_the_packet_even_without_an_el_nal() {
+    let mut scan = RpuOnlyScan::new(TRC_PQ);
+    let p7 = packet_with_rpu(&rpu_fixture_nal(P7));
+    assert_eq!(scan.packet(&p7, 4), None);
+    assert!(scan.undeclared_dual);
+}
+
+#[test]
+fn profile_seven_needs_the_same_load_and_this_plays_permission() {
+    let p7 = parse_dovi_conf(&dovi_bytes(7, 6, 1, 1, 1, 6)).unwrap();
+    let local = Some((true, true));
+    let original = Some((false, true));
+    let p81 = Some((6, Some(8)));
+    let full = Some((6, Some(7)));
+    assert_eq!(p7_conversion(&p7, true, original, full, true), Some(false));
+    assert_eq!(p7_conversion(&p7, true, local, p81, false), Some(true));
+    for (choice, load, kept) in [
+        (None, None, false), (None, p81, false), (original, p81, false),
+        (Some((false, false)), Some((6, None)), true),
+        (Some((false, false)), full, true), (original, Some((6, None)), true),
+        (original, full, false), (local, full, false), (local, p81, true),
+        (local, Some((6, None)), false), (local, Some((1, Some(8))), false),
+    ] {
+        assert_eq!(p7_conversion(&p7, true, choice, load, kept), None);
+    }
+    for (rpu, el, bl, compat) in [(0,1,1,6), (1,0,1,6), (1,1,0,6), (1,1,1,2)] {
+        let wrong = parse_dovi_conf(&dovi_bytes(7, 6, rpu, el, bl, compat)).unwrap();
+        assert_eq!(p7_conversion(&wrong, true, local, p81, false), None);
+    }
+}
 
 /// Only a dual layer with a cross-compatible base layer is converted: the demuxer's reading of
 /// the file has to agree with `Dovi::converts_to_p81`, which decided the route and the payload.
@@ -1537,4 +1583,18 @@ fn a_kept_profile_7_film_is_framed_with_every_layer() {
     println!("{frames} frames, {els} enhancement-layer NALs, {rpus} RPUs, all kept");
     assert!(els >= frames && rpus == frames);
     std::fs::write(std::env::var("FEL_OUT").unwrap(), written).unwrap();
+}
+
+#[test]
+fn p7load_explicit_fallback_survives_the_native_latch_reset_for_that_open_only() {
+    let p7 = parse_dovi_conf(&dovi_bytes(7, 6, 1, 1, 1, 6)).unwrap();
+    let local = Some((true,true));
+    let convert = |choice, before, profile| p7_conversion(&p7, true, choice, Some((6,profile)),
+        parser_for_open(choice, before, true));
+    assert_eq!(convert(local, true, Some(8)), Some(true));
+    assert_eq!(convert(local, false, Some(8)), None);
+    assert_eq!(convert(local, true, None), None);
+    assert_eq!(convert(local, true, Some(7)), None);
+    assert_eq!(convert(Some((false,true)), true, Some(8)), None);
+    assert_eq!(convert(None, true, Some(8)), None);
 }

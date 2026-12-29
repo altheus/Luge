@@ -388,11 +388,15 @@ fn chapters(starts_ms: impl Iterator<Item = i64>, dur_ns: i64) -> Vec<(f32, f32)
     cuts.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
-pub(super) fn draw_bar(p: Painter, track: Rect, bar: &Playbar, buffered_ns: i64, meta: MetadataView<'_>, measure: &dyn Measure) {
-    let focused = bar.knob == Knob::Focused;
-    let active = bar.knob != Knob::Tick;
-    // the bar grows upward: what stands under it keeps its place
-    let (h, rest, radius): (f32, f32, f32) = if focused { (10.0, 0.32, 5.0) } else if active { (14.0, 0.45, 7.0) } else { (track.h, 0.22, 4.0) };
+pub(super) fn draw_bar(p: Painter, track: Rect, bar: &Playbar, focus: f32, buffered_ns: i64, meta: MetadataView<'_>, measure: &dyn Measure) {
+    // Held is the scrub event. Only the ordinary focus change eases.
+    let held = bar.knob == Knob::Held;
+    let active = held || focus > 0.0;
+    let (h, rest, radius): (f32, f32, f32) = if held {
+        (14.0, 0.45, 7.0)
+    } else {
+        ((track.h + (10.0 - track.h) * focus).round(), 0.22 + 0.10 * focus, 4.0 + focus)
+    };
     let y = track.y + track.h - h;
     let clocks = (track.y + CLOCK_LINE.0, CLOCK_LINE.1);
     let known = bar.dur_ns > 0;
@@ -426,6 +430,7 @@ pub(super) fn draw_bar(p: Painter, track: Rect, bar: &Playbar, buffered_ns: i64,
         fill(span(start, played.max(start)), spool::INK);
     }
     if active {
+        let p = if held { p } else { p.alpha(focus) };
         let r = Rect::new(track.x + played * track.w - PUCK * 0.5, y + (h - PUCK) * 0.5, PUCK, PUCK);
         p.shadow(r, PUCK * 0.5, 16.0, 4.0, theme::scrim_black(0.6));
         p.rect(r, PUCK * 0.5, spool::INK, spool::INK, 0.0);
@@ -448,22 +453,25 @@ fn remaining(left_ns: i64, ends: Option<&str>) -> String {
     }
 }
 
-pub(super) fn draw_button(p: Painter, look: &Look, i: usize, r: Rect, focused: bool, model: &HudModel) {
+pub(super) fn draw_button(p: Painter, look: &Look, i: usize, r: Rect, (focus, picker): (f32, f32), model: &HudModel) {
     let Some(Some(b)) = look.buttons.get(i) else { return };
     let enabled = b.act.enabled(&HudModel { controls: super::state::Controls { previous: false, next: look.offer.next }, ..*model });
     let p = if enabled { p } else { p.alpha(0.4) };
     let radius = r.h * 0.5;
-    // a menu has the focus while it is up, and its button is lit
-    let (focused, open) = (focused && model.menu.is_none(), model.menu == Some(b.act));
-    let ink = if focused { spool::INK_ON_FOCUS } else { spool::INK };
-    if focused {
-        p.shadow(r, radius, 20.0, 10.0, theme::scrim_black(0.38));
-        p.rect(r, radius, spool::INK, spool::INK, 0.0);
-    } else {
-        // lit while what it stands for is on
-        let ground = if open || b.act == HudCommand::ToggleStats && model.stats { at(spool::LIFT, 0.22) } else { theme::scrim_black(0.38) };
-        p.rect(r, radius, ground, ground, 0.0);
-        p.rring(r, radius, 2.0, at(spool::LIFT, 0.24));
+    // Keep a contrasting glyph throughout the plate transition.
+    let ink = if focus >= 0.5 { spool::INK_ON_FOCUS } else { spool::INK };
+    let lit = if b.act == HudCommand::ToggleStats && model.stats { 1.0 } else { picker };
+    let mix = |a: [f32; 4], b: [f32; 4], t: f32| {
+        if t == 1.0 { b } else { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t) }
+    };
+    let rest = mix(theme::scrim_black(0.38), at(spool::LIFT, 0.22), lit);
+    let ground = mix(rest, spool::INK, focus);
+    if focus > 0.0 {
+        p.shadow(r, radius, 20.0, 10.0, theme::scrim_black(0.38 * focus));
+    }
+    p.rect(r, radius, ground, ground, 0.0);
+    if focus < 1.0 {
+        p.rring(r, radius, 2.0, at(spool::LIFT, 0.24 * (1.0 - focus)));
     }
     let side = if b.act == HudCommand::TogglePlay { PLAY_ICON } else { ICON };
     icons::draw_svg(p, Svg::new(look.icon(b.act, model.paused)), Rect::new(r.x + (r.w - side) * 0.5, r.y + (r.h - side) * 0.5, side, side), ink);

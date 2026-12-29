@@ -40,6 +40,27 @@ fn unique<'a>(rows: impl Iterator<Item = (i64, &'a Value)>, wanted: Option<&Valu
     matched.next().is_none().then_some(id)
 }
 
+// This identity is local to the host. A room shares the file, never
+// a viewer's track number, preference or catalogue metadata.
+pub(crate) struct RoomMix {
+    file: String,
+    audio: Value,
+}
+
+impl RoomMix {
+    pub(crate) fn resolve(&self, file: &Value) -> Option<i64> {
+        if file_id(file).as_ref() != Some(&self.file) { return None }
+        unique(audio_rows(file), Some(&self.audio))
+    }
+}
+
+impl Title {
+    pub(super) fn room_mix(&self) -> Option<RoomMix> {
+        let binding = self.track_file.as_ref()?;
+        Some(RoomMix { file: binding.file.clone(), audio: binding.audio.clone()? })
+    }
+}
+
 impl Binding {
     pub(super) fn from_menu(watch: &Value, id: Option<&str>, choices: &Value) -> Option<Self> {
         if choices["audioIndex"].is_null() && choices["subtitleIndex"].is_null() { return None }
@@ -88,4 +109,17 @@ impl Title {
             _ => None,
         }
     }
+}
+
+#[test]
+fn room_audio_requires_one_match_on_the_host_file() {
+    use serde_json::json;
+    let mix = RoomMix { file:"7".into(), audio:json!({"language":"en","title":"Commentary"}) };
+    let other = json!({"language":"en","title":"Original"});
+    let file = |id:i32, rows:Value| json!({"file_id":id,"audio_tracks":rows});
+    assert_eq!(mix.resolve(&file(7,json!([other,mix.audio]))),Some(1));
+    assert_eq!(mix.resolve(&file(7,json!([mix.audio,other]))),Some(0));
+    assert_eq!(mix.resolve(&file(8,json!([other,mix.audio]))),None);
+    assert_eq!(mix.resolve(&file(7,json!([other]))),None);
+    assert_eq!(mix.resolve(&file(7,json!([mix.audio,mix.audio]))),None);
 }

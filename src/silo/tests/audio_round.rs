@@ -1,0 +1,70 @@
+use super::*;
+
+fn pick(t: &mut Trial, at: i64) -> Value {
+    t.tell(json!({"do":"command","name":"select_audio_track","sessionId":"s1","trackId":at}))
+}
+
+fn report(t: &mut Trial, at: i64) {
+    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some(format!("a{at}")),
+        subtitle:None, secondary_subtitle:None });
+}
+
+#[test]
+fn phone_echo_cannot_revert_a_b_a_but_the_next_local_press_can() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    for at in [1, 0] { assert!(pick(&mut t, at).is_null()); }
+    report(&mut t, 1);
+    assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"], 0);
+    report(&mut t, 0);
+    report(&mut t, 1);
+    report(&mut t, 0);
+    let picks: Vec<_> = t.pages.iter().filter(|v| v["is"] == "sound")
+        .map(|v| v["index"].as_i64().unwrap()).collect();
+    assert_eq!(picks, [1, 0, 1, 0]);
+}
+
+#[test]
+fn untagged_move_duplicate_position_and_embedded_commentary_have_distinct_outcomes() {
+    use super::super::pick::same_sound;
+    let a = json!({"codec":"DTS","channels":6,"index":9,"language":"und"});
+    let b = json!({"codec":"dts","channels":6,"index":4});
+    let c = json!({"codec":"ac3","index":12});
+    let file = |x: &Value, y: &Value| json!({"audio_tracks":[x,y]});
+    assert_eq!(same_sound(&file(&c,&a), &file(&b,&c), Some(9)), Some(4));
+    assert_eq!(same_sound(&file(&a,&b), &file(&b,&a), Some(4)), Some(9));
+    let main = json!({"language":"en","codec":"ac3","index":1});
+    let comment = json!({"language":"eng","codec":"ac3","embedded_title":"Director commentary"});
+    assert_eq!(same_sound(&file(&main,&a), &file(&comment,&c), Some(1)), None);
+    assert_eq!(same_sound(&file(&main,&a), &file(&main,&main), Some(1)), None);
+}
+
+#[test]
+fn saved_sparse_mix_drives_dress_and_player_even_if_original_plan_defaults_to_first() {
+    let mut t = Trial::new();
+    t.open(1, json!({}));
+    t.server();
+    let mut f = file(8, "2160p");
+    f["audio_tracks"] = json!([{"index":3,"codec":"dts"},{"index":9,"codec":"dts"}]);
+    t.tell(json!({"do":"watch","n":1,"watch":{"versions":[f]},"savedAudio":9}));
+    let start = t.asked("/start");
+    assert_eq!(start["body"]["audio_track_id"], "file:8:audio:9");
+    let mut reply = plan("s1", 8, "/f");
+    reply["playback_plan"]["selected_tracks"]["audio"]["index"] = 3.into();
+    t.answer(&start, 200, reply);
+    assert_eq!(t.pages.last().unwrap()["sound"], 9);
+    t.dress(1);
+    t.extras(1, json!({}));
+    assert_eq!(t.order().selected_audio.as_deref(), Some("a9"));
+}
+
+#[test]
+fn stale_session_and_malformed_ids_are_refused_without_a_write() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    for (session, at) in [("s0",json!(1)), ("s1",json!(1.25)), ("s1",json!(-0.2))] {
+        assert!(t.tell(json!({"do":"command","name":"select_audio_track","sessionId":session,"trackId":at})).is_string());
+    }
+    assert!(!t.pages.iter().any(|m| m["is"] == "sound"));
+    assert!(!t.player.iter().any(|c| matches!(c,Command::Tracks { .. })));
+}

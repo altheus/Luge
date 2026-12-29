@@ -429,14 +429,25 @@ where
         return receipt;
     }
     let pill = f.model.pill.filter(|_| compiled.web().is_some() && f.open == 0 && f.model.menu.is_none());
+    let (hud_alpha, skip_alpha) = if let Some(look) = compiled.web().filter(|_| matches!(f.slot, ControlSlot::Discs(_))) {
+        row.presentation.begin(pill, f.now, plx_base::motion::reduced() || look.said().about.reduce_motion)
+    } else {
+        if row.presentation.mounted {
+            row.presentation = Default::default();
+        }
+        (1.0, 1.0)
+    };
+    let skip_painter = p.alpha(skip_alpha);
     if let Some(pill) = pill.filter(|pill| pill.alone) {
-        row.reset_title();
-        pill.draw(p, f.measure);
+        row.title_clock.release();
+        pill.draw_focus(skip_painter, f.measure, row.presentation.pill_light);
         return receipt;
     }
     // A MODAL package draws the logical state (the transport comes back the moment a section is put away, as it did
     // under the panels, faded in by the page) and lays a section still fading out over it; an INLINE one draws the
     // block as the presented sections lay it out.
+    // A stand-in's receipt controls a real deadline. Keep it independent of cosmetic fades.
+    let p = if hud_alpha < 1.0 { p.alpha(hud_alpha) } else { p };
     let presented = row.presented();
     let inline = !compiled.sections_modal();
     let base = if inline { f.open | presented } else { f.open };
@@ -478,7 +489,7 @@ where
         }
     }
     if let Some(pill) = pill {
-        pill.draw(p, f.measure);
+        pill.draw_focus(skip_painter, f.measure, row.presentation.pill_light);
     }
     receipt
 }
@@ -557,13 +568,16 @@ fn walk<H: Host>(
     let pc = p.alpha(chrome_a);
     let walked = p;
     if (!f.transport && !layers.moving) || !chrome {
-        row.reset_title();
+        row.title_clock.release();
     }
 
     // the kicker's rect, remembered until the title's op arrives: the pair draws as one (one clip, one
     // marquee key, the paused reveal restarting when either line changes)
     let mut bar: Option<(Playbar, Rect)> = None;
     let web = compiled.web().filter(|_| state.key.slot == Slot::Discs);
+    // A standalone draw_state inspection has no live presentation clock.
+    let reduced = !row.presentation.mounted || plx_base::motion::reduced()
+        || web.is_some_and(|look| look.said().about.reduce_motion);
     let mut run = |span: &Span| {
         if !pick.takes(span) {
             return;
@@ -609,13 +623,18 @@ fn walk<H: Host>(
                     DrawOp::Text { .. } => web_look::draw_title(q, f.meta, look.said(), f.model, f.measure),
                     DrawOp::Control(c) => {
                         if let Some(i) = state.row_ids.iter().position(|id| id.as_deref() == Some(c.id.as_str())) {
-                            web_look::draw_button(q, look, i, c.rect, f.focus == GROUP_ROW && usize::try_from(f.btn) == Ok(i), f.model);
+                            let focused = f.focus == GROUP_ROW && usize::try_from(f.btn) == Ok(i) && f.model.menu.is_none();
+                            let open = c.act.is_some() && f.model.menu == c.act;
+                            let face = row.presentation.button(i, focused, open, f.now, reduced);
+                            let alpha = row.presentation.controls(f.now, reduced);
+                            web_look::draw_button(q.alpha(alpha), look, i, c.rect, face, f.model);
                         }
                     }
                     DrawOp::Playbar { track, .. } => {
                         let mut live = Playbar::live(f.model, f.busy, f.focus, row.since_play_ms(f.now), f.now);
                         live.pos_ns = row.spring.apply(live.pos_ns, f.now);
-                        web_look::draw_bar(q, *track, &live, f.model.buffered_ns, f.meta, f.measure);
+                        let focus = row.presentation.bar(live.knob == super::classic::Knob::Focused, f.now, reduced);
+                        web_look::draw_bar(q, *track, &live, focus, f.model.buffered_ns, f.meta, f.measure);
                         bar = Some((live, *track));
                     }
                     _ => {}
@@ -785,7 +804,7 @@ fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<Tit
         let context = f.room_line.map_or(context, str::to_owned);
         if let Some(line) = kicker { line.draw(q, &context, f.measure); }
         if let Some(line) = main { line.draw(q, &title, f.measure); }
-        row.reset_title();
+        row.title_clock.release();
         return;
     }
     let Some(main) = main else { return };

@@ -712,3 +712,31 @@ fn conditional_reset_sends_the_observed_tag_once_even_after_renewal() {
     assert!(f.io.take().is_none());
     assert_eq!(f.saved.active().unwrap()["accessToken"], "renewed");
 }
+
+#[test]
+fn room_snapshot_can_refresh_once_but_room_writes_are_never_replayed() {
+    for (method, tail, fresh_status) in [("POST","/ws-ticket",0),("PUT","/staged-selection",0),
+        ("GET","",200),("GET","",401)] {
+        let mut f=Fixture::new(viewer());
+        let who=f.client.session().unwrap();
+        let reply=f.launch(|client| async move {
+            let mut req=Request::write(method,format!("/watch-together/rooms/first{tail}"),None).without_replay();
+            req.room_token=Some("room-proof".into());
+            client.room_response(&who,&req,&||false).await.map(|response|response.status)
+        });
+        let (id, _)=f.fetch();
+        f.answer(id,401,Value::Null);
+        let refresh=f.operation("renew").0;
+        f.reply(refresh,json!({"ok":rotated()}));
+        if fresh_status!=0 {
+            let (id,work)=f.fetch();
+            let Work::Fetch { method,heads,.. }=work else { panic!("room snapshot") };
+            assert_eq!(method,"GET");
+            assert!(heads.lines().any(|h|h=="x-room-token: room-proof"));
+            assert!(heads.lines().any(|h|h=="authorization: Bearer renewed"));
+            f.answer(id,fresh_status,json!({}));
+        }
+        assert_eq!(reply.take().unwrap(),if fresh_status==0 {401} else {fresh_status});
+        assert!(f.io.take().is_none());
+    }
+}

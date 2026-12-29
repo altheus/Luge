@@ -163,7 +163,10 @@ fn episode_cards(mut rows: Value, series: &str) -> Result<Value> {
         if !row.is_object() { return Err(Error::invalid()) }
         row["type"] = "episode".into();
         row["series_id"] = series.into();
+        let playable = row["files"].as_array().is_some_and(|files|
+            files.iter().any(|file| file.is_object() && file["unreadable"] != true));
         *row = catalog_card(row);
+        if playable { row["HasEpisodeFile"] = true.into(); }
     }
     Ok(rows)
 }

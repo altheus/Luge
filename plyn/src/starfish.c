@@ -320,7 +320,14 @@ static void sf_cb(int type, long long num, const char *str, void *ctx) {
 }
 
 /* ---- StarfishMediaAPIs verbs ---- */
-extern void plx_fel_arm(const char *payload); /* src/fel.c */
+extern int plx_fel_admit(const char *payload, unsigned int epoch); /* src/fel.c */
+extern void plx_fel_arm(const char *payload);
+extern int plx_fel_loaded(int ok);
+extern int plx_fel_failed(void);
+extern void plx_fel_retire(void);
+extern uintptr_t plx_fel_seek_begin(void);
+extern void plx_fel_seek_end(uintptr_t ticket, int ok);
+extern int plx_fel_progress(int video, char result, int eos);
 int sf_load(const char *payload, unsigned int epoch) {
     if (!payload || epoch == 0 ||
         __atomic_load_n(&g_lifecycle_blocked, __ATOMIC_ACQUIRE) ||
@@ -334,6 +341,7 @@ int sf_load(const char *payload, unsigned int epoch) {
         return 0;
     }
 
+    if (!plx_fel_admit(payload, epoch)) return 0;
     SfSlot *slot = NULL;
     if (posix_memalign((void **)&slot, 16, sizeof *slot) == 0) memset(slot, 0, sizeof *slot);
     int gate_ready = slot && pthread_mutex_init(&slot->gate, NULL) == 0 &&
@@ -390,6 +398,7 @@ int sf_load(const char *payload, unsigned int epoch) {
        until it flips back to 1, which happens before the result is propagated below. */
     plx_fel_arm(payload);
     int ok = g_load_with_context(slot->object, payload, sf_cb, (void *)(uintptr_t)epoch);
+    ok = plx_fel_loaded(ok);
     SET_LOAD_RETURNED(1);
     return ok;
 }
@@ -416,11 +425,15 @@ int sf_pause(void) {
 }
 int sf_flush(void) {
     void *object = sf_ready_object();
-    return object ? SMP_flush(object) : 0;
+    uintptr_t ticket = plx_fel_seek_begin();
+    int ok = object ? SMP_flush(object) : 0;
+    plx_fel_seek_end(ticket, ok);
+    return ok;
 }
 int sf_push_eos(void) {
     void *object = sf_ready_object();
-    return object ? SMP_pushEOS(object) : 0;
+    int ok = object ? SMP_pushEOS(object) : 0;
+    return plx_fel_progress(0, ok ? 'O' : 'e', 1) ? ok : 0;
 }
 void sf_unload(void) {
     void *object = sf_ready_object();
@@ -501,6 +514,7 @@ int sf_destroy(void) {
     }
 
     SMP_dtor(slot->object);
+    plx_fel_retire();
     __atomic_store_n(&slot->destroyed, 1, __ATOMIC_RELEASE);
     SMP_SET_READY(0);
     SET_LOAD_RETURNED(0);
@@ -541,7 +555,9 @@ int sf_seek_ms(long long ms) {
     if (!object) return 0;
     char arg[32];
     snprintf(arg, sizeof arg, "%lld", ms);
+    uintptr_t ticket = plx_fel_seek_begin();
     int rv = SMP_Seek(object, arg) & 0xff;   /* bool in r0: only the low byte is defined */
+    plx_fel_seek_end(ticket, rv);
     if (elogf) { fprintf(elogf, "Seek(%s) -> %d\n", arg, rv); fflush(elogf); }
     return rv;
 }
@@ -576,9 +592,9 @@ char sf_feed(const unsigned char *p, unsigned size, long long pts, int esData) {
     /* The only verb that used to dispatch with NO readiness check — it relied entirely on
        pump.rs returning early. Guard it here too so the object can never be fed mid-ctor. */
     void *object = sf_ready_object();
-    if (!object) return 'e';
+    if (!object || plx_fel_failed()) return 'e';
     pthread_once(&g_feed_once, sf_resolve_feed_once);
-    if (!g_feed) return 'e';
+    if (!g_feed) { plx_fel_progress(0, 'e', 0); return 'e'; }
     char j[160];
     snprintf(j, sizeof j, "{\"bufferAddr\":\"%p\",\"bufferSize\":%u,\"pts\":%lld,\"esData\":%d}",
              (const void *)p, size, pts, esData);
@@ -593,7 +609,7 @@ char sf_feed(const unsigned char *p, unsigned size, long long pts, int esData) {
     /* The COW destructor reads the rep header just below _M_p, so a NULL _M_p (Feed returned
        without constructing its result) would fault. */
     if (s && g_feed_reply_dtor) g_feed_reply_dtor(ret);
-    return verdict;
+    return plx_fel_progress(esData == 1, verdict, 0) ? verdict : 'e';
 }
 
 /* 1 when the library's Feed is the pre-C++11 copy-on-write build: direct evidence that its

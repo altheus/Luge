@@ -68,57 +68,116 @@ impl Panel {
     }
     pub fn moving(&self, now: Instant) -> bool { self.slide.moving(now) }
 
-    pub fn draw(&self, ui: &mut Ui) {
-        fill(0.0, 0.0, 1920.0, 1080.0, 0.0, [0.0, 0.0, 0.0, 0.55]);
-        let (h, d) = (self.high().round(), &self.data);
-        let y = ((1080.0 - h) / 2.0).floor();
-        gfx::draw_shadow(X, y + 20.0, W, h, 14.0, 70.0, 0.0, -1.0, [0.0, 0.0, 0.0, 0.55].as_ptr());
+    fn contents(&self, ui: &mut Ui, y: f32, h: f32, alpha: f32) {
+        let dim = |v| white(v * alpha);
+        let d = &self.data;
         spot(X, y, W, h, WALL);
-        slope(X, y, W, h, 14.0, rgb(36, 38, 43), rgb(23, 25, 29), 0.1);
         let mut top = y + 20.0;
-        if !d.eyebrow.is_empty() { spaced(&d.eyebrow, X + 27.0, y + 17.0, face(22, 600), white(0.6), 3.0); top = y + 46.0 }
-        put(&cut(&d.title, 426.0, face(24, 600)), X + 27.0, top, face(24, 600), white(1.0));
-        for (n, line) in self.words().iter().enumerate() { put(line, X + 27.0, top + 36.0 + n as f32 * 28.0, face(22, 400), white(0.7)); }
+        if !d.eyebrow.is_empty() { spaced(&d.eyebrow, X + 27.0, y + 17.0, face(22, 600), dim(0.6), 3.0); top = y + 46.0 }
+        put(&cut(&d.title, 426.0, face(24, 600)), X + 27.0, top, face(24, 600), dim(1.0));
+        for (n, line) in self.words().iter().enumerate() { put(line, X + 27.0, top + 36.0 + n as f32 * 28.0, face(22, 400), dim(0.7)); }
         let from = y + self.head();
-        fill(X + 17.0, from, 446.0, 1.0, 0.0, white(0.12));
+        fill(X + 17.0, from, 446.0, 1.0, 0.0, dim(0.12));
         let (first, last) = (from + 5.0, y + h - 6.0);
         clip(X, first, W, last - first);
         let mut top = from + 9.0 - self.slide.px(ui.now);
         for (n, line) in d.lines.iter().enumerate() {
             let next = top + tall(line);
-            if next > first && top < last { if !line.heading { spot(X, top, W, tall(line), (0, n)) } self.line(ui, line, n == self.on, top) }
+            if next > first && top < last { if !line.heading { spot(X, top, W, tall(line), (0, n)) } self.line(ui, line, n == self.on, top, alpha) }
             top = next;
         }
         unclip();
     }
-    fn line(&self, ui: &mut Ui, line: &Line, on: bool, y: f32) {
-        if line.heading { return spaced(&line.label, X + 30.0, y + 18.0, face(22, 600), white(0.6), 3.0) }
+    fn line(&self, ui: &mut Ui, line: &Line, on: bool, y: f32, alpha: f32) {
+        let dim = |v| white(v * alpha);
+        if line.heading { return spaced(&line.label, X + 30.0, y + 18.0, face(22, 600), dim(0.6), 3.0) }
         let h = tall(line);
-        if on { fill(X + 15.0, y - 2.0, 450.0, h + 4.0, 10.0, white(0.3)); fill(X + 17.0, y, 446.0, h, 8.0, TEXT) }
-        let ink = if on { INK } else if line.danger { rgb(255, 188, 193) } else { white(0.92) };
+        if on { fill(X + 15.0, y - 2.0, 450.0, h + 4.0, 10.0, dim(0.3)); fill(X + 17.0, y, 446.0, h, 8.0, faint(TEXT, alpha)) }
+        let ink = if on { faint(INK, alpha) } else if line.danger { faint(rgb(255, 188, 193), alpha) } else { dim(0.92) };
         let mut x = X + 30.0;
         if line.tick > 0 {
             let r = if line.round { 11.0 } else { 5.0 };
-            outline(x, y + 13.0, 22.0, 22.0, r, 2.0, faint(ink, if line.tick == 2 { 1.0 } else { 0.4 }), faint(ink, 0.0));
+            outline(x, y + 13.0, 22.0, 22.0, r, 2.0, faint(ink, alpha * if line.tick == 2 { 1.0 } else { 0.4 }), faint(ink, 0.0));
             if line.tick == 2 { if line.round { fill(x + 6.0, y + 19.0, 10.0, 10.0, 5.0, ink) } else { ui.icon(Icon::Check, x + 2.0, y + 15.0, 18, 18, ink) } }
             x += 36.0;
         }
         let mut end = X + 450.0;
-        if line.more { end = X + 427.0; ui.icon(Icon::Chevron, X + 434.0, y + 15.0, 18, 18, faint(ink, 0.55)) }
+        if line.more { end = X + 427.0; ui.icon(Icon::Chevron, X + 434.0, y + 15.0, 18, 18, faint(ink, alpha * 0.55)) }
         if !line.value.is_empty() {
             let value = cut(&line.value, 200.0, face(22, 400));
             end -= wide(&value, face(22, 400)).round();
-            put(&value, end, y + 11.0, face(22, 400), faint(ink, 0.68));
+            put(&value, end, y + 11.0, face(22, 400), faint(ink, alpha * 0.68));
             end -= 12.0;
         }
         put(&cut(&line.label, end - x, face(22, 400)), x, y + 11.0, face(22, 400), ink);
-        for (n, words) in under(line).iter().enumerate() { put(words, x, y + 39.0 + n as f32 * 26.0, face(22, 400), faint(ink, 0.65)); }
+        for (n, words) in under(line).iter().enumerate() { put(words, x, y + 39.0 + n as f32 * 26.0, face(22, 400), faint(ink, alpha * 0.65)); }
+    }
+}
+
+
+// Keep only the shell dimensions on dismissal. Only the live Panel owns
+// actions, hits and text, even when a new one interrupts the fade.
+pub struct Overlay {
+    menu: Move,
+    scrim: Move,
+    height: f32,
+}
+impl Overlay {
+    pub fn new() -> Self {
+        Self { menu: Move::at(0.0), scrim: Move::at(0.0), height: 0.0 }
+    }
+
+    fn sample(&mut self, height: Option<f32>, now: Instant) -> (f32, f32) {
+        if let Some(h) = height { self.height = h }
+        let target = if height.is_some() { 1.0 } else { 0.0 };
+        self.menu.go(target, 180, now);
+        self.scrim.go(target, 150, now);
+        (self.menu.now(now), self.scrim.now(now))
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui, panel: Option<&Panel>) {
+        let (alpha, shade) = self.sample(panel.map(|p| p.high().round()), ui.now);
+        if shade > 0.0 { fill(0.0, 0.0, 1920.0, 1080.0, 0.0, [0.0, 0.0, 0.0, 0.55 * shade]) }
+        if panel.is_none() && alpha == 0.0 { return }
+        let h = self.height;
+        let y = ((1080.0 - h) / 2.0).floor();
+        // Scale only the surface. Type and hit regions stay on their grid.
+        let a = 0.02 + 0.98 * alpha;
+        let dx = (W * 0.02 * (1.0 - alpha)).round();
+        let dy = (h * 0.02 * (1.0 - alpha)).round();
+        let (w, high) = (W - dx * 2.0, h - dy * 2.0);
+        gfx::draw_shadow(X + dx, y + dy + 20.0, w, high, 14.0, 70.0, 0.0, -1.0, [0.0, 0.0, 0.0, 0.55 * a].as_ptr());
+        slope(X + dx, y + dy, w, high, 14.0, faint(rgb(36, 38, 43), a), faint(rgb(23, 25, 29), a), 0.1 * a);
+        if let Some(p) = panel {
+            no_spots();
+            p.contents(ui, y, h, a);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlay_reverses_without_restarting_or_retaining_a_list() {
+        let mut overlay = Overlay::new();
+        let at = Instant::now();
+        let ms = |n| at + std::time::Duration::from_millis(n);
+        assert_eq!(overlay.sample(Some(280.0), at), (0.0, 0.0));
+        let (a, shade) = overlay.sample(Some(300.0), ms(150));
+        assert!(a > 0.0 && a < 1.0);
+        assert_eq!(shade, 1.0);
+        assert_eq!(overlay.sample(None, ms(150)), (a, shade));
+        let closing = overlay.sample(None, ms(200));
+        assert!(closing.0 < a && closing.1 < shade);
+        assert_eq!(overlay.sample(Some(320.0), ms(200)), closing);
+        assert_eq!(overlay.height, 320.0);
+        assert_eq!(overlay.sample(Some(320.0), ms(380)), (1.0, 1.0));
+        overlay.sample(None, ms(380));
+        assert_eq!(overlay.sample(None, ms(560)), (0.0, 0.0));
+        assert!(!overlay.menu.moving(ms(560)) && !overlay.scrim.moving(ms(560)));
+    }
+
     fn line(label: &str, heading: bool) -> Line { Line { label: label.into(), heading, value: String::new(), more: false, tick: 0, round: false, danger: false, under: String::new() } }
     fn list(at: i32) -> List { List { revision: 1, reset: false, eyebrow: String::new(), title: "t".into(), text: String::new(), at, lines: vec![line("a", false), line("H", true), line("b", false)] } }
     #[test]

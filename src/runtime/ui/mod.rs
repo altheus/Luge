@@ -29,6 +29,7 @@ pub(crate) enum Effect {
     Play(Session, Value, Value, Value),
     /// The resolved Watch must travel with the exact choices and start it produced.
     PlayReady(Session, Value, Value, Value, Value),
+    ShuffleReady(Session, super::details::shuffle::Shuffle, Value, Option<u64>),
     Forget,
     Bar,
     RestrictViewer,
@@ -56,6 +57,8 @@ impl Location {
 }
 
 struct Inner {
+    room_player: RefCell<std::rc::Weak<super::play::Play>>,
+    room_epoch: Cell<u64>,
     io: Transport,
     spawner: Spawner,
     client: Client,
@@ -85,6 +88,7 @@ pub(crate) struct Ui(Rc<Inner>);
 impl Ui {
     pub fn new(io: Transport, spawner: Spawner, client: Client, saved: Rc<Saved>) -> Self {
         Self(Rc::new(Inner {
+            room_player: RefCell::default(), room_epoch: Cell::new(0),
             io, spawner, client, saved,
             effects: RefCell::default(), location: RefCell::default(),
             panel: RefCell::default(), revision: Cell::new(0), pick_start: RefCell::default(),
@@ -97,6 +101,11 @@ impl Ui {
     pub fn fixture(f: &super::client::fixture::Fixture) -> Self {
         Self::new(f.io.clone(), f.tasks.spawner.clone(), f.client.clone(), f.saved.clone())
     }
+
+    pub(super) fn bind_room_player(&self, play: &Rc<super::play::Play>) { self.0.room_player.replace(Rc::downgrade(play)); }
+    pub(super) fn room_player(&self) -> Option<Rc<super::play::Play>> { self.0.room_player.borrow().upgrade() }
+    pub(super) fn room_epoch(&self) -> u64 { self.0.room_epoch.get() }
+    pub(super) fn cancel_room(&self) { self.0.room_epoch.set(self.room_epoch().wrapping_add(1)); }
 
     pub fn client(&self) -> &Client { &self.0.client }
     pub fn saved(&self) -> &Saved { &self.0.saved }
@@ -193,8 +202,13 @@ impl Ui {
     pub fn action(&self, name: &str, args: Vec<Value>) { self.emit(Effect::Action(name.into(), args)) }
     pub fn notice(&self, words: &str) { self.emit(Effect::Notice(words.into())) }
     pub fn bar(&self) { self.emit(Effect::Bar) }
-    pub fn restrict_viewer(&self) { self.emit(Effect::RestrictViewer) }
-    pub fn phones_away(&self) { self.emit(Effect::PhonesAway) }
+    pub fn restrict_viewer(&self) {
+        super::inbox::dismiss(self);
+        self.emit(Effect::RestrictViewer)
+    }
+    pub fn phones_away(&self) {
+        self.emit(Effect::PhonesAway)
+    }
     pub fn phones_for(&self) { self.emit(Effect::PhonesFor) }
     pub fn drop_play(&self) { self.emit(Effect::DropPlay) }
     pub fn youtube(&self, key: &str) { self.emit(Effect::Youtube(key.into())) }
@@ -227,7 +241,12 @@ impl Ui {
         }
     }
 
+    pub(crate) fn shuffle_ready(&self, who: Session, pick: super::details::shuffle::Shuffle, watch: Value, count: Option<u64>) {
+        if self.client().check(&who).is_ok() { self.emit(Effect::ShuffleReady(who, pick, watch, count)); }
+    }
+
     pub fn cancel_play_ready(&self) {
+        self.0.effects.borrow_mut().retain(|e| !matches!(e, Effect::ShuffleReady(..)));
         // Details also cancels on film exit and same-level redraw. While
         // Pick owns the launch, only its own cancellation can retract it.
         if self.0.pick_start.borrow().is_some() { return }

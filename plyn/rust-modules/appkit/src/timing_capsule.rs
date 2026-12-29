@@ -245,6 +245,22 @@ impl TimingCapsule {
         (r, [0, 1, 2].map(|i| run.span(i).unwrap_or_default().0))
     }
 
+    /// Keep the localized target separate from the fixed-width offset and chevrons.
+    pub fn draw_secondary(&self, bottom_y: f32, appear: f32, measure: &dyn plx_machine::machine::Measure) {
+        if appear <= 0.0 { return }
+        let label = plx_os::i18n::msg::widgets_tracks_secondary();
+        let mut size = theme::spool::MENU_ROW;
+        while size > 16 && measure.width_str(label, size, false) > CAPSULE_TEXT_W { size -= 1; }
+        let width = measure.width_str(label, size, false).ceil();
+        let x = ((plx_ui::consts::SCR_W - width) * 0.5).round();
+        let y = bottom_y - CAPSULE_H - 64.0;
+        let p = Painter::root().alpha(appear);
+        let ground = theme::spool::MENU_GROUND;
+        p.rect(Rect::new(x - 24.0, y, width + 48.0, 56.0), 28.0, ground, ground, 0.0);
+        web_look::text(p, label, x, (y, 56.0), size, theme::spool::INK, 0.0);
+        self.draw(bottom_y, appear, measure);
+    }
+
     /// Paint the capsule, its bottom edge fixed at `bottom_y` (`player_hud::CAPSULE_BOTTOM_Y`) —
     /// never the live caption's own baseline, which would make the capsule jump as a cue's line
     /// count changes. `appear` is the container's own appear fraction (`DrawFrame::page_alpha`),

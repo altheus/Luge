@@ -26,11 +26,21 @@ pub(crate) struct Library {
     who: Session,
     spawner: Spawner,
     capabilities: Rc<RefCell<Option<Shared<Result<Value>>>>>,
+    // Join the active viewer's existing library read, never an account-wide list.
+    viewer_libraries: Rc<RefCell<Option<Shared<Result<Value>>>>>,
 }
 
 impl Library {
     pub(crate) fn new(client: Client, who: Session, spawner: Spawner) -> Self {
-        Self { client, who, spawner, capabilities: Default::default() }
+        Self { client, who, spawner, capabilities: Default::default(), viewer_libraries: Default::default() }
+    }
+
+    pub(crate) fn bind_libraries(&self, read: Shared<Result<Value>>) {
+        *self.viewer_libraries.borrow_mut() = Some(read);
+    }
+
+    pub(crate) fn viewer_libraries(&self) -> Option<Shared<Result<Value>>> {
+        self.viewer_libraries.borrow().clone()
     }
 
     async fn get(&self, path: impl Into<String>) -> Result<Value> {

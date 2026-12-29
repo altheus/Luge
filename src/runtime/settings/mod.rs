@@ -7,6 +7,7 @@ mod data;
 mod document;
 mod manifest;
 mod pending;
+mod performance;
 mod rows;
 mod help;
 mod support;
@@ -154,6 +155,7 @@ enum Action {
     Logging(bool),
     Logs,
     ClearLogs,
+    Performance(performance::Command),
 }
 
 fn text(v: &Value) -> &str { v.as_str().unwrap_or_default() }
@@ -177,6 +179,7 @@ impl Settings {
     }
 
     pub(crate) fn forget(&self) {
+        crate::perf::reset();
         self.owner.take();
         self.login.take();
         self.epoch.set(self.epoch.get() + 1);
@@ -335,6 +338,7 @@ impl Editor {
             Source => self.source(),
             Thanks(at) => self.thanks(at),
             Licenses => self.licenses(),
+            Performance(command) => self.performance(command),
             Logging(on) => self.logging(on),
             Logs => self.logs(false),
             ClearLogs => self.logs(true),

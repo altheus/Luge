@@ -21,6 +21,65 @@ pub mod flavor {
 pub use flavor::SPOOL_ONLY;
 pub mod eventlog; // THE event log: `eventlog::log` is the one sink every module writes through
 pub mod choice; // `Choice<T>`: a value a platform publishes once, before the first read (`paths`' layout, `dynlib`'s library names)
+/// Shared opt-in accessibility preference, updated by the active Luge viewer.
+pub mod motion {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+    static STILL: AtomicBool = AtomicBool::new(false);
+    pub fn reduced() -> bool { STILL.load(Ordering::Relaxed) }
+    pub fn set_reduced(yes: bool) { STILL.store(yes, Ordering::Relaxed) }
+
+    // One opted-in UI turn. Admitted directions are queued before dispatch.
+    // Carry only the in-flight times, never keys or destinations. Consume
+    // them in delivery order even when their millisecond ticks are equal.
+    #[derive(Default)]
+    struct Turn {
+        pending: std::collections::VecDeque<(Instant, u32)>,
+        delivering: Option<Instant>,
+        committed: Option<Instant>,
+        count: u32,
+        invalid: bool,
+    }
+    thread_local! {
+        static MOVES: std::cell::RefCell<Option<Turn>> = const { std::cell::RefCell::new(None) };
+    }
+    pub fn observe_moves(at: Instant, ms: u32) {
+        MOVES.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let turn = slot.get_or_insert_with(Turn::default);
+            if turn.invalid { return }
+            if turn.pending.len() == 32 {
+                turn.pending.clear();
+                turn.invalid = true;
+                return;
+            }
+            turn.pending.push_back((at, ms));
+        });
+    }
+    pub fn delivering(ms: u32) {
+        MOVES.with(|slot| if let Some(turn) = slot.borrow_mut().as_mut() {
+            turn.delivering = turn.pending.pop_front().filter(|&(_, tick)| tick == ms).map(|(at, _)| at);
+            turn.invalid |= turn.delivering.is_none();
+        });
+    }
+    // A committed directional move precedes the next input. A blocked edge
+    // consumes its delivery slot without replacing the committed receipt.
+    pub fn moved() {
+        MOVES.with(|slot| if let Some(turn) = slot.borrow_mut().as_mut() {
+            turn.committed = turn.delivering.take();
+            turn.count = turn.count.saturating_add(1);
+        });
+    }
+    pub fn take_moves() -> (u32, Option<Instant>) {
+        MOVES.with(|slot| {
+            let Some(turn) = slot.take() else { return (0, None) };
+            // Never estimate a time when dispatch diverges or overflows.
+            let paired = !turn.invalid && turn.pending.is_empty();
+            (turn.count, if paired { turn.committed } else { None })
+        })
+    }
+}
+
 pub mod fel; // whether a Profile 7 film keeps its enhancement layer
 pub mod paths; // where the app's own files live — /proc/self/exe, not a hardcoded install prefix
 pub mod process; // `exit_now`: the one way the app's own exits end the process (`_exit`, never libc `exit`, #1115)

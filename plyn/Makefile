@@ -1375,6 +1375,7 @@ SUBTITLE_SCENES = pkg/subscene-day.jpg pkg/subscene-night.jpg pkg/subscene-dusk.
 # The FEL parser, when the build has one (src/fel.c). Its presence turns FEL on.
 FEL_FILES = $(wildcard pkg/fel/libgstdovifel.so)
 APP_FILES = pkg/plxnative $(SENTRY_HANDLER) $(APPINFO) $(ICONS) pkg/splash.png \
+            pkg/inter-regular.otf pkg/inter-medium.otf pkg/inter-semibold.otf pkg/inter-bold.otf pkg/inter-black.otf \
             pkg/appfont.ttf pkg/appfont-bold.ttf pkg/appfont-cjk.ttf pkg/appfont-emoji.ttf pkg/OFL.txt \
             pkg/appfont-arabic.ttf pkg/appfont-arabic-bold.ttf pkg/appfont-hebrew.ttf pkg/appfont-hebrew-bold.ttf \
             pkg/le-roots.pem $(STORE_FILES) \

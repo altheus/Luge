@@ -405,6 +405,8 @@ pub fn of_file(path: &Path) -> Result<Coverage, CovErr> {
 #[cfg(any(test, feature = "test-support"))]
 pub fn shipped(name: &str) -> &'static Result<Coverage, String> {
     use std::sync::OnceLock;
+    static UI_REG: OnceLock<Result<Coverage, String>> = OnceLock::new();
+    static UI_BOLD: OnceLock<Result<Coverage, String>> = OnceLock::new();
     static REG: OnceLock<Result<Coverage, String>> = OnceLock::new();
     static BOLD: OnceLock<Result<Coverage, String>> = OnceLock::new();
     static CJK: OnceLock<Result<Coverage, String>> = OnceLock::new();
@@ -414,6 +416,8 @@ pub fn shipped(name: &str) -> &'static Result<Coverage, String> {
     static HEBREW: OnceLock<Result<Coverage, String>> = OnceLock::new();
     static HEBREW_BOLD: OnceLock<Result<Coverage, String>> = OnceLock::new();
     let slot = match name {
+        "inter-regular.otf" => &UI_REG,
+        "inter-bold.otf" => &UI_BOLD,
         "appfont.ttf" => &REG,
         "appfont-bold.ttf" => &BOLD,
         "appfont-cjk.ttf" => &CJK,
@@ -604,7 +608,7 @@ pub mod advances {
     }
 
     impl WholePixelMeasure {
-        /// The model over `regular` (`appfont.ttf`) and `bold` (`appfont-bold.ttf`).
+        /// The model over `regular` (`inter-regular.otf`) and `bold` (`inter-bold.otf`).
         pub fn new(regular: Face, bold: Face) -> WholePixelMeasure {
             WholePixelMeasure { regular, bold, cjk: None }
         }
@@ -637,7 +641,7 @@ pub mod advances {
         use std::sync::OnceLock;
         static REG: OnceLock<Face> = OnceLock::new();
         static BOLD: OnceLock<Face> = OnceLock::new();
-        let (slot, name) = if bold { (&BOLD, "appfont-bold.ttf") } else { (&REG, "appfont.ttf") };
+        let (slot, name) = if bold { (&BOLD, "inter-bold.otf") } else { (&REG, "inter-regular.otf") };
         slot.get_or_init(|| {
             let p = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../pkg")).join(name);
             let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
@@ -696,7 +700,7 @@ mod tests {
             let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
             advances::Face::parse(&bytes).unwrap_or_else(|| panic!("{name}: unreadable metrics tables"))
         };
-        let model = advances::WholePixelMeasure::new(read("appfont.ttf"), read("appfont-bold.ttf"))
+        let model = advances::WholePixelMeasure::new(read("inter-regular.otf"), read("inter-bold.otf"))
             .with_cjk(Some(read("appfont-cjk.ttf")));
         for text in ["流浪地球", "The Wandering Earth 流浪地球", "Resume playback"] {
             for bold in [false, true] {

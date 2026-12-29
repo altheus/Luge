@@ -49,18 +49,21 @@ impl Drop for Watch {
 
 impl Sound {
     /// Asks the television. Blocks: for a worker. Every check of an ordinary play stands, only the
-    /// profile's setting doesn't count. `None`: it didn't answer.
-    fn ask(offer: ReceiverOffer, token: u64) -> Option<Sound> {
+    /// profile's setting doesn't count. Keep refusals distinct from a service still starting.
+    fn ask(offer: ReceiverOffer, token: u64) -> Result<Sound, sound::WatchStart> {
         let mut asked = Sound { pref: ReceiverAudio::Hbr, offer, ..Sound::default() };
         if !offer.supports_dts_core() {
-            return Some(asked);
+            return Ok(asked);
         }
         asked.watch = Some(Watch(token));
-        let sound::WatchStart::Active(output) = sound::start_watch(token) else { return None };
+        let output = match sound::start_watch(token) {
+            sound::WatchStart::Active(output) => output,
+            other => return Err(other),
+        };
         // Not only for the output of now: the amp may be switched on later.
         asked.hbr_ready = offer.supports_hbr() && sound::probe_earc_route_logged() && sound::kadp_feed_available();
         asked.hear(output);
-        Some(asked)
+        Ok(asked)
     }
 
     /// The viewer's word for it. The high-bitrate way over eARC is the only one that takes these whole.
@@ -149,14 +152,15 @@ pub fn set_receiver_news_for_test(heard: sound::WatchStatus) {
 pub struct SoundKeeper {
     setting: Option<Passthrough>,
     sound: Sound,
-    asked: Option<Receiver<Option<Sound>>>,
+    asked: Option<Receiver<Result<Sound, sound::WatchStart>>>,
     offer: fn() -> ReceiverOffer,
     retry: Option<(Instant, u8)>,
+    reconnect_available: bool,
 }
 
 impl Default for SoundKeeper {
     fn default() -> SoundKeeper {
-        SoundKeeper { setting: None, sound: Sound::default(), asked: None, offer: sound::current_offer, retry: None }
+        SoundKeeper { setting: None, sound: Sound::default(), asked: None, offer: sound::current_offer, retry: None, reconnect_available: false }
     }
 }
 
@@ -205,6 +209,7 @@ impl SoundKeeper {
         crate::player::log(&format!("spool: passthrough {setting:?}"));
         self.asked = None;
         self.retry = None;
+        self.reconnect_available = setting == Passthrough::Auto;
         match setting {
             Passthrough::Off => self.sound = Sound::default(),
             Passthrough::Auto => {
@@ -235,22 +240,42 @@ impl SoundKeeper {
     pub fn frame(&mut self) {
         use sound::WatchStatus;
         let heard = if let Some(asked) = &self.asked {
-            let answer = match asked.try_recv() {
-                Err(TryRecvError::Empty) => return,
-                answer => answer.ok().flatten(),
-            };
+            let answer = asked.try_recv();
+            if matches!(answer, Err(TryRecvError::Empty)) { return }
             self.asked = None;
-            // Without one the last answer stands.
-            let Some(sound) = answer else { return };
-            if !sound.offer.supports_hbr() { self.retry = None; }
-            self.sound = sound;
-            WatchStatus::Active(self.sound.output.clone())
+            match answer {
+                Ok(Ok(sound)) => {
+                    if !sound.offer.supports_hbr() { self.retry = None; }
+                    self.sound = sound;
+                    WatchStatus::Active(self.sound.output.clone())
+                }
+                Ok(Err(sound::WatchStart::Refused)) => {
+                    // Starting a replacement retired the old subscription.
+                    // An explicit refusal must also retire its admission.
+                    self.sound = Sound::default();
+                    self.retry = None;
+                    WatchStatus::Refused
+                }
+                _ => return,
+            }
         } else if self.sound.watch.is_some() {
             let heard = sound::poll_watch();
             match &heard {
                 WatchStatus::Unchanged => return,
                 WatchStatus::Active(output) => self.sound.hear(output.clone()),
-                WatchStatus::Refused | WatchStatus::Disconnected => self.sound = Sound::default(),
+                WatchStatus::Refused => {
+                    self.sound = Sound::default();
+                    self.retry = None;
+                }
+                WatchStatus::Disconnected => {
+                    self.sound = Sound::default();
+                    // A service restart invalidates the watch. Fail closed now and
+                    // let the next menu poll recheck once after startup retries.
+                    if self.retry.is_none() && self.reconnect_available {
+                        self.reconnect_available = false;
+                        self.retry = Some((Instant::now() + Duration::from_secs(1), 1));
+                    }
+                }
             }
             heard
         } else {

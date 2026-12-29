@@ -359,3 +359,75 @@ fn auto_stops_retrying_and_discards_late_results_after_off() {
     keeper.retry_startup(now);
     assert!(keeper.retry.is_none() && keeper.sound.pending_hbr.is_none());
 }
+
+#[test]
+fn auto_reacquires_a_disconnected_watch_from_the_menu_once() {
+    let _serial = plx_base::testlock::serial();
+    let room = Room::new("external_arc", READY);
+    let mut keeper = keeper(Passthrough::Auto);
+    keeper.follow(Passthrough::Auto);
+    assert!(keeper.retry.is_none());
+    room.watch.set_poll(PollMock::Disconnected);
+    keeper.frame();
+    assert_eq!(keeper.sound.admission, plx_os::devcaps::ReceiverAdmission::NONE);
+    assert!(keeper.asked.is_none());
+    room.watch.set_poll(PollMock::Unchanged);
+    let due = keeper.retry.expect("recover the lost watch").0;
+    keeper.retry_startup(due);
+    settle(&mut keeper);
+    keeper.follow(Passthrough::Auto);
+    assert_eq!(receiver_plan(&play_on(&keeper, Caps::assumed(), &order())), hbr("external_arc"));
+    assert_eq!(receiver_plan(&play_on(&keeper, Caps::assumed(), &with("dts", "ma"))), hbr_dts());
+    assert_eq!(room.watch.counts().0, 2);
+    room.watch.set_poll(PollMock::Disconnected);
+    keeper.frame();
+    assert!(keeper.retry.is_none(), "no endless resubscription loop");
+}
+
+#[test]
+fn auto_does_not_retry_a_refused_watch_or_reconnect_after_off() {
+    let _serial = plx_base::testlock::serial();
+    let room = Room::new("external_arc", READY);
+    let mut keeper = keeper(Passthrough::Auto);
+    room.watch.set_poll(PollMock::Refused);
+    keeper.frame();
+    assert!(keeper.retry.is_none());
+    assert!(keeper.sound.watch.is_none());
+    keeper.follow(Passthrough::Off);
+    keeper.follow(Passthrough::Auto);
+    settle(&mut keeper);
+    keeper.follow(Passthrough::Auto);
+    room.watch.set_poll(PollMock::Disconnected);
+    keeper.frame();
+    assert!(keeper.retry.is_some());
+    keeper.follow(Passthrough::Off);
+    assert!(keeper.retry.is_none() && keeper.asked.is_none());
+}
+
+#[test]
+fn an_initial_service_refusal_cancels_auto_retries() {
+    let _serial = plx_base::testlock::serial();
+    let mut room = Room::new("external_arc", READY);
+    drop(room.watch);
+    room.watch = WatchSpyGuard::install(StartMock::Refused, PollMock::Unchanged);
+    let keeper = keeper(Passthrough::Auto);
+    assert!(keeper.retry.is_none());
+    assert_eq!(keeper.sound.admission, plx_os::devcaps::ReceiverAdmission::NONE);
+}
+
+#[test]
+fn a_refused_refresh_retires_the_previous_admission_and_watch() {
+    let _serial = plx_base::testlock::serial();
+    let mut room = Room::new("external_arc", READY);
+    let mut keeper = keeper(Passthrough::Auto);
+    keeper.follow(Passthrough::Auto);
+    assert!(keeper.sound.admission.truehd);
+    drop(room.watch);
+    room.watch = WatchSpyGuard::install(StartMock::Refused, PollMock::Disconnected);
+    keeper.refresh();
+    settle(&mut keeper);
+    assert_eq!(keeper.sound.admission, plx_os::devcaps::ReceiverAdmission::NONE);
+    keeper.frame();
+    keeper.follow(Passthrough::Auto);
+    assert!(keeper.sound.watch.is_none() && keeper.retry.is_none());
+}

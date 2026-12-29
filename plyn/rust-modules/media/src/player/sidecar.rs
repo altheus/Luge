@@ -154,6 +154,37 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The secondary track must not treat a cached file, an expired notice or a
+/// merely requested primary as a successfully loaded text track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinkedText { Pending, Ready, Failed }
+
+impl State {
+    fn linked_text(&self, order: &str, primary: i64) -> LinkedText {
+        let Some(index) = crate::route::silo::subtitle_place(primary) else { return LinkedText::Failed };
+        let Some(want) = &self.want else { return LinkedText::Failed };
+        if order.is_empty() || want.stream_id != primary
+            || want.key != crate::spool::key(order, crate::spool::File::Subtitle(index))
+            || !matches!(want.codec.as_str(), "srt" | "subrip" | "vtt" | "webvtt")
+            || self.failed.as_ref().is_some_and(|(bad, _, _)| bad == want)
+        {
+            return LinkedText::Failed;
+        }
+        match &self.loaded {
+            Some((loaded, content)) if loaded == want
+                && content.text.as_ref().is_some_and(|text| text.cues > 0) => LinkedText::Ready,
+            // The worker removes pending before fetching. It stays running until
+            // the result is committed under this same lock.
+            None if self.running => LinkedText::Pending,
+            _ => LinkedText::Failed,
+        }
+    }
+}
+
+pub(super) fn linked_text(order: &str, primary: i64) -> LinkedText {
+    state().linked_text(order, primary)
+}
+
 /// Select the sidecar `stream_id`, fetching `key` from `server` unless that file is already
 /// loaded. MAIN THREAD.
 pub fn select(server: plx_plex::plex::ServerId, stream_id: i64, key: String, codec: String) {
@@ -282,6 +313,15 @@ fn select_for_test(stream_id: i64, codec: &str, script: Option<&[u8]>) {
         let content = decode(s.to_vec(), codec).expect("fixture: an authored script");
         (selection, content)
     });
+}
+
+#[cfg(test)]
+pub(super) fn linked_for_pair_test(order: &str, stream: i64) {
+    select_for_test(stream, "subrip", Some(b"1\n00:00:01,000 --> 00:00:02,000\nLower\n"));
+    let key = crate::spool::key(order, crate::spool::File::Subtitle(crate::route::silo::subtitle_place(stream).unwrap()));
+    let mut s = state();
+    s.want.as_mut().unwrap().key = key.clone();
+    s.loaded.as_mut().unwrap().0.key = key;
 }
 
 /// Mark `stream_id` as the selected sidecar without fetching anything — for tests of what the
@@ -715,6 +755,38 @@ mod tests {
         assert!(Arc::ptr_eq(&ass_source(false).unwrap(), &after), "unchanged frames reuse the source");
         reset();
         super::super::ass_source::reset();
+    }
+
+    #[test]
+    fn linked_primary_requires_the_current_order_sid_and_nonempty_text() {
+        let _guard = plx_base::testlock::serial();
+        let selection = Selection {
+            server: plx_plex::plex::ServerId::UNSET,
+            stream_id: 10001, key: crate::spool::key("film", crate::spool::File::Subtitle(0)),
+            codec: "srt".into(),
+        };
+        let mut st = State {
+            generation: 1, running: true, want: Some(selection.clone()),
+            pending: None, loaded: None, failed: None,
+        };
+        assert_eq!(st.linked_text("film", 10001), LinkedText::Pending);
+        st.running = false;
+        assert_eq!(st.linked_text("film", 10001), LinkedText::Failed);
+        let text = decode(b"00:00:01 --> 00:00:03\nPrimary\n".to_vec(), "srt").unwrap();
+        st.loaded = Some((selection.clone(), text));
+        assert_eq!(st.linked_text("film", 10001), LinkedText::Ready);
+        assert_eq!(st.linked_text("other", 10001), LinkedText::Failed);
+        assert_eq!(st.linked_text("film", 10002), LinkedText::Failed);
+        st.loaded.as_mut().unwrap().1.text.as_mut().unwrap().cues = 0;
+        assert_eq!(st.linked_text("film", 10001), LinkedText::Failed);
+        st.loaded = Some((selection.clone(), decode(STYLED_SCRIPT.to_vec(), "srt").unwrap()));
+        assert_eq!(st.linked_text("film", 10001), LinkedText::Failed);
+        st.loaded = None;
+        st.running = true;
+        st.failed = Some((selection, Failure::Fetch, Instant::now() - FAILURE_SHOWN));
+        assert_eq!(st.linked_text("film", 10001), LinkedText::Failed);
+        st.want = None;
+        assert_eq!(st.linked_text("film", 10001), LinkedText::Failed);
     }
 
     #[test]

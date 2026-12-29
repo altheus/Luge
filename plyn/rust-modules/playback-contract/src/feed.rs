@@ -626,6 +626,12 @@ impl Default for DemuxAbr {
 /// installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadRaw {
+    /// Terminal rejection by this Load's video parser, including a late pad failure.
+    pub parser_failed: bool,
+    /// The parser still awaits the end of a flush or downstream EOS.
+    pub parser_draining: bool,
+    /// A paired output was observed in the active native segment.
+    pub parser_paired: bool,
     /// The session's stage; `None` with no Engine.
     pub stage: Option<SinkPhase>,
     /// Whether the Load thread has returned (or never ran): `true` with no Engine or no thread. It
@@ -640,6 +646,7 @@ pub struct LoadRaw {
 impl LoadRaw {
     /// A feed with no session.
     pub const IDLE: Self = Self { stage: None, load_thread_finished: true,
+        parser_failed: false, parser_draining: false, parser_paired: false,
         route_actions_ready: false };
 
     /// Whether the session has yet to leave its Load stage.
@@ -1302,6 +1309,7 @@ mod tests {
         assert!(LoadRaw::IDLE.load_thread_finished, "no thread is a finished one");
         assert!(!LoadRaw::IDLE.route_actions_ready && !LoadRaw::IDLE.loading());
         let loading = LoadRaw { stage: Some(SinkPhase::Opening), load_thread_finished: false,
+            parser_failed: false, parser_draining: false, parser_paired: false,
             route_actions_ready: false };
         assert!(loading.loading());
         assert!(!LoadRaw { stage: Some(SinkPhase::Priming), ..loading }.loading());

@@ -289,19 +289,20 @@ pub fn web_sub_model(model: SubModel, subs: &[Stream]) -> SubModel {
 pub fn web_subtitles_page(cx: &TrackCx<'_>, model: &SubModel, subs: &[Stream], route: &SubtitleRoute, about: &About) -> TrackPageOf {
     use plx_os::i18n::msg;
     let sub = cx.sub();
-    let checked = sub.checked();
+    let preview = plx_media::spool::previewing();
+    let checked = if preview { None } else { sub.checked() };
     let mut tracks = FormSection::new(msg::widgets_tracks_subtitles());
     let mut timing = FormSection::new(msg::widgets_tracks_timing());
     for row in model.sections.iter().flat_map(|s| &s.rows) {
         let id = TrackRow::from(row.target());
         match row {
             SubRow::Off => {
-                tracks = tracks.item(id, RowKind::Choice, (), Row::new(msg::widgets_tracks_off()).checked(sub == SubState::Off));
+                tracks = tracks.item(id, RowKind::Choice, (), Row::new(msg::widgets_tracks_off()).checked(!preview && sub == SubState::Off));
             }
             SubRow::ForcedOnly => {
                 let row = Row::new(msg::widgets_tracks_forced_only());
                 tracks = tracks.item(id, RowKind::Choice, (), match sub {
-                    SubState::ForcedOnly { readout, .. } => row.checked(true).value(readout),
+                    SubState::ForcedOnly { readout, .. } => row.checked(!preview).value(readout),
                     _ => row,
                 });
             }
@@ -317,7 +318,7 @@ pub fn web_subtitles_page(cx: &TrackCx<'_>, model: &SubModel, subs: &[Stream], r
             }
             SubRow::Timing => {
                 timing = timing
-                    .item(id, RowKind::Button, (), Row::new(msg::widgets_tracks_timing()).value(format_offset(route.offset_ms)).dim(sub.drawn().is_none()))
+                    .item(id, RowKind::Button, (), Row::new(msg::widgets_tracks_timing()).value(format_offset(route.offset_ms)).dim(!preview && sub.drawn().is_none()))
                     .disabled(route.burn.is_some());
             }
             SubRow::InLanguage(_) | SubRow::OtherLanguages { .. } | SubRow::Style => {}

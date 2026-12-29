@@ -254,6 +254,7 @@ def verify_self_contained(macos: Path, frameworks: Path, resources: Path):
 
 
 BUNDLE_PKG_FILES = (
+    "inter-regular.otf", "inter-medium.otf", "inter-semibold.otf", "inter-bold.otf", "inter-black.otf",
     "appfont.ttf", "appfont-bold.ttf", "appfont-cjk.ttf", "appfont-emoji.ttf",
     "appfont-arabic.ttf", "appfont-arabic-bold.ttf", "appfont-hebrew.ttf", "appfont-hebrew-bold.ttf",
     "OFL.txt", "subfont-arimo-bold.ttf", "OFL-subtitle-fonts.txt",

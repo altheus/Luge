@@ -4,9 +4,9 @@
 
 Luge is a native [Silo](https://siloserver.org/) client for LG webOS TVs, built on [Płyń](https://github.com/plyn-tv/plyn). Płyń’s developers showed me what an LG TV could do with Plex. I wanted that same player for my Silo library, especially for 4K Blu-ray remuxes.
 
-[Download Luge v0.1.2-alpha.3](https://github.com/altheus/Luge/releases/tag/v0.1.2-alpha.3) · [Installation](#recommended-setup) · [Lossless audio on the LG C1](#do-i-need-dts-enabler)
+[Download Luge v0.1.3-rc.1](https://github.com/altheus/Luge/releases/tag/v0.1.3-rc.1) · [Installation](#recommended-setup) · [Lossless audio on the LG C1](#do-i-need-dts-enabler)
 
-**Public alpha.** Expect bugs. Use Luge at your own risk. LG doesn't support it. Luge isn't in Homebrew Channel yet. I plan to submit it.
+**Release candidate 1.** Expect bugs. Use Luge at your own risk. LG doesn't support it. Luge isn't in Homebrew Channel yet. I plan to submit it.
 
 **I’m actively looking for maintainers.** I want Luge to be the best Silo client for LG TVs, with the best possible picture and sound. I’d love to share the work, and for the right person I’d happily hand over the project, name and all. If you’d like to help, [open a GitHub issue](https://github.com/altheus/Luge/issues/new) and tell me what you’d like to work on.
 
@@ -44,10 +44,9 @@ Web-based LG apps can use hardware decoding too. Luge’s advantage is control o
 - **Choose what plays.** Pick an edition or file version, audio track and subtitles. Jump to chapters, skip intros, recaps and credits, and choose when the next episode prompt appears.
 - **Use subtitles without burning them in.** Choose embedded or external tracks, including SRT, WebVTT and styled ASS/SSA. Embedded image formats include Blu-ray PGS, DVD and DVB subtitles. Save preferences by profile and search for downloadable subtitles where your server offers them.
 - **Use your phone as a remote.** Approve a Silo phone connection on the TV to control playback.
-
-Some features depend on your Silo server version, library metadata and profile permissions. This alpha focuses on movies and series. It doesn’t include dedicated music, audiobook or Live TV browsing.
-
 - **Recover from a connection problem.** If a delivery node fails before the first frame, Luge can ask your main Silo server for the same original file.
+
+Some features depend on your Silo server version, library metadata and profile permissions. This release candidate focuses on movies and series. It doesn’t include dedicated music, audiobook or Live TV browsing.
 
 ### Playback formats
 
@@ -95,6 +94,6 @@ GitHub Issues are public. Use the bug report form and leave out anything that id
 
 ### Source and credits
 
-Luge is a modified version of Plyn. Thank you to Plyn's developers for the player, and to josippapez for DTS Restore Plus. The source and build instructions for this alpha are linked from the release.
+Luge is a modified version of Plyn. Thank you to Plyn's developers for the player, and to josippapez for DTS Restore Plus. The source and build instructions for this release candidate are linked from the release.
 
 Luge is independent of Plyn, Silo, LG, Dolby and DTS. None of them endorses or supports Luge.

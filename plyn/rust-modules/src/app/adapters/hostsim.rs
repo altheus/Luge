@@ -27,6 +27,8 @@ pub(crate) fn composite_under() -> bool {
     sim_video::composite_under()
 }
 
+pub(crate) use sim_video::{recovery_picture, RecoveryPicture};
+
 /// The simulator's clock-sink stop; the television's pipeline has no such control.
 pub(crate) fn stop_sim_clock_at(media_ns: Option<i64>) -> bool {
     HOST_SINK.stop_clock_at(media_ns)

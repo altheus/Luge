@@ -334,6 +334,27 @@ fn zero_based_legacy_cannot_pin_the_second_disc_as_a_whole_movie() {
 }
 
 #[test]
+fn a_split_title_cannot_substitute_auto_for_a_missing_manual_track() {
+    let mut read = watch();
+    read["versions"][0]["subtitle_tracks"] = json!([{"language":"fr","codec":"srt","external":true}]);
+    for file in read["versions"].as_array_mut().unwrap().iter_mut().skip(2) {
+        file["subtitle_tracks"] = json!([]);
+    }
+    let mut t = begin(json!({"explicit":true,"start":177,"choices":{"fileId":11,"subtitleIndex":0}}), read, &[]);
+    let start = t.asked("/start");
+    assert_eq!(start["body"]["file_id"], "22");
+    let mut reply = plan("two", 22, "/movie");
+    reply["playback_plan"]["subtitle"] = json!({"inventory":[
+        {"combined_index":0,"source":"embedded","codec":"pgs","language":"en","forced":true}
+    ]});
+    t.answer(&start, 200, reply);
+    t.tell(json!({"do":"dress","n":1,"dress":{"title":{"main":"B"},"subtitle":0}}));
+    assert!(t.order().selected_subtitle.is_none());
+    assert_eq!(t.order().loading, ["Selected subtitle unavailable. Subtitles are off."]);
+    assert_eq!(t.order().subtitle_notice.as_deref(), Some("Selected subtitle unavailable.\nSubtitles are off."));
+}
+
+#[test]
 fn stored_pick_does_not_follow_the_same_download_number_to_another_part() {
     let pick = json!({"fileId":"11","id":"40","language":"fr","hearingImpaired":false});
     let mut t = begin(json!({"start":0,"choices":{"storedSubtitle":pick}}), watch(), &[FEATURE]);

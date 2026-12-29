@@ -541,7 +541,7 @@ impl App {
     pub(crate) unsafe fn from_init(platform: &'static platform::Platform, initial: bootstrap::Initial,
         mode: bootstrap::Preflight, pms_host: *const c_char, pms_port: c_int, mt: plx_base::task::MainThread,
         deferred: Option<plx_plex::plex::session::DeferredLoad>) -> Result<Self, Exit> {
-        boot::construct(platform, pms_host, pms_port, mt, mode, Some(initial), deferred)
+        boot::construct(platform, pms_host, pms_port, mt, mode, Some(initial), deferred, None)
     }
     /// **Which page is on top** (spec §15.2) — the container's answer, and since D1 the ONLY one.
     ///
@@ -777,9 +777,8 @@ fn enter_application(platform: &'static platform::Platform, pms_host: *const c_c
     // Diagnostics probes `app_dir()` on its worker, so starting it earlier races that preamble.
     plx_os::storage::diagnostics::start(env!("PLX_VERSION"));
     let main_thread = unsafe { plx_base::task::MainThread::assume() };
-    let mut app = unsafe { boot(platform, pms_host,pms_port,main_thread,preflight) }?;
+    let mut app = unsafe { boot(platform, pms_host,pms_port,main_thread,preflight,spool) }?;
     if telemetry_guard.is_some() { app.telemetry_guard = telemetry_guard; }
-    app.spool = spool;
     Ok(app)
 }
 

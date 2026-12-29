@@ -14,6 +14,7 @@ pub(super) struct Show {
     // must not turn it back into the first playable episode.
     pub blank: bool,
     pub liked: bool,
+    pub shuffle: Option<super::shuffle::Handle>,
     watch_visit: Option<u64>,
 }
 

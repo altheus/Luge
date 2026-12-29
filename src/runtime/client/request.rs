@@ -52,12 +52,13 @@ pub(crate) struct Request {
     pub tv: bool,
     pub device: bool,
     pub replay_after_refresh: bool,
+    pub room_token: Option<String>,
     pub if_match: Option<String>,
 }
 
 impl Request {
     pub fn get(path: impl Into<String>) -> Self {
-        Self { method: "GET", path: path.into(), body: None, tv: false, device: false, replay_after_refresh: true, if_match: None }
+        Self { method: "GET", path: path.into(), body: None, tv: false, device: false, replay_after_refresh: true, room_token: None, if_match: None }
     }
 
     pub fn write(method: &'static str, path: impl Into<String>, data: Option<&Value>) -> Self {
@@ -103,6 +104,13 @@ impl Request {
         }
         if self.body.is_some() || self.path.starts_with("/playback/") {
             append("content-type", "application/json")?;
+        }
+        if let Some(proof) = &self.room_token {
+            if !self.path.starts_with("/watch-together/rooms/") || bearer.is_empty() || self.replay_after_refresh
+                || session["temporary"] == true || session["profileIsChild"] != false
+                || !crate::silo::token(proof) || proof.len() > 4096
+                || !session["profileId"].as_str().is_some_and(crate::silo::token) { return Err(Error::Changed) }
+            append("x-room-token", proof)?;
         }
         if let Some(tag) = &self.if_match {
             // Only a single quoted, opaque ASCII tag. A wildcard would

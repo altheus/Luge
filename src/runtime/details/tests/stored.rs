@@ -589,7 +589,12 @@ fn confirmed_download_to_play_keeps_exact_id_until_a_matching_loss() {
     data["subtitles"][1]["hearing_impaired"] = false.into();
     f.answer(listing, 200, data);
     let panel = last_page(&pages, "panel");
-    assert_eq!(panel["lines"][0], panel["lines"][1]);
+    // The copy number is the only visible difference. The receipt still
+    // focuses the exact download before the viewer selects anything.
+    let mut second = panel["lines"][0].clone();
+    assert_eq!(second["under"], "Copy 1 · English · example · SRT");
+    second["under"] = "Copy 2 · English · example · SRT".into();
+    assert_eq!(panel["lines"][1], second);
     assert_eq!(panel["at"], 1);
     assert_eq!(pages.film("m").unwrap().choices, json!({}));
     pages.ui.choose(pages.ui.current_panel(), 1);

@@ -72,6 +72,8 @@ mod shared;
 mod shared_resources;
 mod subtitle_bitmap;
 use shared_resources::{AudioSwitch, Shared, Transport, AUDIO_PICK_WINDOW_MS};
+pub mod secondary;
+pub(crate) mod live_text;
 pub mod sidecar;
 pub mod sub_charset; // legacy-encoding text subtitles (GBK, Big5, Shift_JIS, ...) read as UTF-8; decided once per track
 pub mod subside; // the media half of the side subtitle reader (the thread is `plx_play_feed::side_reader`; dev trigger `plxnative-subside`)
@@ -2687,6 +2689,9 @@ pub fn subtitle_draw(ps: &crate::route::PlaybackSession) -> Option<(std::sync::A
         return None;
     }
     let playhead = playpos_ns(ps)?;
+    if let Some(source) = crate::spool::live_source() {
+        return Some((source, playhead));
+    }
     if let Some(source) = sidecar::ass_source(false) {
         return Some((source, sidecar_clock_ns(ps, playhead)));
     }
@@ -3038,7 +3043,7 @@ fn close_subtitle_bitmap_locked(v: &mut Vec<SubBitmap>, track: i32, end_ns: i64)
 /// `now_ns`, or None. The renderer only re-uploads its GL texture when this key changes.
 pub fn active_bitmap_key(now_ns: i64) -> Option<i64> {
     let sel = SHARED.desired_sub_idx.load(Relaxed);
-    if sel < 0 {
+    if sel < 0 || crate::spool::replaces_primary() {
         return None;
     }
     let v = SHARED.sub_bitmaps_lenient();

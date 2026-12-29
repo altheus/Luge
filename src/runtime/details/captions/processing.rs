@@ -8,7 +8,7 @@ use crate::runtime::{
 use serde_json::{json, Value};
 use std::rc::Rc;
 mod jobs;
-use jobs::{Capability, Job, Kind, Source, Status};
+use crate::runtime::caption_jobs::{self as jobs_shared, Capability, Job, Kind, Source, Status};
 
 #[derive(Clone)]
 struct Tools {
@@ -19,15 +19,6 @@ struct Tools {
 }
 
 enum Action { Browse, Start(Source), Refresh(Job), Cancel(Job) }
-
-impl Source {
-    fn description(&self) -> String {
-        let number = format!("Track {}", self.index + 1);
-        // Unnamed tracks already carry the fallback number in their label.
-        if self.label.split(" · ").next() == Some(number.as_str()) { return self.label.clone() }
-        labels::join(&[&number, &self.label])
-    }
-}
 
 impl Page {
     pub(in crate::runtime::details) fn subtitle_tools(&self, watch: &Value, id: &str) {
@@ -60,7 +51,7 @@ impl Tools {
     fn home(&self) {
         let skipped = list(&self.file["subtitle_tracks"]).iter().any(tracks::catalog_subtitle_unplayable);
         let words = if skipped { "Some formats can’t play here. Try a text subtitle." }
-            else { "Choose one subtitle at a time. Dual subtitles aren’t available on this player." };
+            else { "Choose a linked text track during playback. If another is compatible, choose Second subtitle." };
         self.panel(json!({"eyebrow":"Subtitle tools","text":words,"lines":[
             {"label":"Translate or transcribe","under":"Check availability and existing jobs","more":true},
             {"label":"Timing and formats","more":true}]}), |tools, row| match row {
@@ -78,7 +69,7 @@ impl Tools {
             lines.insert(0, json!({"label":"Stored subtitle timing","under":"Check sync and reset options.","more":true}));
         }
         self.panel(json!({"eyebrow":"Timing and formats",
-            "text":"Adjust delay in the player. Linked text can also be advanced. Dual subtitles and external bitmaps aren’t supported.",
+            "text":"Adjust delay in the player. Linked text can also be advanced. A second subtitle needs two compatible text links. External bitmaps aren’t supported.",
             "lines":lines}), move |tools, row| {
             let page = &tools.menu.page;
             match row {
@@ -178,27 +169,7 @@ impl Tools {
         });
     }
 
-    fn sources(&self, kind: Kind) -> Vec<Source> {
-        if kind != Kind::Translate {
-            return list(&self.file["audio_tracks"]).iter().enumerate().filter(|(_, row)| row.is_object())
-                .map(|(index, row)| Source { kind, index: index as i64,
-                    label: labels::audio_choice_label(row, index), target: String::new() }).collect()
-        }
-        // Processing takes external-first Watch numbers. A stored ID and
-        // a negotiated session ordinal are both unsafe substitutes.
-        let rows = list(&self.file["subtitle_tracks"]);
-        rows.iter().zip(tracks::combined_subtitle_indexes(rows)).filter_map(|(row, index)| {
-            if tracks::catalog_subtitle_unplayable(row) || row["source"] == "downloaded" { return None }
-            let codec = text(&row["codec"]).trim().to_ascii_lowercase();
-            if row["external"] == true {
-                if !matches!(codec.as_str(), "srt" | "subrip" | "webvtt" | "vtt") { return None }
-            } else if matches!(codec.as_str(), "pgs" | "pgssub" | "sup" | "hdmv_pgs_subtitle" |
-                "dvdsub" | "dvd" | "dvd_subtitle" | "vobsub" | "dvbsub" | "dvb_subtitle") { return None }
-            let label = labels::subtitle_labels(row, usize::try_from(index).ok()?);
-            Some(Source { kind, index, label: labels::join(&[text(&label["name"]), &labels::subtitle_row_detail(row)]),
-                target: String::new() })
-        }).collect()
-    }
+    fn sources(&self, kind: Kind) -> Vec<Source> { jobs_shared::sources(&self.file, kind) }
 
     fn choose_source(&self, kind: Kind) {
         let sources = self.sources(kind);
@@ -211,13 +182,7 @@ impl Tools {
     }
 
     fn target(&self, source: Source) {
-        let contract: Value = serde_json::from_str(include_str!("../../../../settings-contract.json")).unwrap_or_default();
-        let tags: Vec<_> = list(&contract["option_sets"]["playback_subtitle_languages"]["options"]).iter()
-            .map(|row| language::server_language_tag(text(&row["value"])))
-            // The translation service folds other regional prompts to
-            // their base language. Only offer variants it preserves.
-            .filter(|tag| !tag.is_empty() && (!tag.contains('-')
-                || matches!(tag.as_str(), "pt-br" | "pt-pt" | "zh-hans" | "zh-hant" | "es-419"))).collect();
+        let tags = jobs_shared::targets();
         let lines: Vec<_> = tags.iter().map(|tag| json!({"label":language::language_name(tag),"more":true})).collect();
         self.panel(json!({"eyebrow":"Translate into","lines":lines}), move |tools, row| {
             let Some(tag) = row.and_then(|i| tags.get(i)) else { tools.choose_source(source.kind); return };

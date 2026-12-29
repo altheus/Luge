@@ -11,6 +11,9 @@ They also name parts that this package doesn't hold: the crash reporter, libswsc
 | Plyn, as changed for Luge | `plxnative` | GPL-3.0-or-later, `licenses/LICENSE` |
 | Reading ahead over several connections | in `plxnative` | GPL-3.0-or-later |
 | The agreement with the Luge app | in `plxnative` | GPL-3.0-or-later |
-| `dovifelparse`, Dolby Vision Profile 7 with its full enhancement layer, from DTS Enabler, with two paths changed | `libgstdovifel.so` | LGPL-2.1-or-later, `licenses/LGPL-2.1.txt`; the file can be replaced by your own build |
+| Dolby Vision Profile 7 FEL parser (`dovifelparse`) from DTS Restore Plus, with two sandbox path changes for GStreamer 1.16 | `libgstdovifel.so` | LGPL-2.1-or-later, `licenses/LGPL-2.1.txt` |
+| The same project’s unmodified GStreamer 1.24 parser | `fel/gst124/libgstdovifel.so` | LGPL-2.1-or-later, `licenses/LGPL-2.1.txt` |
+
+See [FEL-NOTICE.md](FEL-NOTICE.md) for the corresponding sources and instructions for replacing either parser.
 
 Luge's icon and opening picture are Luge's own.

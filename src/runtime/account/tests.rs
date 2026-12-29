@@ -1312,3 +1312,413 @@ fn legacy_home_layout_survives_another_accounts_departure() {
     assert_eq!(reg.forget_account_data(&mut store, HOME, "viewer", &["p"]).unwrap(), Cleanup::ForgetHomeRails);
     assert!(store.get(&key).is_some());
 }
+
+#[test]
+fn home_followup_legacy_cleanup_waits_for_the_last_account_on_the_mount() {
+    let (_disk, mut store, mut reg) = fixture();
+    let mut other = login(HOME, "second");
+    other["profileId"] = json!("different");
+    reg.add_sign_in(&mut store, &other, false, 2).unwrap();
+    let key = format!("silo-webos-home-sections.{HOME}/.p");
+    let sibling = format!("silo-webos-home-sections.{HOME}/.p2");
+    let away = format!("silo-webos-home-sections.{AWAY}.p");
+    for name in [&key, &sibling, &away] { store.set(name.clone(), "layout".into()); }
+    reg.remove_account(&mut store, HOME, Some("viewer")).unwrap();
+    assert_eq!(reg.forget_account_data(&mut store, HOME, "viewer", &["p"]).unwrap(), Cleanup::ForgetHomeRails);
+    assert!(store.get(&key).is_some());
+    reg.remove_account(&mut store, HOME, Some("second")).unwrap();
+    assert_eq!(reg.forget_account_data(&mut store, HOME, "second", &["p","different"]).unwrap(), Cleanup::ForgetHomeRails);
+    assert!(store.get(&key).is_none());
+    assert!(store.get(&sibling).is_some() && store.get(&away).is_some());
+}
+
+#[test]
+fn home_recheck_disjoint_departures_release_only_known_legacy_layouts_on_that_mount() {
+    for selected in ["different", "p"] {
+        let (_disk, mut store, mut reg) = fixture();
+        let mut other = login(HOME, "second");
+        other["profileId"] = json!(selected);
+        reg.add_sign_in(&mut store, &other, false, 2).unwrap();
+        let legacy = |url: &str, profile: &str| format!("silo-webos-home-sections.{url}.{profile}");
+        let first = legacy(&format!("{HOME}/"), "p");
+        let second = legacy(HOME, "different");
+        let active = format!("luge-home-sections-v2|{}", json!([HOME, "second", "p"]));
+        let keep = [legacy(HOME, "p2"), legacy(AWAY, "p"), legacy(&format!("{HOME}/other"), "p"),
+            format!("luge-home-sections-v2|{}", json!([AWAY, "viewer", "p"]))];
+        for key in [&first, &second, &active].into_iter().chain(keep.iter()) {
+            store.set(key.clone(), "layout".into());
+        }
+        reg.remove_account(&mut store, HOME, Some("viewer")).unwrap();
+        assert_eq!(reg.forget_account_data(&mut store, HOME, "viewer", &["p"]).unwrap(), Cleanup::ForgetHomeRails);
+        assert!(store.get(&first).is_some() && store.get(&second).is_some() && store.get(&active).is_some());
+        // A later logout response repeats only the departing account's list.
+        assert_eq!(reg.forget_account_data(&mut store, HOME, "viewer", &["p"]).unwrap(), Cleanup::ForgetHomeRails);
+        assert!(store.get(&first).is_some());
+        reg.remove_account(&mut store, HOME, Some("second")).unwrap();
+        let ids = if selected == "p" { vec!["p", "different"] } else { vec!["different"] };
+        assert_eq!(reg.forget_account_data(&mut store, &format!("{HOME}/"), "second", &ids).unwrap(), Cleanup::ForgetHomeRails);
+        assert!(store.get(&first).is_none() && store.get(&second).is_none() && store.get(&active).is_none());
+        assert!(keep.iter().all(|key| store.get(key).is_some()));
+    }
+}
+
+#[test]
+fn home_removal_restart_releases_only_existing_proven_legacy_keys() {
+    let (disk, mut store, mut reg) = fixture();
+    let mut second = login(HOME, "second");
+    second["profileId"] = json!("q");
+    reg.add_sign_in(&mut store, &second, false, 2).unwrap();
+    let legacy = |mount: &str, id: &str| format!("silo-webos-home-sections.{mount}.{id}");
+    let first = legacy(&format!("{HOME}///"), "p");
+    let last = legacy(HOME, "q");
+    let keep = [legacy(HOME, "p2"), legacy(&format!("{HOME}.extra"), "p"),
+        legacy(&format!("{HOME}/other"), "p"), legacy(AWAY, "p"),
+        format!("silo.browsePrefs.{HOME}.p.movies")];
+    for key in [&first, &last].into_iter().chain(keep[..4].iter()) {
+        store.set(key.clone(), "old".into());
+    }
+    reg.remove_account(&mut store, HOME, Some("viewer")).unwrap();
+    let _ = reg.forget_account_data(&mut store, HOME, "viewer", &["p", "absent"]).unwrap();
+    store.save();
+    drop((store, reg));
+    let mut store = disk.open();
+    let mut reg = Registry::default();
+    assert!(store.get(&first).is_some() && store.get(&last).is_some());
+    let late = legacy(HOME, "absent");
+    store.set(late.clone(), "new".into());
+    store.set(keep[4].clone(), "new".into());
+    reg.remove_account(&mut store, HOME, Some("second")).unwrap();
+    let _ = reg.forget_account_data(&mut store, &format!("{HOME}/"), "second", &["q"]).unwrap();
+    store.save();
+    let file = disk.open();
+    assert!(file.get(&first).is_none() && file.get(&last).is_none());
+    assert!(file.get(&late).is_some() && keep.iter().all(|key| file.get(key).is_some()));
+}
+
+#[test]
+fn home_removal_corrupt_deferred_values_cannot_name_arbitrary_targets() {
+    let (_disk, mut store, mut reg) = fixture();
+    reg.add_sign_in(&mut store, &login(HOME, "second"), false, 2).unwrap();
+    let old = format!("silo-webos-home-sections.{HOME}.p");
+    let neighbor = format!("silo-webos-home-sections.{HOME}.extra.p");
+    let unrelated = format!("silo-webos-home-sections.{HOME}.p2");
+    for key in [&old, &neighbor, &unrelated] { store.set(key.clone(), "old".into()); }
+    reg.remove_account(&mut store, HOME, Some("viewer")).unwrap();
+    let before = store.keys();
+    let _ = reg.forget_account_data(&mut store, HOME, "viewer", &["p"]).unwrap();
+    for key in store.keys().into_iter().filter(|k| !before.contains(k)) {
+        assert!(!key.contains(HOME) && !store.get(&key).unwrap().contains(HOME));
+        store.set(key, json!([neighbor, unrelated, SERVERS]).to_string());
+    }
+    reg.remove_account(&mut store, HOME, Some("second")).unwrap();
+    let _ = reg.forget_account_data(&mut store, HOME, "second", &[]).unwrap();
+    assert!(store.get(&neighbor).is_some() && store.get(&unrelated).is_some() && store.get(SERVERS).is_some());
+}
+
+#[test]
+fn home_atomic_removal_and_retry_publish_one_complete_snapshot() {
+    for server in [false, true] {
+        let (disk, mut store, mut reg) = fixture();
+        let marker = reg.selected_lifetime(&store).unwrap();
+        reg.remember_profiles(&store, &marker, &[json!({"id":"chooser"})]);
+        let gone = [format!("luge-home-sections-v2|{}", json!([HOME,"viewer","hidden"])),
+            format!("luge-recent-searches-v1|{HOME}/|viewer|p"),
+            format!("silo-webos-home-sections.{HOME}.p"),
+            format!("silo-webos-home-sections.{HOME}/.chooser"),
+            format!("silo.browsePrefs.{HOME}.p.movies")];
+        let keep = [format!("luge-home-sections-v2|{}", json!([AWAY,"viewer","p"])),
+            format!("silo-webos-home-sections.{HOME}.unknown"),
+            format!("silo-webos-home-sections.{HOME}.extra.p"),
+            format!("luge-recent-searches-v1|{AWAY}|viewer|p")];
+        for k in gone.iter().chain(keep.iter()) { store.set(k.clone(), "synthetic".into()); }
+        store.set(PIN.into(), "unchanged".into());
+        store.save();
+        let remove = |reg: &mut Registry, store: &mut Store| {
+            if server { reg.remove_household(store, "one", HOME).map(|_| ()) }
+            else { reg.remove_account(store, HOME, Some("viewer")) }
+        };
+        disk.block();
+        assert_eq!(remove(&mut reg, &mut store), Err(Error::Save));
+        assert!(marker.upgrade().is_some());
+        for before in [&store, &disk.open()] {
+            assert!(gone.iter().chain(keep.iter()).all(|k| before.get(k).is_some()));
+            assert!(Registry::default().saved_accounts(before).unwrap() == 2);
+        }
+        disk.allow();
+        remove(&mut reg, &mut store).unwrap();
+        // Simulate exit before the UI callback or logout response, without Store::save.
+        let after = disk.open();
+        assert!(marker.upgrade().is_none());
+        assert!(Registry::default().saved_accounts(&after).unwrap() == 1);
+        assert!(gone.iter().all(|k| after.get(k).is_none() && store.get(k).is_none()));
+        assert!(keep.iter().all(|k| after.get(k).is_some()));
+        assert!(after.get(PIN).as_deref() == Some("unchanged"));
+    }
+}
+
+#[test]
+fn home_atomic_live_server_then_expired_alias_releases_only_proven_keys_after_restart() {
+    let (disk, mut store, mut reg) = fixture();
+    let mut rows: Value = serde_json::from_str(&store.get(SERVERS).unwrap()).unwrap();
+    rows.as_array_mut().unwrap().push(json!({"id":"alias","url":format!("{HOME}/"),
+        "accounts":[{"id":"expired","userId":"viewer"}]}));
+    store.set(SERVERS.into(), rows.to_string());
+    let old = format!("silo-webos-home-sections.{HOME}/.p");
+    let other = format!("silo-webos-home-sections.{HOME}.p2");
+    let layout = format!("luge-home-sections-v2|{}", json!([HOME,"viewer","p"]));
+    let search = format!("luge-recent-searches-v1|{HOME}|viewer|p");
+    for key in [&old, &other, &layout, &search] { store.set(key.clone(), "keep".into()); }
+    store.save();
+    let departed = reg.remove_household(&mut store, "one", HOME).unwrap();
+    for (user, profiles) in departed {
+        let ids = profiles.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(reg.cleanup_departure(&mut store, HOME, &user, &ids).unwrap(), Cleanup::StillSignedIn);
+    }
+    drop((store, reg));
+    let mut store = disk.open();
+    assert!([&old, &other, &layout, &search].iter().all(|k| store.get(k).is_some()));
+    let marks = store.keys().into_iter().filter(|k| k.starts_with("luge-home-deferred-v1|")).collect::<Vec<_>>();
+    assert_eq!(marks.len(), 1);
+    assert!(!marks[0].contains(HOME) && !store.get(&marks[0]).unwrap().contains(HOME));
+    let mut reg = Registry::default();
+    disk.block();
+    assert_eq!(reg.remove_account(&mut store, HOME, Some("viewer")), Err(Error::Save));
+    assert!(disk.open().get(&marks[0]).is_some() && store.get(&old).is_some());
+    disk.allow();
+    reg.remove_account(&mut store, HOME, Some("viewer")).unwrap();
+    let after = disk.open();
+    assert!([&old, &layout, &search, &marks[0]].iter().all(|k| after.get(k).is_none()));
+    assert!(after.get(&other).is_some());
+}
+
+#[test]
+fn home_atomic_dotted_legacy_collision_survives_either_departure_and_late_reply() {
+    for remove_long in [true, false] {
+        let (disk, mut store, mut reg) = fixture();
+        let long = format!("{HOME}.extra");
+        let mut rows: Value = serde_json::from_str(&store.get(SERVERS).unwrap()).unwrap();
+        rows[0]["accounts"][0]["session"]["profileId"] = json!("extra.p");
+        rows.as_array_mut().unwrap().push(row("long", &long));
+        store.set(SERVERS.into(), rows.to_string());
+        let overlap = format!("silo-webos-home-sections.{long}.p");
+        let (server, url, profile) = if remove_long { ("long", long.as_str(), "p") }
+            else { ("one", HOME, "extra.p") };
+        store.set(overlap.clone(), "shared".into());
+        store.save();
+        reg.remove_household(&mut store, server, url).unwrap();
+        let _ = reg.cleanup_departure(&mut store, url, "viewer", &[profile]).unwrap();
+        assert!(store.get(&overlap).is_some() && disk.open().get(&overlap).is_some());
+    }
+}
+
+#[test]
+fn home_atomic_corrupt_or_transplanted_marker_never_selects_a_key() {
+    let (disk, mut store, mut reg) = fixture();
+    reg.add_sign_in(&mut store, &login(HOME, "second"), false, 2).unwrap();
+    let old = format!("silo-webos-home-sections.{HOME}.p");
+    let neighbor = format!("silo-webos-home-sections.{AWAY}.p");
+    let keep = format!("silo-webos-home-sections.{HOME}.unrelated");
+    for key in [&old, &neighbor, &keep] { store.set(key.clone(), "synthetic".into()); }
+    reg.remove_account(&mut store, HOME, Some("viewer")).unwrap();
+    let mut store = disk.open();
+    let marker = store.keys().into_iter().find(|k| k.starts_with("luge-home-deferred-v1|")).unwrap();
+    let proof = store.get(&marker).unwrap();
+    store.set(marker.clone(), json!([keep, neighbor, SERVERS]).to_string());
+    store.save();
+    let mut store = disk.open();
+    let mut reg = Registry::default();
+    reg.remove_account(&mut store, HOME, Some("second")).unwrap();
+    let mut store = disk.open();
+    assert!(store.get(&marker).is_none());
+    assert!(store.get(SERVERS).is_some() && [&old, &neighbor, &keep].iter().all(|k| store.get(k).is_some()));
+    // A copy of the old list stored under an unrelated address cannot authorize deletion.
+    let mut other = login(AWAY, "remaining");
+    other["profileId"] = json!("another");
+    reg.add_sign_in(&mut store, &other, false, 3).unwrap();
+    reg.remove_account(&mut store, AWAY, Some("viewer")).unwrap();
+    let mut store = disk.open();
+    let away_marker = store.keys().into_iter().find(|k| k.starts_with("luge-home-deferred-v1|")).unwrap();
+    assert!(marker != away_marker);
+    store.set(away_marker.clone(), proof);
+    store.save();
+    let mut store = disk.open();
+    Registry::default().remove_account(&mut store, AWAY, Some("remaining")).unwrap();
+    assert!(disk.open().get(&neighbor).is_some() && disk.open().get(&away_marker).is_none());
+}
+
+#[test]
+fn home_atomic_registry_allowlist_and_exact_layout_scope() {
+    let (disk, mut store, _) = fixture();
+    let key = format!("luge-home-sections-v2|{}", json!([HOME,"viewer","p"]));
+    let keep = format!("luge-home-sections-v2|{}", json!([HOME,"viewer","p","extra"]));
+    for k in [&key, &keep] { store.set(k.clone(), "keep".into()); }
+    store.save();
+    let rows = json!([row("two", AWAY)]).to_string();
+    assert!(!store.commit_account(&json!([[SERVERS,rows],[key,null]]).to_string()));
+    assert!(disk.open().get(&key).is_some());
+    assert!(store.commit_account(&json!([[SERVERS,rows]]).to_string()));
+    assert!(disk.open().get(&key).is_none() && disk.open().get(&keep).is_some());
+}
+
+#[test]
+fn home_atomic_browse_dotted_mount_protects_both_directions_and_late_replies() {
+    for remove_long in [true, false] {
+        for expired in [true, false] {
+            let (disk, mut store, mut reg) = fixture();
+            let long = format!("{HOME}.extra");
+            let mut rows: Value = serde_json::from_str(&store.get(SERVERS).unwrap()).unwrap();
+            rows[0]["accounts"][0]["session"]["profileId"] = json!("extra.p");
+            rows.as_array_mut().unwrap().push(row("long", &format!("{long}/")));
+            if expired {
+                let survivor = if remove_long { 0usize } else { 2usize };
+                rows[survivor]["accounts"][0].as_object_mut().unwrap().remove("session");
+            }
+            store.set(SERVERS.into(), rows.to_string());
+            let (id, url, profile, other) = if remove_long {
+                ("long", format!("{long}/"), "p", HOME)
+            } else {
+                ("one", HOME.to_owned(), "extra.p", long.as_str())
+            };
+            let base = format!("silo.browsePrefs.{long}.p");
+            let shared = ["all.state", "all.preserve", "14.type-series.state",
+                          "14.type-series.preserve", "sort", "movies", "series"]
+                .map(|field| format!("{base}.{field}"));
+            let late = format!("{base}.77.preserve");
+            let other_layout = format!("luge-home-sections-v2|{}", json!([other,"viewer","p"]));
+            let other_history = format!("luge-recent-searches-v1|{other}|viewer|p");
+            let own_layout = format!("luge-home-sections-v2|{}", json!([url,"viewer",profile]));
+            for k in shared.iter().chain([&other_layout, &other_history, &own_layout]) {
+                store.set(k.clone(), "synthetic".into());
+            }
+            store.save();
+            reg.remove_household(&mut store, id, &url).unwrap();
+            let mut reopened = disk.open();
+            assert!(reopened.get(&own_layout).is_none());
+            assert!(shared.iter().all(|k| reopened.get(k).as_deref() == Some("synthetic")));
+            // Recreate a collision independently of the first pass, before a late logout reply.
+            reopened.set(late.clone(), "false".into());
+            reopened.save();
+            let mut restart = Registry::default();
+            let _ = restart.cleanup_departure(&mut reopened, &url, "viewer", &[profile]).unwrap();
+            let after = disk.open();
+            assert!(after.get(&late).as_deref() == Some("false"));
+            assert!(shared.iter().chain([&other_layout, &other_history])
+                .all(|k| after.get(k).as_deref() == Some("synthetic")));
+        }
+    }
+}
+
+#[test]
+fn home_atomic_browse_unselected_neighbor_and_nonoverlapping_keys() {
+    let (disk, mut store, mut reg) = fixture();
+    let long = format!("{HOME}.extra");
+    let mut rows: Value = serde_json::from_str(&store.get(SERVERS).unwrap()).unwrap();
+    rows[0]["accounts"][0]["session"]["profileId"] = json!("extra.p");
+    let mut neighbor = row("neighbor", &long);
+    neighbor["accounts"][0]["session"]["profileId"] = json!("unrelated");
+    rows.as_array_mut().unwrap().push(neighbor);
+    store.set(SERVERS.into(), rows.to_string());
+    let keep = [
+        format!("silo.browsePrefs.{long}.p.all.state"),
+        format!("silo.browsePrefs.{long}.p.all.preserve"),
+        format!("silo.browsePrefs.{long}.unrelated.movies"),
+        format!("silo.browsePrefs.{HOME}Extra.extra.p.sort"),
+        format!("silo.browsePrefs.{HOME}/other.extra.p.sort"),
+        format!("silo.browsePrefs.{HOME}.private.unknown"),
+        format!("silo.browsePrefs.{HOME}.private2.all.state"),
+    ];
+    let gone = [
+        format!("silo.browsePrefs.{HOME}/.extra.p.all.state"),
+        format!("silo.browsePrefs.{HOME}.private.all.preserve"),
+        format!("silo.browsePrefs.{HOME}.private.14.type-movie.state"),
+        format!("silo.browsePrefs.{HOME}.extra2.p.movies"),
+    ];
+    for key in keep.iter().chain(gone.iter()) { store.set(key.clone(), "synthetic".into()); }
+    store.save();
+    reg.remove_account(&mut store, HOME, Some("viewer")).unwrap();
+    assert!(disk.open().get(&gone[0]).is_none());
+    let _ = reg.cleanup_departure(&mut store, HOME, "viewer", &["extra.p","private","extra2.p"]).unwrap();
+    let after = disk.open();
+    assert!(keep.iter().all(|key| after.get(key).is_some()));
+    assert!(gone.iter().all(|key| after.get(key).is_none()));
+}
+
+#[test]
+fn privacy_departure_protects_another_accounts_unselected_profile_after_retry() {
+    for evidence in ["chooser", "layout", "upper", "search"] {
+        let (disk, mut store, mut reg) = fixture();
+        let mut second = login(HOME, "second");
+        second["profileId"] = json!("q");
+        reg.add_sign_in(&mut store, &second, true, 2).unwrap();
+        let marker = reg.selected_lifetime(&store).unwrap();
+        reg.remember_profiles(&store, &marker, &[json!({"id":"p"})]);
+        let key = match evidence {
+            "layout" => format!("luge-home-sections-v2|{}", json!([HOME,"second","p"])),
+            "upper" => format!("luge-upper-v1|{}", json!([HOME,"second","p"])),
+            "search" => format!("luge-recent-searches-v1|{HOME}/|second|p"),
+            _ => String::new(),
+        };
+        if !key.is_empty() { store.set(key.clone(), "[]".into()); }
+        let browse = format!("silo.browsePrefs.{HOME}.p.all.state");
+        let private = format!("luge-recent-searches-v1|{HOME}|viewer|p");
+        let accent = "luge-profile-accent-v1";
+        let palette = json!({(format!("{HOME}|p")):"blue"}).to_string();
+        store.set(accent.into(), palette.clone());
+        store.set(browse.clone(), "keep".into());
+        store.set(private.clone(), "[]".into());
+        store.save();
+        if evidence != "chooser" {
+            drop((reg, store));
+            reg = Registry::default();
+            store = disk.open();
+        }
+        disk.block();
+        assert_eq!(reg.remove_account(&mut store, HOME, Some("viewer")), Err(Error::Save));
+        assert!(disk.open().get(&private).is_some() && store.get(&browse).is_some());
+        disk.allow();
+        reg.remove_account(&mut store, HOME, Some("viewer")).unwrap();
+        for late in [false, true] {
+            if late { let _ = reg.cleanup_departure(&mut store, HOME, "viewer", &["p"]).unwrap(); }
+            let saved = disk.open();
+            assert!(saved.get(&private).is_none());
+            assert!(saved.get(&browse).is_some(), "{evidence}");
+            assert!(saved.get(accent).as_ref() == Some(&palette));
+            assert!(key.is_empty() || saved.get(&key).is_some());
+        }
+    }
+}
+
+#[test]
+fn privacy_account_bound_navigation_retires_even_after_a_profile_switch() {
+    for profile in ["p", "previous"] {
+        let (disk, mut store, mut reg) = fixture();
+        let mut second = login(HOME, "second");
+        second["profileId"] = json!("p");
+        reg.add_sign_in(&mut store, &second, false, 2).unwrap();
+        store.set(NAVIGATION_KEY.into(), json!({"serverUrl":HOME,"userId":"viewer","profileId":profile}).to_string());
+        reg.remove_account(&mut store, HOME, Some("viewer")).unwrap();
+        assert!(disk.open().get(NAVIGATION_KEY).is_none());
+    }
+}
+
+#[test]
+fn privacy_restart_only_installed_owners_protect_matching_preference_scopes() {
+    let (disk, mut store, mut reg) = fixture();
+    let mut rows: Value = serde_json::from_str(&store.get(SERVERS).unwrap()).unwrap();
+    rows[1]["accounts"][0]["session"]["profileId"] = json!("q");
+    store.set(SERVERS.into(), rows.to_string());
+    let browse = format!("silo.browsePrefs.{HOME}.p.all.state");
+    let matches = "silo.subtitleMatchesDevice.p";
+    let away = format!("luge-upper-v1|{}", json!([AWAY,"viewer","p"]));
+    let orphan = format!("luge-home-sections-v2|{}", json!([HOME,"gone","p"]));
+    for key in [browse.as_str(), matches, &away, &orphan] {
+        store.set(key.into(), "keep".into());
+    }
+    store.save();
+    drop(store);
+    reg.remove_account(&mut disk.open(), HOME, Some("viewer")).unwrap();
+    let saved = disk.open();
+    assert!(saved.get(&browse).is_none());
+    assert!(saved.get(matches).is_some());
+    assert!(saved.get(&away).is_some() && saved.get(&orphan).is_some());
+}

@@ -184,7 +184,7 @@ impl Screen for Page {
             let (x, y) = (LEFT + (n % COLUMNS) as f32 * STEP, self.rows[n / COLUMNS] - up);
             if y > 1080.0 || y + 700.0 < 0.0 { continue }
             spot(x, y, SIZE.0, MARKS, (CARD, n));
-            card(ui, &c.card, x, y, SIZE, (8.0, 12.0), !ui.away && self.zone == Zone::Cards && n == self.at);
+            card(ui, (CARD, n), &c.card, x, y, SIZE, (8.0, 12.0), !ui.away && self.zone == Zone::Cards && n == self.at);
             for (word, (mx, line, w)) in c.marks.iter().zip(marks(&c.marks)) {
                 let my = y + MARKS + line as f32 * 41.0;
                 fill(x + mx, my, w, 34.0, 17.0, white(0.08));

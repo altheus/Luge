@@ -1,9 +1,13 @@
+mod p7_consent;
 use super::*;
 use crate::runtime::{
     client::fixture::{viewer, Fixture},
     transport::{Reply, Work},
     ui::Effect,
 };
+
+#[path = "../rooms/entry_tests.rs"]
+mod room_tests;
 
 struct Bridge {
     details_reads: Cell<usize>,
@@ -310,6 +314,25 @@ fn native_answer_preserves_backoff_and_queued_starts_are_cancelled_before_dispat
 }
 
 #[test]
+fn phone_uses_cached_portrait_then_refreshes_only_the_current_series() {
+    for (url, safe) in [("https://art.test/season",true), ("https://art.test/x?st=bad",false)] {
+        let (mut f, play, _host, who) = setup();
+        let mut item = episode();
+        item["EpisodePosterUrl"] = url.into();
+        play.start_ready(who, item, json!(0), json!({}), watch());
+        queued(&mut f);
+        assert_eq!(play.snapshot().unwrap()["posterUrl"].as_str(), safe.then_some(url));
+        f.tasks.drain();
+        let (id, command) = f.operation("catalogItem");
+        assert_eq!(command["id"], "s");
+        f.reply(id, json!({"ok":{"type":"series","content_id":"s","poster_url":"https://art.test/fresh"}}));
+        assert_eq!(play.snapshot().unwrap()["posterUrl"], "https://art.test/fresh");
+        play.ui.forget();
+        assert!(play.snapshot().is_none());
+    }
+}
+
+#[test]
 fn series_poster_is_lazy_and_never_uses_an_episode_still_or_a_retired_snapshot() {
     let (mut f, play, host, who) = setup();
     play.start_ready(who.clone(), episode(), json!(0), json!({}), watch());
@@ -464,6 +487,7 @@ fn legacy_markers_and_explicit_track_picks_use_the_current_watch_series() {
 mod review;
 
 mod parity;
+mod shuffle;
 
 mod pick;
 
@@ -557,6 +581,7 @@ fn audio_blocker_phone_context_next_refuses_without_disabling_skip_or_pause() {
 }
 
 mod captions;
+mod upper_viewer;
 
 #[test]
 fn stored_pick_is_local_to_a_verified_watch() {
@@ -636,3 +661,50 @@ fn conversion_is_opt_in_and_does_not_change_the_next_play() {
         assert!(host.last("open").get("convert").is_none());
     }
 }
+
+#[test]
+fn conversion_never_transplants_track_numbers_between_files() {
+    for original in [json!("7"), json!(8), json!("8")] {
+        let (_f, play, host, who) = setup();
+        play.ui.begin_page("film", "m");
+        let choices = json!({"fileId":original,"audioIndex":3,"subtitleIndex":2});
+        play.start_ready(who, movie(), json!(0), choices, watch());
+        let n = host.last("open")["n"].clone();
+        play.event(&json!({"is":"over","n":n,"how":"cannot","at":12,"offerConversion":"8"}));
+        play.ui.choose(play.ui.current_panel(), 1);
+        let again = host.last("open");
+        let choices = &again["choices"];
+        assert_eq!(choices["fileId"], "8");
+        if original == "7" {
+            assert!(choices.get("audioIndex").is_none());
+            assert!(choices.get("subtitleIndex").is_none());
+            assert_eq!(choices["subtitleOff"], true);
+        } else {
+            assert_eq!(choices["audioIndex"], 3);
+            assert_eq!(choices["subtitleIndex"], 2);
+        }
+    }
+}
+
+#[test]
+fn conversion_keeps_a_verified_stored_pick_only_on_its_own_file() {
+    for file in ["8", "7"] {
+        let (_f, play, host, who) = setup();
+        play.ui.begin_page("film", "m");
+        let pick = json!({"fileId":"8","id":"40","language":"fr","hearingImpaired":false});
+        play.start_ready(who, movie(), json!(0), json!({"fileId":"8","storedSubtitle":pick}), watch());
+        let n = host.last("open")["n"].clone();
+        play.event(&json!({"is":"over","n":n,"how":"cannot","at":12,"offerConversion":file}));
+        play.ui.choose(play.ui.current_panel(), 1);
+        let again = host.last("open");
+        let choices = &again["choices"];
+        if file == "8" {
+            assert_eq!(choices["storedSubtitle"], pick);
+        } else {
+            assert!(choices.get("storedSubtitle").is_none());
+            assert_eq!(choices["subtitleOff"], true);
+        }
+    }
+}
+
+mod audio_round;

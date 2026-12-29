@@ -141,8 +141,11 @@ pub(crate) fn catalog_card(row: &Value) -> Value {
     if !series.is_empty() { card["SeriesId"] = series.into(); }
     if episode {
         card["ParentIndexNumber"] = row["season_number"].as_f64().map_or(Value::Null, number);
+        // A grouped Recently Added episode can carry its series poster in
+        // poster_url alongside an episode still. Keep portrait and wide art apart.
         card["EpisodePosterUrl"] = json!(nonempty(&row["series_poster_url"])
-            .or_else(|| row["season_poster_url"].as_str()));
+            .or_else(|| nonempty(&row["season_poster_url"]))
+            .or_else(|| nonempty(&row["poster_url"]).filter(|_| row["poster_is_episode_still"] == false)));
     }
     card["SpannedEpisodes"] = Value::Array(list(&row["spanned_episodes"]).iter().map(|part| {
         compact(json!({"Id":key(&part["content_id"]), "Name":part["title"].as_str().unwrap_or_default(),

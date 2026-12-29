@@ -90,12 +90,16 @@ pub(crate) struct Stats {
 
 pub(super) fn vision(ps: &PlaybackSession) -> Vision {
     let dovi = route::stream_dovi(ps);
+    declared_vision(dovi, route::stream_dv_presentation(ps), ps.readout().raw().load.parser_paired)
+}
+
+fn declared_vision(dovi: plx_data::metadata::Dovi, declared: DvPresentation, paired: bool) -> Vision {
     if !dovi.present {
         return Vision::Whole;
     }
-    match route::stream_dv_presentation(ps) {
-        DvPresentation::Declare(_) if dovi.keeps_fel() => Vision::BothLayers,
-        DvPresentation::Declare(_) if dovi.converts_to_p81() => Vision::WithoutEnhancement,
+    match declared {
+        DvPresentation::Declare(d) if dovi.profile == 7 && dovi.el_present && d.profile_id == 7 && paired => Vision::BothLayers,
+        DvPresentation::Declare(d) if dovi.profile == 7 && dovi.el_present && d.profile_id == 8 => Vision::WithoutEnhancement,
         DvPresentation::Declare(_) => Vision::Whole,
         DvPresentation::NotDv | DvPresentation::Refuse(_) => Vision::BaseOnly,
     }
@@ -251,4 +255,18 @@ mod tests {
         assert_eq!(sound(&ReceiverAudioPlan::Standard, 5, "LC"), Sound::Decoded);
         assert_eq!(sound(&ReceiverAudioPlan::Standard, 2, ""), Sound::AsItIs);
     }
+}
+
+#[test]
+fn p7load_stats_follow_the_presented_profile_and_observed_pair() {
+    use plx_data::metadata::{Dovi,DolbyHdrInfo};
+    let dovi=Dovi { present:true, profile:7, el_present:true, bl_compat:6, ..Dovi::NONE };
+    let declare=|profile_id|DvPresentation::Declare(DolbyHdrInfo {
+        profile_id, track_type:"single", encryption_type:"clear",
+    });
+    assert_eq!(declared_vision(dovi,declare(8),false), Vision::WithoutEnhancement);
+    assert_eq!(declared_vision(dovi,declare(8),true), Vision::WithoutEnhancement);
+    assert_eq!(declared_vision(dovi,declare(7),false), Vision::Whole);
+    assert_eq!(declared_vision(dovi,declare(7),true), Vision::BothLayers);
+    assert_eq!(declared_vision(dovi,DvPresentation::NotDv,true), Vision::BaseOnly);
 }

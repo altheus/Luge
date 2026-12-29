@@ -29,6 +29,9 @@ pub struct Control {
     retries: u32,
     pending: VecDeque<Withdrawal>,
     results: VecDeque<(String, bool)>,
+    // A room accepts transport requests on its own socket. Completion
+    // requires an observed group outcome on this same playback session.
+    room: Option<(String, u64)>,
 }
 
 pub enum Action {
@@ -49,6 +52,13 @@ fn address(server: &str, session: &str) -> Option<Secret> {
 }
 
 impl Control {
+    pub fn generation(&self, session: &str) -> Option<u64> {
+        match self.lane {
+            Lane::Live(n) if self.session == session => Some(n),
+            _ => None,
+        }
+    }
+
     pub fn close(&mut self, desk: &mut Desk) {
         self.reject(desk);
         if let Lane::Opening(key) | Lane::Live(key) = self.lane { desk.out.push_back(Out::Socket(Order::Close(key))) }
@@ -62,7 +72,7 @@ impl Control {
     }
     pub fn next(&self) -> Option<u64> {
         let retry = if let Lane::Retry(at) = self.lane { Some(at) } else { None };
-        self.pending.iter().map(|w| w.until).chain(retry).min()
+        self.pending.iter().map(|w| w.until).chain(retry).chain(self.room.as_ref().map(|p| p.1)).min()
     }
     fn later(&mut self, now: u64, wait: Option<u64>) {
         let delay = (1000u64 << self.retries.min(5)).min(30_000);
@@ -70,6 +80,7 @@ impl Control {
         self.lane = Lane::Retry(now.saturating_add(delay.max(wait.unwrap_or(0).min(60_000))));
     }
     pub fn mint(&mut self, desk: &mut Desk, who: &Who, now: u64) {
+        if self.room.as_ref().is_some_and(|p| now >= p.1) { self.reject_room(desk) }
         if !matches!(self.lane, Lane::Retry(at) if now >= at) { return }
         let Some(server) = desk.server(who) else { self.later(now, None); return };
         let path = format!("/playback/sessions/{}/control/ws-ticket", encoded(&self.session));
@@ -114,7 +125,15 @@ impl Control {
         self.results.push_back((id, ok));
         if self.results.len() > 64 { self.results.pop_front(); }
     }
-    pub fn heard(&mut self, desk: &mut Desk, now: u64, key: u64, event: &News) -> Option<Action> {
+    pub fn room_id(&self) -> Option<&str> { self.room.as_ref().map(|p| p.0.as_str()) }
+    fn reject_room(&mut self, desk: &mut Desk) {
+        if let Some((id, _)) = self.room.take() { self.finish(desk, id, false) }
+    }
+    pub fn room_result(&mut self, desk: &mut Desk, now: u64, key: &str, ok: bool) {
+        if self.room_id() != Some(key) { return }
+        if let Some((id, until)) = self.room.take() { self.finish(desk, id, ok && now < until) }
+    }
+    pub fn heard(&mut self, desk: &mut Desk, now: u64, key: u64, event: &News, room: bool) -> Option<Action> {
         match event {
             News::Opened if matches!(self.lane, Lane::Opening(n) if n == key) => {
                 self.lane = Lane::Live(key);
@@ -125,20 +144,21 @@ impl Control {
             }
             News::Closed if matches!(self.lane, Lane::Opening(n) | Lane::Live(n) if n == key) => {
                 self.later(now, None);
+                self.reject_room(desk);
                 if !self.pending.is_empty() { return Some(Action::Stop(WITHDRAWN.into())) }
             }
-            News::Received(frame) if matches!(self.lane, Lane::Live(n) if n == key) => return self.command(desk, now, frame),
+            News::Received(frame) if matches!(self.lane, Lane::Live(n) if n == key) => return self.command(desk, now, frame, room),
             _ => {}
         }
         None
     }
-    fn command(&mut self, desk: &mut Desk, now: u64, frame: &Value) -> Option<Action> {
+    fn command(&mut self, desk: &mut Desk, now: u64, frame: &Value, room: bool) -> Option<Action> {
         if frame["type"] != "command" || frame["session_id"] != self.session { return None }
         let id = frame["command_id"].as_str()?;
         if id.is_empty() || id.len() > 256 || id.chars().any(|c| c.is_control() || c.is_whitespace()) { return None }
         self.send(desk, json!({"type":"ack", "command_id":id, "session_id":self.session, "status":"accepted"}));
         if let Some((_, ok)) = self.results.iter().find(|r| r.0 == id) { self.result(desk, id, *ok); return None }
-        if self.pending.iter().any(|w| w.id == id) { return None }
+        if self.pending.iter().any(|w| w.id == id) || self.room_id() == Some(id) { return None }
         let payload = &frame["payload"];
         let action = match text(&frame["name"]) {
             "plan_invalidated" => {
@@ -166,12 +186,22 @@ impl Control {
             }
             _ => None,
         };
-        self.finish(desk, id.into(), action.is_some());
+        if room && matches!(action, Some(Action::Pause(_))) {
+            if self.room.is_some() {
+                self.finish(desk, id.into(), false);
+                return None
+            }
+            let ms = frame["deadline_ms"].as_u64().unwrap_or(8000).min(60_000);
+            self.room = Some((id.into(), now.saturating_add(ms)));
+        } else {
+            self.finish(desk, id.into(), action.is_some());
+        }
         action
     }
 
     pub fn expired(&self, now: u64) -> bool { self.pending.iter().any(|w| now >= w.until) }
     pub fn reject(&mut self, desk: &mut Desk) {
+        self.reject_room(desk);
         while let Some(w) = self.pending.pop_front() { self.finish(desk, w.id, false) }
     }
     /// Check only after an in-flight plan has settled. A different id means

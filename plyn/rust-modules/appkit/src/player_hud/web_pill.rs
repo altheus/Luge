@@ -75,6 +75,10 @@ impl Pill {
     }
 
     pub fn draw(&self, p: Painter, measure: &dyn Measure) {
+        self.draw_focus(p, measure, if self.held { 1.0 } else { 0.0 });
+    }
+
+    pub(super) fn draw_focus(&self, p: Painter, measure: &dyn Measure, focus: f32) {
         let r = self.rect(measure);
         let ground = theme::scrim_black(0.65);
         p.rect(r, RADIUS, ground, ground, 0.0);
@@ -83,12 +87,12 @@ impl Pill {
             let w = self.filled(inside.w);
             if w > 0.0 {
                 let _so_far = ClipScope::open_in(p, Rect { w, ..inside });
-                let ink = at(spool::LIFT, if self.held { 0.40 } else { 0.14 });
+                let ink = at(spool::LIFT, 0.14 + 0.26 * focus);
                 p.rect(inside, RADIUS - EDGE, ink, ink, 0.0);
             }
         }
-        p.rring(r, RADIUS, EDGE, at(spool::LIFT, if self.held { 1.0 } else { 0.25 }));
-        text(p, self.prompt.label(), r.x + PAD, (r.y + LINE.0, LINE.1), spool::MENU_ROW, at(spool::LIFT, if self.held { 1.0 } else { 0.55 }), 0.0);
+        p.rring(r, RADIUS, EDGE, at(spool::LIFT, 0.25 + 0.75 * focus));
+        text(p, self.prompt.label(), r.x + PAD, (r.y + LINE.0, LINE.1), spool::MENU_ROW, at(spool::LIFT, 0.55 + 0.45 * focus), 0.0);
     }
 }
 

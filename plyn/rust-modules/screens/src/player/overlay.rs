@@ -96,6 +96,7 @@ pub enum OverlayKind {
     /// transport's caption band and scrubber would, so the two must never be up together.
     Timing,
     WatchParty,
+    SecondaryTiming { generation: u64 },
 }
 
 impl OverlayKind {
@@ -104,11 +105,12 @@ impl OverlayKind {
     /// navigation tests), so a new kind is added here once rather than to each of them.
     /// `every_kind_is_listed_once` fails to compile when a variant is added and not listed.
     #[cfg(any(test, feature = "test-support"))]
-    pub const ALL: [OverlayKind; 4] = [
+    pub const ALL: [OverlayKind; 5] = [
         OverlayKind::Tracks { tab: 0 },
         OverlayKind::More { page: None },
         OverlayKind::Timing,
         OverlayKind::WatchParty,
+        OverlayKind::SecondaryTiming { generation: 0 },
     ];
 
     /// The heartbeat's `overlay=` word. These spellings are the ones `tests/manifest.json`'s
@@ -131,6 +133,7 @@ impl OverlayKind {
             OverlayKind::More { .. } => 1,
             OverlayKind::Timing => 2,
             OverlayKind::WatchParty => 3,
+            OverlayKind::SecondaryTiming { .. } => 4,
         }
     }
 
@@ -141,7 +144,7 @@ impl OverlayKind {
             OverlayKind::Tracks { tab: 0 } => Some(HudCommand::OpenTracks(TrackTab::Audio)),
             OverlayKind::Tracks { .. } => Some(HudCommand::OpenTracks(TrackTab::Subtitles)),
             OverlayKind::More { .. } => Some(HudCommand::OpenMore(MorePage::Root)),
-            OverlayKind::Timing | OverlayKind::WatchParty => None,
+            OverlayKind::Timing | OverlayKind::SecondaryTiming { .. } | OverlayKind::WatchParty => None,
         }
     }
 
@@ -149,7 +152,7 @@ impl OverlayKind {
         match self {
             OverlayKind::Tracks { .. } => "menu",
             OverlayKind::More { .. } => "more",
-            OverlayKind::Timing => "timing",
+            OverlayKind::Timing | OverlayKind::SecondaryTiming { .. } => "timing",
             OverlayKind::WatchParty => "watch_party",
         }
     }
@@ -162,7 +165,7 @@ impl OverlayKind {
     /// different questions.
     pub fn hud_policy(self) -> HudPolicy {
         match self {
-            OverlayKind::Timing => HudPolicy::Hidden,
+            OverlayKind::Timing | OverlayKind::SecondaryTiming { .. } => HudPolicy::Hidden,
             OverlayKind::Tracks { .. } | OverlayKind::More { .. } | OverlayKind::WatchParty => HudPolicy::Lifted,
         }
     }
@@ -219,7 +222,7 @@ impl LogicalState for PlayerOverlayArg {
                     Some(plx_appkit::more_menu::MorePage::Speed) => 2,
                 });
             }
-            OverlayKind::Timing | OverlayKind::WatchParty => {}
+            OverlayKind::Timing | OverlayKind::SecondaryTiming { .. } | OverlayKind::WatchParty => {}
         }
     }
     fn probe(&self, out: &mut String) {
@@ -235,7 +238,88 @@ pub enum Panel {
     Room(super::room_panel::RoomMenuState),
 }
 
+// Timing keeps the exact authorized pick. No stale key can become a
+// primary step, including replacement with the same two stream numbers.
+struct UpperTiming {
+    order: String,
+    primary: i64,
+    expected: plx_media::player::secondary::Adjustment,
+    // Input, including key-up, can arrive before the app drains CommitTrack.
+    // Only this pick's known pre-commit delay may bridge that interval.
+    queued_from: Option<i32>,
+}
+
+impl UpperTiming {
+    fn open(ps: &plx_media::route::PlaybackSession, generation: u64) -> Option<Self> {
+        let primary = plx_media::route::cur_sub_sid(ps);
+        let order = plx_media::spool::about()?.id.clone();
+        let expected = plx_media::player::secondary::adjustment(ps, &order, primary)?;
+        (expected.generation == generation && (-60_000..=60_000).contains(&expected.delay_ms))
+            .then_some(Self { order, primary, expected, queued_from: None })
+    }
+
+    fn observe(&mut self, actual: Option<plx_media::player::secondary::Adjustment>) -> bool {
+        let Some(actual) = actual else { return false };
+        if actual == self.expected {
+            self.queued_from = None;
+            return true;
+        }
+        self.queued_from.is_some_and(|delay_ms| actual == plx_media::player::secondary::Adjustment {
+            delay_ms, ..self.expected
+        })
+    }
+
+    fn current(&mut self, ps: &plx_media::route::PlaybackSession) -> bool {
+        plx_media::route::cur_sub_sid(ps) == self.primary
+            && self.observe(plx_media::player::secondary::adjustment(ps, &self.order, self.primary))
+    }
+
+    fn step(&mut self, ms: i64) -> Option<plx_appkit::track_menu::TrackCommit> {
+        let expected = self.expected;
+        if !(-60_000..=60_000).contains(&ms) || ms == i64::from(expected.delay_ms) { return None }
+        // Multiple fresh taps can share a frame. Each commit still names
+        // the exact state that must precede it in the app's queue.
+        self.queued_from.get_or_insert(expected.delay_ms);
+        self.expected.delay_ms = ms as i32;
+        Some(plx_appkit::track_menu::TrackCommit::SecondaryAdjustment {
+            order_id: self.order.clone(), primary: self.primary, expected,
+            delay_ms: self.expected.delay_ms, style: expected.style,
+        })
+    }
+}
+
+/// Only the live cursor key and its clock. Never retain row text, pictures or geometry.
+#[derive(Default)]
+struct PickerFocus {
+    now: u32,
+    key: Option<u32>,
+    since: Option<u32>,
+    closing: bool,
+}
+
+impl PickerFocus {
+    fn sample(&mut self, key: Option<u32>, reduced: bool) -> f32 {
+        if key != self.key {
+            self.since = self.key.and(key).map(|_| self.now);
+            self.key = key;
+        }
+        if reduced || self.closing {
+            self.since = None;
+        }
+        let Some(start) = self.since else { return 0.0 };
+        let elapsed = self.now.wrapping_sub(start);
+        if elapsed >= 120 {
+            self.since = None;
+            return 0.0;
+        }
+        let left = 1.0 - elapsed as f32 / 120.0;
+        left * left * left
+    }
+}
+
 pub struct PlayerOverlayScreen {
+    picker: PickerFocus,
+    upper: Option<UpperTiming>,
     entry: EntryId,
     kind: OverlayKind,
     panel: Panel,
@@ -346,6 +430,7 @@ impl PlayerOverlayScreen {
         inputs: &crate::registry::ScreenInputs,
     ) -> Self {
         let anchor = anchor.unwrap_or_else(menu_anchor);
+        let mut upper = None;
         let panel = match kind {
             OverlayKind::Tracks { tab } => Panel::Tracks(plx_base::diag::spans::span("tmnew", || {
                 use plx_plex::plex::session::{SubtitleBackgroundPref, SubtitleEdgePref, SubtitleFontPref, SubtitlePositionPref, SubtitleSizePref};
@@ -368,18 +453,43 @@ impl PlayerOverlayScreen {
                 Panel::More(more)
             }
             OverlayKind::WatchParty => Panel::Room(super::room_panel::RoomMenuState::new(std::sync::Arc::clone(&inputs.watch_party), anchor)),
+            OverlayKind::SecondaryTiming { generation } => {
+                upper = UpperTiming::open(ps, generation);
+                let ms = upper.as_ref().map_or(0, |t| i64::from(t.expected.delay_ms));
+                Panel::Timing(TimingCapsule::new(ms, -60_000, 60_000))
+            }
             OverlayKind::Timing => {
                 let (lo, hi) = plx_media::player::subtitle_offset_range_ms();
                 Panel::Timing(TimingCapsule::new(plx_media::player::subtitle_offset_ms(), lo, hi))
             }
         };
         Self {
+            upper,
             entry,
             kind,
             panel,
+            picker: PickerFocus::default(),
             repeat: RepeatGate::IDLE,
             suppressed: false,
         }
+    }
+
+    fn flat_picker(&self) -> bool {
+        plx_media::spool::on() && matches!(self.kind, OverlayKind::Tracks { .. } | OverlayKind::More { .. })
+    }
+
+    /// Only the cursor painted on the current player picker. A closing
+    /// picker remains visible but no longer owns directional input.
+    pub fn picker_cursor(&self) -> Option<(EntryId, u32)> {
+        if self.suppressed || self.picker.closing || !self.flat_picker() { return None }
+        self.picker.key.map(|key| (self.entry, key))
+    }
+
+    pub fn picker_visible(&self) -> bool { self.flat_picker() && !self.suppressed }
+
+    /// After a visible draw, alongside the surface's PopoverMotion::picker_motion_active.
+    pub fn picker_focus_active(&self) -> bool {
+        !self.suppressed && !self.picker.closing && self.picker.since.is_some()
     }
 
     pub fn kind(&self) -> OverlayKind {
@@ -393,6 +503,11 @@ impl PlayerOverlayScreen {
     pub fn retarget(&mut self, ps: &plx_media::route::PlaybackSession, meta: plx_data::metadata::MetadataView<'_>, kind: OverlayKind) {
         if kind.slot() != self.kind.slot() {
             return;
+        }
+        if let OverlayKind::SecondaryTiming { generation } = kind {
+            self.upper = UpperTiming::open(ps, generation);
+            let ms = self.upper.as_ref().map_or(0, |t| i64::from(t.expected.delay_ms));
+            self.panel = Panel::Timing(TimingCapsule::new(ms, -60_000, 60_000));
         }
         self.kind = kind;
         match (&mut self.panel, kind) {
@@ -497,7 +612,7 @@ impl PlayerOverlayScreen {
         match &mut self.panel {
             Panel::Tracks(p) => match p.commit_sub_track(i, meta) {
                 TrackOk::Commit { commit, .. } => Some(commit),
-                TrackOk::Dismiss | TrackOk::OpenTiming | TrackOk::Inert | TrackOk::Navigated
+                TrackOk::Dismiss | TrackOk::OpenTiming | TrackOk::OpenUpperTiming { .. } | TrackOk::Inert | TrackOk::Navigated
                 | TrackOk::Search(_) | TrackOk::Edge | TrackOk::OpenStyle => None,
             },
             _ => None,
@@ -523,7 +638,7 @@ impl PlayerOverlayScreen {
             let key = p.menu().form().selected_key()?;
             return match p.step(ps, meta, Event::Ok(key.0)) {
                 TrackOk::Commit { commit, .. } => Some(commit),
-                TrackOk::Dismiss | TrackOk::OpenTiming | TrackOk::Inert | TrackOk::Navigated
+                TrackOk::Dismiss | TrackOk::OpenTiming | TrackOk::OpenUpperTiming { .. } | TrackOk::Inert | TrackOk::Navigated
                 | TrackOk::Search(_) | TrackOk::Edge | TrackOk::OpenStyle => None,
             };
         }
@@ -599,6 +714,10 @@ impl PlayerOverlayScreen {
                         crate::registry::SettingsPage::SubtitleStyle,
                     ))));
                     self.closing(fx);
+                }
+                TrackOk::OpenUpperTiming { generation } => {
+                    self.dismiss(fx);
+                    Self::ask(fx, PlayerReq::OpenOverlay(OverlayKind::SecondaryTiming { generation }));
                 }
                 TrackOk::OpenTiming => {
                     // The Tracks→Timing hand-off (plan §4): dismiss THIS entry and ask for a fresh
@@ -775,6 +894,11 @@ impl PlayerOverlayScreen {
         // machinery to activate). The cadence is the SAME `RepeatGate` every other panel here
         // paces a held direction with — one admission rule, reused rather than a second copy of
         // it living in `appkit::timing_capsule`.
+        if matches!(self.kind, OverlayKind::SecondaryTiming { .. })
+            && !self.upper.as_mut().is_some_and(|t| t.current(ps)) {
+            self.dismiss(fx);
+            return Handled::Yes;
+        }
         if let Panel::Timing(cap) = &mut self.panel {
             match edge {
                 Edge::Down => self.repeat.rearm(now),
@@ -786,10 +910,12 @@ impl PlayerOverlayScreen {
             }
             match cap.key(key, edge, now) {
                 Some(CapsuleOut::Step(v)) => {
-                    Self::ask(
-                        fx,
-                        PlayerReq::CommitTrack(plx_appkit::track_menu::TrackCommit::SubtitleOffset(v)),
-                    );
+                    let commit = match self.kind {
+                        OverlayKind::Timing => Some(plx_appkit::track_menu::TrackCommit::SubtitleOffset(v)),
+                        OverlayKind::SecondaryTiming { .. } => self.upper.as_mut().and_then(|t| t.step(v)),
+                        _ => None,
+                    };
+                    if let Some(commit) = commit { Self::ask(fx, PlayerReq::CommitTrack(commit)); }
                 }
                 // The transport stays down after the capsule leaves — not asked for here, since a
                 // pointer miss closes it without reaching this ladder; `PlayerScreen::set_hud_policy`
@@ -869,6 +995,7 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Machine<H> 
                     key, sym, wcode, edge, at_edge,
                 } = input.kind
                 {
+                    super::note_direction(input);
                     return self.key(ps, cx, &input.kind, consts::classify_input(key, sym, wcode), edge, at_edge, input.at.ms, fx);
                 }
                 // **An open panel owns the click and closes on it.** Four `modal_of` arms of
@@ -892,7 +1019,12 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Machine<H> 
                 }
                 Handled::No
             }
-            ScreenEvent::FocusMoved { to, .. } => {
+            ScreenEvent::FocusMoved { from, to, by } => {
+                if matches!(by, plx_machine::machine::By::Dir) && self.flat_picker()
+                    && from.is_some_and(|old| old.entry == to.entry && old.elem != to.elem)
+                {
+                    plx_base::motion::moved();
+                }
                 // §7.3 step 5: the owner's `step` is the only place that mutates in response to a
                 // move the engine made — the menu's cursor follows ([`Event::Focused`]), and the transport's
                 // read time is extended exactly as a hand-moved cursor used to.
@@ -927,6 +1059,13 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Machine<H> 
                 }
                 Handled::No
             }
+            ScreenEvent::Closing if self.flat_picker() => {
+                // Web's Event::Closing blanks its body immediately. Leave only paint to
+                // the container, which already removed this entry from input ownership.
+                self.picker.closing = true;
+                self.picker.since = None;
+                Handled::No
+            }
             ScreenEvent::Closing => {
                 match &mut self.panel {
                     Panel::Tracks(p) => {
@@ -943,6 +1082,13 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Machine<H> 
                 Handled::No
             }
             ScreenEvent::Tick(tick) => {
+                self.picker.now = tick.ms;
+                if matches!(self.kind, OverlayKind::SecondaryTiming { .. })
+                    && !self.upper.as_mut().is_some_and(|t| t.current(ps)) {
+                    self.upper = None;
+                    self.dismiss(fx);
+                    return Handled::Yes;
+                }
                 let dt = tick.dt();
                 let mut installed = false;
                 match &mut self.panel {
@@ -1155,6 +1301,11 @@ impl LogicalState for PlayerOverlayScreen {
 }
 
 impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerOverlayScreen {
+    fn entry_motion(&self) -> plx_ui::containers::modal::EntryMotion {
+        use plx_ui::containers::modal::EntryMotion;
+        if self.flat_picker() { EntryMotion::PlayerPicker } else { EntryMotion::Spring }
+    }
+
     fn name(&self) -> &'static str {
         self.kind.word()
     }
@@ -1203,6 +1354,13 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Screen<H> f
         if plx_appkit::player_hud::transport_hidden(&H::screen_inputs(f.cx).player_presentation) && !self.kind.survives_failure() {
             return;
         }
+        // The flat web card normally consumes only the navigation alpha. Apply the
+        // container's value to its painter, then restore it before registering hits.
+        let picker = self.flat_picker();
+        let original = f.painter;
+        if picker {
+            f.painter = original.alpha(f.page_alpha);
+        }
         // The container owns the appear spring; `DrawFrame::page_alpha` IS `Surface::motion.appear`
         // for a surface, which is what the panels' own `Popover` used to hold.
         match &mut self.panel {
@@ -1210,9 +1368,40 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Screen<H> f
             Panel::More(p) => p.menu().paint(f),
             Panel::Room(p) => p.menu().paint(f),
             // Fixed y, never the live caption's own baseline — see `player_hud::CAPSULE_BOTTOM_Y`.
+            Panel::Timing(p) if matches!(self.kind, OverlayKind::SecondaryTiming { .. }) => {
+                if self.upper.as_mut().is_some_and(|t| t.current(H::session(f.cx))) {
+                    p.draw_secondary(plx_appkit::player_hud::CAPSULE_BOTTOM_Y, f.page_alpha, f.measure);
+                }
+            }
             Panel::Timing(p) => p.draw(plx_appkit::player_hud::CAPSULE_BOTTOM_Y, f.page_alpha, f.measure),
         }
-        self.record_stops(f);
+        if picker && f.is_visible_pass() && f.page_alpha > 0.0 && f.nav_page_alpha > 0.0 {
+            let key = f.cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
+            let remaining = self.picker.sample(key, plx_base::motion::reduced());
+            if remaining > 0.0 {
+                // The selected row is already readable. A narrow edge settles onto
+                // that row, never between two rows or over a previous selection.
+                let at = key.and_then(|k| match &self.panel {
+                    Panel::Tracks(p) => p.menu().place(&k, f.measure),
+                    Panel::More(p) => p.menu().place(&k, f.measure),
+                    _ => None,
+                });
+                if let Some(at) = at {
+                    let p = f.painter.alpha(f.nav_page_alpha);
+                    let _clip = plx_ui::screen::ClipScope::open_in(p, at.clip);
+                    let r = at.rect;
+                    let edge = Rect::new(r.x.round(), r.y.round(), r.w.round(), r.h.round());
+                    p.rring(edge, 12.0, 4.0, plx_ui::theme::scrim_black(0.35 * remaining));
+                    f.request_frame();
+                } else {
+                    self.picker.since = None;
+                }
+            }
+        }
+        f.painter = original;
+        if !self.picker.closing {
+            self.record_stops(f);
+        }
     }
     fn render(&self) -> RenderStrategy {
         RenderStrategy::VideoPlane
@@ -1239,5 +1428,88 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Screen<H> f
     }
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod picker_focus_tests {
+    use super::PickerFocus;
+
+    #[test]
+    fn only_a_new_row_starts_the_edge_and_the_last_frame_rests() {
+        let mut focus = PickerFocus { now: u32::MAX - 59, ..Default::default() };
+        assert_eq!(focus.sample(Some(1), false), 0.0);
+        assert_eq!(focus.sample(Some(2), false), 1.0);
+        focus.now = 0;
+        assert_eq!(focus.sample(Some(2), false), 0.125);
+        assert_eq!(focus.sample(Some(1), false), 1.0);
+        focus.now = 120;
+        assert_eq!(focus.sample(Some(1), false), 0.0);
+        assert!(focus.since.is_none());
+    }
+
+    #[test]
+    fn reduce_close_and_loss_of_focus_cancel_the_edge() {
+        let mut focus = PickerFocus::default();
+        focus.sample(Some(1), false);
+        assert_eq!(focus.sample(Some(2), false), 1.0);
+        assert_eq!(focus.sample(Some(2), true), 0.0);
+        assert_eq!(focus.sample(Some(2), false), 0.0);
+        assert_eq!(focus.sample(Some(1), false), 1.0);
+        assert_eq!(focus.sample(None, false), 0.0);
+        assert_eq!(focus.sample(Some(1), false), 0.0);
+        focus.closing = true;
+        assert_eq!(focus.sample(Some(2), false), 0.0);
+        assert!(focus.since.is_none());
+    }
+}
+
+#[cfg(test)]
+mod upper_timing_tests {
+    use super::*;
+    use plx_appkit::track_menu::TrackCommit;
+    use plx_media::player::{secondary::Adjustment, text_style::TextStyle};
+
+    #[test]
+    fn upper_menu_key_up_before_commit_keeps_the_capsule_on_the_same_selection() {
+        let initial = Adjustment { generation: 9, stream: 10003, delay_ms: 0, style: TextStyle::default() };
+        let mut target = UpperTiming { order: "film".into(), primary: 999, expected: initial, queued_from: None };
+        assert!(target.step(100).is_some());
+        assert!(target.observe(Some(initial))); // key-up before app dispatch
+        assert!(target.observe(Some(initial))); // same-frame tick
+        assert!(!target.observe(None));
+        assert!(!target.observe(Some(Adjustment { generation: 10, ..initial })));
+        assert!(!target.observe(Some(Adjustment { stream: 10004, ..initial })));
+        assert!(!target.observe(Some(Adjustment { delay_ms: 500, ..initial })));
+        assert!(target.observe(Some(Adjustment { delay_ms: 100, ..initial })));
+        assert!(!target.observe(Some(initial))); // no longer in flight
+        assert!(target.step(200).is_some());
+        assert!(target.step(300).is_some());
+        assert!(target.observe(Some(Adjustment { delay_ms: 100, ..initial })));
+        assert!(target.observe(Some(Adjustment { delay_ms: 300, ..initial })));
+    }
+
+    #[test]
+    fn upper_menu_capsule_steps_keep_identity_and_style_through_reset_and_hold() {
+        let expected = Adjustment { generation: 9, stream: 10003, delay_ms: 500, style: TextStyle::default() };
+        let mut target = UpperTiming { order: "film".into(), primary: 999, expected, queued_from: None };
+        let mut cap = TimingCapsule::new(500, -60_000, 60_000);
+        let mut step = |key, edge, now| {
+            let previous = target.expected;
+            let Some(CapsuleOut::Step(ms)) = cap.key(key, edge, now) else { panic!("expected step") };
+            assert_eq!(target.step(ms), Some(TrackCommit::SecondaryAdjustment {
+                order_id: "film".into(), primary: 999, expected: previous,
+                delay_ms: ms as i32, style: expected.style,
+            }));
+            assert_eq!(target.expected, Adjustment { delay_ms: ms as i32, ..expected });
+            ms
+        };
+        assert_eq!(step(consts::Key::Down, Edge::Down, 0), 0);
+        let right = consts::Key::Right { alt: false };
+        assert_eq!(step(right, Edge::Down, 100), 100);
+        for repeat in 1..=7 { step(right, Edge::Repeat, 100 + repeat * 110); }
+        assert_eq!(step(right, Edge::Repeat, 980), 1300);
+        assert!(target.step(-60_001).is_none() && target.step(60_001).is_none());
+        assert!(target.step(-60_000).is_some() && target.step(60_000).is_some());
     }
 }

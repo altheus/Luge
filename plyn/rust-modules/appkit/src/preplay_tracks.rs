@@ -200,6 +200,12 @@ fn pick_row(id: &TrackRow) -> Option<PickRow> {
         | TrackRow::StyleEditor
         | TrackRow::OpenField(_)
         | TrackRow::Choice(..)
+        | TrackRow::CaptionTools | TrackRow::CaptionTool { .. }
+        | TrackRow::UpperTiming | TrackRow::UpperStyle
+        | TrackRow::UpperField(_) | TrackRow::UpperChoice(..)
+        | TrackRow::OpenSecondary
+        | TrackRow::SecondaryOff
+        | TrackRow::Secondary(_)
         | TrackRow::OpenSearch
         | TrackRow::SearchLang
         | TrackRow::SearchRetry
@@ -214,7 +220,8 @@ fn pick_page(page: TrackPage) -> PickPage {
     match page {
         TrackPage::OtherLanguages => PickPage::OtherLanguages,
         TrackPage::Language(stream) => PickPage::Language(stream),
-        TrackPage::Style | TrackPage::Picker(_) | TrackPage::Search | TrackPage::SearchLanguage => {
+        TrackPage::CaptionTools | TrackPage::UpperStyle | TrackPage::UpperPicker(_)
+        | TrackPage::Secondary | TrackPage::Style | TrackPage::Picker(_) | TrackPage::Search | TrackPage::SearchLanguage => {
             unreachable!("a row that opens {page:?} has no row in this panel, so it is demoted before its kind is read")
         }
     }

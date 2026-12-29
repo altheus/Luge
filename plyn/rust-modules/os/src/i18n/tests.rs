@@ -276,7 +276,7 @@ fn all_catalog_glyphs_exist_in_the_shipped_text_faces() {
     // Korean need `appfont-cjk.ttf`, everything else in the shipped catalogs is in Inter. Asserting
     // only the base face would pass the Latin/Cyrillic half and fail on the first Han or Hangul character.
     let cjk = plx_base::fontcov::shipped("appfont-cjk.ttf").as_ref().unwrap();
-    for name in ["appfont.ttf", "appfont-bold.ttf"] {
+    for name in ["inter-regular.otf", "inter-bold.otf"] {
         let cov = plx_base::fontcov::shipped(name).as_ref().unwrap();
         for s in msg::CORPUS.iter().copied().chain(["ІіЎўЁё’"]) {
             for ch in s.chars().filter(|c| !c.is_control()) {

@@ -1293,7 +1293,7 @@ mod tests {
     #[test]
     fn init_gl_links_the_pass() {
         let src = include_str!("../gfx.rs");
-        let from = src.find("pub fn init_gl()").expect("init_gl");
+        let from = src.find("pub fn init_gl_with_progress(").expect("init_gl");
         let body = &src[from..from + src[from..].find("\n}\n").expect("its end")];
         assert!(body.contains("straighten::init()"), "init_gl must link the straighten programs");
     }

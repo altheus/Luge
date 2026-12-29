@@ -1354,6 +1354,12 @@ fn pump_frame(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::P
         set_state(ps, PlaybackState::Idle);
         return;
     }
+    // Consume a late failure even while paused or out of packets. Disallow
+    // the generic decoder recovery ladder and its automatic route changes.
+    if ps.readout().raw().load.parser_failed {
+        fail_engine_for_good(ps);
+        return;
+    }
     // Preserve the old per-frame ordering: diagnostic mirror, side-reader failure, then Load
     // settlement. Borrowing the Engine only for each step lets the adapter land its owned inbox.
     pa.publish_feed_diag(now, &LAST_FRAMES);
@@ -2030,7 +2036,7 @@ fn pump_frame(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::P
     if let Some(reason) = load.speed_fallback { super::fall_back_from_speed(ps, pa, reason); }
 
     // Load and speed policy are settled. Borrow the physical feed for ACB, feeding and EOS.
-    let physical = pa.tick_feed_presentation(
+    let mut physical = pa.tick_feed_presentation(
         plx_playback_contract::feed::HoldRoute::of(
             crate::route::uses_hls_transport(ps),
             crate::route::is_preview(ps),
@@ -2053,6 +2059,11 @@ fn pump_frame(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::P
     // derived nothing, as before.
     if let Some(attempt) = pa.active_feed_attempt() {
         if let Some(sample) = pa.sample_feed() {
+            if sample.raw.load.parser_failed {
+                fail_engine_for_good(ps);
+                return;
+            }
+            if sample.raw.load.parser_draining { physical.eos_pushed = false; }
             let was_ended = ps.readout().ended();
             if ps.present(attempt, physical, sample, nothing_in_flight()) && !was_ended && ps.readout().ended() {
                 let (pos, dur) = (ps.readout().raw().playpos_ns, sample.attempt.duration_ns.unwrap_or(0));

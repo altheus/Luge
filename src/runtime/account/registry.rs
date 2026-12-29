@@ -242,16 +242,16 @@ impl Registry {
         Some(Rc::downgrade(&self.installed(store)?.marker))
     }
 
+    pub(super) fn known_profiles(&self, row: &Value, account: &Value) -> Option<&BTreeSet<String>> {
+        Some(&self.lifetimes.get(&slot(row, account)?)?.profile_ids)
+    }
+
     pub(crate) fn remember_profiles(&mut self, store: &Store, owner: &Weak<()>, profiles: &[Value]) {
         let Some(login) = self.installed(store) else { return };
         if !Rc::downgrade(&login.marker).ptr_eq(owner) { return; }
         login.profile_ids.extend(profiles.iter().filter_map(|p| text(p, "id"))
             .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
             .map(str::to_owned));
-    }
-
-    pub(crate) fn known_profiles(&mut self, store: &Store) -> BTreeSet<String> {
-        self.installed(store).map(|login| login.profile_ids.clone()).unwrap_or_default()
     }
 
     fn remember(&mut self, slot: Slot, value: Option<&str>) {
@@ -294,6 +294,11 @@ impl Registry {
 
     fn persist(&mut self, store: &mut Store, rows: &[Value], selected: Option<Option<String>>,
                hold: &Hold) -> Result<()> {
+        self.persist_with_removal(store, rows, selected, hold, None)
+    }
+
+    fn persist_with_removal(&mut self, store: &mut Store, rows: &[Value], selected: Option<Option<String>>,
+                            hold: &Hold, removal: Option<(&str, &[(String, Vec<String>)])>) -> Result<()> {
         // Only strip a legacy bearer if the account can open again with
         // its refresh grant. No newly issued bearer ever enters these rows.
         let mut disk = std::borrow::Cow::Borrowed(rows);
@@ -317,7 +322,30 @@ impl Registry {
             changes.push((SELECTED, id));
         }
         hold.append(&mut changes);
-        commit(store, &changes)?;
+        if let Some((url, departed)) = removal {
+            // The candidate already contains the new registry. Inspect it
+            // without touching the live registry's pending grant overlays.
+            let edits = serde_json::to_string(&changes).map_err(|_| Error::Save)?;
+            if !store.commit_account_with(&edits, |candidate| {
+                // Keep chooser evidence for surviving slots only. Never copy
+                // bearer tokens or deferred changes into the staging registry.
+                let mut after = Registry::default();
+                for row in rows {
+                    for account in accounts(row) {
+                        let Some(key) = slot(row, account) else { continue };
+                        if let Some(login) = self.lifetimes.get(&key) {
+                            after.lifetimes.entry(key).or_default().profile_ids.clone_from(&login.profile_ids);
+                        }
+                    }
+                }
+                departed.iter().all(|(user, profiles)| {
+                    let ids = profiles.iter().map(String::as_str).collect::<Vec<_>>();
+                    after.stage_departure(candidate, url, user, &ids).is_ok()
+                })
+            }) { return Err(Error::Save) }
+        } else {
+            commit(store, &changes)?;
+        }
         for (key, bearer) in legacy {
             self.bearers.entry(key).or_insert_with(|| bearer.to_owned());
         }
@@ -617,38 +645,85 @@ impl Registry {
         Ok(id)
     }
 
+    // Settings confirmed a particular inactive row. The older live
+    // sign-out path resolves by address/user, so verify its destination too.
+    pub(crate) fn removal_target(&mut self, store: &Store, server: &str, url: &str,
+                                 account: &str, user: &str) -> Result<bool> {
+        let rows = self.read(store)?;
+        let row = &rows[find_server(&rows, url).ok_or(Error::Changed)?];
+        let n = account_index(row, Some(user)).ok_or(Error::Changed)?;
+        let target = &accounts(row)[n];
+        if row["id"] != server || target["id"] != account
+            || rows.iter().filter(|r| r["id"] == server).count() != 1
+            || accounts(row).iter().filter(|a| a["id"] == account || a["userId"] == user).count() != 1 {
+            return Err(Error::Changed);
+        }
+        Ok(self.session(row, target).is_some())
+    }
+
+    // Snapshot only identities before remove retires their installed lifetimes.
+    // Never use a different server's active chooser to supply these profiles.
+    pub(crate) fn remove_household(&mut self, store: &mut Store, id: &str, url: &str)
+        -> Result<Vec<(String, Vec<String>)>>
+    {
+        let rows = self.read(store)?;
+        let mut matching = rows.iter().filter(|r| r["id"] == id);
+        let row = matching.next().ok_or(Error::Changed)?;
+        if matching.next().is_some() || row["url"] != url || address(url).is_empty() {
+            return Err(Error::Changed);
+        }
+        self.remove_row(store, rows, id)
+    }
+
+    // Only the exact installed slot can contribute remembered chooser IDs.
+    fn departure(&self, row: &Value, account: &Value) -> Result<(String, Vec<String>)> {
+        let key = slot(row, account).ok_or(Error::InvalidIdentity)?;
+        let mut ids = self.lifetimes.get(&key).map(|login| login.profile_ids.clone()).unwrap_or_default();
+        if let Some(profile) = bound(&key, account).and_then(|s| text(s, "profileId")) {
+            ids.insert(profile.to_owned());
+        }
+        Ok((key[3].clone(), ids.into_iter().collect()))
+    }
+
     pub(crate) fn remove_account(&mut self, store: &mut Store, url: &str, user: Option<&str>) -> Result<()> {
         let mut rows = self.read(store)?;
         let Some(i) = find_server(&rows, url) else { return Ok(()) };
         let row = &mut rows[i];
         let Some(n) = account_index(row, user) else { return Ok(()) };
         let account = &row["accounts"][n];
-        let key = slot(row, account);
+        let key = slot(row, account).ok_or(Error::InvalidIdentity)?;
+        let departed = [self.departure(row, account)?];
         let old = row["accounts"].as_array_mut().ok_or(Error::InvalidRegistry)?.remove(n);
         if row["activeAccountId"] == old["id"] {
             remove(row, "activeAccountId");
         }
-        self.persist(store, &rows, None, &Hold::Keep)?;
-        if let Some(key) = key {
-            self.lifetimes.remove(&key);
-            self.bearers.remove(&key);
-        }
+        self.persist_with_removal(store, &rows, None, &Hold::Keep, Some((&key[1], &departed)))?;
+        self.lifetimes.remove(&key);
+        self.bearers.remove(&key);
         Ok(())
     }
 
     pub(crate) fn remove(&mut self, store: &mut Store, id: &str) -> Result<()> {
-        let mut rows = self.read(store)?;
-        let Some(i) = rows.iter().position(|row| row["id"] == id) else { return Ok(()) };
+        let rows = self.read(store)?;
+        self.remove_row(store, rows, id).map(|_| ())
+    }
+
+    fn remove_row(&mut self, store: &mut Store, mut rows: Vec<Value>, id: &str)
+        -> Result<Vec<(String, Vec<String>)>>
+    {
+        let Some(i) = rows.iter().position(|row| row["id"] == id) else { return Ok(Vec::new()) };
         let row = rows.remove(i);
         let clear = (store.get(SELECTED).as_deref() == Some(id)).then_some(None);
-        self.persist(store, &rows, clear, &Hold::Keep)?;
+        let departed = accounts(&row).iter().map(|a| self.departure(&row, a)).collect::<Result<Vec<_>>>()?;
+        let url = text(&row, "url").ok_or(Error::InvalidIdentity)?;
+        self.persist_with_removal(store, &rows, clear, &Hold::Keep, Some((url, &departed)))?;
         for account in accounts(&row) {
             if let Some(key) = slot(&row, account) {
                 self.lifetimes.remove(&key);
                 self.bearers.remove(&key);
             }
         }
-        Ok(())
+        Ok(departed)
     }
 }
 

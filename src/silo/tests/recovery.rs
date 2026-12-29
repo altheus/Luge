@@ -2,6 +2,8 @@
 //! advances explicitly. No socket, decoder or physical remote is simulated here.
 use super::*;
 
+mod rc50;
+
 fn command(t: &mut Trial, name: &str) {
     assert_eq!(t.tell(json!({ "do": "command", "name": name })), Value::Null);
 }
@@ -143,7 +145,7 @@ fn outage_retries_twelve_times_then_waits_for_the_current_viewer() {
         t.answer(&retry, [0,408,429,503][i % 4], Value::Null);
     }
     let generation = status(&t)["generation"].clone();
-    assert_eq!(status(&t), &json!({"is":"recovery","n":1,"order":order,"generation":generation,"state":"exhausted"}));
+    assert_eq!(status(&t), &json!({"is":"recovery","n":1,"origin":order,"order":order,"generation":generation,"state":"exhausted"}));
     t.wait(90_000);
     let retry = json!({"do":"retry","n":1,"order":order,"generation":generation});
     for (field, invalid) in [("n", json!(2)), ("n", Value::Null), ("n", json!("1")), ("order", Value::Null),
@@ -161,6 +163,7 @@ fn outage_retries_twelve_times_then_waits_for_the_current_viewer() {
     t.answer(&ask, 200, plan("s1", 8, "/back"));
     t.dress(1);
     assert_ne!(status(&t)["generation"], generation);
+    assert_eq!(status(&t)["origin"], order, "manual retries keep the original outage");
     assert!(t.films.recovery(&order).is_none());
     let current = t.order().id.clone();
     assert_eq!(t.films.recovery(&current).unwrap().state, "reconnecting");
@@ -192,7 +195,7 @@ fn outage_lost_session_keeps_file_position_manual_tracks_and_pause() {
         t.extras(1, json!({}));
         t.picture();
         let old = t.order().id.clone();
-        t.event(Event::Tracks { order_id:old.clone(), audio:Some("a1".into()), subtitle:(!off).then(|| "s1".into()) });
+        t.event(Event::Tracks { order_id:old.clone(), audio:Some("a1".into()), subtitle:(!off).then(|| "s1".into()), secondary_subtitle:None });
         t.progress(61_250, State::Paused);
         t.progress(61_250, State::Buffering);
         t.fails(Failure::Network);
@@ -690,7 +693,7 @@ fn fast_node_retries_the_uncertain_request_and_reopens_paused_at_the_sample() {
     let mut t = Trial::playing("https://node.test/f");
     t.picture();
     t.progress(45_200, State::Paused);
-    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a1".into()), subtitle:None });
+    t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a1".into()), subtitle:None, secondary_subtitle:None });
     node_lost(&mut t, 45_200);
     let req = t.asked("/replan");
     t.wait(12_999);
@@ -776,7 +779,7 @@ fn fast_node_reopen_keeps_pause_audio_and_caption_identity_or_off() {
         t.extras(1, json!({}));
         t.picture();
         let old = t.order().id.clone();
-        t.event(Event::Tracks { order_id:old.clone(), audio:Some("a1".into()), subtitle:(!off).then(|| "s1".into()) });
+        t.event(Event::Tracks { order_id:old.clone(), audio:Some("a1".into()), subtitle:(!off).then(|| "s1".into()), secondary_subtitle:None });
         t.progress(61_250, State::Paused);
         t.progress(61_250, State::Buffering);
         node_lost(&mut t, 61_250);
@@ -1021,7 +1024,7 @@ fn routed_subtitles_keep_mounted_ids_and_fresh_links_across_node_and_expiry() {
             assert_eq!(snap["selectedAudioTrackId"],1);
             assert_eq!(snap["selectedSubtitleTrackId"],if signature == 3 { json!(0) } else if stored { json!(3) } else { Value::Null });
             if signature == 2 {
-                t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a1".into()), subtitle:Some("s0".into()) });
+                t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a1".into()), subtitle:Some("s0".into()), secondary_subtitle:None });
                 assert_eq!(t.pages.last().unwrap()["track"]["language"],"nl");
             }
         }
@@ -1150,7 +1153,7 @@ fn sidecar_reopen(case: &str) {
     t.picture();
     if case != "off" {
         let selected = if matches!(case,"sync"|"stream") { "s0" } else { "s4" };
-        t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a1".into()), subtitle:Some(selected.into()) });
+        t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a1".into()), subtitle:Some(selected.into()), secondary_subtitle:None });
     }
     node_lost(&mut t,11_989);
     let req = t.asked("/replan");
@@ -1210,7 +1213,7 @@ fn sidecar_fresh_session_follows_only_a_unique_file_pin() {
         t.dress(1);
         t.extras(1,json!({}));
         t.picture();
-        t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a1".into()), subtitle:Some("s1".into()) });
+        t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a1".into()), subtitle:Some("s1".into()), secondary_subtitle:None });
         node_lost(&mut t,11_989);
         let req = t.asked("/replan");
         t.answer(&req,404,Value::Null);

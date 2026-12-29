@@ -109,6 +109,7 @@ impl Browse {
             });
             pending
         });
+        self.ui.library(&p.who)?.bind_libraries(pending.clone());
         pending.wait().await
     }
 
@@ -130,6 +131,9 @@ impl Browse {
         let mut first = vec![];
         if asks && !child { first.push(link("Requests","requests","rails","requests")); }
         first.push(link("History","history","grid","history"));
+        if crate::runtime::inbox::available(who) {
+            first.push(json!({"label":"Notifications","icon":"requests","call":"openInbox"}));
+        }
         if self.ui.has_screens() {
             first.push(json!({"label":"Other Screens","icon":"screens","call":"openScreens"}));
         }

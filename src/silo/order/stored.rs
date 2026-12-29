@@ -42,6 +42,29 @@ fn language(value: &Value) -> Option<String> {
     Some(format!("{primary}{suffix}"))
 }
 
+/// Old inventories can name a single local file without a session route.
+/// Keep their number in a different namespace. A verified download can
+/// never downgrade to a legacy row or follow a contradictory signed link.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Binding {
+    Verified(u64),
+    Legacy(u64),
+}
+
+impl Binding {
+    pub(super) fn checked(row: &Value, bound: bool, unique: &std::collections::BTreeSet<u64>) -> Option<Self> {
+        if row["source"] != "downloaded" { return None }
+        let id = number(&row["stored_subtitle_id"])?;
+        if !unique.contains(&id) { return None }
+        if bound { return Some(Self::Verified(id)) }
+        let name = row["url"].as_str()?.strip_prefix('/')?;
+        (!name.is_empty() && !name.contains(['/', '?', '#', '%', '\\'])
+            && ["file_id", "media_file_id", "track_id", "sync_key", "stream_index", "container_track_id"]
+                .iter().all(|field| row.get(*field).is_none()))
+            .then_some(Self::Legacy(id))
+    }
+}
+
 impl Stored {
     pub(in crate::silo) fn parse(pick: &Value) -> Option<Self> {
         if pick.as_object()?.len() != 4 { return None }
@@ -114,14 +137,14 @@ impl Stored {
         if row.get("track_id").is_some_and(|v| v.as_str() != Some(track.as_str()))
             || raw.iter().any(|other| !std::ptr::eq(other, row) && other["track_id"] == track)
         { return None }
-        self.link(plan["session_id"].as_str()?, index, row["url"].as_str()?)?;
+        Self::link(self.file, self.id, plan["session_id"].as_str()?, index, row["url"].as_str()?)?;
         Some(index)
     }
 
     // Silo freezes downloaded links with both IDs. A bare ordinal URL
     // could resolve to another download after the inventory is reordered.
     // Validate the published route without rebuilding or exposing the URL.
-    fn link(&self, session: &str, index: i64, url: &str) -> Option<()> {
+    pub(super) fn link(expected_file: u64, expected_id: u64, session: &str, index: i64, url: &str) -> Option<()> {
         if session.is_empty() || !session.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             || url.contains(['#', ';', '\\']) || !url.bytes().all(|b| b.is_ascii_graphic()) { return None }
         let (path, query) = url.split_once('?')?;
@@ -141,6 +164,6 @@ impl Stored {
                 _ => {}
             }
         }
-        (file == Some(self.file) && id == Some(self.id)).then_some(())
+        (file == Some(expected_file) && id == Some(expected_id)).then_some(())
     }
 }

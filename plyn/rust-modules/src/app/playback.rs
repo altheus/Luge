@@ -1038,9 +1038,17 @@ pub(crate) fn commit_track(
                 pa.commit_audio_enhancement(ps, a);
             }
         }
+        TrackCommit::SecondaryAdjustment { order_id, primary, expected, delay_ms, style } => {
+            return plx_media::player::secondary::adjust(ps, &order_id, primary, expected, delay_ms, style).is_some();
+        }
+        TrackCommit::SecondarySubtitle { order_id, primary, stream_id } => {
+            if plx_media::route::cur_sub_sid(ps) != primary { return false }
+            return plx_media::spool::choose_secondary(ps, &order_id, primary, stream_id);
+        }
         // The route commits the pick and performs the sidecar half of it too
         // (`route::commit_subtitle_and_sidecar`): the sidecar policy lives beside the track memory's.
         TrackCommit::Subtitle { render_ordinal, stream_id, sidecar_key, sidecar_codec, memo } => {
+            plx_media::player::secondary::cancel_restore();
             if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
                 if uri_subtitle_needs_sync(ps, pa, render_ordinal, stream_id, sidecar_key.as_deref())
                     || !pa.commit_subtitle_track(ps, render_ordinal, stream_id,
@@ -1057,6 +1065,7 @@ pub(crate) fn commit_track(
         // the route holds the mode and remembers `ForcedOnly { lang }` when it changed, and draws
         // the sidecar matched or drops any other (`route::commit_forced_only_and_sidecar`).
         TrackCommit::SubtitleForcedOnly { render_ordinal, stream_id, lang, changed } => {
+            plx_media::player::secondary::cancel_restore();
             if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
                 let memo = changed.then(||
                     plx_plex::plex::session::prefs::SubtitleMemo::ForcedOnly {
@@ -1379,6 +1388,15 @@ pub(crate) fn player_requests(
                 apply_more_action_with_pages(&mut player.session, pa, bridge, MoreTarget::Pages(pages), action);
             }
             PlayerReq::CommitTrack(commit) => {
+                use plx_appkit::track_menu::TrackCommit;
+                if matches!(commit, TrackCommit::Subtitle { .. } | TrackCommit::SubtitleForcedOnly { .. })
+                    || matches!(commit, TrackCommit::SecondarySubtitle { .. } | TrackCommit::Audio { .. })
+                        && !plx_media::spool::previewing()
+                {
+                    // A pending saved result may not undo any later track choice.
+                    // While live text is drawing, upper and audio stay independent.
+                    plx_media::spool::dismiss_captions();
+                }
                 commit_track(&mut player.session, pa, bridge.metadata_mut(), commit);
             }
             // The failure-read-out's recovery escape (`ChooseQuality`) and the Tracks->Timing hand-off, which

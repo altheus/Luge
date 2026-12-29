@@ -144,6 +144,36 @@ fn reset(clear_picture: bool) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryPicture {
+    Ready,
+    Waiting,
+    Unavailable,
+}
+
+/// The clock sink can report FirstPicture before the optional decoder
+/// produces an image. Bound only that extra wait. If ffmpeg is missing,
+/// stalled or waiting for a paused clock, restore the normal controls.
+pub(crate) fn recovery_picture(bound: bool, elapsed_ms: u32) -> RecoveryPicture {
+    if !armed() { return RecoveryPicture::Ready }
+    let visible = bound && LATEST.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    frame_status(visible, elapsed_ms)
+}
+
+fn frame_status(visible: bool, elapsed_ms: u32) -> RecoveryPicture {
+    if visible { RecoveryPicture::Ready }
+    else if elapsed_ms < 5_000 { RecoveryPicture::Waiting }
+    else { RecoveryPicture::Unavailable }
+}
+
+#[test]
+fn missing_sim_video_releases_the_cover_after_the_clock_starts() {
+    assert_eq!(frame_status(false, 0), RecoveryPicture::Waiting);
+    assert_eq!(frame_status(false, 4_999), RecoveryPicture::Waiting);
+    assert_eq!(frame_status(false, 5_000), RecoveryPicture::Unavailable);
+    assert_eq!(frame_status(true, 5_000), RecoveryPicture::Ready);
+}
+
 /// One video access unit, Annex-B, at `pts` in the fed timeline. Never blocks the feeder.
 fn feed(au: &[u8], pts: i64) {
     if !armed() {
@@ -164,12 +194,48 @@ fn ffmpeg_path() -> std::ffi::OsString {
     std::env::var_os("PLXNATIVE_SIM_FFMPEG").unwrap_or_else(|| "ffmpeg".into())
 }
 
+fn decoder_command(program: &std::ffi::OsStr) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // The decoder needs only its stdio pipes. Inheriting read-ahead
+        // sockets keeps the old source connected even after cancellation.
+        let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+        // SAFETY: in the child, only mark descriptors close-on-exec. No
+        // allocation or locks, and Command's exec-error pipe stays usable.
+        unsafe {
+            command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) == 0 {
+                    return Ok(());
+                }
+                if limit < 0 {
+                    return Err(std::io::ErrorKind::Unsupported.into());
+                }
+                for fd in 3..limit.min(i32::MAX as _) as i32 {
+                    while libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                        let error = std::io::Error::last_os_error();
+                        match error.raw_os_error() {
+                            Some(libc::EBADF) => break, // unused descriptor
+                            Some(libc::EINTR) => continue,
+                            _ => return Err(error),
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    command
+}
+
 fn spawn() -> Option<Session> {
     let generation = GENERATION.load(Relaxed);
     let scale = format!(
         "scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,format=rgba"
     );
-    let spawned = Command::new(ffmpeg_path())
+    let spawned = decoder_command(&ffmpeg_path())
         .args(["-hide_banner", "-loglevel", "error", "-f"])
         .arg(if HEVC.load(Relaxed) { "hevc" } else { "h264" })
         .args(["-i", "pipe:0", "-an", "-vf"])
@@ -211,12 +277,14 @@ fn spawn() -> Option<Session> {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(4));
             }
-            if GENERATION.load(Relaxed) != generation {
-                return;
+            let pixels = Arc::new(std::mem::replace(&mut buf, vec![0u8; FRAME_BYTES]));
+            {
+                // Check under the same lock as reset's clear. An old reader
+                // cannot publish into a new load after its picture was cleared.
+                let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+                if GENERATION.load(Relaxed) != generation { return; }
+                *latest = Some((FRAME_SEQ.fetch_add(1, Relaxed), pixels));
             }
-            let seq = FRAME_SEQ.fetch_add(1, Relaxed);
-            *LATEST.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((seq, Arc::new(std::mem::replace(&mut buf, vec![0u8; FRAME_BYTES]))));
             frames += 1;
             if frames == 1 {
                 plx_base::eventlog::log("simvideo: first picture decoded");
@@ -257,4 +325,20 @@ pub fn composite_under() -> bool {
         plx_gfx::gfx::draw_under(tex, 0.0, 0.0, W as f32, H as f32);
     });
     true
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn decoder_does_not_inherit_a_media_socket() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    // Model a library socket without close-on-exec. Keep the parent end live.
+    let fd = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD, 64) };
+    assert!(fd >= 0);
+    let inherited = unsafe { OwnedFd::from_raw_fd(fd) };
+    let status = decoder_command("/bin/sh".as_ref())
+        .args(["-c", &format!("test ! -e /proc/self/fd/{fd}")])
+        .status().unwrap();
+    assert!(status.success(), "the decoder retained a media socket");
+    assert_eq!(unsafe { libc::fcntl(inherited.as_raw_fd(), libc::F_GETFD) }, 0);
 }

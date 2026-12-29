@@ -7,6 +7,15 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 /// One playback session at a time: a start waits for the stops before it, but never longer than this.
 const STOP_WAIT: u64 = 3000;
 pub(super) const STOP_BUDGET: u64 = 12_000;
+// Stop normally joins the reader on the very next player frame. Keep
+// server cleanup bounded even when that frame never arrives.
+const READER_WAIT: u64 = 750;
+
+#[derive(Default)]
+struct Readers {
+    issued: u64,
+    retired: u64,
+}
 /// The session now open, kept so that one a crash or a power cut left behind is stopped at the next film.
 pub const LEFT: &str = "silo-webos-active-playback-v1";
 
@@ -41,6 +50,8 @@ struct LateStart {
 struct Stop {
     who: Who, session: String, last: Option<(u64, f64)>, sent: Option<u64>, ask: u64, since: u64,
     body: Option<Value>, retry: Option<u64>, tries: u32, cleanup_until: Option<u64>,
+    final_retry: bool,
+    reader: Option<u64>,
 }
 /// The timer, which goes on from one title to the next.
 #[derive(Clone, Copy, Debug, Default)]
@@ -61,6 +72,7 @@ pub struct Desk {
     asked: BTreeMap<u64, (Who, For)>,
     late: Vec<LateStart>,
     stops: Vec<Stop>,
+    readers: Option<Readers>,
     finished: Vec<u64>,
     count: u64,
 }
@@ -96,7 +108,27 @@ fn an_unavailable_random_source_does_not_merge_unrelated_stops() {
 
 impl Desk {
     pub fn log(&mut self, words: impl Into<String>) { self.out.push_back(Out::Log(words.into())) }
-    pub fn player(&mut self, command: Command) { self.out.push_back(Out::Player(command)) }
+    // Only the embedded player acknowledges every Stop in FIFO order.
+    // Count even a Stop without a session. Its late acknowledgement must
+    // never allow an unrelated, newer session to retire early.
+    pub fn use_reader_receipts(&mut self) { self.readers = Some(Readers::default()); }
+    pub fn reader_stopped(&mut self) {
+        if let Some(readers) = &mut self.readers {
+            if readers.retired < readers.issued { readers.retired += 1; }
+        }
+    }
+    pub fn readers_gone(&mut self) { self.readers = None; }
+    pub fn waiting_for_reader(&self) -> bool { self.stops.iter().any(|s| s.reader.is_some()) }
+    pub fn stop_player(&mut self) -> Option<u64> {
+        self.player(Command::Stop);
+        self.readers.as_ref().map(|r| r.issued)
+    }
+    pub fn player(&mut self, command: Command) {
+        if matches!(command, Command::Stop) {
+            if let Some(readers) = &mut self.readers { readers.issued += 1; }
+        }
+        self.out.push_back(Out::Player(command))
+    }
     pub fn page(&mut self, message: Value) { self.out.push_back(Out::Page(message)) }
     pub fn ask(&mut self, who: &Who, what: For, method: &str, path: String, body: Option<&Value>) -> u64 {
         self.count += 1;
@@ -156,7 +188,7 @@ impl Desk {
         });
         for (who, session) in cleanup {
             // Even an unanswered cleanup DELETE must eventually release the run.
-            self.queue_stop(&who, session, None, now, Some(now + super::play::RESPONSE_MS));
+            self.queue_stop(&who, session, None, now, Some(now + super::play::RESPONSE_MS), None);
         }
         self.late.len() < before
     }
@@ -180,21 +212,24 @@ impl Desk {
 
     /// Ends a session, with the film's last place.
     pub fn stop(&mut self, who: &Who, active: &mut Active, at: f64, now: u64) {
-        self.stop_until(who, active, at, now, None)
+        self.stop_until(who, active, at, now, None, None)
     }
-    pub fn stop_until(&mut self, who: &Who, active: &mut Active, at: f64, now: u64, cleanup_until: Option<u64>) {
+    pub fn stop_until(&mut self, who: &Who, active: &mut Active, at: f64, now: u64, cleanup_until: Option<u64>, reader: Option<u64>) {
         active.sequence += 1;
-        self.queue_stop(who, active.session(), Some((active.sequence, at)), now, cleanup_until);
+        self.queue_stop(who, active.session(), Some((active.sequence, at)), now, cleanup_until, reader);
         if !who.temporary { self.out.push_back(Out::Keep(LEFT, None)) }
     }
     pub fn stop_session(&mut self, who: &Who, session: String, last: Option<(u64, f64)>, now: u64) {
-        self.queue_stop(who, session, last, now, None)
+        self.queue_stop(who, session, last, now, None, None)
     }
-    fn queue_stop(&mut self, who: &Who, session: String, last: Option<(u64, f64)>, now: u64, cleanup_until: Option<u64>) {
+    fn queue_stop(&mut self, who: &Who, session: String, last: Option<(u64, f64)>, now: u64, cleanup_until: Option<u64>, reader: Option<u64>) {
         // Opening another title can still see the recovery record from the film
         // just closed. Its one real stop already carries the last position.
         if self.stops.iter().any(|s| s.session == session && s.who.server == who.server && s.who.profile == who.profile) { return }
-        self.stops.push(Stop { who: who.clone(), session, last, sent: None, ask: 0, since: now, body: None, retry: None, tries: 0, cleanup_until });
+        // A later cleanup deadline must not grant an extra write of an
+        // earlier session's position after playback has moved on.
+        let final_retry = cleanup_until.is_some() && last.is_some();
+        self.stops.push(Stop { who: who.clone(), session, last, sent: None, ask: 0, since: now, body: None, retry: None, tries: 0, cleanup_until, final_retry, reader });
         self.send_stops(now);
     }
     pub fn left_behind(&mut self, who: &Who, left: Option<String>, now: u64) {
@@ -205,6 +240,13 @@ impl Desk {
         self.stop_session(who, text(&left["sessionId"]).into(), None, now);
         self.out.push_back(Out::Keep(LEFT, None));
     }
+    /// Never extend the original budget when recovery ends. A new play
+    /// must not inherit an unanswered DELETE from the retired run.
+    pub fn bound_recovery_stops(&mut self, n: u64) {
+        for stop in self.stops.iter_mut().filter(|s| s.who.n == n) {
+            stop.cleanup_until.get_or_insert(stop.since.saturating_add(STOP_BUDGET));
+        }
+    }
     pub fn send_stops(&mut self, now: u64) {
         self.stops.retain(|stop| {
             if stop.cleanup_until.is_none_or(|end| now < end) { return true }
@@ -213,6 +255,11 @@ impl Desk {
         });
         for n in 0..self.stops.len() {
             if self.stops[n].sent.is_some() || self.stops[n].retry.is_some_and(|at| at > now) { continue }
+            if let Some(seq) = self.stops[n].reader {
+                if self.readers.as_ref().is_some_and(|r| r.retired < seq)
+                    && now < self.stops[n].since.saturating_add(READER_WAIT) { continue }
+                self.stops[n].reader = None;
+            }
             let who = self.stops[n].who.clone();
             let body = if let Some(body) = &self.stops[n].body { body.clone() } else {
                 let Some(server) = self.server(&who) else { continue };
@@ -229,6 +276,7 @@ impl Desk {
     }
     pub fn next_stop(&self) -> Option<u64> {
         self.stops.iter().flat_map(|s| [s.retry, s.cleanup_until]).flatten()
+            .chain(self.stops.iter().filter(|s| s.reader.is_some()).map(|s| s.since.saturating_add(READER_WAIT)))
             .chain(self.late.iter().filter_map(|l| l.until)).min()
     }
     /// A lost reply can mean the server already wrote the final position.
@@ -239,11 +287,11 @@ impl Desk {
         let stop = &mut self.stops[n];
         if let plan::Answer::Away(after) = said {
             // The first three retries finish in 3.5s on a refused connection.
-            // Back during an outage gets one final sample near the end of the
+            // Leaving during an outage gets one final sample near the end of the
             // original budget. Never shorten Retry-After or move the deadline.
             let at = match stop.tries {
                 0..=2 => now.saturating_add(after.unwrap_or(500 << stop.tries)),
-                3 if stop.cleanup_until.is_some() && stop.last.is_some() =>
+                3 if stop.final_retry =>
                     stop.since.saturating_add(10_000).max(now.saturating_add(after.unwrap_or(500))),
                 _ => u64::MAX,
             };

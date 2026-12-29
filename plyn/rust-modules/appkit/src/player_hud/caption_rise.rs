@@ -95,6 +95,11 @@ impl CaptionRise {
         }
     }
 
+    pub(super) fn settle(&mut self) {
+        self.rise = self.target;
+        self.vel = [0.0; N];
+    }
+
     /// The rise the captions are drawn at this frame, per Position.
     pub fn presented(&self) -> [f32; N] {
         self.rise

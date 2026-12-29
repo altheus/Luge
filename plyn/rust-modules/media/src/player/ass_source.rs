@@ -253,8 +253,17 @@ fn evict(items: &[(i64, i64, usize)], read_ms: i64, pruned_before_ms: i64, budge
     Eviction::Cut(retire)
 }
 
+#[derive(Clone)]
+pub(super) struct Original {
+    pub order: crate::spool::EmbeddedOrder,
+    pub observer: Arc<dyn plx_playback_contract::demux::DemuxObserver>,
+    pub indices: Arc<[i32]>,
+}
+
 #[derive(Clone, Default)]
 pub struct Store {
+    original: Option<Original>,
+    cached_inventory: Option<(crate::spool::EmbeddedOrder, Arc<[i32]>)>,
     generation: u64,
     /// Changes on every producer or presentation mutation (building an authored track's `Source` from its
     /// log is neither, and a reopen builds its own). An off-lock source
@@ -284,6 +293,8 @@ fn store() -> MutexGuard<'static, Store> {
 impl Store {
     pub const fn new() -> Self {
         Self {
+            original: None,
+            cached_inventory: None,
             generation: 0,
             revision: 0,
             media_key: None,
@@ -300,6 +311,8 @@ impl Store {
     pub(super) fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.revision = self.revision.wrapping_add(1);
+        self.original = None;
+        self.cached_inventory = None;
         self.media_key = None;
         self.awaiting_reopen = false;
         self.tracks.clear();
@@ -316,6 +329,7 @@ impl Store {
         self.generation = self.generation.wrapping_add(1);
         self.revision = self.revision.wrapping_add(1);
         self.seek(self.generation);
+        self.original = None;
         self.awaiting_reopen = true;
         self.fonts = None;
     }
@@ -751,15 +765,89 @@ pub(crate) struct PreparedBegin {
     generation: u64,
 }
 
+/// A seek changes the source id. A fresh producer also changes the generation.
+/// Never hold the source lock while entering the native retirement barrier.
+#[cfg(test)]
+pub(super) fn mixed_source(
+    order: &crate::spool::EmbeddedOrder, ordinal: i32, index: i32,
+    attempt: plx_playback_contract::AttemptId,
+) -> Result<Option<(u64, u64)>, ()> {
+    mixed_probe(order, ordinal, index, attempt, &mut false)
+}
+
+// Only WouldBlock permits retaining a picker. Missing or reopening inventory
+// remains unavailable even though it also suppresses the current picture.
+pub(super) fn mixed_probe(
+    order: &crate::spool::EmbeddedOrder, ordinal: i32, index: i32,
+    attempt: plx_playback_contract::AttemptId, busy: &mut bool,
+) -> Result<Option<(u64, u64)>, ()> {
+    mixed_snapshot(order, ordinal, index, attempt, busy)
+        .map(|pair| pair.map(|(generation, source)| (generation, source.id)))
+}
+
+pub(super) fn mixed_snapshot(
+    order: &crate::spool::EmbeddedOrder, ordinal: i32, index: i32,
+    attempt: plx_playback_contract::AttemptId, busy: &mut bool,
+) -> Result<Option<(u64, Arc<Source>)>, ()> {
+    // A demux thread can be converting a populated text track. Never
+    // wait for it on the menu or frame path, especially under the epoch lock.
+    use std::sync::{OnceLock, TryLockError};
+    // Feed opens the private placeholder through StreamUrl. Use the
+    // same serialization here, outside both the source and epoch locks.
+    static ORIGINAL: OnceLock<String> = OnceLock::new();
+    let film_key = ORIGINAL.get_or_init(||
+        plx_plex::plex::StreamUrl::parse(crate::spool::FILM_URL).to_url());
+    let observer = {
+        let s = match super::SHARED.ass_sources.try_lock() {
+            Ok(s) => s,
+            Err(TryLockError::WouldBlock) => { *busy = true; return Ok(None) }
+            Err(TryLockError::Poisoned(_)) => return Err(()),
+        };
+        if s.awaiting_reopen || (s.original.is_none() && s.media_key.is_none()) { return Ok(None) }
+        let owner = s.original.as_ref().ok_or(())?;
+        if !Arc::ptr_eq(&owner.order, order) || owner.observer.attempt() != attempt { return Err(()) }
+        owner.observer.clone()
+    };
+    let mut stamp = Err(());
+    if !observer.with_active(&mut || {
+        let s = match super::SHARED.ass_sources.try_lock() {
+            Ok(s) => s,
+            Err(TryLockError::WouldBlock) => { *busy = true; stamp = Ok(None); return }
+            Err(TryLockError::Poisoned(_)) => return,
+        };
+        let Some(owner) = &s.original else { return };
+        if !Arc::ptr_eq(&owner.observer, &observer) || !Arc::ptr_eq(&owner.order, order)
+            || s.media_key.as_ref() != Some(film_key)
+            || owner.indices.get(ordinal as usize) != Some(&index)
+            || !s.text.get(&ordinal).is_some_and(|t| t.dialect == TextDialect::Srt)
+        { return }
+        if let Some(source) = s.tracks.get(&ordinal) {
+            stamp = Ok(Some((s.generation, source.clone())));
+        }
+    }) { return Err(()) }
+    stamp
+}
+
 /// Clone the bounded cue index and merge the next ASS source off the native
 /// retirement barrier. The source's payloads and fonts remain shared Arcs.
-pub(crate) fn prepare_begin(inventory: &SourceInventory) -> PreparedBegin {
+pub(super) fn prepare_begin(inventory: &SourceInventory, original: Option<Original>) -> PreparedBegin {
     let style = TextStyle::current();
     let mut next = store().clone();
     let expected_revision = next.revision;
+    // The local placeholder URL repeats across films. A header match
+    // alone cannot establish that the cache belongs to this stream map.
+    if let Some(owner) = &original {
+        if !next.cached_inventory.as_ref().is_some_and(|(film, indices)|
+            Arc::ptr_eq(film, &owner.order) && indices == &owner.indices)
+        {
+            next.media_key = None;
+        }
+    }
     let generation = next.begin_styled(
         &inventory.media_key, inventory.headers.clone(), inventory.fonts.clone(), style,
     );
+    next.cached_inventory = original.as_ref().map(|o| (o.order.clone(), o.indices.clone()));
+    next.original = original;
     PreparedBegin { expected_revision, next, generation }
 }
 
@@ -790,6 +878,9 @@ pub fn push_text(generation: u64, track: i32, start_ns: i64, end_ns: i64, text: 
         }
         store.push_text_keyed(generation, track, start_ms, end_ms, text, identity, floor_ms)
     };
+    if shown.is_some() && selected != Some(track) {
+        super::secondary::upper_packet(generation, track);
+    }
     if let Some(len) = shown.filter(|_| selected == Some(track)) {
         super::log(&format!("sub cue [{start_ms}..{end_ms}ms] len={len}"));
     }
@@ -820,7 +911,13 @@ pub fn push(generation: u64, track: i32, start_ns: i64, end_ns: i64, payload: &[
     );
 }
 pub fn seek(generation: u64) {
-    store().seek(generation);
+    let mut sources = store();
+    if sources.generation != generation { return }
+    sources.seek(generation);
+    let original = sources.original.is_some();
+    drop(sources);
+    // A cached cue can span the target without another packet arriving.
+    if original { plx_machine::present::wake_from_worker(); }
 }
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset() {
@@ -898,7 +995,7 @@ mod tests {
         let inventory = SourceInventory::new(
             "fixture", vec![(0, TrackHeader::Authored(header))], Vec::new(),
         );
-        let stale = prepare_begin(&inventory);
+        let stale = prepare_begin(&inventory, None);
         push(generation, 0, 1_000_000_000, 3_000_000_000,
             b"0,0,Default,,0,0,0,,SIGN", fixture_retention());
         let stale = match commit_prepared(stale) {
@@ -906,7 +1003,7 @@ mod tests {
             Err(stale) => stale,
         };
         drop(stale);
-        let fresh = prepare_begin(&inventory);
+        let fresh = prepare_begin(&inventory, None);
         let (next_generation, old) = match commit_prepared(fresh) {
             Ok(committed) => committed,
             Err(_) => panic!("no concurrent mutation occurred during the retry"),

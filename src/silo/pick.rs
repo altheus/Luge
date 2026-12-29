@@ -1,5 +1,5 @@
 //! Which of a title's files plays, and which subtitle it starts with: the rules Silo's own clients share.
-use super::{id, list, low, num, sound, text, yes};
+use super::{id, list, low, num, text, yes};
 use serde_json::Value;
 
 /// A resolution as Silo writes it, in lines. 0: unknown.
@@ -281,22 +281,86 @@ pub fn subtitle(tracks: &[Value], by: &Value) -> Option<i64> {
 
 // ---- The same tracks in another file of the title
 
-pub fn same_sound(from: &Value, to: &Value, at: Option<i64>) -> Option<i64> {
-    let was = sound(from, at?)?;
-    let lang = language(&was["language"])?;
-    let title = own_name(&was["title"], &was["language"]);
-    let comments = commentary(&was["title"]);
-    let codec = text(&was["codec"]);
-    // Keep the selected mix before comparing codecs. File order breaks remaining ties.
-    list(&to["audio_tracks"]).iter().enumerate()
-        .filter(|(_, t)| language(&t["language"]).as_ref() == Some(&lang))
-        .min_by_key(|(_, t)| (
-            commentary(&t["title"]) != comments,
-            !title.is_empty() && low(&t["title"]) != title,
-            !codec.is_empty() && !text(&t["codec"]).eq_ignore_ascii_case(codec),
-        ))
-        .map(|(n, t)| super::index(t, n))
+// A track ID is local to one file. Compare catalog metadata first and
+// use the ordinal only to disambiguate genuinely identical rows.
+pub(super) fn audio_row(file: &Value, at: i64) -> Option<(usize, &Value)> {
+    let mut rows = list(&file["audio_tracks"]).iter().enumerate()
+        .filter(|(n, t)| super::index(t, *n) == at);
+    let (n, t) = rows.next()?;
+    (rows.next().is_none() && t.is_object() && (0..=9_007_199_254_740_991).contains(&at)
+        && (t["index"].is_null() || t["index"].as_f64() == Some(at as f64))).then_some((n, t))
 }
+
+fn comments(t: &Value) -> bool {
+    commentary(&t["title"]) || commentary(&t["embedded_title"])
+        || yes(&t["commentary"]) || yes(&t["is_commentary"])
+}
+
+fn known(t: &Value) -> bool { !matches!(low(&t["codec"]).as_str(), "" | "unknown") }
+
+fn spoken(t: &Value) -> Option<String> {
+    language(&t["language"]).filter(|s| !matches!(s.as_str(), "mul" | "mis" | "zxx"))
+}
+
+fn identical(a: &Value, b: &Value) -> bool {
+    spoken(a) == spoken(b) && variant(&a["language"]) == variant(&b["language"])
+        && comments(a) == comments(b)
+        && ["title", "embedded_title", "layout", "codec"].iter().all(|&k| low(&a[k]) == low(&b[k]))
+        && num(&a["channels"]).unwrap_or_default() == num(&b["channels"]).unwrap_or_default()
+}
+
+fn resolve(was: &Value, row: usize, to: &Value) -> Option<i64> {
+    let tracks = list(&to["audio_tracks"]);
+    let known_only = tracks.iter().any(known);
+    let lang = spoken(was);
+    let name = |t: &Value| {
+        let title = own_name(&t["title"], &t["language"]);
+        let name = if title.is_empty() { low(&t["embedded_title"]) } else { title };
+        if name == "main" { String::new() } else { name }
+    };
+    let title = name(was);
+    let mut best = None;
+    let mut tied = false;
+    for (n, t) in tracks.iter().enumerate() {
+        if known_only && !known(t) || comments(was) != comments(t) || spoken(t) != lang { continue }
+        let exact = identical(was, t);
+        if !exact && (lang.is_none() || !comments(was) && title != name(t)) { continue }
+        let rank = (!exact, variant(&was["language"]) != variant(&t["language"]),
+            title != name(t), low(&was["codec"]) != low(&t["codec"]),
+            !text(&was["profile"]).is_empty() && low(&was["profile"]) != low(&t["profile"]), num(&was["channels"]) != num(&t["channels"]),
+            low(&was["layout"]) != low(&t["layout"]), exact && row != n);
+        match best {
+            Some((prior, _)) if prior < rank => continue,
+            Some((prior, _)) if prior == rank => tied = true,
+            _ => { best = Some((rank, super::index(t, n))); tied = false; }
+        }
+    }
+    let (_, at) = best?;
+    if tied { return None }
+    audio_row(to, at).map(|_| at)
+}
+
+pub fn same_sound(from: &Value, to: &Value, at: Option<i64>) -> Option<i64> {
+    let (row, was) = audio_row(from, at?)?;
+    resolve(was, row, to)
+}
+
+// Watch exposes the server's effective default, which loses an explicit
+// ordinal among duplicates. Consult the profile only for ambiguous copies.
+pub(crate) fn needs_audio_preference(file: &Value) -> bool {
+    let rows = list(&file["audio_tracks"]);
+    let mut languages = std::collections::HashSet::new();
+    rows.iter().any(|t| comments(t) || !languages.insert(spoken(t))
+        || spoken(t).is_none() && rows.len() > 1 && !file["effective_audio_track_index"].is_null())
+}
+
+pub(crate) fn saved_sound(file: &Value, pref: &Value) -> Option<i64> {
+    let signature = &pref["track_signature"];
+    if signature.as_object().is_none_or(|fields| fields.is_empty()) { return None }
+    let row = usize::try_from(pref["audio_track_index"].as_u64()?).ok()?;
+    resolve(signature, row, file)
+}
+
 /// The file's subtitles by the numbers a session gives them: those beside the file first, then those in it.
 pub(super) fn numbered(file: &Value) -> Vec<(i64, &Value)> {
     let (beside, within): (Vec<_>, Vec<_>) = list(&file["subtitle_tracks"]).iter().partition(|t| yes(&t["external"]));

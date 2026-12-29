@@ -1,5 +1,8 @@
 //! One film in the player: its session with Silo from Play to the stop. Silo plans, the player owns the picture, and the
 //! pages know the titles. All three are slow, and may fail or answer late, in any order.
+pub(super) mod p7;
+mod preview;
+mod saved;
 use super::desk::{answer, name, Desk, For, Out, Who, LEFT};
 use super::order::{self, Way};
 use super::control::{self, Action, Control};
@@ -33,6 +36,7 @@ const LOST: &str = "Playback stopped because the server couldn't be reached.";
 const FAILED: &str = "Playback failed.";
 const NOT_ORIGINAL: &str = "The server can't send this 4K title as the original file, and it is never converted.";
 const UNPLAYABLE: &str = "This file couldn't be played.";
+const SECOND_LOST: &str = "Second subtitle unavailable.";
 const ASLEEP: &str = "The sleep timer ended playback.";
 pub const SWITCHING: &str = "The TV is still switching. Try again in a moment.";
 
@@ -41,6 +45,9 @@ pub const SWITCHING: &str = "The TV is still switching. Try again in a moment.";
 #[derive(Clone, Debug)]
 pub struct Recovery {
     pub n: u64,
+    // The failed order stays identifiable even if the foreground receives
+    // both a retry acknowledgement and its replacement in the same tick.
+    origin: String,
     pub order: String,
     pub generation: String,
     pub state: &'static str,
@@ -49,7 +56,7 @@ pub struct Recovery {
 }
 impl Recovery {
     fn show(&self, desk: &mut Desk, state: &str) {
-        desk.page(json!({"is":"recovery","n":self.n,"order":self.order,"generation":self.generation,"state":state}));
+        desk.page(json!({"is":"recovery","n":self.n,"origin":self.origin,"order":self.order,"generation":self.generation,"state":state}));
     }
 }
 
@@ -60,6 +67,8 @@ enum Ask { Start, Replan(Option<&'static str>) }
 #[derive(Clone, Debug)]
 enum Then {
     First,
+    /// A saved subtitle may refresh its own inventory, never the film or mix.
+    Saved,
     /// The address ran out: a new one, and the film plays on.
     Renew,
     /// The reader still has the old film and may be able to keep its buffer.
@@ -118,6 +127,8 @@ struct Job {
     /// The plan is there; the pages are asked for its words.
     dressing: bool,
 }
+const MANUAL_LOSS: &str = "Selected subtitle unavailable.";
+
 enum Pick {
     Stored(order::Stored),
     Lost,
@@ -133,6 +144,25 @@ enum Go { Next(bool), Previous, End }
 /// What the player does when the film is over.
 enum Player { Stops, Waits, Gone }
 
+/// A complete projection that can be inspected without retiring the
+/// current film or reinterpreting any of its track numbers.
+struct Mount {
+    order: Order,
+    captions: Vec<order::CaptionKey>,
+    pair: Option<order::Pair>,
+    notice: Option<&'static str>,
+    primary: Option<i64>,
+}
+
+struct Target<'a> {
+    id: &'a str,
+    active: &'a Active,
+    dress: &'a Value,
+    at_ms: u64,
+    subtitle: Option<i64>,
+    saved: bool,
+}
+
 pub struct Play {
     pub who: Who,
     way: Way,
@@ -142,13 +172,18 @@ pub struct Play {
     /// The file that plays.
     pub file: Value,
     pub active: Option<Active>,
-    control: Control,
+    pub(super) control: Control,
+    preview: preview::Preview,
     pub order_id: String,
     pub order: Option<Order>,
     /// The track numbers the player reports still belong to this original
     /// while the page prepares the next one.
     ordered_file: String,
     ordered_captions: Vec<order::CaptionKey>,
+    // Both IDs address ordered_captions until the next order is sent.
+    paired: Option<order::Pair>,
+    upper: crate::upper::Preferences,
+    retain_upper: bool,
     pub dress: Value,
     pub extras: Value,
     pub started: bool,
@@ -161,9 +196,10 @@ pub struct Play {
     /// The saved whole-item position and the viewer's rewind. Only for split titles.
     resume: Option<(f64, f64)>,
     pub sound: Option<i64>,
+    pub(super) phone_audio: super::phone::PhoneAudio,
     pub subtitle: Option<i64>,
     pick: Pick,
-    stored_notice: bool,
+    subtitle_notice: Option<&'static str>,
     job: Option<Job>,
     /// The order goes then, or as soon as the extras are there.
     due: Option<u64>,
@@ -217,7 +253,8 @@ impl Films {
         if message["do"] == "answer" { self.answer(now, message) }
         if let Some(play) = self.play.as_mut().filter(|p| message["n"].is_null() || num(&message["n"]) == Some(p.who.n as f64)) {
             match text(&message["do"]) {
-                "watch" => play.watched(&mut self.desk, now, &message["watch"]),
+                "captions" => said = play.caption_reply(&mut self.desk, now, message).unwrap_or_default(),
+                "watch" => play.watched(&mut self.desk, now, message),
                 "extras" => play.more(message),
                 "dress" => play.dressed(&mut self.desk, now, message),
                 "cast" => if text(&message["order"]) == play.order_id { self.desk.player(Command::Cast { order_id: play.order_id.clone(), people: order::cast(&play.way, &message["people"]), logo: order::title(&play.way, message).logo }) },
@@ -225,10 +262,23 @@ impl Films {
                 "drop" => play.finish(&mut self.desk, now, Player::Waits),
                 "retry" if message["n"].as_u64() == Some(play.who.n) && message["order"] == play.order_id =>
                     play.retry(&mut self.desk, &message["generation"]),
-                "stop" => play.leave(&mut self.desk, now, None),
+                "stop" => play.stop_requested(&mut self.desk, now),
+                "roomSample" if play.in_room() => said = play.room_sample(now),
+                "roomResult" if play.in_room() => {
+                    play.control.room_result(&mut self.desk, now, text(&message["control"]), message["ok"] == true);
+                }
+                "roomApply" if play.in_room() => said = play.command(&mut self.desk, now, message),
                 "snapshot" => said = play.snapshot(&self.desk, now),
                 "command" if message["order"].is_null() || message["order"] == play.order_id => {
-                    if !self.devices.press(now, play, message) { said = play.command(&mut self.desk, now, message) }
+                    if play.in_room() {
+                        // This synchronous phone RPC cannot truthfully confirm a
+                        // future group command. Explicitly refuse transport here.
+                        said = match text(&message["name"]).trim() {
+                            "pause" | "play" | "play_pause" | "seek" | "play_next" | "context_action" =>
+                                "Use the Watch Together controls on the TV.".into(),
+                            _ => play.command(&mut self.desk, now, message),
+                        }
+                    } else if !self.devices.press(now, play, message) { said = play.command(&mut self.desk, now, message) }
                 }
                 _ => {}
             }
@@ -251,9 +301,15 @@ impl Films {
         };
         desk.left_behind(&who, left, now);
         desk.server(&who);
+        let retain_upper = !who.temporary && !who.profile.trim().is_empty() && !who.server.trim().is_empty()
+            && message["user"].as_str().is_some_and(|user| !user.trim().is_empty());
+        let mut open = message.clone();
+        let seed = open.as_object_mut().and_then(|o| o.remove("upperPrefs"));
+        let upper = seed.as_ref().filter(|_| retain_upper).map(crate::upper::Preferences::from_seed).unwrap_or_default();
         let mut play = Play {
-            who, way: Way { server: text(&message["server"]).into(), ..Way::default() }, open: message.clone(), watch: Value::Null, file: Value::Null, active: None, control: Control::default(), order_id: name(), order: None, ordered_file: String::new(), ordered_captions: Vec::new(), dress: Value::Null, extras: json!({}),
-            started: false, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, subtitle: None, pick: Pick::Auto, stored_notice: false, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
+            upper, retain_upper,
+            who, way: Way { server: text(&message["server"]).into(), ..Way::default() }, open, watch: Value::Null, file: Value::Null, active: None, control: Control::default(), preview: preview::Preview::default(), order_id: name(), order: None, ordered_file: String::new(), ordered_captions: Vec::new(), paired: None, dress: Value::Null, extras: json!({}),
+            started: false, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
             reported: now, reporting: None, report_again: false, node: String::new(), node_renewed: None, failed_meanwhile: None, renewed: None, restarted: None, recovery: None, sign_in: false, over: false,
         };
         self.devices.opening(now, &mut play, desk);
@@ -311,10 +367,18 @@ impl Films {
     pub fn socket(&mut self, now: u64, key: u64, news: &crate::socket::News) {
         if let Some(play) = &mut self.play {
             let desk = &mut self.desk;
-            match play.control.heard(desk, now, key, news) {
+            if let crate::socket::News::Received(frame) = news {
+                play.caption_frame(desk, key, frame);
+            }
+            let in_room = play.in_room();
+            match play.control.heard(desk, now, key, news, in_room) {
                 Some(Action::Pause(paused)) => {
                     let name = match paused { Some(true) => "pause", Some(false) => "play", None => "play_pause" };
-                    play.command(desk, now, &json!({ "name": name }));
+                    if in_room {
+                        play.room_input(desk, &json!({"name": name, "control":play.control.room_id()}));
+                    } else {
+                        play.command(desk, now, &json!({ "name": name }));
+                    }
                 }
                 Some(Action::Stop(why)) => play.leave(desk, now, Some(&why)),
                 Some(Action::Notice(words)) => play.refuse(desk, &words),
@@ -325,7 +389,9 @@ impl Films {
     }
     pub fn group_press(&mut self, now: u64, message: &Value) {
         if let Some(play) = self.play.as_mut().filter(|p| p.order_id == message["order"]) {
-            if !self.devices.press(now, play, message) { play.command(&mut self.desk, now, message); }
+            if !play.room_input(&mut self.desk, message) && !self.devices.press(now, play, message) {
+                play.command(&mut self.desk, now, message);
+            }
         }
         self.tick(now);
     }
@@ -339,6 +405,7 @@ impl Films {
         self.desk.send_stops(now);
         if let Some(play) = &mut self.play {
             play.tick(&mut self.desk, now);
+            play.check_stream(&mut self.desk);
             if play.advancing { self.devices.advancing(now, play) }
         }
         if self.play.as_ref().is_some_and(|p| p.over) { self.play = None }
@@ -430,12 +497,24 @@ impl Play {
     }
 
     /// The title's files and where it was left. Null: it can't be read.
-    fn watched(&mut self, desk: &mut Desk, now: u64, watch: &Value) {
+    fn watched(&mut self, desk: &mut Desk, now: u64, message: &Value) {
         if !self.watch.is_null() { return }
-        let choices = self.open["choices"].clone();
+        if yes(&message["audioUnavailable"]) { return self.leave(desk, now, Some(super::phone::NO_MIX)) }
+        let watch = &message["watch"];
+        let mut choices = self.open["choices"].clone();
+        if let Some(at) = message["savedAudio"].as_i64().filter(|_| choices["audioIndex"].is_null()) {
+            choices["audioIndex"] = at.into();
+        }
         let file = pick::version(watch, &choices, num(&self.open["cap"]).map_or(2160, |n| n as u32)).cloned().unwrap_or_default();
         let only_sound = text(&file["codec_video"]).is_empty() && !list(&file["audio_tracks"]).is_empty();
         if file.is_null() || only_sound { return self.cannot(desk, now) }
+        if self.open.get("localP81").is_some() && (self.converting() || !self.pinned()
+            || self.open["localP81"].as_str() != Some(id(&file["file_id"]).as_str())) {
+            return self.cannot(desk, now)
+        }
+        if self.open.get("localP81").is_some() && self.open["p81Mix"] != p7::mix(&file, choices["audioIndex"].as_i64()) {
+            return self.leave(desk, now, Some(super::phone::NO_MIX))
+        }
         if self.converting() && (!transcode::allowed(&file, &desk.kept) || !self.pinned()
             || self.who.temporary || self.open["remote"].is_object() || Parts::of(watch, &file).is_some()) {
             return self.cannot(desk, now)
@@ -455,8 +534,15 @@ impl Play {
         }
         // From an asked-for place, else the saved one, a little before it: nobody remembers the last seconds.
         let from = num(&self.open["start"]).or_else(|| num(&watch["user_data"]["position_seconds"])).unwrap_or(0.0);
-        let back = if remote.is_object() || self.converting() { 0.0 } else { num(&desk.kept["player.resume_rewind_seconds"]).filter(|s| *s >= 0.0).map_or(7.0, |s| s.min(60.0)) };
-        self.sound = num(&choices["audioIndex"]).map(|n| n as i64);
+        let back = if remote.is_object() || self.converting() || self.open.get("localP81").is_some() { 0.0 } else { num(&desk.kept["player.resume_rewind_seconds"]).filter(|s| *s >= 0.0).map_or(7.0, |s| s.min(60.0)) };
+        if !choices["audioIndex"].is_null() {
+            let at = choices["audioIndex"].as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64);
+            if at.and_then(|n| pick::audio_row(&self.file, n)).is_none()
+                || !id(&choices["fileId"]).is_empty() && id(&choices["fileId"]) != id(&self.file["file_id"]) {
+                return self.leave(desk, now, Some(super::phone::NO_MIX))
+            }
+            self.sound = at;
+        }
         let index = num(&choices["subtitleIndex"]);
         self.pick = if yes(&choices["subtitleOff"]) || index.is_some_and(|n| n < 0.0) {
             Pick::Off
@@ -483,23 +569,33 @@ impl Play {
         let Some(parts) = Parts::of(&self.watch, &self.file) else { return false };
         let Some((index, at)) = (if position <= 0.0 { Some((1, 0.0)) } else { parts.locate(position) }) else { return false };
         let Some(file) = parts.copy(index, &self.file, at, self.pinned()) else { return false };
-        if file["file_id"] != self.file["file_id"] { self.use_part(file.clone()) }
+        if file["file_id"] != self.file["file_id"] && !self.use_part(file.clone()) { return false }
         self.move_to(((at - rewind).max(0.0) * 1000.0).round() as u64, now);
         true
     }
-    fn use_part(&mut self, file: Value) {
-        self.sound = pick::same_sound(&self.file, &file, self.sound);
+    fn use_part(&mut self, file: Value) -> bool {
+        let matched = pick::same_sound(&self.file, &file, self.sound);
+        if self.sound.is_some() && matched.is_none() { return false }
+        self.paired = None;
+        self.sound = matched;
         if let Pick::At(at) = self.pick {
-            self.pick = pick::same_subtitle(&self.file, &file, Some(at)).map_or(Pick::Auto, Pick::At);
+            self.pick = match pick::same_subtitle(&self.file, &file, Some(at)) {
+                Some(index) => Pick::At(index),
+                None => {
+                    self.subtitle_notice = Some(MANUAL_LOSS);
+                    Pick::Off
+                }
+            };
         }
         self.file = file;
+        true
     }
     fn change_part(&mut self, desk: &mut Desk, now: u64, file: Value, local: f64) {
         if order::needs_another(&self.open, &file) { return self.cannot(desk, now) }
         self.control.close(desk);
         if let Some(mut active) = self.active.take() { desk.stop(&self.who, &mut active, self.at_ms as f64 / 1000.0, now) }
         self.clear_recovery(desk);
-        self.use_part(file);
+        if !self.use_part(file) { return self.leave(desk, now, Some(super::phone::NO_MIX)) }
         self.move_to((local * 1000.0).round() as u64, now);
         if self.state == State::Paused { self.pause_request.get_or_insert(true); }
         (self.state, self.started, self.ended) = (State::Buffering, false, false);
@@ -611,8 +707,10 @@ impl Play {
                 _ => {
                     let mut body = plan::start(&server, &desk.app, &self.who.profile, &job.attempt, &self.file, sound, at);
                     if self.resume.is_some() { body.as_object_mut().expect("start").remove("start_position"); }
-                    let fixed = yes(&self.open["choices"]["pinsVersion"]) && server.has("fixed_media_file_v1");
-                    if job.origin_only || self.recovery.is_some() || fixed || matches!(job.then, Then::First) && self.open["remote"].is_object() {
+                    let fixed = (yes(&self.open["choices"]["pinsVersion"]) || matches!(job.then, Then::Switch { .. })
+                        || matches!(job.then, Then::First) && sound.is_some()) && server.has("fixed_media_file_v1");
+                    if p7::known(&self.file, &Value::Null) || self.open.get("localP81").is_some()
+                        || job.origin_only || self.recovery.is_some() || fixed || matches!(job.then, Then::First) && self.open["remote"].is_object() {
                         body["allow_alternate_versions"] = false.into();
                     }
                     ("/playback/start".into(), body, Vec::new())
@@ -621,6 +719,7 @@ impl Play {
             if yes(&self.open["convert"]) {
                 transcode::request(&mut sent.1, num(&self.open["cap"]).unwrap_or(1080.0) as u32);
             }
+            p7::limit_request(&mut sent.1, self.open.get("localP81").is_some());
             job.sent = Some(sent);
         }
         let (path, body, _) = job.sent.as_ref().expect("made above");
@@ -635,9 +734,18 @@ impl Play {
         if self.control.expired(now) { return self.leave(desk, now, Some(control::WITHDRAWN)) }
         job.asking = None;
         let starts = matches!(job.ask, Ask::Start);
+        // As with HLS, a refused delivery can name a separate session.
+        // Leave the active session to its normal final position report.
+        if let Answer::Converted(session) = &said {
+            if starts || self.active.as_ref().is_some_and(|a| a.session() != session.as_str()) {
+                desk.stop_session(&self.who, session.clone(), None, now);
+            }
+        }
         match said {
+            Answer::Plan(plan) if matches!(job.then, Then::Saved) => return self.saved_plan(desk, now, plan),
             Answer::Plan(plan) => return self.adopt(desk, now, plan),
             Answer::Ended(words) => return self.leave(desk, now, Some(words)),
+            _ if matches!(job.then, Then::Saved) => return self.saved_unavailable(desk, now),
             Answer::Away(wait) if matches!(job.then, Then::NodeLost) && self.recovery.is_none() => {
                 if !self.started { return self.leave(desk, now, Some(LOST)) }
                 self.reconnect(desk, now);
@@ -665,7 +773,6 @@ impl Play {
             // This session can't go on, though a new one can.
             Answer::Gone | Answer::Conflict | Answer::No { again: true, .. } if !starts => return self.anew(desk, now),
             Answer::No { again: true, .. } if job.fresh => return self.anew(desk, now),
-            Answer::Converted(ref session) if starts => { let session = session.clone(); desk.stop_session(&self.who, session, None, now) }
             _ => {}
         }
         self.no_plan(desk, now, said)
@@ -698,7 +805,13 @@ impl Play {
                 return self.reject_file(desk, now, &plan)
             }
         } else if transcode::hls(&plan) {
-            return self.reject_file(desk, now, &plan)
+            // An unsolicited conversion is a refusal, including on renewal.
+            // Keep the original in control and retire any separate session.
+            let session = id(&plan["session_id"]);
+            if self.active.as_ref().is_none_or(|a| a.session() != session) {
+                desk.stop_session(&self.who, session.clone(), None, now);
+            }
+            return self.no_plan(desk, now, Answer::Converted(session))
         }
         let asked = id(&self.file["file_id"]);
         let effective = id(&plan["effective_media_file_id"]);
@@ -712,7 +825,8 @@ impl Play {
             || self.active.as_ref().is_some_and(|a| a.session() != id(&plan["session_id"]))) {
             return self.reject_file(desk, now, &plan);
         }
-        if self.pinned() && effective != asked {
+        let first_pick = self.sound.is_some() && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First));
+        if (self.pinned() || first_pick) && effective != asked {
             // A whole-title resume can resolve to a different disc in this cut.
             // A different copy of the same disc is still a substitution.
             let fixed = self.job.as_ref().and_then(|job| job.sent.as_ref())
@@ -734,7 +848,20 @@ impl Play {
         // A start or retry can choose a different original. Check it before
         // adopting the session, refreshing a URL or asking the pages to dress it.
         let selected = list(&self.watch["versions"]).iter().find(|f| id(&f["file_id"]) == effective);
+        let protected = self.p7() || p7::known(&self.file, &plan["source"])
+            || selected.is_some_and(|f| p7::known(f, &Value::Null));
+        if protected && (asked.is_empty() || effective != asked) {
+            return self.reject_file(desk, now, &plan)
+        }
         let changed = !effective.is_empty() && effective != asked;
+        // An original carries every stream. A stale plan's default must
+        // never replace the local selection on the new player order.
+        let wanted = if changed {
+            selected.and_then(|f| pick::same_sound(&self.file, f, self.sound))
+        } else { self.sound };
+        if self.sound.is_some() && wanted.is_none() {
+            return self.reject_file(desk, now, &plan)
+        }
         // Switching asks for an exact copy, including when restoring the old
         // one. A new copy without a Watch entry has no usable track map.
         if (self.order.is_some() && effective.is_empty())
@@ -767,6 +894,7 @@ impl Play {
                 self.move_to(((local.unwrap_or_default() - rewind).max(0.0) * 1000.0).round() as u64, now);
             }
         }
+        if protected && !self.check_p7(desk, now, &plan) { return }
         let Some(job) = &mut self.job else { return };
         if effective.is_empty() {
             // A legacy fallback is not confirmation of the negotiated original.
@@ -791,12 +919,7 @@ impl Play {
         if active.has(control::FEATURE) { self.control.start(desk, active.session(), now) }
         let file = active.file();
         if let Some(playing) = list(&self.watch["versions"]).iter().find(|f| id(&f["file_id"]) == file) {
-            if changed && !matches!(job.then, Then::First) {
-                // A track number belongs to one file. Use the accepted plan or
-                // match the old mix when an older server omits the selection.
-                self.sound = active.sound().filter(|&at| super::sound(playing, at).is_some())
-                    .or_else(|| pick::same_sound(&self.file, playing, self.sound));
-            }
+            if changed { self.sound = wanted.or_else(|| active.sound().filter(|&at| super::sound(playing, at).is_some())); }
             self.file = playing.clone();
         }
         if !self.who.temporary {
@@ -806,10 +929,14 @@ impl Play {
         // The server has only just heard where the film is.
         self.reported = now;
         match &job.then {
+            Then::Saved => unreachable!("a saved subtitle is staged before adoption"),
             Then::First => {
-                self.sound = active.sound();
+                self.sound = wanted.or_else(|| active.sound());
                 // Another file than the one asked for: the viewer's numbers mean nothing there.
-                if file != asked && matches!(self.pick, Pick::At(_)) { self.pick = Pick::Auto }
+                if file != asked && matches!(self.pick, Pick::At(_)) {
+                    self.pick = Pick::Off;
+                    self.subtitle_notice = Some(MANUAL_LOSS);
+                }
             }
             Then::NodeLost => {
                 // read-ahead validates size and ETag before publishing new bytes.
@@ -831,8 +958,9 @@ impl Play {
             Then::Again => self.renewed = Some(now),
             Then::Withdraw(_) => self.move_to(self.place(now), now),
             Then::Node(_) => desk.log(format!("the main server answered{}", if order::media(&self.way, &active.plan, self.sign_in).monitor_node { ", with a delivery node" } else { "" })),
-            Then::Switch { .. } => {
-                self.sound = active.sound();
+            Then::Switch { back, .. } => {
+                if !*back { self.open["choices"]["pinsVersion"] = true.into(); }
+                self.sound = wanted.or_else(|| active.sound());
                 self.move_to(self.place(now), now);
             }
         }
@@ -846,11 +974,16 @@ impl Play {
             && self.ordered_captions == order::caption_keys(&a.plan, &self.file)
             && match &self.pick {
                 Pick::Stored(pick) => self.subtitle.is_some() && pick.resolve(&a.plan, &self.file) == self.subtitle,
+                Pick::Selected { file, track } => self.subtitle.is_some()
+                    && track.follow(&self.ordered_captions, *file == a.file()) == self.subtitle,
                 Pick::Lost => false,
                 _ => true,
             })
     }
     fn dressed(&mut self, desk: &mut Desk, now: u64, message: &Value) {
+        if self.saving() || !message["savedRequest"].is_null() {
+            return self.saved_dressed(desk, now, message)
+        }
         let Some(job) = self.job.take_if(|j| j.dressing) else { return };
         self.dress = message["dress"].clone();
         let (first, back) = (matches!(job.then, Then::First), matches!(job.then, Then::Switch { back: true, .. }));
@@ -862,6 +995,7 @@ impl Play {
         }
         let Some(active) = &self.active else { return };
         let next = order::caption_keys(&active.plan, &self.file);
+        let had_subtitle = self.subtitle.is_some();
         self.subtitle = match &self.pick {
             Pick::Auto => num(&self.dress["subtitle"]).map(|n| n as i64).filter(|n| *n >= 0),
             Pick::Off | Pick::Lost => None,
@@ -873,7 +1007,7 @@ impl Play {
         if matches!(self.pick, Pick::Stored(_) | Pick::Lost) && self.subtitle.is_none() {
             self.pick = Pick::Off;
             desk.page(json!({"is":"storedLost","n":self.who.n,"pick":self.open["choices"]["storedSubtitle"]}));
-            self.stored_notice = true;
+            self.subtitle_notice = Some("Downloaded subtitle unavailable.");
         }
         // A matched choice now belongs to this original. Its next renewal
         // must follow this track, even if the previous original used a different ID.
@@ -881,7 +1015,13 @@ impl Play {
             if let Some(track) = next.into_iter().find(|c| Some(c.index()) == self.subtitle) {
                 self.pick = Pick::Selected { file: active.file(), track: Box::new(track) };
             } else if matches!(self.pick, Pick::At(_)) {
+                if !self.open["remote"].is_object() {
+                    self.subtitle_notice = Some(MANUAL_LOSS);
+                }
                 self.pick = Pick::Off;
+            } else if had_subtitle {
+                // Warn on the transition only. Keep the identity so it can return.
+                self.subtitle_notice = Some(MANUAL_LOSS);
             }
         }
         self.failed_meanwhile = None;
@@ -911,6 +1051,7 @@ impl Play {
         let away = matches!(said, Answer::Away(_) | Answer::Fault(_) | Answer::Moved | Answer::Gone);
         let why = match said { Answer::No { reason, .. } => reason, Answer::Fault(code) => code, Answer::Converted(_) => "not the original".into(), Answer::Away(_) => "no answer".into(), other => format!("{other:?}") };
         match job.then {
+            Then::Saved => self.saved_unavailable(desk, now),
             Then::First => {
                 desk.log(format!("no session: {why}"));
                 if away { self.leave(desk, now, Some(if why == "no answer" { "Playback failed. The server can't be reached." } else { FAILED })) } else if pick::is_4k(&self.file) { self.leave(desk, now, Some(NOT_ORIGINAL)) } else { self.cannot(desk, now) }
@@ -940,6 +1081,73 @@ impl Play {
 
     /// A film again, at the same place.
     pub fn order_again(&mut self, desk: &mut Desk, now: u64) { self.move_to(self.place(now), now); self.due = Some(now); self.tick(desk, now) }
+    fn project(&self, desk: &Desk, now: u64, target: Target<'_>) -> Mount {
+        let auto_next = self.extras["plays_on"].as_bool().map(|on| on && self.hold(desk, now).is_none());
+        let mounted = order::caption_keys(&target.active.plan, &self.file);
+        let mut order = order::order(order::Parts {
+            id: target.id, way: &self.way, active: target.active, file: &self.file, dress: target.dress,
+            extras: &self.extras, kept: &desk.kept, opening: &self.open, at_ms: target.at_ms,
+            sound: self.sound, subtitle: target.subtitle, sign_in: self.sign_in, auto_next,
+        });
+        order.local_p81 = self.local_p81(desk, &target.active.plan);
+        if Parts::of(&self.watch, &self.file).is_some_and(|p| !p.last()) {
+            order.next = None;
+            order.up_next = None;
+        }
+        let file = id(&self.file["file_id"]);
+        let primary = order.selected_subtitle.as_deref().and_then(order::number);
+        let before = self.paired;
+        let mut pair = None;
+        let mut notice = self.subtitle_notice;
+        (order.secondary_candidates, order.embedded_primaries) = order::candidates(&mounted);
+        order.embedded_secondaries = order.embedded_primaries.iter().map(|t| t.id.clone()).collect();
+        if !order.secondary_candidates.is_empty() || !order.embedded_secondaries.is_empty() {
+            order.secondary_settings = order::upper_settings(&self.file, &mounted, &self.upper);
+        }
+        if file == self.ordered_file {
+            pair = before.and_then(|pair| if target.saved {
+                pair.with_saved(&self.ordered_captions, &mounted, primary?)
+            } else { pair.follow(&self.ordered_captions, &mounted, primary) });
+            order.secondary_subtitle = pair.map(order::Pair::id);
+            if before.is_some() && pair.is_none() && primary.is_some() {
+                notice = Some(SECOND_LOST);
+            }
+        } else if notice == Some(SECOND_LOST) {
+            notice = None;
+        }
+        // An audio change or a retry can replace this order before any picture.
+        // Keep the explanation until the order that actually starts acknowledges it.
+        if notice == Some(SECOND_LOST) {
+            if primary.is_some() && pair.is_none() {
+                order.subtitle_notice = Some(SECOND_LOST.into());
+            } else {
+                notice = None;
+            }
+        } else if primary.is_some() {
+            notice = None;
+        } else if let Some(notice) = notice {
+            order.loading = vec![format!("{notice} Subtitles are off.")];
+            order.subtitle_notice = Some(format!("{notice}\nSubtitles are off."));
+        }
+        if self.caption_order(&order) { order.caption_tools = Some(preview::Preview::default().home()); }
+        Mount { order, captions: mounted, pair, notice, primary }
+    }
+
+    fn mount(&mut self, next: Mount) {
+        self.phone_audio = Default::default();
+        self.order_id = next.order.id.clone();
+        self.ordered_file = id(&self.file["file_id"]);
+        self.ordered_captions = next.captions;
+        self.paired = next.pair;
+        self.subtitle_notice = next.notice;
+        // A rejected track was never mounted. A player echo of Off must not
+        // overwrite the viewer's saved choice.
+        self.subtitle = next.primary;
+        self.node_renewed = None;
+        if next.order.caption_tools.is_some() { self.preview.home(); }
+        self.order = Some(next.order);
+    }
+
     fn send_order(&mut self, desk: &mut Desk, now: u64) {
         self.due = None;
         if let Some(at) = self.item_seek.take() {
@@ -947,6 +1155,7 @@ impl Play {
             if self.over { return }
             if self.job.is_some() { return self.work(desk, now) }
         }
+        self.retire_captions(desk);
         let Some(active) = &self.active else { return };
         if self.order.is_some() { self.order_id = name() }
         if let Some(r) = &mut self.recovery {
@@ -957,30 +1166,16 @@ impl Play {
         }
         self.started = false;
         if self.state == State::Paused { self.pause_request.get_or_insert(true); }
-        let auto_next = self.extras["plays_on"].as_bool().map(|on| on && self.hold(desk, now).is_none());
-        let mounted = order::caption_keys(&active.plan, &self.file);
-        let mut order = order::order(order::Parts {
-            id: &self.order_id, way: &self.way, active, file: &self.file, dress: &self.dress, extras: &self.extras, kept: &desk.kept, opening: &self.open, at_ms: self.at_ms,
-            sound: self.sound, subtitle: self.subtitle, sign_in: self.sign_in, auto_next,
+        let mut next = self.project(desk, now, Target {
+            id: &self.order_id, active, dress: &self.dress, at_ms: self.at_ms,
+            subtitle: self.subtitle, saved: false,
         });
-        if Parts::of(&self.watch, &self.file).is_some_and(|p| !p.last()) {
-            order.next = None;
-            order.up_next = None;
-        }
         if let Some(seek) = self.pending_seek.take() {
-            order.start_ms = seek.target.min(order.duration_ms.unwrap_or(u64::MAX));
-            self.move_to(order.start_ms, now);
+            next.order.start_ms = seek.target.min(next.order.duration_ms.unwrap_or(u64::MAX));
+            self.move_to(next.order.start_ms, now);
         }
-        self.ordered_file = id(&self.file["file_id"]);
-        self.ordered_captions = mounted;
-        if std::mem::take(&mut self.stored_notice) && matches!(self.pick, Pick::Off) {
-            order.loading = vec!["Downloaded subtitle unavailable. Subtitles are off.".into()];
-        }
-        // A rejected track was never mounted. A player echo of Off must not
-        // overwrite the viewer's saved choice.
-        self.subtitle = order.selected_subtitle.as_deref().and_then(order::number);
-        self.node_renewed = None;
-        self.order = Some(order.clone());
+        let order = next.order.clone();
+        self.mount(next);
         desk.player(Command::Play { order: Box::new(order) });
         // The player keeps this until the first picture.
         if self.wants_pause() { desk.player(Command::Pause) }
@@ -997,7 +1192,10 @@ impl Play {
             // Before the first picture the player has no place of its own, nor always for a film that failed.
             Event::Failed { order_id, at_ms, .. } => (Some(order_id), Some(*at_ms).filter(|at| *at > 0)),
             Event::Progress { order_id, at_ms, .. } | Event::Wanted { order_id, at_ms, .. } | Event::Ended { order_id, at_ms } => (Some(order_id), Some(*at_ms).filter(|at| self.started || *at > 0)),
-            Event::Tracks { order_id, .. } | Event::SubtitleTiming { order_id, .. } => (Some(order_id), None),
+            Event::Tracks { order_id, .. } | Event::SubtitleTiming { order_id, .. }
+            | Event::CaptionTool { order_id, .. } | Event::CaptionDismissed { order_id, .. }
+            | Event::SavedResponse { order_id, .. }
+            | Event::SecondaryAdjustment { order_id, .. } => (Some(order_id), None),
         };
         // Something the last film still had to say.
         if order.is_some_and(|o| *o != self.order_id) { return }
@@ -1036,14 +1234,38 @@ impl Play {
         } else if let Some(at) = at { self.move_to(at, now) }
         match event {
             Event::Closing { .. } => { desk.log("the player closes"); let at = self.seconds(now); self.finish(desk, now, Player::Gone); self.tell(desk, "back", at, None, 0) }
+            Event::CaptionTool { epoch, revision, row, at_ms, .. } =>
+                self.caption_press(desk, *epoch, *revision, *row, *at_ms),
+            Event::CaptionDismissed { epoch, .. } => self.caption_dismissed(desk, now, *epoch),
+            Event::SavedResponse { epoch, replacement, accepted, .. } =>
+                self.saved_response(desk, now, *epoch, replacement, *accepted),
             Event::SubtitleTiming { ms, .. } => desk.out.push_back(Out::Setting("player.subtitle_sync_ms", (*ms).into())),
-            Event::Tracks { audio, subtitle, .. } => {
+            Event::SecondaryAdjustment { subtitle, secondary_subtitle, delay_ms, style, .. } => {
+                if !self.started || self.ended || self.advancing || self.active.is_none() || self.order.is_none()
+                    || self.ordered_file != id(&self.file["file_id"]) || self.busy() { return }
+                let Some(pair) = order::Pair::reported(&self.ordered_captions, self.subtitle,
+                    Some(subtitle), Some(secondary_subtitle)) else { return };
+                if self.paired != Some(pair) { return }
+                let Some(key) = pair.upper_key(&self.file, &self.ordered_captions) else { return };
+                // A change can seed a later replacement of this play, but
+                // only the runtime may store it for a still-current viewer.
+                let mut edit = json!({"is":"upperPrefs", "n":self.who.n, "key":key});
+                if let Some(ms) = delay_ms { edit["delay_ms"] = json!(ms); }
+                if let Some(style) = style { edit["style"] = json!(style); }
+                if self.upper.edit(&edit).is_some() && self.retain_upper { desk.page(edit); }
+            }
+            Event::Tracks { audio, subtitle, secondary_subtitle, .. } => {
                 if self.order.is_some() && self.ordered_file == id(&self.file["file_id"])
-                    && !self.job.as_ref().is_some_and(|j| j.dressing) && self.due.is_none() {
-                    self.tracks(desk, audio.as_deref(), subtitle.as_deref());
+                    && (self.saving() || !self.job.as_ref().is_some_and(|j| j.dressing)) && self.due.is_none() {
+                    let sound = audio.as_deref().filter(|a| a.starts_with('a'))
+                        .filter(|a| !order::number(a).is_some_and(|at| self.phone_audio.superseded(at)));
+                    self.tracks(desk, sound, subtitle.as_deref());
+                    self.paired = order::Pair::reported(&self.ordered_captions, self.subtitle,
+                        subtitle.as_deref(), secondary_subtitle.as_deref());
                 }
             }
             Event::Started { .. } => {
+                self.subtitle_notice = None;
                 (self.started, self.state) = (true, State::Playing);
                 self.confirmed_pause.get_or_insert(false);
                 if !self.busy() {
@@ -1085,13 +1307,26 @@ impl Play {
             Event::Failed { why, .. } => { desk.log(format!("failed: {why:?}")); self.failed(desk, now, *why) }
         }
     }
+    pub(super) fn secondary_subtitle(&self) -> Option<String> { self.paired.map(order::Pair::id) }
+
     // A missing manual track can return on renewal. Explicit Off cancels that choice.
-    pub(super) fn subtitles_off(&mut self) { self.pick = Pick::Off }
+    pub(super) fn subtitles_off(&mut self, desk: &mut Desk) {
+        self.paired = None;
+        self.pick = Pick::Off;
+        self.subtitle_notice = None;
+        if self.order.as_mut().and_then(|o| o.subtitle_notice.take()).is_some()
+            || self.started && self.order.as_ref().is_some_and(|o| o.caption_tools.is_some()) {
+            // The player may already have a notice or a live preview.
+            desk.player(Command::Tracks { order_id: self.order_id.clone(), audio: None, subtitle: None, secondary_subtitle: None });
+        }
+    }
     /// A pick in the player is remembered for the series.
     pub fn tracks(&mut self, desk: &mut Desk, audio: Option<&str>, subtitle: Option<&str>) {
         if let Some(at) = audio.and_then(order::number).filter(|at| Some(*at) != self.sound) {
-            self.sound = Some(at);
-            if let Some(track) = sound(&self.file, at) { desk.page(json!({ "is": "sound", "n": self.who.n, "track": track, "index": at })) }
+            if let Some((row, track)) = pick::audio_row(&self.file, at) {
+                self.sound = Some(at);
+                desk.page(json!({ "is": "sound", "n": self.who.n, "track": track, "index": at, "ordinal": row }))
+            }
         }
         let at = subtitle.and_then(order::number);
         if at != self.subtitle {
@@ -1105,13 +1340,20 @@ impl Play {
                 }
             };
             self.subtitle = at;
+            self.paired = None;
+            self.subtitle_notice = None;
             desk.page(json!({ "is": "subtitle", "n": self.who.n, "track": track }));
         }
     }
     pub fn inventory(&self) -> &[Value] { self.active.as_ref().map_or(&[], |a| list(&a.plan["subtitle"]["inventory"])) }
 
     fn clear_recovery(&mut self, desk: &mut Desk) {
-        if let Some(r) = self.recovery.take() { r.show(desk, "clear") }
+        if let Some(r) = self.recovery.take() {
+            // A gone session or rejected plan may already have a DELETE
+            // pending, even when there is no longer an active player.
+            desk.bound_recovery_stops(self.who.n);
+            r.show(desk, "clear")
+        }
     }
 
     fn retry(&mut self, desk: &mut Desk, generation: &Value) {
@@ -1145,7 +1387,7 @@ impl Play {
         let repeat = self.recovery.is_some() || self.restarted.is_some_and(|at| now - at < SAME_PROBLEM);
         self.restarted = Some(now);
         if self.recovery.is_none() {
-            let r = Recovery { n: self.who.n, order: self.order_id.clone(), generation: name(), state: "reconnecting", retries: 0, awaiting_picture: false };
+            let r = Recovery { n: self.who.n, origin: self.order_id.clone(), order: self.order_id.clone(), generation: name(), state: "reconnecting", retries: 0, awaiting_picture: false };
             r.show(desk, r.state);
             self.recovery = Some(r);
             self.pause_request.get_or_insert(self.confirmed_pause.unwrap_or(self.state == State::Paused));
@@ -1181,6 +1423,12 @@ impl Play {
     /// Before the first picture a delivery node that can't be reached looks like a file that can't be played, so the main
     /// server is asked for the same file, once.
     fn failed(&mut self, desk: &mut Desk, now: u64, why: Failure) {
+        // A failed native Load may surface as a generic transport failure.
+        // Never replan it into an automatic conversion or an unarmed retry.
+        if self.p7() && (p7::failed() || matches!(why, Failure::Media | Failure::Decoder | Failure::Player)
+            && (self.open.get("localP81").is_some() || !p7::kept())) {
+            return self.p7_failed(desk, now)
+        }
         if !self.started && why == Failure::Network && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::NodeLost)) {
             self.failed_meanwhile = Some((self.order_id.clone(), why));
             return
@@ -1253,15 +1501,19 @@ impl Play {
     }
     fn advance(&mut self, desk: &mut Desk, now: u64, at: f64, count: u64) {
         self.advancing = true;
-        self.finish(desk, now, Player::Waits);
+        // A server advance and a fresh Watch may outlive the native handover.
+        // Leave the cancellable loading panel reachable throughout.
+        let player = if yes(&self.open["shuffle"]) { Player::Stops } else { Player::Waits };
+        self.finish(desk, now, player);
         self.tell(desk, "next", at, None, count);
     }
     fn go(&mut self, desk: &mut Desk, now: u64, go: Go) {
         let hold = self.hold(desk, now).or_else(|| (self.extras["plays_on"] == false).then_some(("Choose Next to go on to the next episode.", None)));
         let (next, count, at) = (self.extras["next"].is_object(), num(&self.open["count"]).unwrap_or(0.0) as u64 + 1, self.seconds(now));
         match go {
-            Go::End if hold.is_none() && next => self.advance(desk, now, at, count),
+            Go::End if hold.is_none() && next && (self.started || !yes(&self.open["shuffle"])) => self.advance(desk, now, at, count),
             Go::End => { self.finish(desk, now, Player::Stops); self.tell(desk, "ended", at, hold.filter(|_| next).and_then(|h| h.1), 0) }
+            Go::Next(_) if yes(&self.open["shuffle"]) && !self.started => self.refuse(desk, "Wait for playback to start."),
             Go::Next(true) if hold.is_some() => self.refuse(desk, hold.expect("checked").0),
             Go::Next(_) if !next => self.refuse(desk, "There's no next episode."),
             Go::Next(auto) => {
@@ -1276,49 +1528,67 @@ impl Play {
     /// What a phone's Next asks for.
     pub fn next(&mut self) -> bool { if self.extras["next"].is_object() { self.wish = Some((Go::Next(false), self.order_id.clone())); true } else { false } }
     /// Another file at the same place, in a session of its own.
-    pub fn switch(&mut self, desk: &mut Desk, now: u64, file: Value) {
-        if self.converting() { return self.refuse(desk, "Choose another version from the title page.") }
+    pub fn switch(&mut self, desk: &mut Desk, now: u64, file: Value) -> Result<(), &'static str> {
+        if self.in_room() { return Err("The room uses one shared version.") }
+        if self.converting() || self.open.get("localP81").is_some() { return Err("Choose another version from the title page.") }
+        let matched = pick::same_sound(&self.file, &file, self.sound);
+        if self.sound.is_some() && matched.is_none() { return Err(super::phone::NO_MIX) }
         self.clear_recovery(desk);
         self.move_to(self.place(now), now);
         self.control.close(desk);
         if let Some(mut active) = self.active.take() { desk.stop(&self.who, &mut active, self.at_ms as f64 / 1000.0, now) }
         let was = Box::new(Was { file: std::mem::replace(&mut self.file, file), sound: self.sound });
-        self.sound = pick::same_sound(&was.file, &self.file, was.sound);
-        self.begin(Ask::Start, Then::Switch { was, back: false }, now)
+        self.sound = matched;
+        self.begin(Ask::Start, Then::Switch { was, back: false }, now);
+        Ok(())
     }
 
     fn converting(&self) -> bool { yes(&self.open["convert"]) }
 
     fn offer(&mut self, desk: &mut Desk, now: u64) {
+        if self.p7() { return self.p7_failed(desk, now) }
         if self.converting() || self.who.temporary || self.open["remote"].is_object()
             || !transcode::allowed(&self.file, &desk.kept) || Parts::of(&self.watch, &self.file).is_some() {
             return self.cannot(desk, now)
         }
         let at = self.seconds(now);
         self.finish(desk, now, Player::Stops);
-        desk.page(json!({"is":"over","n":self.who.n,"how":if pick::is_4k(&self.file) { "back" } else { "cannot" },"at":at,
+        desk.page(json!({"is":"over","n":self.who.n,"how":if self.in_room() { "local" } else if pick::is_4k(&self.file) { "back" } else { "cannot" },"at":at,
             "offerConversion":id(&self.file["file_id"])}));
     }
 
     /// Not for this player: the pages say what the file is.
     fn cannot(&mut self, desk: &mut Desk, now: u64) { let at = self.seconds(now); self.finish(desk, now, Player::Stops); self.tell(desk, "cannot", at, None, 0) }
-    pub fn leave(&mut self, desk: &mut Desk, now: u64, notice: Option<&str>) { let at = self.at_ms as f64 / 1000.0; self.finish(desk, now, Player::Stops); self.tell(desk, "back", at, notice, 0) }
+    pub(super) fn stop_requested(&mut self, desk: &mut Desk, now: u64) {
+        // A group stop need not produce a final Closing event on the guest.
+        // Persist the same bounded clock we just reported to the room.
+        if self.in_room() { self.move_to(self.place(now), now) }
+        if !yes(&self.open["shuffle"]) { return self.leave(desk, now, None) }
+        let at = self.seconds(now);
+        self.finish(desk, now, Player::Stops);
+        self.tell(desk, "stop", at, None, 0);
+    }
+    pub fn leave(&mut self, desk: &mut Desk, now: u64, notice: Option<&str>) { let at = self.at_ms as f64 / 1000.0; self.finish(desk, now, Player::Stops); self.tell(desk, if self.in_room() { "local" } else { "back" }, at, notice, 0) }
     /// Ends Silo's session, once, with the last place.
     fn finish(&mut self, desk: &mut Desk, now: u64, player: Player) {
         if std::mem::replace(&mut self.over, true) { return }
+        self.retire_captions(desk);
         // Back also removes the job's timer. Bound the outstanding start
         // and any expired copy together while the original run can clean up.
         if let Some(job) = self.job.as_ref().filter(|j| self.recovery.is_some() && matches!(j.ask, Ask::Start)) {
             if let Some(id) = job.asking { desk.retire_request(id, &job.attempt) }
         }
-        let cleanup_until = (self.recovery.is_some() && matches!(player, Player::Gone))
-            .then(|| now.saturating_add(super::desk::STOP_BUDGET));
+        let cleanup_until = self.recovery.as_ref().map(|_| now.saturating_add(super::desk::STOP_BUDGET));
         self.clear_recovery(desk);
         desk.finished(self.who.n);
-        match player { Player::Stops => desk.player(Command::Stop), Player::Waits => desk.close_at = Some(now + HANDOVER), Player::Gone => {} }
+        let reader = match player {
+            Player::Stops => desk.stop_player(),
+            Player::Waits => { desk.close_at = Some(now + HANDOVER); None }
+            Player::Gone => None,
+        };
         self.control.close(desk);
         if let Some(mut active) = self.active.take() {
-            desk.stop_until(&self.who, &mut active, self.at_ms as f64 / 1000.0, now, cleanup_until)
+            desk.stop_until(&self.who, &mut active, self.at_ms as f64 / 1000.0, now, cleanup_until, reader)
         }
     }
     fn tell(&self, desk: &mut Desk, how: &str, at: f64, notice: Option<&str>, count: u64) {

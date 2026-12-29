@@ -201,7 +201,7 @@
   "settings.playback.direct_play.copy": "Az Automatikus az eredeti fájlt játssza le, ha a TV képes rá; különben a Plex-szerver konvertálja. A Kikapcsolva mindig konvertál. A Kényszerített minden ellenőrzést kihagy: csak hibaelhárításhoz.",
   "settings.playback.hdr_overlay.copy": "A lejátszó kezelőszerveinek és feliratainak fényereje HDR és Dolby Vision tartalomnál, amikor a TV jóval világosabban jeleníti meg őket. Csökkentse, ha vakítanak. A 100% változatlanul hagyja őket.",
   "settings.playback.next_episode.copy": "A „Visszaszámlálás” beállítás a stáblista kezdetén megjeleníti a Következő epizód gombot. „A stáblista után” esetén a stáblista végigfut, majd elindul a következő epizód. A „Ki” beállítás ehelyett bezárja a lejátszót.",
-  "settings.playback.deck_press.copy": "„Részletek megnyitása”: a Megtekintés folytatása sor kártyáján az OK a film adatlapját nyitja meg, epizódnál a sorozatét. „Lejátszás”: azonnal elindítja vagy folytatja a lejátszást. Az OK nyomva tartásával nyíló kártyamenü mindig tartalmazza a másik lehetőséget.",
+  "settings.playback.deck_press.copy": "A Megtekintés folytatása sorban az OK a „Részletek megnyitása” esetén a film vagy sorozat adatlapját nyitja meg. A „Lejátszás” elindítja vagy folytatja a videót. A másik művelet az OK nyomva tartásával megnyíló menüben van.",
   "settings.playback.skip_interval.copy": "Mekkorát ugrik a lejátszó a Bal vagy Jobb gomb egy megnyomására.",
   "settings.playback.enable_force": "Kényszerítés",
   "settings.playback.force_question": "Kényszeríti a közvetlen lejátszást?",

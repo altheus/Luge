@@ -29,6 +29,8 @@ const MAX_PIXELS: usize = 3840 * 2160;
 const MAX_REGIONS: usize = 64;
 
 mod aligns;
+mod upper;
+pub(super) use upper::UpperRenderer;
 mod events;
 mod font_names;
 mod pool;
@@ -508,6 +510,26 @@ fn log_scale_change(change: &scale::Change) {
         load.rate,
         load.target_ms,
     ));
+}
+
+#[cfg(test)]
+pub(super) fn with_busy_primary_for_test<T>(read: impl FnOnce() -> T) -> T {
+    let _busy = runtime().mailbox.lock().unwrap_or_else(|e| e.into_inner());
+    read()
+}
+
+/// No active lines is a valid picture. Only a fault for this exact source
+/// can disqualify an embedded primary.
+/// A busy mailbox cannot prove a healthy primary. Retry on the next poll.
+pub(super) fn source_failed(id: u64) -> Option<bool> {
+    let r = runtime();
+    let mailbox = match r.mailbox.try_lock() {
+        Ok(m) => m,
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+        Err(std::sync::TryLockError::Poisoned(_)) => return Some(true),
+    };
+    Some(mailbox.published.as_ref().is_some_and(|p|
+        p.epoch == r.epoch.load(Ordering::Acquire) && p.frame.source_id == id && p.frame.error.is_some()))
 }
 
 /// MAIN THREAD: the alignment classes (bottom, middle, top) of the cues active in the frame

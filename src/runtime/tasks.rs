@@ -42,7 +42,7 @@ impl Spawner {
 pub(crate) struct Tasks {
     pub spawner: Spawner,
     ready: mpsc::Receiver<u64>,
-    waiting: BTreeMap<u64, Job>,
+    waiting: BTreeMap<u64, (Job, Waker)>,
 }
 
 impl Default for Tasks {
@@ -58,11 +58,17 @@ impl Tasks {
     /// No borrow of a task map may survive into a poll, since jobs can start jobs.
     pub fn drain(&mut self) {
         while let Ok(id) = self.ready.try_recv() {
-            let job = self.waiting.remove(&id).or_else(|| self.spawner.new.borrow_mut().remove(&id));
-            let Some(mut job) = job else { continue };
-            let wake = Waker::from(Arc::new(Ready { id, queue: self.spawner.ready.clone() }));
+            // Shared::wait deduplicates by waker identity. A task waiting on
+            // two clocks must reuse the same waker when either one fires.
+            let (mut job, wake) = match self.waiting.remove(&id) {
+                Some(registered) => registered,
+                None => {
+                    let Some(job) = self.spawner.new.borrow_mut().remove(&id) else { continue };
+                    (job, Waker::from(Arc::new(Ready { id, queue: self.spawner.ready.clone() })))
+                }
+            };
             if job.as_mut().poll(&mut Context::from_waker(&wake)).is_pending() {
-                self.waiting.insert(id, job);
+                self.waiting.insert(id, (job, wake));
             }
         }
     }
@@ -87,6 +93,13 @@ impl<T> Default for Shared<T> {
     fn default() -> Self { Self(Rc::new(RefCell::new(State::Pending(vec![])))) }
 }
 impl<T> Shared<T> {
+    pub fn ready(&self) -> Option<T> where T: Clone {
+        match &*self.0.borrow() {
+            State::Done(value) => Some(value.clone()),
+            State::Pending(_) => None,
+        }
+    }
+
     pub fn same(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
 
     pub fn finish(&self, value: T) {
@@ -112,6 +125,32 @@ impl<T> Shared<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn simultaneous_timers_keep_one_registration_per_waiting_task() {
+        let mut tasks = Tasks::default();
+        let reply = Shared::<()>::default();
+        let last = reply.clone();
+        let count = Rc::new(Cell::new(0));
+        let seen = count.clone();
+        tasks.spawner.spawn(async move {
+            let mut answer = std::pin::pin!(last.wait());
+            poll_fn(|cx| {
+                seen.set(seen.get() + 1);
+                // A faster clock gets polled alongside a longer pending read.
+                if seen.get() < 9 { cx.waker().wake_by_ref() }
+                answer.as_mut().poll(cx)
+            }).await;
+        });
+        tasks.drain();
+        assert_eq!(count.get(), 9);
+        let registrations = match &*reply.0.borrow() { State::Pending(waiters) => waiters.len(), _ => unreachable!() };
+        assert_eq!(registrations, 1);
+        reply.finish(());
+        tasks.drain();
+        assert_eq!(count.get(), 10);
+        assert!(tasks.waiting.is_empty());
+    }
+
     #[test]
     fn callbacks_run_after_the_event_and_share_a_completed_value() {
         let mut tasks = Tasks::default();

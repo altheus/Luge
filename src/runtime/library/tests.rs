@@ -57,6 +57,21 @@ fn widths() -> Value {
 }
 
 #[test]
+fn grouped_episodes_use_only_a_confirmed_portrait_beside_the_still() {
+    let mut row = json!({"type":"episode","content_id":"e","still_url":"/still","poster_url":"/series"});
+    for flag in [Value::Null, json!(true), json!(false)] {
+        row["poster_is_episode_still"] = flag.clone();
+        let card = catalog_card(&row);
+        assert_eq!(card["PosterUrl"], "/still");
+        assert_eq!(card["EpisodePosterUrl"].as_str(), (flag == false).then_some("/series"));
+    }
+    row["season_poster_url"] = "/season".into();
+    assert_eq!(catalog_card(&row)["EpisodePosterUrl"], "/season");
+    row["series_poster_url"] = "/show".into();
+    assert_eq!(catalog_card(&row)["EpisodePosterUrl"], "/show");
+}
+
+#[test]
 fn typed_cards_keep_season_zero_span_art_and_progress_provenance() {
     let card = catalog_card(&json!({
         "type":"EPISODE", "content_id":0, "id":"other", "title":"", "series_id":8,
@@ -278,6 +293,40 @@ fn browse_post_keeps_boolean_facets_and_collection_order_has_no_sort() {
         assert!(body.is_none());
         (200, json!({"items":[]}))
     }).unwrap();
+}
+
+#[test]
+fn collection_sort_round_trips_source_and_clears_the_viewer_override() {
+    let (api,mut server) = fixture();
+    for kind in ["library","user"] {
+        let scope = json!({"collectionId":"a/b","source":format!("{kind}_collection")});
+        for field in ["title","collection"] {
+            let mut written = false;
+            server.drive(api.save_collection_sort(&scope,field,"desc"), |method,path,body| {
+                if method == "GET" {
+                    assert_eq!(path,"/collections/capabilities");
+                    return (200,json!({"allowed":true,"collection_sort_preferences":true,"sort_preference_kinds":[kind]}))
+                }
+                written = true;
+                if field == "collection" {
+                    assert_eq!(method,"DELETE");
+                    assert_eq!(path,format!("/collections/sort-preference?collection_kind={kind}&collection_id=a%2Fb"));
+                    (204,Value::Null)
+                } else {
+                    assert_eq!((method,path),("PUT","/collections/sort-preference"));
+                    assert_eq!(body.unwrap(),json!({"collection_id":"a/b","collection_kind":kind,"field":"title","order":"desc"}));
+                    (200,json!({}))
+                }
+            }).unwrap();
+            assert!(written);
+        }
+        assert!(server.drive(api.save_collection_sort(&scope,"title","asc"), |method,_,_| {
+            assert_eq!(method,"GET");
+            (200,json!({"allowed":false}))
+        }).is_err());
+    }
+    let page = catalog_page(&json!({"items":[],"effective_sort":{"field":"title","order":"desc"}}),None,None).unwrap();
+    assert_eq!(page["effectiveSort"],json!({"field":"title","order":"desc"}));
 }
 
 #[test]

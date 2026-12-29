@@ -18,6 +18,7 @@ pub(crate) fn catalog_page(data: &Value, library: Option<&str>, cursor: Option<&
         .filter(|item| nonempty(&item["Id"]).is_some()).collect();
     let mut result = json!({});
     result["items"] = in_library(Value::Array(items), library);
+    if let Some(sort) = data.get("effective_sort") { result["effectiveSort"] = sort.clone(); }
     if let Some(next) = next { result["nextCursor"] = next.into(); }
     Ok(result)
 }
@@ -164,9 +165,35 @@ impl Library {
 
     pub(crate) async fn get_collection_items_page(&self, collection: &Value, cursor: Option<&str>) -> Result<Value> {
         let mut params = Params::default();
-        params.add("source", "user_collection");
+        params.add("source", collection["source"].as_str().unwrap_or("user_collection"));
         params.add("collection_id", key(&collection["id"]));
         self.listing("/catalog", params, cursor, None).await
+    }
+
+    pub(crate) async fn save_collection_sort(&self, scope: &Value, field: &str, order: &str) -> Result<()> {
+        let kind = match key(&scope["source"]).as_str() {
+            "user_collection" => "user",
+            "library_collection" => "library",
+            _ => return Err(Error::invalid()),
+        };
+        let id = nonempty(&scope["collectionId"]).ok_or_else(Error::invalid)?;
+        let caps = self.get("/collections/capabilities").await?;
+        if caps["allowed"] != true || caps["collection_sort_preferences"] != true ||
+            !list(&caps["sort_preference_kinds"]).iter().any(|entry| entry == kind) {
+            return Err(Error::Plain("This profile can’t save a collection order."))
+        }
+        let path = "/collections/sort-preference";
+        let request = if field == "collection" {
+            let mut query = Params::default();
+            query.add("collection_kind",kind);
+            query.add("collection_id",id);
+            Request::write("DELETE",query.path(path),None)
+        } else {
+            let body = json!({"collection_kind":kind,"collection_id":id,"field":field,"order":order});
+            Request::write("PUT",path,Some(&body))
+        };
+        self.client.request(&self.who,request).await?;
+        Ok(())
     }
 
     pub(crate) async fn get_section_browse_page(&self, row: &Value, cursor: Option<&str>) -> Result<Value> {
