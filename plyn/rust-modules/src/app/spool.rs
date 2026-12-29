@@ -1159,7 +1159,8 @@ impl Spool {
         let App { player, adapters, runtime, .. } = &mut *app;
         let (ps, pa) = (&mut player.session, &mut adapters.player);
         let Some(item) = runtime.metadata_view().playing().cloned() else { return };
-        let sound = audio.map(|name| silo::sound_to_play(ps, order, &item, name));
+        let request = if self.pages.is_some() { silo::MixRequest::Exact } else { silo::MixRequest::Compatible };
+        let sound = audio.map(|name| silo::sound_to_play(ps, order, &item, name, request));
         let text = silo::subtitle_to_show(order, &item, subtitle);
         let commits = [
             sound.flatten().filter(|id| *id != plx_media::route::cur_audio_sid(ps)).and_then(|id| TrackCommit::audio_for_stream_id(&item, id)),

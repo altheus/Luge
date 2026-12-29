@@ -66,13 +66,22 @@ pub fn subtitle_to_show(order: &Order, item: &PlayingItem, name: Option<&str>) -
     (s.sidecar_renderable() || !s.external && embedded_subtitle_renderable(&s.codec)).then_some(id)
 }
 
-/// A live pick requests a particular track, never a compatible sibling.
-pub fn sound_to_play(ps: &super::PlaybackSession, order: &Order, item: &PlayingItem, name: &str) -> Option<i64> {
+/// Luge can save an acknowledged choice. The standalone player also accepts
+/// best-effort orders where the host expects to learn which mix actually plays.
+#[derive(Clone, Copy)]
+pub enum MixRequest { Exact, Compatible }
+
+pub fn sound_to_play(ps: &super::PlaybackSession, order: &Order, item: &PlayingItem,
+    name: &str, request: MixRequest) -> Option<i64> {
     let id = audio_id(order.audio.iter().position(|a| a.id == name)?);
     let wanted = item.audio.iter().position(|s| s.id == id)?;
     let track = &item.audio[wanted];
     if !super::decision::carrier_allows_pick(ps, &track.codec, track.channels, track.sampling_rate,
         track.has_dts_extension()) { return None }
+    if matches!(request, MixRequest::Compatible) && !order.keep_audio
+        && !super::decision::carrier_required(ps, &track.codec) {
+        return playable(&item.audio, wanted, &ps.attempt_caps()).map(|i| item.audio[i].id)
+    }
     playable(std::slice::from_ref(track), 0, &ps.attempt_caps()).map(|_| id)
 }
 

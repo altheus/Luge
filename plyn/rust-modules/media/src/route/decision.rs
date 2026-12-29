@@ -9045,9 +9045,13 @@ pub fn requires_normal_receiver_speed(ps: &PlaybackSession) -> bool {
 
 /// Use the same pure plan before a manual pick as after the commit.
 /// A refusal cannot replace the old stream or update track memory.
+pub(super) fn carrier_required(ps: &PlaybackSession, codec: &str) -> bool {
+    ps.receiver.requires(codec)
+}
+
 pub(super) fn carrier_allows_pick(ps: &PlaybackSession, codec: &str, channels: i64,
     sample_rate: i64, dts_extension: bool) -> bool {
-    !ps.receiver.requires(codec) || (1..=8).contains(&channels)
+    !carrier_required(ps, codec) || (1..=8).contains(&channels)
         && receiver_for_track(ps, codec, channels, sample_rate, dts_extension)
             .is_some_and(|p| p.declares_hbr_carrier())
 }

@@ -406,22 +406,25 @@ fn forced_live_picks_require_the_exact_carrier_before_track_memory_changes() {
 
 #[test]
 fn a_track_asked_for_in_the_middle_uses_the_specific_mix() {
+    use silo::MixRequest::{Compatible, Exact};
     let _serial = plx_base::testlock::serial();
     let mut order = order();
     order.audio.push(spool_handoff::Audio { id: "a3".into(), ordinal: 2, codec: "truehd".into(), channels: 6, language: "de".into(), ..Default::default() });
-    let asked = |ps: &PlaybackSession, name: &str| {
+    let asked = |ps: &PlaybackSession, name: &str, request| {
         let item = silo::plan(&order, &silo::Television { caps: &ps.attempt_caps(), dolby_vision: plx_os::devcaps::dv::DvCapability::Supported, dolby_vision_mode: Default::default() }).playing.unwrap();
-        silo::audio_name(&order, silo::sound_to_play(ps, &order, &item, name)?)
+        silo::audio_name(&order, silo::sound_to_play(ps, &order, &item, name, request)?)
     };
     {
         let _room = Room::new("tv_speaker", READY);
         let ps = play(&order);
-        assert_eq!(asked(&ps, "a1").as_deref(), Some("a1"), "decode the chosen mix without substitution");
-        assert_eq!(asked(&ps, "a3").as_deref(), Some("a3"), "decoded in here rather than another language");
-        assert_eq!(asked(&ps, "nothing"), None);
+        assert_eq!(asked(&ps, "a1", Exact).as_deref(), Some("a1"), "decode the chosen mix without substitution");
+        assert_eq!(asked(&ps, "a1", Compatible).as_deref(), Some("a2"), "standalone host allows a native sibling");
+        assert_eq!(asked(&ps, "a3", Exact).as_deref(), Some("a3"), "decode in the selected language");
+        assert_eq!(asked(&ps, "a3", Compatible).as_deref(), Some("a3"));
+        assert_eq!(asked(&ps, "nothing", Exact), None);
     }
     let _room = Room::new("external_arc", READY);
-    assert_eq!(asked(&play(&order), "a1").as_deref(), Some("a1"), "the receiver has");
+    assert_eq!(asked(&play(&order), "a1", Exact).as_deref(), Some("a1"), "the receiver has");
 }
 
 #[test]
