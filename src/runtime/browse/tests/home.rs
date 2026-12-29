@@ -173,6 +173,87 @@ fn same_viewer_newer_visit_wins_even_with_an_identical_route() {
 }
 
 #[test]
+fn undo_a_dismissal_refreshes_both_progress_rows_and_retires_the_earlier_refresh() {
+    let mut tv = Tv::new();
+    load(&mut tv);
+    let mut layout = layout();
+    layout["sections"].as_array_mut().unwrap().push(json!({
+        "id":"next","section_type":"next_up","title":"Next Up"}));
+    let mut next = episode("Following");
+    next["items"][0]["content_id"] = json!("next-episode");
+    tv.show("rails","home");
+    tv.answer("/home/layout",layout.clone());
+    tv.answer("/home/sections/cw/items",episode("First"));
+    tv.answer("/home/sections/next/items",next.clone());
+    tv.act("cardMenu",&[json!("cw"),json!("e")]);
+    tv.choose(0);
+    let removed = tv.fetch("/home/dismissals/continue_watching/e");
+    tv.f.answer(removed,204,Value::Null);
+    assert!(list(&tv.last("rails")["rows"]).is_empty());
+    let earlier = tv.fetch("/home/layout");
+    assert!(tv.app.ui.panel_is("Removed from Home"));
+    tv.choose(1);
+    let (undo, work) = tv.work(|w| matches!(w,Work::Fetch { method:"DELETE",.. }));
+    assert!(matches!(work,Work::Fetch { url,body,heads,.. } if url.ends_with("/home/dismissals/continue_watching/e")
+        && body.is_empty() && heads.contains("x-profile-id: one")));
+    tv.f.answer(undo,204,Value::Null);
+    tv.answer("/home/layout",layout);
+    tv.answer("/home/sections/cw/items",episode("Back"));
+    tv.answer("/home/sections/next/items",next);
+    assert_eq!(list(&tv.last("rails")["rows"]).len(),2);
+    tv.f.answer(earlier,200,json!({"sections":[]}));
+    assert!(tv.pages("rails").is_empty());
+}
+
+#[test]
+fn series_history_can_target_its_episode_only_and_a_viewer_switch_cancels_confirmation() {
+    let mut tv = Tv::new();
+    tv.show("grid","history");
+    tv.answer("/images/capabilities",json!({}));
+    tv.answer("/history?",json!({"items":[
+        {"content_id":"show","type":"series","title":"A","watch":{"media_item_id":"episode:1"}},
+        {"content_id":"other","type":"series","title":"B"},
+        {"content_id":"bad","type":"series","title":"C","watch":{"media_item_id":"bad"}}]}));
+    let p = tv.app.page().unwrap();
+    assert_eq!(tv.app.history_target(&p,"show").as_deref(),Some("episode:1"));
+    assert_eq!(tv.app.history_target(&p,"other"),None);
+    assert_eq!(tv.app.history_target(&p,"bad"),None);
+    tv.app.confirm_history(&p,"show","episode:1");
+    let revision = tv.app.ui.current_panel();
+    tv.switch();
+    tv.app.ui.choose(revision,1);
+    tv.drain();
+    assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch { method:"POST",.. })));
+}
+
+#[test]
+fn history_removal_is_confirmed_and_scoped_to_one_item_with_no_watch_write() {
+    let mut tv = Tv::new();
+    tv.show("grid","history");
+    tv.answer("/images/capabilities",json!({}));
+    tv.answer("/history?",episode("First"));
+    assert_eq!(tv.last("grid")["cards"][0]["hold"]["name"],"titleMenu");
+    for (choice,status) in [(0,0),(1,403),(1,204)] {
+        tv.act("titleMenu",&[json!("e")]);
+        let menu = tv.last("panel");
+        let n = list(&menu["lines"]).iter().position(|row| row["label"]=="Remove from History").unwrap();
+        tv.choose(n);
+        assert!(tv.app.ui.panel_is("Remove from History?"));
+        tv.choose(choice);
+        if choice==0 { continue }
+        let (post, work) = tv.work(|w| matches!(w,Work::Fetch { method:"POST",.. }));
+        let Work::Fetch { url,heads,body,.. } = work else { unreachable!() };
+        assert!(url.ends_with("/history/remove") && heads.contains("x-profile-id: one"));
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"targets":[{"content_id":"e","scope":"item"}]}));
+        tv.f.answer(post,status,Value::Null);
+    }
+    tv.answer("/history?",json!({"items":[]}));
+    assert!(list(&tv.last("grid")["cards"]).is_empty());
+    tv.drain();
+    assert!(tv.queue.iter().all(|(_,w)| !matches!(w,Work::Fetch { method:"PUT"|"DELETE"|"POST", .. }|Work::Silo {..})));
+}
+
+#[test]
 fn dismissal_restores_on_refusal_and_removes_from_cache_only_on_success() {
     let mut tv = Tv::new();
     load(&mut tv);

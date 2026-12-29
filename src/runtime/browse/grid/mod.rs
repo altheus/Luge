@@ -1,6 +1,7 @@
 use super::*;
 use crate::runtime::catalog::{browse::*, metadata};
 mod filters;
+mod history;
 mod read;
 mod render;
 

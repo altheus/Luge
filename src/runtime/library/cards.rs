@@ -111,6 +111,7 @@ pub(crate) fn catalog_card(row: &Value) -> Value {
     let id = if row["content_id"].is_null() { key(&row["id"]) } else { key(&row["content_id"]) };
     let mut card = json!({
         "Id":id, "Name":nonempty(&row["title"]).unwrap_or("Untitled"), "Type":name, "UserData":data,
+        "HistoryItemId":nonempty(&row["watch"]["media_item_id"]),
         "Genres":list(&row["genres"]).iter().filter_map(Value::as_str).collect::<Vec<_>>(),
         "NotInterested":state["not_interested"].as_bool(),
         "Resolution":row["overlay_summary"]["resolution"].as_str(),

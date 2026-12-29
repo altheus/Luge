@@ -198,6 +198,14 @@ impl Library {
         self.listing("/history", Params::default(), cursor, None).await
     }
 
+    pub(crate) async fn remove_history_item(&self, id: &str) -> Result<()> {
+        if id.trim().is_empty() { return Err(Error::invalid()) }
+        let body = json!({"targets":[{"content_id":id,"scope":"item"}]});
+        let request = Request::write("POST", "/history/remove", Some(&body)).without_replay();
+        self.client.request(&self.who, request).await?;
+        Ok(())
+    }
+
     pub(crate) async fn save_collection_sort(&self, scope: &Value, field: &str, order: &str) -> Result<()> {
         let kind = match key(&scope["source"]).as_str() {
             "user_collection" => "user",
@@ -361,6 +369,13 @@ impl Library {
             rows.push(result);
         }
         Ok(Value::Array(rows))
+    }
+
+    pub(crate) async fn undo_home_dismissal(&self, surface: &str, id: &str) -> Result<()> {
+        if id.is_empty() || !matches!(surface, "next_up" | "continue_watching") { return Err(Error::invalid()) }
+        let path = format!("{}/dismissals/{surface}/{}", rail_root(None), segment(id));
+        self.client.request(&self.who, Request::write("DELETE", path, None)).await?;
+        Ok(())
     }
 
     pub(crate) async fn dismiss_home_item(&self, surface: &str, id: &str, anchor: &str) -> Result<()> {

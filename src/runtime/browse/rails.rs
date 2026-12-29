@@ -334,9 +334,37 @@ impl Browse {
                 if this.current(&p) && error != Error::Changed {
                     this.ui.notice(&error.text(&format!("Couldn't remove this title from {title}.")));
                 }
+            } else if this.current(&p) && this.ui.at("rails","home") && this.ui.current_panel() == 0 {
+                let (app, page) = (this.clone(), p.clone());
+                this.ui.ask("Removed from Home", "Undo to bring it back without playing it again.", "Undo",
+                    move || app.undo_removal(&page, &action), "Done", false);
             }
             this.repaint_home(&p);
             if changed && this.current(&p) { let _ = this.load_rails(&p, "home").await; }
+        });
+    }
+
+    fn undo_removal(&self, p: &Page, action: &Value) {
+        if !self.current(p) || !self.ui.at("rails","home") || childs_app(p.who.fields()) { return }
+        let Ok(api) = self.ui.library(&p.who) else { return };
+        let (this,p,action) = (self.clone(),p.clone(),action.clone());
+        self.ui.spawn(async move {
+            if !this.current(&p) || !this.state.borrow().rails.actions.can_undo(p.who.fields(), &action) { return }
+            let result = api.undo_home_dismissal(text(&action["surface"]), text(&action["id"])).await;
+            if !this.live(&p) { return }
+            if let Err(error) = result {
+                if this.current(&p) { this.ui.notice(&error.text("Couldn’t undo the removal.")); }
+                return
+            }
+            this.state.borrow_mut().rails.actions.undo(p.who.fields(), &action);
+            this.outdate_home_rails(&p.who);
+            if this.ui.at("rails","home") {
+                if let Ok(page) = this.page() {
+                    if this.load_rails(&page, "home").await.is_err() && this.current(&page) {
+                        this.ui.notice("Restored. Open Home again to refresh.");
+                    }
+                }
+            }
         });
     }
 }

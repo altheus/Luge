@@ -262,6 +262,17 @@ impl Dismissals {
         }
     }
 
+    pub(crate) fn can_undo(&self, who: &Value, action: &Value) -> bool {
+        let key = (home_rails_key(who), text(&action["id"]).to_owned());
+        self.history.get(&key).is_some_and(|entry| entry.at.is_some() && action["ticket"] == entry.ticket)
+    }
+
+    pub(crate) fn undo(&mut self, who: &Value, action: &Value) {
+        if self.can_undo(who, action) {
+            self.history.remove(&(home_rails_key(who), text(&action["id"]).to_owned()));
+        }
+    }
+
     pub(crate) fn without_removed_since(&self, who: &Value, rows: &[Value], since: f64) -> Vec<Value> {
         let owner = home_rails_key(who);
         let removed: Vec<_> = self.history.iter().filter_map(|((key, _), entry)| {

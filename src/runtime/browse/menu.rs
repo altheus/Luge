@@ -14,7 +14,7 @@ impl Change {
     }
 }
 
-enum Choice { Together, Remove(String), Launch(Rc<dyn Fn()>), Change(Change) }
+enum Choice { Together, Remove(String), History(String), Launch(Rc<dyn Fn()>), Change(Change) }
 
 impl Browse {
     pub(super) fn title_menu(&self, id: &str) {
@@ -61,6 +61,10 @@ impl Browse {
         let seen = item["UserData"]["Played"] == true;
         lines.push(json!({"label":if seen { "Mark as Unwatched" } else { "Mark as Watched" }}));
         actions.push(Choice::Change(Change::Watched(!seen)));
+        if let Some(target) = self.history_target(p, text(&item["Id"])) {
+            lines.push(json!({"label":"Remove from History","more":true}));
+            actions.push(Choice::History(target));
+        }
         if let Some(launch) = launch {
             lines.push(json!({"label":"Play on Another Screen","more":true}));
             actions.push(Choice::Launch(launch));
@@ -82,6 +86,7 @@ impl Browse {
                 Some(Choice::Together) => crate::runtime::rooms::menu(&this.ui, item.clone(), json!({})),
                 Some(Choice::Launch(run)) => run(),
                 Some(Choice::Remove(title)) => { this.ui.close(); this.remove(&p, &item, title); }
+                Some(Choice::History(target)) => this.confirm_history(&p, text(&item["Id"]), target),
                 Some(Choice::Change(action)) => { this.ui.close(); this.change(&p, &item, *action); }
                 None => {}
             }

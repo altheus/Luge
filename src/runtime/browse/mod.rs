@@ -28,6 +28,7 @@ struct State {
     bar: bar::Bar,
     rails: rails::Rails,
     grids: HashMap<String, grid::Handle>,
+    removing_history: bool,
     search: grid::Search,
     pick: pick::Pick,
     requests: requests::Requests,
