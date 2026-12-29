@@ -1,0 +1,67 @@
+use super::*;
+use crate::runtime::account::access;
+
+fn open_editor(app: &Entry, f: &mut Fixture, id: &str, tags: bool) {
+    chooser(app,f,false);
+    send(app,"act","manageProfiles");
+    send(app,"profile",id);
+    f.tasks.drain();
+    let libraries = f.operation("assignableLibraries").0;
+    let profiles = f.operation("editableProfiles").0;
+    f.reply(libraries,json!({"ok":[{"id":7,"name":"Films","type":"movies"}]}));
+    f.reply(profiles,json!({"ok":{"excludedTagsSupported":tags,"profiles":[
+        {"id":"primary","isPrimary":true,"name":"Manager","isChild":false,"hasPin":false,
+          "libraryRestrictionsEnabled":false,"allowedLibraryIds":[],"requestsAllowed":true},
+        {"id":"one","isPrimary":false,"name":"Viewer","isChild":false,"hasPin":false,
+          "libraryRestrictionsEnabled":false,"allowedLibraryIds":[],"requestsAllowed":true,
+          "excludedTags":["violence"],"avatarUrl":"/images/current"}
+    ]}}));
+    assert!(app.ui.panel_is("Edit Profile"));
+}
+
+fn panel(app: &Entry) -> Value {
+    let mut list = None;
+    while let Some(effect) = app.ui.take() {
+        if let Effect::Page(kind,_,data) = effect {
+            if kind=="panel" && data.is_object() { list=Some(data); }
+        }
+    }
+    list.expect("missing profile panel")
+}
+
+fn pick(app: &Entry, label: &str) {
+    let page = panel(app);
+    let at = rows(&page["lines"]).iter().position(|row| row["label"]==label)
+        .unwrap_or_else(|| panic!("missing editor action {label}"));
+    app.ui.choose(app.ui.current_panel(),at);
+}
+
+#[test]
+fn primary_rename_and_child_switch_never_offer_or_send_library_limits() {
+    let (_disk, mut f, app) = saved(false);
+    open_editor(&app,&mut f,"primary",false);
+    pick(&app,"Name");
+    send(&app,"typed","New name");
+    pick(&app,"Child Profile");
+    let page = panel(&app);
+    let lines = rows(&page["lines"]);
+    assert!(!lines.iter().any(|r| r["label"]=="Libraries"));
+    app.ui.choose(app.ui.current_panel(),lines.iter().position(|r| r["label"]=="Save Changes").unwrap());
+    f.tasks.drain();
+    let (_, command) = f.operation("updateProfile");
+    let fields = &command["fields"];
+    assert_eq!(fields["name"],"New name");
+    assert_eq!(fields["is_child"],true);
+    assert!(fields.get("library_restrictions_enabled").is_none());
+    assert!(fields.get("allowed_library_ids").is_none());
+}
+
+#[test]
+fn secondary_child_edit_requires_a_library_and_keeps_unrelated_fields_intact() {
+    let (_disk, mut f, app) = saved(false);
+    open_editor(&app,&mut f,"one",false);
+    pick(&app,"Child Profile");
+    pick(&app,"Save Changes");
+    assert_eq!(panel(&app)["text"],access::CHOOSE_LIBRARY);
+    assert!(app.ui.panel_is("Edit Profile"));
+}

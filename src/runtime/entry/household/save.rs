@@ -1,18 +1,22 @@
 use super::*;
 
 impl Form {
-    fn fields(&self) -> std::result::Result<Value, &'static str> {
+    fn fields(&self, primary: &str) -> std::result::Result<Value, &'static str> {
         if self.name.trim().is_empty() { return Err("Profile name is required"); }
         if access::has_profile_named(&self.profiles, &self.name, self.id.as_deref()) {
             return Err("A profile with this name already exists");
         }
         let ids = self.libraries.as_ref().map(|items| items.iter()
             .filter_map(|l| l["id"].as_u64()).collect::<Vec<_>>());
-        if self.access.needs_library(self.id.as_ref().map(|_| &self.loaded), ids.as_deref()) {
+        let manager = self.id.as_deref() == Some(primary);
+        if !manager && self.access.needs_library(self.id.as_ref().map(|_| &self.loaded), ids.as_deref()) {
             return Err(access::CHOOSE_LIBRARY);
         }
         let mut fields = if self.id.is_some() {
-            let mut fields = self.access.update_fields(&self.loaded, ids.as_deref(), self.requests);
+            // Switching child mode can create a library draft. Silo forbids
+            // either restriction field on the household primary.
+            let mut fields = if manager { self.access.profile_fields(&self.loaded, self.requests) }
+                else { self.access.update_fields(&self.loaded, ids.as_deref(), self.requests) };
             if self.avatar != self.loaded_avatar { fields["avatar"] = json!(self.avatar); }
             if self.pin_on && !self.pin.is_empty() { fields["pin"] = json!(self.pin); }
             else if !self.pin_on && self.had_pin { fields["pin"] = Value::Null; }
@@ -36,7 +40,7 @@ impl Entry {
     pub(super) fn save(&self) {
         let Some((mut who, proof)) = self.manager() else { return };
         let Some((id, child, false, fields)) = self.form(|f| {
-            (f.id.clone(), f.access.is_child, f.busy, f.fields())
+            (f.id.clone(), f.access.is_child, f.busy, f.fields(text(&proof,"id")))
         }) else { return };
         let fields = match fields {
             Ok(fields) => fields,
@@ -204,13 +208,13 @@ mod tests {
         assert!(f.load(&row).is_ok());
         f.libraries = Some(vec![json!({"id":1})]);
         f.requests = true;
-        assert!(f.fields() == Ok(json!({"name":"Viewer","is_child":false})));
+        assert!(f.fields("one") == Ok(json!({"name":"Viewer","is_child":false})));
         f.avatar = None;
         f.pin_on = false;
         f.access.set_rating(None);
-        assert!(f.fields() == Ok(json!({"name":"Viewer","is_child":false,
+        assert!(f.fields("one") == Ok(json!({"name":"Viewer","is_child":false,
             "pin":null,"avatar":null,"max_content_rating":null})));
         f.access.set_library(1,false);
-        assert!(f.fields() == Err(access::CHOOSE_LIBRARY));
+        assert!(f.fields("one") == Err(access::CHOOSE_LIBRARY));
     }
 }

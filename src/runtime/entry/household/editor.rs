@@ -44,7 +44,9 @@ impl Form {
         add(Pin, json!({"label":"PIN","value":pin,"more":true}));
         add(Child, json!({"label":"Child Profile","on":self.access.is_child}));
         add(Rating, json!({"label":"Maximum rating","value":self.access.rating.as_deref().unwrap_or("Any"),"more":true}));
-        add(Libraries, json!({"label":"Libraries","value":self.libraries_label(),"more":true}));
+        if self.id.as_deref() != Some(primary) {
+            add(Libraries, json!({"label":"Libraries","value":self.libraries_label(),"more":true}));
+        }
         if self.requests { add(Requests, json!({"label":"Allow requests","on":self.access.requests})); }
         let label = if self.busy { "Saving…" } else if self.id.is_some() { "Save Changes" } else { "Create Profile" };
         add(Save, json!({"label":label}));
