@@ -278,7 +278,7 @@ fn browse_post_keeps_boolean_facets_and_collection_order_has_no_sort() {
     let rules = json!([{"field":"watched","op":"is","value":false},{"field":"hdr","op":"is","value":true}]);
     let options = json!({"type":"Movie", "limit":40, "groups":[{"match":"all","rules":rules}],
         "scope":{"source":"library_collection","collectionId":"r/+"}, "sort":"collection", "letter":"#"});
-    let page = server.drive(api.get_library_items_page(73, &options), |method, path, body| {
+    let page = server.drive(api.get_library_items_page(Some(73), &options), |method, path, body| {
         if path == "/images/capabilities" { return (200, widths()) }
         assert_eq!((method, path), ("POST", "/catalog/query?poster_width=256"));
         assert_eq!(body.unwrap(), json!({"type":"movie","limit":40,"source":"library_collection",
@@ -288,7 +288,7 @@ fn browse_post_keeps_boolean_facets_and_collection_order_has_no_sort() {
     assert_eq!(page["items"][0]["LibraryId"], "73");
     assert!(page.get("nextCursor").is_none());
     let options = json!({"order":"desc", "cursor":"a =+&🙂"});
-    server.drive(api.get_library_items_page(0, &options), |method, path, body| {
+    server.drive(api.get_library_items_page(Some(0), &options), |method, path, body| {
         assert_eq!((method, path), ("GET", "/catalog?source=query&library_id=0&limit=100&cursor=a+%3D%2B%26%F0%9F%99%82&sort=-title&poster_width=256"));
         assert!(body.is_none());
         (200, json!({"items":[]}))
@@ -343,7 +343,10 @@ fn catalog_continuations_reject_repeats_and_inconsistent_flags() {
 fn global_search_keeps_duplicate_title_ids_and_retries_failed_image_discovery() {
     let (api, mut server) = fixture();
     for retry in [false, true] {
-        let cards = server.drive(api.search_items("A +~!", None), |_, path, _| {
+        let cards = server.drive(async {
+            let params = api.search_params("A +~!").await?;
+            Ok::<_,crate::runtime::client::Error>(api.search_page(params,None).await?["items"].take())
+        }, |_, path, _| {
             match path {
                 "/images/capabilities" if retry => return (200, widths()),
                 "/catalog/search/capabilities" if retry => return (200, json!({"video_with_episodes_scope":true})),
@@ -412,7 +415,7 @@ fn boxes_history_and_for_you_keep_keys_and_server_order() {
 fn filters_and_ratings_keep_direct_and_technical_sources_distinct() {
     let (api, mut server) = fixture();
     let scope = json!({"source":"user_collection","collectionId":"x +y"});
-    let filters = server.drive(api.get_catalog_filter_options(4, &scope), |_, path, _| {
+    let filters = server.drive(api.get_catalog_filter_options(Some(4), &scope), |_, path, _| {
         assert_eq!(path, "/catalog/filters?source=user_collection&collection_id=x+%2By&library_id=4");
         (200, json!({"content_ratings":["PG"],"genres":null,"technical":{"audio_languages":["eng"]}}))
     }).unwrap();
@@ -569,7 +572,7 @@ fn home_layout_library_is_a_card_hint_and_small_art_is_optional() {
     assert_eq!(rows[0]["cardLibraryId"], "73");
     assert_eq!(rows[0]["items"][0]["LibraryId"], "73");
     assert_eq!(rows[0]["items"][0]["CardBackdropUrl"], "large");
-    let page = server.drive(api.get_collection_items_page(&json!({"id":"c/1"}), None), |_, path, _| {
+    let page = server.drive(api.get_library_items_page(None, &json!({"scope":{"source":"user_collection","collectionId":"c/1"},"sort":"collection"})), |_, path, _| {
         assert_eq!(path, "/catalog?source=user_collection&collection_id=c%2F1&limit=100");
         (200, json!({"items":[{"content_id":"m"}]}))
     }).unwrap();

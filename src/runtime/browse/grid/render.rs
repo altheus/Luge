@@ -91,7 +91,7 @@ impl Grid {
             "letters":if self.look == "browse" { LETTERS } else { &[] as &[&str] },
             "letter":letter,"query":self.query,"words":self.words,"note":note,
             "awaiting_search":self.pending_search,
-            "more":self.cursor.is_some(),"busy":self.busy && cards.is_empty(),"error":self.error,"empty":empty
+            "more":!people && self.cursor.is_some(),"busy":self.busy && cards.is_empty(),"error":self.error,"empty":empty
         });
         if let Some(person) = &self.person { data["person"] = person.clone(); }
         data["cards"] = Value::Array(cards);

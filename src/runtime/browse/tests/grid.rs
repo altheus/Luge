@@ -163,6 +163,55 @@ fn global_search_shows_distinct_ids_before_people_and_preserves_people_ids() {
 }
 
 #[test]
+fn search_continues_the_same_query_without_repeating_boxes_or_losing_late_people() {
+    let mut tv = Tv::new();
+    tv.show("grid","search");
+    tv.act("gridType",&[json!(" Amélie + A&B ")]);
+    tv.elapse(350);
+    tv.answer("/catalog/search/capabilities",json!({"video_with_episodes_scope":true}));
+    let people = tv.native("searchPeople");
+    tv.answer("/images/capabilities",json!({}));
+    tv.answer("/catalog/box-sets?q=Am%C3%A9lie+%2B+A%26B",json!({"items":[{"id":"s","library_id":"4","title":"Set"}]}));
+    let path = "/catalog?type=video_with_episodes&source=query&q=Am%C3%A9lie+%2B+A%26B&limit=100";
+    let items: Vec<_> = (0..100).map(|id| json!({"content_id":id.to_string(),"type":"movie","title":"Same"})).collect();
+    tv.answer(path,json!({"items":items,"page":{"has_more":true,"next_cursor":"x+/="}}));
+    assert_eq!(tv.last("grid")["more"],true);
+    tv.act("gridMore",&[]);
+    tv.f.reply(people,json!({"ok":[{"id":"p","name":"Amélie"}]}));
+    tv.answer(&format!("{path}&cursor=x%2B%2F%3D"),json!({"items":[{"content_id":"99"},{"content_id":"100"}]}));
+    let frame = tv.last("grid");
+    assert_eq!(frame["more"],false);
+    assert_eq!(frame["tabs"][0][1]["label"],"People  1");
+    assert_eq!(list(&frame["cards"]).len(),102);
+    assert_eq!(frame["cards"][0]["id"],"box:4:s");
+    for i in 0..101 { assert_eq!(frame["cards"][i+1]["id"],i.to_string()); }
+}
+
+#[test]
+fn search_restarts_an_expired_cursor_and_ignores_a_page_after_edit() {
+    let mut tv = Tv::new();
+    tv.show("grid","search");
+    let people = search(&mut tv,"Same",true);
+    tv.f.reply(people,json!({"ok":[]}));
+    let mut page = movies();
+    page["page"] = json!({"has_more":true,"next_cursor":"opaque"});
+    tv.answer("/catalog?",page.clone());
+    tv.act("gridMore",&[]);
+    let old = tv.fetch("/catalog?");
+    tv.f.answer(old,400,json!({"code":"invalid_cursor"}));
+    assert_eq!(tv.last("grid")["cards"],json!([]));
+    tv.answer("/catalog/search/capabilities",json!({}));
+    tv.reply("searchPeople",json!([]));
+    tv.answer("/catalog/box-sets?",json!({"items":[]}));
+    tv.answer("/catalog?",page);
+    tv.act("gridMore",&[]);
+    let late = tv.fetch("/catalog?");
+    tv.act("gridType",&[json!("Other")]);
+    tv.f.answer(late,200,movies());
+    assert_eq!(tv.last("grid")["cards"],json!([]));
+}
+
+#[test]
 fn people_only_search_waits_for_names_and_drops_the_old_reply() {
     let mut tv = Tv::new();
     tv.show("grid","search");
@@ -284,6 +333,70 @@ fn filmography_failed_overlapping_tabs_restore_the_displayed_cursor() {
     let (_,Work::Silo { command,.. }) = tv.work(|w| matches!(w,Work::Silo { .. })) else { panic!("expected filmography") };
     assert_eq!(command["cursor"],"keep");
     assert_eq!(command["id"],"p:9");
+}
+
+#[test]
+fn personal_and_library_collections_filter_page_reset_and_reload_effective_order() {
+    for (kind,library) in [("user_collection",""),("library_collection","4")] {
+        let mut tv = Tv::new();
+        let id = format!("collection:{kind}:{library}:c:Weekend");
+        tv.show("grid",&id);
+        if !library.is_empty() { tv.reply("libraries",json!([{"id":4,"type":"mixed"}])); }
+        tv.answer("/images/capabilities",json!({}));
+        let scope = format!("source={kind}&collection_id=c{}",if library.is_empty() { "" } else { "&library_id=4" });
+        let path = format!("/catalog?{scope}&limit=100");
+        tv.answer(&path,movies());
+        tv.answer(&format!("/catalog/filters?{scope}"),json!({}));
+        tv.answer("/capabilities/ratings",json!({"sources":[]}));
+        assert_eq!(tv.last("grid")["pills"][1]["what"],"filter");
+        tv.act("gridPill",&[json!("filter")]);
+        tv.choose(1);
+        tv.choose(0);
+        tv.back();
+        tv.back();
+        for n in 0..2 {
+            if n == 1 { tv.act("gridMore",&[]); }
+            let (req,Work::Fetch { method,body,.. }) = tv.work(|w| matches!(w,Work::Fetch { url,.. } if url.ends_with("/catalog/query")))
+                else { panic!("expected query") };
+            assert_eq!(method,"POST");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["source"],kind);
+            assert_eq!(body["collection_id"],"c");
+            assert_eq!(body["library_id"].as_str(),(!library.is_empty()).then_some(library));
+            assert_eq!(body["groups"][0]["rules"][0]["value"],false);
+            assert_eq!(body["match"],"all");
+            assert!(body.get("sort").is_none());
+            assert_eq!(body["cursor"].as_str(),(n == 1).then_some("next"));
+            let mut answer = json!({"items":[{"content_id":format!("u{n}"),"title":"Unwatched"}]});
+            if n == 0 { answer["page"] = json!({"has_more":true,"next_cursor":"next"}); }
+            tv.f.answer(req,200,answer);
+        }
+        let filtered = tv.last("grid");
+        assert_eq!(filtered["cards"][0]["id"],"u0");
+        assert_eq!(filtered["cards"][1]["id"],"u1");
+        tv.act("gridPill",&[json!("filter")]);
+        tv.choose(6);
+        tv.back();
+        tv.answer(&path,movies());
+        assert_eq!(tv.last("grid")["cards"][0]["id"],"hd");
+        tv.act("gridPill",&[json!("sort")]);
+        tv.choose(1);
+        tv.answer("/collections/capabilities",json!({"allowed":false}));
+        tv.drain();
+        assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch{url,..} if url.contains("sort-preference"))));
+        tv.act("gridPill",&[json!("sort")]);
+        tv.choose(1);
+        tv.answer("/collections/capabilities",json!({"allowed":true,"collection_sort_preferences":true,"sort_preference_kinds":["user","library"]}));
+        tv.answer("/collections/sort-preference",json!({}));
+        let sorted = json!({"items":[{"content_id":"fresh"}],"effective_sort":{"field":"title","order":"desc"}});
+        tv.answer(&path,sorted.clone());
+        assert!(text(&tv.last("grid")["pills"][0]["label"]).contains("Title"));
+        open_film(&mut tv);
+        tv.show("grid",&id);
+        assert_eq!(tv.last("grid")["cards"],json!([]));
+        tv.answer(&path,sorted);
+        assert_eq!(tv.last("grid")["cards"][0]["id"],"fresh");
+    }
 }
 
 #[test]

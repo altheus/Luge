@@ -14,9 +14,8 @@ pub(super) struct Search {
 
 #[derive(Clone)]
 enum Source {
-    Catalog(i64),
+    Catalog(Option<i64>),
     Collections(u64),
-    Collection(Value),
     Section(Value),
     BoxSet(String, String),
     Personal(bool),
@@ -60,6 +59,7 @@ pub(super) struct Grid {
     ratings: Value,
     scope: Value,
     keep: Option<String>,
+    search_params: Option<crate::runtime::library::Params>,
     pending_search: bool,
     saving_sort: bool,
 }
@@ -87,7 +87,7 @@ impl Grid {
             query:String::new(), words:vec![], person:None, view:json!({"sort":"newest"}),
             shown:json!({"sort":"newest"}), rest:None, counts:None, people:vec![], people_ticket:None, showing_people:false,
             library:Value::Null, kind:None, options:None, ratings:Value::Null, scope:Value::Null, keep:None,
-            pending_search:false, saving_sort:false,
+            search_params:None, pending_search:false, saving_sort:false,
         }
     }
 
@@ -148,7 +148,7 @@ impl Browse {
                         grid.filters = state["filters"].clone();
                         grid.all = state["matchAll"] == true;
                     }
-                    Source::Catalog(number)
+                    Source::Catalog(Some(number))
                 }
             }
             "collection" => {
@@ -161,8 +161,10 @@ impl Browse {
                         grid.library = row.clone();
                     }
                 }
-                if let Some(n) = grid.library["id"].as_i64() { Source::Catalog(n) }
-                else { Source::Collection(json!({"id":first,"name":rest,"source":a})) }
+                if b.is_empty() && a != "user_collection" || !b.is_empty() && !grid.library["id"].is_i64() {
+                    return Err(Error::invalid())
+                }
+                Source::Catalog(grid.library["id"].as_i64())
             }
             "section" => {
                 grid.title = rest.into();

@@ -32,17 +32,15 @@ impl Grid {
         if matches!(self.source, Source::Collections(_)) && !self.items.is_empty() {
             return json!([{"what":"groups","label":"Browse by group","icon":"filter","dim":""}])
         }
-        if !matches!(self.source, Source::Catalog(_) | Source::Collection(_)) { return json!([]) }
+        if !matches!(self.source, Source::Catalog(_)) { return json!([]) }
         let count = self.filters.as_object().into_iter().flat_map(|m| m.values()).filter(|v| !list(v).is_empty()).count();
         let fields = self.fields();
         let sort = fields.iter().find(|row| row["id"] == self.sort).map_or(self.sort.as_str(), |row| text(&row["label"]));
         let sort = if self.sort == "collection" { "Collection Order" } else { sort };
-        let mut pills = json!([
+        json!([
             {"what":"sort","icon":"sort","label":format!("Sort · {sort}"),"dim":sort_direction_label(&self.sort,&self.order)},
             {"what":"filter","icon":"filter","label":if count > 0 { format!("Filter · {count}") } else { "Filter".into() },"dim":""}
-        ]);
-        if matches!(self.source, Source::Collection(_)) { pills.as_array_mut().unwrap().truncate(1); }
-        pills
+        ])
     }
 }
 

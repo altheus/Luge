@@ -10,6 +10,7 @@ struct Read {
     view: Value,
     cursor: Option<String>,
     options: Value,
+    params: Option<crate::runtime::library::Params>,
     query: String,
     ticket: u64,
     mode: Mode,
@@ -17,6 +18,7 @@ struct Read {
 
 struct Reply {
     page: Value,
+    params: Option<crate::runtime::library::Params>,
     people: Option<Shared<Value>>,
 }
 
@@ -41,7 +43,6 @@ impl Read {
                 let items: Vec<_> = list(&rows).iter().map(|one| collection_card(one,*n)).collect();
                 json!({"items":items})
             }
-            Source::Collection(data) => api.get_collection_items_page(data,cursor).await?,
             Source::Section(data) => api.get_section_browse_page(data,cursor).await?,
             Source::BoxSet(library,id) => api.get_box_set(id,library).await?,
             Source::Personal(favorites) => {
@@ -59,10 +60,15 @@ impl Read {
             }
             Source::Search => return self.search(app,p,api).await,
         };
-        Ok(Reply { page, people:None })
+        Ok(Reply { page, params:None, people:None })
     }
 
     async fn search(&self, app: &Browse, p: &Page, api: Library) -> Result<Reply> {
+        if let Some(cursor) = &self.cursor {
+            let params = self.params.clone().ok_or_else(Error::invalid)?;
+            let page = api.search_page(params,Some(cursor)).await?;
+            return Ok(Reply { page, params:None, people:None })
+        }
         let people = Shared::default();
         let (done,ui,who,query) = (people.clone(),app.ui.clone(),p.who.clone(),self.query.clone());
         app.ui.spawn(async move {
@@ -71,7 +77,8 @@ impl Read {
         let sets = Shared::default();
         let (done,library,query) = (sets.clone(),api.clone(),self.query.clone());
         app.ui.spawn(async move { done.finish(library.search_box_sets(&query).await.unwrap_or_default()); });
-        let found = api.search_items(&self.query,Some(282)).await?;
+        let params = api.search_params(&self.query).await?;
+        let mut page = api.search_page(params.clone(),None).await?;
         if !app.current(p) { return Err(Error::Changed) }
         let mut sets = pin!(sets.wait());
         let mut timer = pin!(app.ui.delay(1500));
@@ -80,8 +87,9 @@ impl Read {
             timer.as_mut().poll(cx).map(|_| Value::Null)
         }).await;
         let mut items = list(&boxes).to_vec();
-        items.extend_from_slice(list(&found));
-        Ok(Reply { page:json!({"items":items}), people:Some(people) })
+        items.extend_from_slice(list(&page["items"]));
+        page["items"] = Value::Array(items);
+        Ok(Reply { page, params:Some(params), people:Some(people) })
     }
 
     fn accepts(&self, app: &Browse, p: &Page, handle: &Handle) -> bool {
@@ -98,9 +106,9 @@ impl Browse {
             grid.busy = true;
             grid.error.clear();
             if grid.look == "search" && mode == Mode::First { grid.pending_search = true; }
-            grid.people_ticket = None;
+            if mode != Mode::More { grid.people_ticket = None; }
             let cursor = if mode == Mode::More { grid.cursor.clone() } else { None };
-            Read { source:grid.source.clone(), view:grid.view.clone(), options:grid.catalog_options(cursor.as_deref()),
+            Read { params:grid.search_params.clone(), source:grid.source.clone(), view:grid.view.clone(), options:grid.catalog_options(cursor.as_deref()),
                 query:grid.query.trim().to_owned(), ticket:grid.ticket, cursor, mode }
         };
         if mode != Mode::More { self.draw_grid(p,handle); }
@@ -137,7 +145,10 @@ impl Browse {
                     if matches!(read.source, Source::BoxSet(..)) && !text(&reply.page["title"]).is_empty() {
                         grid.title = key(&reply.page["title"]);
                     }
-                    if read.mode != Mode::More { grid.items.clear(); }
+                    if read.mode != Mode::More {
+                        grid.items.clear();
+                        grid.search_params = reply.params;
+                    }
                     if grid.scope.is_object() && read.mode == Mode::First {
                         let effective = &reply.page["effectiveSort"];
                         grid.sort = effective["field"].as_str().filter(|s| !s.is_empty()).unwrap_or("collection").into();
@@ -152,6 +163,12 @@ impl Browse {
                     grid.error.clear();
                 }
                 Err(Error::Changed) => return,
+                Err(error) if read.mode == Mode::More && (error.code() == Some("invalid_cursor")
+                    || error.status() == Some(410) || matches!(error, Error::Plain("This list has changed. Open it again."))) => {
+                    handle.borrow_mut().people.clear();
+                    this.anew(&p,&handle);
+                    return
+                }
                 Err(error) => {
                     let mut grid = handle.borrow_mut();
                     if read.mode == Mode::Tab {
@@ -173,7 +190,7 @@ impl Browse {
             };
             this.draw_grid(&p,&handle);
             if read.mode == Mode::First { this.grid_options(&p,&handle); }
-            if success && matched && !read.query.is_empty() && this.state.borrow().search.serial == serial {
+            if read.mode == Mode::First && success && matched && !read.query.is_empty() && this.state.borrow().search.serial == serial {
                 this.ui.delay(SEARCH_SETTLED_MS).await;
                 if !this.live(&p) || this.state.borrow().search.serial != serial || handle.borrow().query.trim() != read.query { return }
                 let pause = this.state.borrow().search.pause.clone();
@@ -244,6 +261,7 @@ impl Browse {
             let mut grid = handle.borrow_mut();
             grid.ticket += 1;
             grid.query = query.into();
+            grid.search_params = None;
             grid.items.clear();
             grid.cursor = None;
             grid.rest = None;

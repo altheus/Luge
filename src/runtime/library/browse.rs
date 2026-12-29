@@ -23,16 +23,16 @@ pub(crate) fn catalog_page(data: &Value, library: Option<&str>, cursor: Option<&
     Ok(result)
 }
 
-fn scope_params(library: i64, scope: &Value) -> Params {
+fn scope_params(library: Option<i64>, scope: &Value) -> Params {
     let mut params = Params::default();
     params.add("source", scope["source"].as_str().unwrap_or("query"));
     params.optional("collection_id", scope["collectionId"].as_str());
-    params.add("library_id", library);
+    if let Some(id) = library { params.add("library_id", id); }
     params
 }
 
 // Options use the page's camelCase scope and the wire groups from query_groups.
-fn library_request(library: i64, options: &Value, art: &Params) -> Request {
+fn library_request(library: Option<i64>, options: &Value, art: &Params) -> Request {
     let scope = &options["scope"];
     let kind = options["type"].as_str().map(str::to_lowercase);
     let limit = options["limit"].as_u64().unwrap_or(100);
@@ -42,8 +42,9 @@ fn library_request(library: i64, options: &Value, art: &Params) -> Request {
     let letter = options["letter"].as_str();
     if !list(&options["groups"]).is_empty() {
         let mut body = json!({"source":scope["source"].as_str().unwrap_or("query"),
-            "library_id":library.to_string(), "limit":limit, "groups":options["groups"],
+            "limit":limit, "groups":options["groups"],
             "match":options["match"].as_str().unwrap_or("all")});
+        if let Some(id) = library { body["library_id"] = id.to_string().into(); }
         if let Some(id) = scope.get("collectionId") { body["collection_id"] = id.clone(); }
         if let Some(kind) = kind { body["type"] = kind.into(); }
         if let Some(cursor) = cursor { body["cursor"] = cursor.into(); }
@@ -144,11 +145,11 @@ fn rail(section: &Value, library: Option<i64>, page: &Value, small: Option<&Valu
 }
 
 impl Library {
-    pub(crate) async fn get_library_items_page(&self, library: i64, options: &Value) -> Result<Value> {
+    pub(crate) async fn get_library_items_page(&self, library: Option<i64>, options: &Value) -> Result<Value> {
         let art = self.artwork_width_params(&[("poster", 256)]).await?;
         let request = library_request(library, options, &art);
         let data = self.client.request(&self.who, request).await?;
-        catalog_page(&data, Some(&library.to_string()), options["cursor"].as_str())
+        catalog_page(&data, library.map(|n| n.to_string()).as_deref(), options["cursor"].as_str())
     }
 
     async fn listing(&self, path: &str, mut params: Params, cursor: Option<&str>, library: Option<&str>) -> Result<Value> {
@@ -161,13 +162,6 @@ impl Library {
 
     pub(crate) async fn get_history_page(&self, cursor: Option<&str>) -> Result<Value> {
         self.listing("/history", Params::default(), cursor, None).await
-    }
-
-    pub(crate) async fn get_collection_items_page(&self, collection: &Value, cursor: Option<&str>) -> Result<Value> {
-        let mut params = Params::default();
-        params.add("source", collection["source"].as_str().unwrap_or("user_collection"));
-        params.add("collection_id", key(&collection["id"]));
-        self.listing("/catalog", params, cursor, None).await
     }
 
     pub(crate) async fn save_collection_sort(&self, scope: &Value, field: &str, order: &str) -> Result<()> {
@@ -208,7 +202,7 @@ impl Library {
         self.listing("/catalog", params, cursor, card_library.as_deref()).await
     }
 
-    pub(crate) async fn get_catalog_filter_options(&self, library: i64, scope: &Value) -> Result<Value> {
+    pub(crate) async fn get_catalog_filter_options(&self, library: Option<i64>, scope: &Value) -> Result<Value> {
         let data = self.get(scope_params(library, scope).path("/catalog/filters")).await?;
         let mut result = json!({});
         for (from, to) in [
@@ -231,19 +225,24 @@ impl Library {
         Ok(json!({"sources":sources}))
     }
 
-    pub(crate) async fn search_items(&self, query: &str, width: Option<u32>) -> Result<Value> {
+    pub(crate) async fn search_params(&self, query: &str) -> Result<Params> {
         let search = async {
             let caps = self.get("/catalog/search/capabilities").await;
             Ok(caps.is_ok_and(|v| v["video_with_episodes_scope"] == true))
         };
         let (episodes, mut params) = together(search,
-            self.artwork_width_params(&[("poster", width.unwrap_or(282))])).await?;
+            self.artwork_width_params(&[("poster", 282)])).await?;
         params.add("type", if episodes { "video_with_episodes" } else { "video" });
         params.add("source", "query");
         params.add("q", query);
         params.add("limit", 100);
+        Ok(params)
+    }
+
+    pub(crate) async fn search_page(&self, mut params: Params, cursor: Option<&str>) -> Result<Value> {
+        params.optional("cursor",cursor);
         let data = self.get(params.path("/catalog")).await?;
-        Ok(catalog_page(&data, None, None)?["items"].take())
+        catalog_page(&data, None, cursor)
     }
 
     pub(crate) async fn get_box_set(&self, id: &str, library: &str) -> Result<Value> {
