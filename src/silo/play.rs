@@ -196,6 +196,7 @@ pub struct Play {
     /// The saved whole-item position and the viewer's rewind. Only for split titles.
     resume: Option<(f64, f64)>,
     pub sound: Option<i64>,
+    pub(super) explicit_audio: bool,
     pub(super) phone_audio: super::phone::PhoneAudio,
     pub subtitle: Option<i64>,
     pick: Pick,
@@ -309,7 +310,7 @@ impl Films {
         let mut play = Play {
             upper, retain_upper,
             who, way: Way { server: text(&message["server"]).into(), ..Way::default() }, open, watch: Value::Null, file: Value::Null, active: None, control: Control::default(), preview: preview::Preview::default(), order_id: name(), order: None, ordered_file: String::new(), ordered_captions: Vec::new(), paired: None, dress: Value::Null, extras: json!({}),
-            started: false, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
+            started: false, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
             reported: now, reporting: None, report_again: false, node: String::new(), node_renewed: None, failed_meanwhile: None, renewed: None, restarted: None, recovery: None, sign_in: false, over: false,
         };
         self.devices.opening(now, &mut play, desk);
@@ -554,6 +555,7 @@ impl Play {
                 return self.leave(desk, now, Some(super::phone::NO_MIX))
             }
             self.sound = at;
+            self.explicit_audio = true;
         }
         let index = num(&choices["subtitleIndex"]);
         self.pick = if yes(&choices["subtitleOff"]) || index.is_some_and(|n| n < 0.0) {
@@ -1102,8 +1104,7 @@ impl Play {
             sound: self.sound, subtitle: target.subtitle, sign_in: self.sign_in, auto_next,
         });
         order.local_p81 = self.local_p81(desk, &target.active.plan);
-        order.keep_audio = self.phone_audio.opening.is_some() && self.phone_audio.opening == self.sound
-            && order.selected_audio.is_some() && !self.converting();
+        order.keep_audio = self.explicit_audio && order.selected_audio.is_some() && !self.converting();
         order.local_audio = self.open["localAudio"].as_str().is_some_and(|file| {
             !file.is_empty() && file == id(&self.file["file_id"]) && file == id(&target.active.plan["effective_media_file_id"])
         });
@@ -1368,6 +1369,7 @@ impl Play {
     fn confirm_audio(&mut self, desk: &mut Desk, at: i64) {
         if let Some((row, track)) = pick::audio_row(&self.file, at) {
             self.sound = Some(at);
+            self.explicit_audio = true;
             if let Some(mounted) = &mut self.order {
                 mounted.selected_audio = Some(order::sound_id(at));
             }

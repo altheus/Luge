@@ -107,6 +107,7 @@ impl Play {
         } else if !self.started {
             self.sound = sound;
             self.phone_audio.opening = sound;
+            self.explicit_audio = true;
         }
         if self.started { desk.player(Command::Tracks { order_id: self.order_id.clone(), audio, subtitle, secondary_subtitle: self.secondary_subtitle() }) } else { self.order_again(desk, now) }
     }

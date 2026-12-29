@@ -327,6 +327,29 @@ fn nothing_raw_leaves_without_a_receiver_that_is_ready() {
 }
 
 #[test]
+fn an_explicit_original_decodes_the_selected_track_with_or_without_a_receiver_at_start() {
+    let _serial = plx_base::testlock::serial();
+    let mut movie = order();
+    movie.keep_audio = true;
+    movie.selected_audio = Some("a1".into());
+    {
+        let _room = Room::new("tv_speaker", READY);
+        let ps = play_on(&keeper(Passthrough::Off), Caps::assumed(), &movie);
+        assert_eq!(stream_acodec(&ps), "truehd");
+        assert_eq!(stream_pcm(&ps), Some(Ok(PcmFormat::STEREO_48K)));
+        assert_eq!(silo::audio_name(&movie, cur_audio_sid(&ps)).as_deref(), Some("a1"));
+    }
+    let _room = Room::new("external_arc", READY);
+    let mut ps = play(&movie);
+    preserve_active_mix(&mut ps);
+    assert_eq!(receiver_plan(&ps), hbr("external_arc"));
+    assert_eq!(withdraw_receiver(&mut ps, "switched to tv_speaker"), ReceiverWithdrawal::ReloadStandard);
+    assert_eq!(stream_acodec(&ps), "truehd");
+    assert_eq!(stream_pcm(&ps), Some(Ok(PcmFormat::STEREO_48K)));
+    assert_eq!(silo::audio_name(&movie, cur_audio_sid(&ps)).as_deref(), Some("a1"));
+}
+
+#[test]
 fn a_film_that_loses_its_receiver_goes_on_with_what_the_television_plays() {
     let _serial = plx_base::testlock::serial();
     let _room = Room::new("external_arc", READY);

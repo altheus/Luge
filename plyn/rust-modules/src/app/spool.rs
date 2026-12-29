@@ -1235,6 +1235,9 @@ impl Spool {
             self.coming = Some(order); // The next frame tries again.
             return;
         }
+        if self.pages.is_some() || order.keep_audio {
+            plx_media::route::preserve_active_mix(ps);
+        }
         plx_media::spool::open(&order);
         let mut bridge = runtime.bridge(retained);
         bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::SetNowPlaying(Some(silo::now_playing(&order))));

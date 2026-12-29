@@ -8825,10 +8825,16 @@ fn receiver_mode(mode: DirectPlayMode) -> DirectPlayMode {
     if crate::spool::on() { DirectPlayMode::Auto } else { mode }
 }
 
+/// After presentation, a new track report in Luge can save a preference.
+/// A lost receiver is never a request to change that preference.
+pub fn preserve_active_mix(ps: &mut PlaybackSession) {
+    ps.receiver.keep_mix = true;
+}
+
 /// A Spool play lost its receiver: stages the track that plays best without one, when that is not
 /// the one that played. The caller reloads.
 fn stand_in_without_receiver(ps: &mut PlaybackSession) {
-    if !crate::spool::on() {
+    if !crate::spool::on() || ps.receiver.keep_mix {
         return;
     }
     let caps = ps.attempt_caps();

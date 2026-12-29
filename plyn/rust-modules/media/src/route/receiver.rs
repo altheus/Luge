@@ -349,11 +349,12 @@ enum CarrierPolicy {
 pub struct ReceiverMachine {
     state: ReceiverState,
     policy: CarrierPolicy,
+    pub(super) keep_mix: bool,
 }
 
 impl ReceiverMachine {
     pub const fn new() -> Self {
-        Self { state: ReceiverState::Off, policy: CarrierPolicy::Automatic }
+        Self { state: ReceiverState::Off, policy: CarrierPolicy::Automatic, keep_mix: false }
     }
 
     pub(super) fn require_hbr(&mut self, true_hd: bool) {
@@ -458,6 +459,7 @@ impl ReceiverMachine {
             }
             ReceiverEvent::Reset => {
                 self.policy = CarrierPolicy::Automatic;
+                self.keep_mix = false;
                 if let Some(token) = self.state.watch_token() {
                     fx.push(ReceiverEffect::StopWatch(token));
                 }

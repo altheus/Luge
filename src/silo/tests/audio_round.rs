@@ -138,6 +138,32 @@ fn untagged_move_duplicate_position_and_embedded_commentary_have_distinct_outcom
 }
 
 #[test]
+fn only_an_explicit_or_remembered_opening_mix_disables_automatic_siblings() {
+    for source in ["options", "series", "automatic"] {
+        let mut t = Trial::new();
+        let mut choices = json!({});
+        if source == "options" { choices = json!({"fileId":"8", "audioIndex":0}) }
+        t.open(1, json!({"choices":choices}));
+        t.server();
+        let mut movie = file(8, "2160p");
+        movie["audio_tracks"] = json!([
+            {"language":"en","codec":"truehd","channels":8,"sample_rate":48000,"default":true},
+            {"language":"en","codec":"ac3","channels":6,"sample_rate":48000}
+        ]);
+        let mut message = json!({"do":"watch","n":1,"watch":{"versions":[movie]}});
+        if source == "series" { message["savedAudio"] = 0.into(); }
+        t.tell(message);
+        let start = t.asked("/start");
+        t.answer(&start, 200, plan("s1", 8, "/f"));
+        t.dress(1);
+        t.extras(1, json!({}));
+        assert_eq!(t.order().selected_audio.as_deref(), Some("a0"));
+        assert_eq!(t.order().keep_audio, source != "automatic", "{source}");
+        assert!(!t.order().local_audio, "this is not a request to decode");
+    }
+}
+
+#[test]
 fn saved_sparse_mix_drives_dress_and_player_even_if_original_plan_defaults_to_first() {
     let mut t = Trial::new();
     t.open(1, json!({}));
@@ -154,6 +180,7 @@ fn saved_sparse_mix_drives_dress_and_player_even_if_original_plan_defaults_to_fi
     t.dress(1);
     t.extras(1, json!({}));
     assert_eq!(t.order().selected_audio.as_deref(), Some("a9"));
+    assert!(t.order().keep_audio);
 }
 
 #[test]
