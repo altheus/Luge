@@ -18,7 +18,7 @@ I built Luge to play my 4K Blu-ray remuxes straight from [Silo](https://siloserv
 
 [![Luge Home with Beacon Sound selected and a Continue Watching row showing five films](docs/screenshots/home.png)](docs/screenshots/home.png)
 
-**RC1 is a prerelease.** Expect bugs. This exact package hasn’t been tested on a physical TV. LG doesn’t support it. Use it at your own risk.
+**RC1 is a prerelease.**
 
 ## From the sofa
 
@@ -118,7 +118,7 @@ Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOT
 
 **Without root** — Follow the [webOS Dev Manager guide](https://github.com/webosbrew/dev-manager-desktop) to connect your TV in Developer Mode. Download the .ipk from [GitHub Releases](https://github.com/altheus/Luge/releases/tag/v0.1.3-rc.1), verify its SHA-256 checksum and install it.
 
-**For lossless passthrough on the LG C1**, start with a rooted TV running [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel). Rooting can damage your TV. Proceed at your own risk.
+**For lossless passthrough on the LG C1**, follow these steps if your TV is already rooted and running [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel).
 
 1. Install [Glasshouse](https://github.com/rorygallagher2024/glasshouse) using its guide.
 2. In Glasshouse, install [DTS Restore Plus](https://github.com/josippapez/dts_restore_plus) if you haven't already. Enable DTS-HD and Full-rate.
@@ -136,7 +136,7 @@ GitHub Issues are public. Use the bug report form and leave out anything that id
 
 Luge is a modified version of Plyn. Thank you to Plyn's developers for the player, and to josippapez for DTS Restore Plus. The [source and build instructions](BUILD.md) for this release candidate are linked from the release.
 
-Luge is independent of Plyn, Silo, LG, Dolby and DTS. None of them endorses or supports Luge.
+Luge is independent of Plyn, Silo, LG, Dolby and DTS.
 
 ### Artwork credits
 
