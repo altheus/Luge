@@ -17,6 +17,77 @@ fn movies() -> Value {
 }
 
 #[test]
+fn failed_replacement_search_never_offers_the_previous_titles() {
+    let mut tv = Tv::new();
+    tv.show("grid","search");
+    let first = search(&mut tv,"Same",true);
+    tv.f.reply(first,json!({"ok":[]}));
+    tv.answer("/catalog?",movies());
+    assert_eq!(list(&tv.last("grid")["cards"]).len(),2);
+
+    tv.act("gridType",&[json!("Meridian")]);
+    let editing = tv.last("grid");
+    assert!(list(&editing["cards"]).is_empty());
+    assert_eq!(editing["more"],false);
+    tv.elapse(350);
+    let next = tv.native("searchPeople");
+    tv.answer("/catalog/search/capabilities",json!({}));
+    tv.answer("/catalog/box-sets?",json!({"items":[]}));
+    tv.f.reply(next,json!({"ok":[]}));
+    let request = tv.fetch("/catalog?");
+    tv.f.answer(request,503,json!({}));
+    let failed = tv.last("grid");
+    assert_eq!(failed["query"],"Meridian");
+    assert!(list(&failed["cards"]).is_empty(),"a failed query left old titles selectable");
+    assert!(!text(&failed["error"]).is_empty());
+    assert_eq!(failed["awaiting_search"],false);
+    assert_eq!(failed["busy"],false);
+    tv.app.on_show("film");
+    tv.show("grid","search");
+    assert!(!text(&tv.last("grid")["error"]).is_empty());
+    tv.act("gridRetry",&[]);
+    let retry = tv.native("searchPeople");
+    tv.f.reply(retry,json!({"ok":[]}));
+    tv.answer("/catalog/search/capabilities",json!({}));
+    tv.answer("/catalog/box-sets?",json!({"items":[]}));
+    tv.answer("/catalog?",json!({"items":[{"content_id":"b","title":"Meridian","type":"movie"}]}));
+    assert_eq!(tv.last("grid")["cards"][0]["id"],"b");
+    tv.elapse(5000); // Earlier result must not write after the edit.
+    assert!(recent_searches(&tv.f.saved.store.borrow(),&viewer()).is_empty());
+    tv.elapse(5000);
+    tv.act("gridType",&[json!("")]);
+    tv.elapse(350);
+    let cleared = tv.last("grid");
+    assert_eq!(cleared["cards"],json!([]));
+    assert_eq!(cleared["words"][0],"Meridian");
+}
+
+#[test]
+fn request_search_discards_old_cards_and_late_results_and_retries_the_trimmed_query() {
+    let mut tv = Tv::new();
+    tv.show("grid","requestsearch");
+    let results = json!({"results":[{"title":"One","media_type":"movie","tmdb_id":1}]});
+    tv.act("gridType",&[json!("One")]);
+    tv.elapse(350);
+    tv.answer("/requests/search?q=One",results.clone());
+    assert_eq!(tv.last("grid")["cards"][0]["open"][1],"request:movie:1");
+    tv.act("gridType",&[json!("Two")]);
+    assert_eq!(tv.last("grid")["cards"],json!([]));
+    tv.elapse(350);
+    let late = tv.fetch("/requests/search?q=Two");
+    tv.act("gridType",&[json!("  Amélie + A&B  ")]);
+    tv.elapse(350);
+    let path = "/requests/search?q=Am%C3%A9lie+%2B+A%26B";
+    let failed = tv.fetch(path);
+    tv.f.answer(failed,503,json!({}));
+    tv.f.answer(late,200,results);
+    assert_eq!(tv.last("grid")["cards"],json!([]));
+    tv.act("gridRetry",&[]);
+    tv.answer(path,json!({"results":[{"title":"Amélie","media_type":"movie","tmdb_id":2}]}));
+    assert_eq!(tv.last("grid")["cards"][0]["open"][1],"request:movie:2");
+}
+
+#[test]
 fn failed_search_refresh_releases_script_rest_and_keeps_the_grid() {
     use crate::{core::Core, pages::App, view::Message};
     let mut tv = Tv::new();
@@ -58,7 +129,7 @@ fn script_rest_waits_from_typing_until_replacement_results_arrive() {
     tv.elapse(350);
     let people = tv.native("searchPeople");
     paint(&mut app, &tv);
-    assert!(app.waiting(), "old cards remain while the next request is in flight");
+    assert!(app.waiting(), "the replacement request is in flight");
     tv.answer("/catalog/search/capabilities",json!({}));
     tv.f.reply(people,json!({"ok":[]}));
     tv.answer("/catalog/box-sets?",json!({"items":[]}));

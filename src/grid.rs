@@ -124,10 +124,17 @@ impl Page {
         if self.data.person.as_ref().is_some_and(|p| !p.bio.is_empty()) { z.push(Zone::Bio) }
         if !self.data.tabs.is_empty() { z.push(Zone::Tabs) }
         if !self.data.pills.is_empty() { z.push(Zone::Pills) }
-        if !self.data.cards.is_empty() { z.push(Zone::Cards) }
+        if !self.data.cards.is_empty() || !self.data.error.is_empty() { z.push(Zone::Cards) }
         z
     }
-    fn typed(&mut self) -> Did { Did::Call(Action::one("gridType", self.typed.as_str())) }
+    fn typed(&mut self) -> Did {
+        self.data.cards.clear();
+        self.data.tabs.clear();
+        self.data.more = false;
+        self.data.error.clear();
+        self.data.awaiting_search = true;
+        Did::Call(Action::one("gridType", self.typed.as_str()))
+    }
     fn step(&mut self, key: Key) -> Did {
         let zones = self.zones();
         let z = zones.iter().position(|z| *z == self.zone);
@@ -193,6 +200,7 @@ impl Page {
             Act::Erase if self.typed.pop().is_some() => {}
             Act::Clear if !self.typed.is_empty() => self.typed.clear(),
             Act::Mic => { voice::listen(); return Did::Moved }
+            Act::Go if !self.data.error.is_empty() => return Did::Call(Action::new("gridRetry")),
             Act::Go if zones.len() > 1 => { self.zone = zones[1]; return Did::Moved }
             _ => return Did::Nothing,
         }
@@ -455,6 +463,23 @@ mod tests {
         let pills = if look == Look::Browse { vec![Pill { what: "sort".into(), icon: "sort".into(), label: String::new(), dim: String::new() }] } else { vec![] };
         Grid { person: None, tabs: vec![], look, eyebrow: String::new(), title: String::new(), pills, letters: if look == Look::Browse { vec!["All".into(), "#".into()] } else { vec![] }, letter: 0, query: String::new(), words: vec![], awaiting_search: false, note: String::new(), cards: (0..cards).map(card).collect(), more: true, busy: false, error: String::new(), empty: Default::default() }
     }
+    #[test]
+    fn search_keyboard_retries_and_an_edit_removes_old_targets_immediately() {
+        let mut data = wall(Look::Search, 0);
+        data.error = "Failed".into();
+        data.more = false;
+        let mut p = Page::new(data, true);
+        p.key = Act::Go;
+        let now = Instant::now();
+        assert_eq!(p.key(Key::Ok, now), Did::Call(Action::new("gridRetry")));
+        assert_eq!(p.key(Key::Back, now), Did::Moved);
+        assert_eq!(p.key(Key::Ok, now), Did::Call(Action::new("gridRetry")));
+        let mut p = Page::new(wall(Look::Search, 2), true);
+        p.write(Some("new"), true);
+        assert!(!p.zones().contains(&Zone::Cards));
+        assert!(!p.data.more);
+    }
+
     #[test]
     fn quoted_search_text_and_letter_indices_stay_strings() {
         let mut p = Page::new(wall(Look::Search, 0), true);

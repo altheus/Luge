@@ -96,6 +96,8 @@ impl Browse {
             if mode == Mode::More && (grid.busy || grid.cursor.is_none()) { return }
             grid.ticket += 1;
             grid.busy = true;
+            grid.error.clear();
+            if grid.look == "search" && mode == Mode::First { grid.pending_search = true; }
             grid.people_ticket = None;
             let cursor = if mode == Mode::More { grid.cursor.clone() } else { None };
             Read { source:grid.source.clone(), view:grid.view.clone(), options:grid.catalog_options(cursor.as_deref()),
@@ -242,6 +244,12 @@ impl Browse {
             let mut grid = handle.borrow_mut();
             grid.ticket += 1;
             grid.query = query.into();
+            grid.items.clear();
+            grid.cursor = None;
+            grid.rest = None;
+            grid.error.clear();
+            grid.here = false;
+            grid.busy = false;
             grid.people.clear();
             grid.people_ticket = None;
             grid.showing_people = false;
