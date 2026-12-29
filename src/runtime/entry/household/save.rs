@@ -27,6 +27,9 @@ impl Form {
             fields["pin"] = json!(self.pin_on.then_some(&self.pin));
             fields
         };
+        if let Some(tags) = self.tags.as_ref().filter(|tags| **tags != self.loaded_tags) {
+            fields["excluded_tags"] = json!(tags);
+        }
         fields["name"] = self.name.trim().into();
         Ok(fields)
     }

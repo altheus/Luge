@@ -57,6 +57,41 @@ fn primary_rename_and_child_switch_never_offer_or_send_library_limits() {
 }
 
 #[test]
+fn tag_editor_sends_only_intentional_changes_and_keeps_the_current_photo() {
+    for action in ["Add tag","Clear exclusions","Rename","Unsupported"] {
+        let (_disk, mut f, app) = saved(false);
+        open_editor(&app,&mut f,"one",action!="Unsupported");
+        if action=="Unsupported" {
+            assert!(!rows(&panel(&app)["lines"]).iter().any(|r| r["label"]=="Excluded tags"));
+            continue;
+        }
+        if action=="Rename" {
+            pick(&app,"Name");
+            send(&app,"typed","New name");
+        } else {
+            pick(&app,"Excluded tags");
+            pick(&app,action);
+            if action=="Add tag" {
+                send(&app,"typed","  flash   effects  ");
+            } else {
+                pick(&app,"Clear");
+            }
+            app.ui.panel_back(app.ui.current_panel());
+        }
+        pick(&app,"Save Changes");
+        f.tasks.drain();
+        let (_,command) = f.operation("updateProfile");
+        let fields = &command["fields"];
+        assert!(fields.get("avatar").is_none());
+        match action {
+            "Add tag" => assert_eq!(fields["excluded_tags"],json!(["violence","flash effects"])),
+            "Clear exclusions" => assert_eq!(fields["excluded_tags"],json!([])),
+            _ => assert!(fields.get("excluded_tags").is_none()),
+        }
+    }
+}
+
+#[test]
 fn secondary_child_edit_requires_a_library_and_keeps_unrelated_fields_intact() {
     let (_disk, mut f, app) = saved(false);
     open_editor(&app,&mut f,"one",false);

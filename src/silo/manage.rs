@@ -50,6 +50,11 @@ fn editable(item: &Value) -> Result<Value> {
         _ => return Err(Failure::invalid(LIST)),
     };
     row["allowedLibraryIds"] = json!(ids);
+    if let Some(tags) = item["excluded_tags"].as_array() {
+        if tags.len() <= 50 && tags.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count()<=64)) {
+            row["excludedTags"] = Value::Array(tags.clone());
+        }
+    }
     Ok(row)
 }
 
@@ -68,6 +73,7 @@ impl Client<'_> {
                     "profiles": rows,
                     "farmAvatarsSupported": data["farm_avatars_supported"] == true,
                     "requestsAllowedSupported": data["requests_allowed_supported"] == true,
+                    "excludedTagsSupported": data["excluded_tags_supported"] == true,
                 }))
             }
             AvatarCatalog { access } => return self.json(CATALOG, CATALOG, Request::Get, Access::Account(&access)),
@@ -117,9 +123,9 @@ mod tests {
             assert!(headers.contains("Authorization: Bearer account"));
             assert!(!headers.contains("X-Profile-"));
             let data = match url.strip_prefix("https://silo.test/api/v2").unwrap() {
-                LIST => json!({"requests_allowed_supported":true,"farm_avatars_supported":true,"items":[
+                LIST => json!({"requests_allowed_supported":true,"farm_avatars_supported":true,"excluded_tags_supported":true,"items":[
                     {"id":"child","is_child":true,"has_pin":false,"requests_allowed":false,"max_content_rating":"PG",
-                     "library_restrictions_enabled":true,"allowed_library_ids":["3",4]},
+                     "library_restrictions_enabled":true,"allowed_library_ids":["3",4],"excluded_tags":["violence"]},
                     {"id":"parent","is_primary":true,"has_pin":false,"is_child":false,"subtitle_mode":"auto","quality_preference":"high"}
                 ]}),
                 CATALOG => json!({"categories":[{"id":"farm"}]}),
@@ -131,6 +137,8 @@ mod tests {
         let profiles = call(&client, json!({"op":"editableProfiles"})).ok().unwrap();
         assert_eq!(profiles["farmAvatarsSupported"], true);
         assert_eq!(profiles["requestsAllowedSupported"], true);
+        assert_eq!(profiles["excludedTagsSupported"], true);
+        assert_eq!(profiles["profiles"][0]["excludedTags"],json!(["violence"]));
         let rows = &profiles["profiles"];
         assert_eq!(rows[0]["maxContentRating"], "PG");
         assert_eq!(rows[0]["requestsAllowed"], false);

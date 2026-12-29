@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 enum Field {
-    Name, Avatar, Pin, Child, Rating, Libraries, Requests, Save, Delete, Allowances,
+    Name, Avatar, Pin, Child, Rating, Libraries, Exclusions, Requests, Save, Delete, Allowances,
 }
 
 impl Form {
@@ -48,6 +48,9 @@ impl Form {
             add(Libraries, json!({"label":"Libraries","value":self.libraries_label(),"more":true}));
         }
         if self.requests { add(Requests, json!({"label":"Allow requests","on":self.access.requests})); }
+        if let Some(tags) = &self.tags {
+            add(Exclusions, json!({"label":"Excluded tags","value":tags.len().to_string(),"more":true}));
+        }
         let label = if self.busy { "Saving…" } else if self.id.is_some() { "Save Changes" } else { "Create Profile" };
         add(Save, json!({"label":label}));
         if self.id.as_deref().is_some_and(|id| id != primary) {
@@ -90,6 +93,7 @@ impl Entry {
                 Some(Field::Child) => app.change(|f| f.access.set_child(!f.access.is_child), false),
                 Some(Field::Rating) => app.ratings(),
                 Some(Field::Libraries) => app.libraries(),
+                Some(Field::Exclusions) => app.exclusions(""),
                 Some(Field::Requests) => app.change(|f| f.access.set_requests(!f.access.requests), false),
                 Some(Field::Save) => app.save(),
                 Some(Field::Delete) => app.remove_profile(),
