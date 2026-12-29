@@ -557,6 +557,37 @@ fn a_cold_or_denied_route_exits_promptly_and_another_start_can_recover() {
 }
 
 #[test]
+fn forced_start_requires_the_exact_requested_high_bitrate_carrier() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    for mode in [Passthrough::Dts, Passthrough::DtsTrueHd] {
+        let k = keeper(mode);
+        let caps = k.caps(&Caps::assumed().with_app_lossy_as_last_resort());
+        let tv = silo::Television { caps: &caps, dolby_vision: plx_os::devcaps::dv::DvCapability::Supported,
+            dolby_vision_mode: Default::default() };
+        for sibling in [true,false] {
+            for (profile, rate) in [("",48000), ("ma",0), ("ma",44100)] {
+                let mut movie = with("dts",profile);
+                movie.audio[0].sample_rate = rate;
+                if !sibling { movie.audio.truncate(1) }
+                assert_eq!(k.audio_start(&movie,0), AudioStart::Unavailable);
+                let plan = silo::plan(&movie,&tv);
+                if !plan.url.is_empty() { assert!(k.missing_forced_carrier(&movie,&plan)); }
+                movie.local_audio = true;
+                assert_eq!(k.audio_start(&movie,0), AudioStart::Ready);
+                assert!(!k.missing_forced_carrier(&movie,&plan));
+            }
+        }
+        let hd = with("dts","ma");
+        let mut plan = silo::plan(&hd,&tv);
+        assert_eq!(k.audio_start(&hd,0), AudioStart::Ready);
+        assert!(!k.missing_forced_carrier(&hd,&plan));
+        plan.audio.as_mut().unwrap().sid += 1;
+        assert!(k.missing_forced_carrier(&hd,&plan));
+    }
+}
+
+#[test]
 fn unavailable_or_incorrect_routes_never_enable_forced_hbr() {
     let _serial = plx_base::testlock::serial();
     for (output, status) in [

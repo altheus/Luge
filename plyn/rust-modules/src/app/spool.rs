@@ -1175,6 +1175,14 @@ impl Spool {
         }
     }
 
+    fn refuse_passthrough(&mut self, app: &mut App, order: &Order) {
+        self.report = Report::new(order);
+        if let Some(event) = self.report.fail(Failure::Passthrough, "eARC passthrough unavailable.".into(), false) {
+            self.emit(event);
+        }
+        self.to_pages(app);
+    }
+
     fn start(&mut self, app: &mut App, now: u32) {
         use plx_media::route::AudioStart;
         let Some(order) = self.coming.take() else { return };
@@ -1183,14 +1191,7 @@ impl Spool {
                 self.coming = Some(order);
                 return;
             }
-            AudioStart::Unavailable => {
-                self.report = Report::new(&order);
-                if let Some(event) = self.report.fail(Failure::Passthrough, "eARC passthrough unavailable.".into(), false) {
-                    self.emit(event);
-                }
-                self.to_pages(app);
-                return;
-            }
+            AudioStart::Unavailable => return self.refuse_passthrough(app, &order),
             AudioStart::Ready => {}
         }
         let local = SoundKeeper::default();
@@ -1207,6 +1208,9 @@ impl Spool {
         let start_ns = order.start_ms as i64 * 1_000_000;
         plx_media::spool::follow(order.settings.clone());
         let plan = silo::plan(&order, &television);
+        if sound.missing_forced_carrier(&order, &plan) {
+            return self.refuse_passthrough(app, &order);
+        }
         let initial_audio = plan.audio.as_ref().and_then(|a| silo::audio_name(&order, a.sid));
         if !self.retiring.stop(|| plx_media::player::stop_for_replacement(ps, pa))
             || !plx_media::route::play_order(ps, runtime.metadata_mut(), caps.clone(), sound, plan, &order.title.main, &order.title.sub, start_ns)

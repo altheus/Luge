@@ -313,6 +313,17 @@ impl SoundKeeper {
         }
     }
 
+    /// A working device alone cannot make core DTS a high-bitrate carrier.
+    /// Even with a ready receiver, never start a substitute or decoded mix
+    /// in place of a track whose passthrough the viewer required.
+    pub fn missing_forced_carrier(&self, order: &spool_handoff::Order, plan: &Plan) -> bool {
+        if order.local_audio || plan.url.is_empty() { return false }
+        let Some(track) = super::super::silo::ordered_sound(order) else { return false };
+        self.forces(&track.codec, track.has_dts_extension()).is_some()
+            && (plan.audio.as_ref().is_none_or(|a| a.sid != track.id)
+                || !self.sound.receiver(plan).plan().declares_hbr_carrier())
+    }
+
     /// Check the requested track before the planner can substitute another one.
     /// A cold service gets a short nonblocking window, never an indefinite spinner.
     pub fn audio_start(&self, order: &spool_handoff::Order, elapsed_ms: u32) -> AudioStart {
@@ -327,6 +338,12 @@ impl SoundKeeper {
             return AudioStart::Probing;
         }
         if self.asked.is_some() || !self.sound.admission.hbr { return AudioStart::Unavailable }
+        if self.forces(&track.codec, track.has_dts_extension()).is_some()
+            && (!(1..=8).contains(&track.channels)
+                || plx_os::devcaps::audio_codec_id(&track.codec) == "dts"
+                    && (!track.has_dts_extension() || !matches!(track.sampling_rate, 48_000 | 96_000 | 192_000))) {
+            return AudioStart::Unavailable
+        }
         AudioStart::Ready
     }
 }
