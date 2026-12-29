@@ -113,6 +113,7 @@ pub fn tizen_caps() -> Caps {
                 dv_matroska: false,
                 dts_restored: false,
                 receiver: ReceiverAdmission::NONE,
+                receiver_link: None,
             }
         })
         .clone()

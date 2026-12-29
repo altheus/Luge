@@ -17,3 +17,12 @@ They also name parts that this package doesn't hold: the crash reporter, libswsc
 See [FEL-NOTICE.md](FEL-NOTICE.md) for the corresponding sources and instructions for replacing either parser.
 
 Luge's icon and opening picture are Luge's own.
+
+## Optional lossless audio
+
+After the owner approves setup, Luge can obtain two separate, unmodified files from Native Jelly by sostk, revision `dd309e3a1c4d4c85a3b2687594dc05c16f402a24`. The IPK contains neither file. The [earc_route source, build instructions and notices](https://github.com/sostk/native-jelly/tree/dd309e3a1c4d4c85a3b2687594dc05c16f402a24/companion/hbr/earc_route) credit DTS Restore Plus, Glasshouse and lg-g5-dts. These components use [GPL-2.0-only](https://github.com/sostk/native-jelly/blob/dd309e3a1c4d4c85a3b2687594dc05c16f402a24/companion/hbr/earc_route/LICENSE).
+
+| File | SHA-256 |
+| --- | --- |
+| `out/earc_route-4.4.ko` | `f0795a347d5a504bf999b01e6df00a31f3c1d7a66f5cfcb3bab8379bc3ee064d` |
+| `earc-route-load.sh` | `709777ec9a690b58cea9b0273101503dc94aa3498ba94c8eb72f0bbf37355df9` |

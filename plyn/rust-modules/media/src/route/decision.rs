@@ -8880,6 +8880,13 @@ pub fn receiver_hbr_admitted(ps: &PlaybackSession) -> bool {
     ps.receiver.hbr_admitted()
 }
 
+/// An ARC alias can denote a different connection. A link measured on
+/// the old output cannot authorize playback on the new one.
+pub fn receiver_link_changed(ps: &PlaybackSession, output: &str) -> bool {
+    ps.attempt_caps().receiver_link.is_some()
+        && ps.receiver.planned_config().is_some_and(|(previous, ..)| previous != output)
+}
+
 /// If a withdrawal was deferred while a native `Load` was still running, returns its reason.
 pub fn receiver_withdrawal_pending(ps: &PlaybackSession) -> Option<&'static str> {
     ps.receiver.pending_withdrawal()
@@ -8931,6 +8938,10 @@ pub(crate) fn require_hbr_for_test(ps: &mut PlaybackSession) {
 /// `PendingDowngrade` (preserving the live watch for a `ReloadDtsCore` once `Load` returns).
 /// Never downgrades into `DtsCore` while remaining on an ARC/eARC output (#1784).
 pub fn can_defer_hbr_downgrade(ps: &PlaybackSession, new_output: Option<&str>) -> bool {
+    // An eARC receiver's advertisement says nothing about a new optical receiver.
+    if ps.attempt_caps().receiver_link.is_some() {
+        return false;
+    }
     if ps.receiver.pending_downgrade().is_some() {
         return new_output.is_none_or(|o| {
             plx_os::tv::sound::receiver_output(o) && !plx_os::tv::sound::arc_output(o)
@@ -9078,10 +9089,11 @@ fn receiver_for_track(ps: &PlaybackSession, codec: &str, channels: i64, sample_r
     let next_plan = if app_lossy_forced {
         plx_playback_contract::feed::ReceiverAudioPlan::Standard
     } else {
+        let link = ps.attempt_caps().receiver_link;
         super::receiver::plan(super::receiver::PlanInput {
             pref,
             offer,
-            hbr_admitted,
+            hbr_admitted: hbr_admitted && link.is_none_or(|l| l.supports(codec, channels)),
             output: Some(output),
             feed_engine: ps.backends.feed,
             direct_play: !is_transcoding(ps),
@@ -9118,7 +9130,7 @@ pub fn withdraw_receiver_with_fallback(
 ) -> super::receiver::ReceiverWithdrawal {
     let current_plan = receiver_plan(ps);
     let was_pending_downgrade = ps.receiver.pending_downgrade().is_some();
-    if allow_dts_core_fallback {
+    if allow_dts_core_fallback && ps.attempt_caps().receiver_link.is_none() {
         let downgrade_cfg = if let Some((orig_why, cur_output, pref, offer)) = ps
             .receiver
             .pending_downgrade_config()

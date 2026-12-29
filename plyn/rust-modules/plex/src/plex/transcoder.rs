@@ -1425,6 +1425,7 @@ mod tests {
             dv_matroska: false,
             dts_restored: false,
             receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+            receiver_link: None,
             },
             s.contract.delivery,
         );
@@ -1926,6 +1927,7 @@ mod tests {
             dv_matroska: false,
             dts_restored: false,
             receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+            receiver_link: None,
         };
         let p = super::profile_for(&caps);
         assert!(!p.contains("hevc"), "hevc must not appear anywhere in {p}");
@@ -1965,6 +1967,7 @@ mod tests {
                 dv_matroska: false,
                 dts_restored: false,
                 receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+                receiver_link: None,
             },
         ] {
             let p = super::profile_for(&caps);
@@ -2001,6 +2004,7 @@ mod tests {
             dv_matroska: false,
             dts_restored: false,
             receiver: plx_os::devcaps::ReceiverAdmission::NONE,
+            receiver_link: None,
         };
         let p = super::profile_for(&caps);
         let dp = p.split("add-transcode-target").next().unwrap();

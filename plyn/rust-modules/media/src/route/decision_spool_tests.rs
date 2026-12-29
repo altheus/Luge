@@ -37,9 +37,13 @@ impl Room {
 
 const READY: EarcRouteStatus = EarcRouteStatus::Ready { params_verified: true };
 
+fn both() -> Link {
+    Link { output: Output::Earc, pass_through: true, true_hd: 8, dts_hd: 8 }
+}
+
 /// The answer to `setting`, worked out as in the menus.
 fn keeper(setting: Passthrough) -> SoundKeeper {
-    let mut keeper = SoundKeeper { offer: || ReceiverOffer::DtsCoreAndHbr, ..SoundKeeper::default() };
+    let mut keeper = SoundKeeper { offer: || ReceiverOffer::DtsCoreAndHbr, read: both, ..SoundKeeper::default() };
     keeper.follow(setting);
     settle(&mut keeper);
     keeper
@@ -158,7 +162,7 @@ fn a_play_never_waits_for_the_answer() {
     let _serial = plx_base::testlock::serial();
     let room = Room::new("external_arc", READY);
     let plan = |keeper: &SoundKeeper| receiver_plan(&play_on(keeper, Caps::assumed(), &order()));
-    let mut keeper = SoundKeeper { offer: || ReceiverOffer::DtsCoreAndHbr, ..SoundKeeper::default() };
+    let mut keeper = SoundKeeper { offer: || ReceiverOffer::DtsCoreAndHbr, read: both, ..SoundKeeper::default() };
     keeper.follow(Passthrough::Auto);
     assert_eq!(plan(&keeper), ReceiverAudioPlan::Standard, "what the television plays itself");
     settle(&mut keeper);
@@ -187,7 +191,8 @@ fn replacement_never_borrows_optical_or_hbr_from_a_retired_watch() {
     for (setting, old) in [(Passthrough::Auto, "external_optical"), (Passthrough::Dts, "external_arc")] {
         let room = Room::new(old, READY);
         let mut k = keeper(setting);
-        assert!(receiver_plan(&play_on(&k, Caps::assumed(), &movie)).is_passthrough());
+        assert_eq!(receiver_plan(&play_on(&k, Caps::assumed(), &movie)).is_passthrough(),
+            setting == Passthrough::Dts, "optical has no verified receiver capability list");
         k.refresh();
         assert_eq!(receiver_plan(&play_on(&k, Caps::assumed(), &movie)), ReceiverAudioPlan::Standard);
         if setting == Passthrough::Dts {
@@ -263,10 +268,107 @@ fn an_amp_that_goes_is_news_for_the_film_and_for_the_next_one() {
     assert_eq!(receiver_plan(&play_on(&keeper, Caps::assumed(), &order())), ReceiverAudioPlan::Standard);
     room.watch.set_poll(PollMock::Active("external_arc"));
     keeper.frame();
+    assert_eq!(receiver_plan(&play_on(&keeper, Caps::assumed(), &order())), ReceiverAudioPlan::Standard);
+    keeper.follow(Passthrough::Auto);
+    settle(&mut keeper);
     assert_eq!(receiver_plan(&play_on(&keeper, Caps::assumed(), &order())), hbr("external_arc"), "it is back");
     room.watch.set_poll(PollMock::Disconnected);
     keeper.frame();
     assert_eq!(receiver_plan(&play_on(&keeper, Caps::assumed(), &order())), ReceiverAudioPlan::Standard);
+}
+
+#[test]
+fn play_discards_an_unfinished_menu_query_and_rejects_its_late_reply() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut k = keeper(Passthrough::Auto);
+    let (old, pending) = sync_channel(1);
+    k.asked = Some(pending);
+    k.read = || Link { pass_through: false, ..both() };
+    k.prepare(&order());
+    assert!(old.send(Ok(Sound { link: both(), ..Default::default() })).is_err());
+    settle(&mut k);
+    assert_eq!(receiver_plan(&play_on(&k, Caps::assumed(), &order())), ReceiverAudioPlan::Standard);
+}
+
+#[test]
+fn changing_the_arc_alias_or_receiver_retires_the_sessions_evidence() {
+    let _serial = plx_base::testlock::serial();
+    let room = Room::new("external_arc", READY);
+    for next in [both(), Link { dts_hd: 6, ..both() }, Link { pass_through: false, ..both() },
+        Link { true_hd: 0, ..both() }, Link::default()] {
+        let mut k = keeper(Passthrough::Auto);
+        let ps = play_on(&k, Caps::assumed(), &order());
+        assert!(receiver_hbr_admitted(&ps));
+        assert!(!receiver_link_changed(&ps, "external_arc"));
+        assert!(receiver_link_changed(&ps,"external_arc_bno"));
+        let (send, receive) = sync_channel(1);
+        send.send(next).unwrap();
+        let now = Instant::now();
+        k.sound.sample = Some((now + Duration::from_secs(1), receive));
+        k.monitor(now);
+        k.frame();
+        assert_eq!(k.sound.admission.hbr, next == both());
+        assert_eq!(receiver_news(), if next == both() { sound::WatchStatus::Unchanged }
+            else { sound::WatchStatus::Disconnected });
+    }
+    let mut k = keeper(Passthrough::Auto);
+    let _ps = play_on(&k, Caps::assumed(), &order());
+    room.watch.set_poll(PollMock::Active("external_arc_bno"));
+    k.frame();
+    assert!(!k.sound.admission.hbr && !k.sound.link.ready());
+    assert_eq!(receiver_news(), sound::WatchStatus::Active("external_arc_bno".into()));
+}
+
+#[test]
+fn a_stalled_receiver_sample_disables_admission_without_blocking_a_frame() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut k = keeper(Passthrough::DtsTrueHd);
+    let (_send, receive) = sync_channel(1);
+    let now = Instant::now();
+    k.sound.sample = Some((now + Duration::from_millis(750),receive));
+    k.monitor(now);
+    assert!(k.sound.admission.hbr);
+    k.monitor(now + Duration::from_millis(751));
+    assert!(!k.sound.admission.hbr);
+    assert_eq!(k.audio_start(&order(),0),AudioStart::Unavailable);
+}
+
+#[test]
+fn each_order_rechecks_the_current_receiver_and_respects_channel_limits() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let dts = with("dts", "ma");
+    let mut k = keeper(Passthrough::Auto);
+    let plan = |k: &SoundKeeper, film: &Order| receiver_plan(&play_on(k, Caps::assumed(), film));
+    assert_eq!(plan(&k, &dts), hbr_dts());
+    k.read = || Link { dts_hd: 0, ..both() };
+    k.prepare(&dts);
+    assert_eq!(k.audio_start(&dts, 0), AudioStart::Probing);
+    assert_eq!(k.audio_start(&dts, 500), AudioStart::Ready);
+    assert_eq!(plan(&k, &dts), ReceiverAudioPlan::Standard);
+    settle(&mut k);
+    assert_eq!(plan(&k, &dts), ReceiverAudioPlan::Standard);
+    assert_eq!(plan(&k, &order()), hbr("external_arc"));
+    k.read = || Link { true_hd: 0, dts_hd: 6, ..both() };
+    k.prepare(&dts);
+    settle(&mut k);
+    assert_eq!(plan(&k, &order()), ReceiverAudioPlan::Standard);
+    let mut six = with("dts", "ma");
+    six.audio[0].channels = 6;
+    assert_eq!(plan(&k, &six), hbr_dts());
+    six.audio[0].channels = 8;
+    assert_eq!(plan(&k, &six), ReceiverAudioPlan::Standard);
+    k.follow(Passthrough::DtsTrueHd);
+    settle(&mut k);
+    assert_eq!(k.audio_start(&six, 0), AudioStart::Unavailable);
+    assert_eq!(k.audio_start(&order(), 0), AudioStart::Unavailable);
+    k.read = Link::default;
+    k.prepare(&dts);
+    settle(&mut k);
+    assert_eq!(k.audio_start(&dts, 0), AudioStart::Unavailable);
+    assert_eq!(k.setting, Some(Passthrough::DtsTrueHd));
 }
 
 #[test]

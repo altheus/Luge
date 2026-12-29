@@ -870,6 +870,8 @@ pub struct Caps {
     /// `audio_channels`). Consulted only in Feed's Auto direct-play predicate and MDE's
     /// direct-play-only profile (`profile_for`).
     pub receiver: ReceiverAdmission,
+    /// The amplifier's own limits for this order, independent of TV codecs.
+    pub receiver_link: Option<crate::tv::receiver::Link>,
 }
 
 impl Caps {
@@ -898,6 +900,7 @@ impl Caps {
             dv_matroska: false,
             dts_restored: false,
             receiver: ReceiverAdmission::NONE,
+            receiver_link: None,
         }
     }
 
@@ -928,6 +931,9 @@ impl Caps {
             return false;
         }
         let id = audio_codec_id(codec);
+        if self.receiver_link.is_some_and(|link| !link.supports(codec, channels)) {
+            return false;
+        }
         if self.receiver.truehd && id == "truehd" {
             return true;
         }
@@ -1365,6 +1371,19 @@ impl Drop for CapsGuard {
     }
 }
 
+/// Catalog evidence of a DTS extension. Playback still validates the packets.
+/// The setup offer and stream planner must classify the very same mix.
+pub fn has_dts_extension(codec: &str, profile: &str) -> bool {
+    match codec.to_ascii_lowercase().as_str() {
+        "dtshd" | "dts-hd" | "dts_hd" | "dtsma" | "dts-ma" | "dts_ma" | "dca-ma" | "dca_ma"
+        | "dts:x" | "dtsx" => true,
+        "dts" | "dca" => profile.to_ascii_lowercase()
+            .split(|c: char| c.is_whitespace() || matches!(c, '+' | '-' | '/'))
+            .any(|tok| matches!(tok, "ma" | "hra" | "dts:x" | "dtsx" | "x" | "hd")),
+        _ => false,
+    }
+}
+
 /// The one canonical spelling of an AUDIO codec name, for every comparison between vocabularies:
 /// lowercase, PMS's `dca` is the pipeline's `dts`, `ec-3` is `eac3`, and every decodable LPCM flavour is `pcm`. Applied at membership
 /// ([`Caps::audio_has`]) and at the Load payload; inbound data stays raw (track memory compares
@@ -1579,6 +1598,7 @@ fn parse(s: &str) -> Option<Caps> {
         dv_matroska: false,
         dts_restored,
         receiver: ReceiverAdmission::NONE,
+        receiver_link: None,
     })
 }
 

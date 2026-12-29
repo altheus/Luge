@@ -10,6 +10,8 @@ mod phone;
 mod title;
 mod upper;
 mod captions;
+#[cfg(feature = "player")]
+mod lossless;
 #[cfg(test)]
 mod tests;
 
@@ -134,6 +136,8 @@ impl Play {
     // Title pages already resolved the Watch used for the numeric position.
     // Re-reading it here could attach that position to a different copy.
     pub(crate) fn start_ready(self: &Rc<Self>, who: Session, item: Value, start: Value, choices: Value, watch: Value) {
+        #[cfg(feature = "player")]
+        if self.offer_audio(&who, &item, &start, &choices, &watch) { return }
         self.open(who, item, start, choices, Launch { watch: Some(watch), ..Launch::default() });
     }
 

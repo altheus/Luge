@@ -70,6 +70,8 @@ struct Inner {
     pick_start: RefCell<Option<Shared<()>>>,
     services: services::Services,
     watches: Rc<super::details::playback::Watches>,
+    #[cfg(feature = "player")]
+    lossless: super::lossless::Controller,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,6 +96,8 @@ impl Ui {
             panel: RefCell::default(), revision: Cell::new(0), pick_start: RefCell::default(),
             services: services::Services::default(),
             watches: Rc::default(),
+            #[cfg(feature = "player")]
+            lossless: super::lossless::Controller::default(),
         }))
     }
 
@@ -108,6 +112,8 @@ impl Ui {
     pub(super) fn cancel_room(&self) { self.0.room_epoch.set(self.room_epoch().wrapping_add(1)); }
 
     pub fn client(&self) -> &Client { &self.0.client }
+    #[cfg(feature = "player")]
+    pub(super) fn lossless(&self) -> &super::lossless::Controller { &self.0.lossless }
     pub fn saved(&self) -> &Saved { &self.0.saved }
     pub fn session(&self) -> Result<Session> { self.client().session() }
     pub fn spawner(&self) -> &Spawner { &self.0.spawner }

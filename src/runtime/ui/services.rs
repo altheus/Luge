@@ -137,6 +137,8 @@ impl Ui {
 
     pub fn set_profiles(&self, who: &Session, profiles: Vec<Value>) {
         if who.temporary() || self.client().check(who).is_err() { return }
+        #[cfg(feature = "player")]
+        self.lossless().observe(self, who, &profiles);
         let Some(owner) = self.saved().edit(|reg,s| reg.selected_lifetime(s)) else { return };
         if !profiles.is_empty() {
             self.saved().edit(|reg,s| reg.remember_profiles(s, &owner, &profiles));

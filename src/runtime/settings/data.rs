@@ -59,6 +59,8 @@ impl Editor {
             let adult = live.fields()["profileIsChild"] == false
                 && crate::runtime::account::profile::reported_child(&rows, id) == Some(false);
             e.state.borrow_mut().adult = adult;
+            #[cfg(feature = "player")]
+            { e.state.borrow_mut().primary = adult && crate::runtime::lossless::owner(&live, &rows); }
             if !adult { e.host.entry().retire_child_pin_edit(); }
             e.draw();
         });

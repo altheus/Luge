@@ -620,7 +620,9 @@ fn maybe_withdraw_receiver(
         match crate::route::receiver::classify_watch_status(crate::route::receiver_news()) {
             crate::route::receiver::WatchAction::Keep => None,
             crate::route::receiver::WatchAction::UpdateOutput(output) => {
-                if crate::route::receiver_optical_to_arc_needs_withdrawal(ps, &output) {
+                if crate::route::receiver_link_changed(ps, &output) {
+                    Some(("verified receiver output changed", None, false))
+                } else if crate::route::receiver_optical_to_arc_needs_withdrawal(ps, &output) {
                     Some(("sound output switched from optical to ARC", None, false))
                 } else if !plx_os::tv::sound::arc_output(&output)
                     && (crate::route::receiver_plan(ps).declares_hbr_carrier()

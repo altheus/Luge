@@ -8,6 +8,8 @@ pub mod native_video;
 pub mod packet_probe;
 pub mod secure;
 pub mod sound;
+pub mod receiver;
+pub mod lossless;
 pub mod toast;
 pub mod updater;
 
@@ -111,6 +113,10 @@ pub struct SoundHooks {
     pub poll_watch: fn() -> sound::WatchStatus,
     /// Whether the Feed backend's `KADP_AUDIO_FeedRenderer` interposer resolved `libkadaptor.so.2`.
     pub hbr_carrier_available: fn() -> bool,
+    /// Settings and the active receiver's advertised formats. Worker thread only.
+    pub receiver_info: fn() -> receiver::Link,
+    /// Only sealed, owner-requested actions. Absent outside a native install.
+    pub lossless: fn(&lossless::Request) -> Result<String, lossless::Problem>,
 }
 
 fn nothing() {}
@@ -160,6 +166,8 @@ impl SoundHooks {
         stop_watch: |_| {},
         poll_watch: || sound::WatchStatus::Disconnected,
         hbr_carrier_available: || false,
+        receiver_info: receiver::Link::default,
+        lossless: |_| Err(lossless::Problem::Unsupported),
     };
 }
 
@@ -235,6 +243,8 @@ mod tests {
                 stop_watch,
                 poll_watch,
                 hbr_carrier_available,
+                receiver_info,
+                lossless: _,
             },
         } = Services::HOST_TEST;
 
@@ -264,6 +274,7 @@ mod tests {
         assert_eq!(poll_watch(), sound::WatchStatus::Disconnected);
         stop_watch(1);
         assert!(!hbr_carrier_available());
+        assert_eq!(receiver_info(), receiver::Link::default());
         assert!(device_id().is_none());
 
         let sealed = secure::Sealed {

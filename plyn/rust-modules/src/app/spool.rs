@@ -898,11 +898,14 @@ impl Spool {
                 return;
             }
         }
-        // Never while a film plays: that one has its answer.
+        // A live film may lose receiver admission, never silently gain it.
         match &self.pages {
             Some(pages) if front => self.sound.follow(pages.passthrough()),
             None if self.peer.is_some() && matches!(self.phase, Phase::Waiting { .. }) => self.sound.follow(Passthrough::Auto),
             _ => {}
+        }
+        if matches!(self.phase, Phase::Playing) && plx_media::route::receiver_hbr_admitted(&app.player.session) {
+            self.sound.monitor(std::time::Instant::now());
         }
         self.sound.frame();
         self.start(app, now);
@@ -1051,6 +1054,7 @@ impl Spool {
             Command::Play { order } => {
                 self.later.clear();
                 self.sentence = None;
+                self.sound.prepare(&order);
                 self.came = now;
                 self.coming = Some(order);
             }

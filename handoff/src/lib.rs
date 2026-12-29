@@ -164,7 +164,8 @@ pub struct Order {
     /// The viewer chose local audio for this play only. Never change the saved receiver mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_audio: bool,
-    /// Honor an explicit track choice even when a sibling is easier to play.
+    /// A named viewer choice or saved mix. Only an unselected default can
+    /// move to a similar track to improve receiver compatibility.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_audio: bool,
     pub video: Video,

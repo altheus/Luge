@@ -96,6 +96,8 @@ impl Core {
         let prompt = crate::prompt::Prompt::default();
         let shown = prompt.clone();
         // The player may ask before the thread runs.
+        #[cfg(feature = "player")]
+        crate::runtime::restore_audio_permission(&store);
         follow(store.get(SETTINGS).as_deref());
         still(store.get(STILL).as_deref());
         store.observe(preference);
