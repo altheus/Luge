@@ -1,6 +1,6 @@
 # Build Luge
 
-Use Docker on an ARM64 machine, Python 3 and the matching source archive for v0.1.3-rc.1. The webOS package version is 0.1.3. The app ID is `io.github.altheus.luge`. Luge stores its settings separately from Plyn.
+Use Docker on an ARM64 machine, Python 3 and the matching source archive for v0.1.4-rc.1. The webOS package version is 0.1.4. The app ID is `io.github.altheus.luge`. Luge stores its settings separately from Plyn.
 
 Run these commands from the extracted source directory. The first build downloads the compiler and dependencies.
 
@@ -43,4 +43,4 @@ python3 -IB package.py out "$LEGACY_FEL" "$MODERN_FEL" --icon-style text-off --i
 
 Choose `text-on` or `text-off` and `midnight`, `silo` or `black` (near-black). Each invocation writes the same package filename in the output directory. Save the previous package before building another variant. Run `sh brand/make.sh` to refresh the loose default icons. It leaves the splash and startup animation alone.
 
-The script writes `out/io.github.altheus.luge_0.1.3_arm.ipk` and prints its SHA-256. See [LUGE-NOTICES.md](LUGE-NOTICES.md) for attribution and [plyn/THIRD-PARTY-NOTICES.md](plyn/THIRD-PARTY-NOTICES.md) for dependency licences.
+The script writes `out/io.github.altheus.luge_0.1.4_arm.ipk` and prints its SHA-256. See [LUGE-NOTICES.md](LUGE-NOTICES.md) for attribution and [plyn/THIRD-PARTY-NOTICES.md](plyn/THIRD-PARTY-NOTICES.md) for dependency licences.

@@ -8,7 +8,7 @@
 <h1 align="center">Your Silo library on LG webOS</h1>
 
 <p align="center">
-  <a href="https://github.com/altheus/Luge/releases/tag/v0.1.3-rc.1"><strong>Download Luge 0.1.3 RC1</strong></a> ·
+  <a href="https://github.com/altheus/Luge/releases/tag/v0.1.4-rc.1"><strong>Download Luge 0.1.4 RC1</strong></a> ·
   <a href="#recommended-setup">Install on your TV</a> ·
   <a href="#how-luge-differs-from-hopper-and-other-webos-apps">Compare with Hopper</a> ·
   <a href="#do-i-need-dts-enabler">Lossless audio</a>
@@ -100,7 +100,7 @@ Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOT
 
 ### Recommended setup
 
-**Without root** — Follow the [webOS Dev Manager guide](https://github.com/webosbrew/dev-manager-desktop) to connect your TV in Developer Mode. Download the .ipk from [GitHub Releases](https://github.com/altheus/Luge/releases/tag/v0.1.3-rc.1), verify its SHA-256 checksum and install it.
+**Without root** — Follow the [webOS Dev Manager guide](https://github.com/webosbrew/dev-manager-desktop) to connect your TV in Developer Mode. Download the .ipk from [GitHub Releases](https://github.com/altheus/Luge/releases/tag/v0.1.4-rc.1), verify its SHA-256 checksum and install it.
 
 **For lossless passthrough on the LG C1**, follow these steps if your TV is already rooted and running [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel).
 

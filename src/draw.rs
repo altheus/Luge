@@ -249,7 +249,7 @@ mod motion_tests {
 
 /// Luge controls on a 24-unit grid. White masks take the caller's focus colour.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Icon { Requests, Mark, Tmdb, Search, Mic, Arrow, Play, Restart, Bookmark, Bookmarked, Gear, More, Star, Erase, Sparkles, Grid, Collections, Heart, Shelf, Series, Film, Chevron, History, Switch, Server, Out, Sort, Filter, Check, Dusk, Settings, General, Playback, Subtitles, Servers, Appearance, Support, Leave, Ticked, Next, Eye, EyeOff, Up, Down, Undo, Ring(u8) }
+pub enum Icon { Requests, Wordmark, Tmdb, Search, Mic, Arrow, Play, Restart, Bookmark, Bookmarked, Gear, More, Star, Erase, Sparkles, Grid, Collections, Heart, Shelf, Series, Film, Chevron, History, Switch, Server, Out, Sort, Filter, Check, Dusk, Settings, General, Playback, Subtitles, Servers, Appearance, Support, Leave, Ticked, Next, Eye, EyeOff, Up, Down, Undo, Ring(u8) }
 impl Icon {
     /// By the name the engine's messages use.
     pub fn named(name: &str) -> Option<Icon> {
@@ -259,7 +259,7 @@ impl Icon {
         let outline = |d: &str| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{d}" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##);
         let fill = |d: &str| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{d}" fill="#fff"/></svg>"##);
         match self {
-            Icon::Mark => include_str!("../brand/mark.svg").into(),
+            Icon::Wordmark => include_str!("../brand/wordmark.svg").into(),
             Icon::Tmdb => include_str!("../brand/tmdb.svg").into(),
             Icon::General | Icon::Settings | Icon::Gear => outline("M9 5L10 2H14L15 5L18 5L21 9L19 12L21 15L18 19L15 19L14 22H10L9 19L6 19L3 15L5 12L3 9L6 5Z M9 12A3 3 0 1 0 15 12A3 3 0 1 0 9 12Z"),
             Icon::Playback => outline("M3 4H21V17H3Z M9 21H15 M10 8V13L15 10Z"),

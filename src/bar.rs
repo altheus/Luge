@@ -121,8 +121,8 @@ impl Bar {
     }
 
     pub fn draw(&mut self, ui: &mut Ui, open: &Open, focus: bool) {
-        ui.icon(Icon::Mark, 85.0, 65.0, 48, 48, white(1.0));
-        put(crate::APP, 143.0, 69.0, face(32, 700), TEXT);
+        // The 616 × 210 signature fits the tab height exactly. Its visible left edge lands at 88.
+        ui.icon(Icon::Wordmark, 86.0, 58.0, 176, 60, white(1.0));
         let (mut x, here) = (547.0, self.belongs(open));
         let count = self.items().len();
         let target = focus.then_some(self.at.min(count));
