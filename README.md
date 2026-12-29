@@ -82,7 +82,7 @@ Luge runs without root. Sending DTS-HD or Dolby TrueHD to a receiver over eARC a
 
 ### Do I need DTS Enabler?
 
-**No separate installer is required for the experimental lossless audio setup.** Luge first checks for compatible audio access. If the driver is already running, Luge can request access just for this app. If the driver is absent, the setup can download and load a [verified version of the Native Jelly audio driver](LUGE-NOTICES.md#optional-lossless-audio). Luge leaves incompatible providers and your LG sound settings alone.
+**No separate DTS installer is required for the experimental lossless audio setup.** Luge checks for compatible audio access first. If DTS Restore Plus is already running with DTS-HD and Full-rate enabled, Luge can reuse it and request access for this app. If the driver is absent, Luge can download and load a [verified version of the Native Jelly audio driver](LUGE-NOTICES.md#optional-lossless-audio). Luge leaves other providers and your LG sound settings alone.
 
 Automatic setup is limited to already rooted LG C1 TVs with firmware **03.53.45**, webOS 6, kernel **4.4.84** and [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel) with root access. It requires a working eARC connection and a receiver that reports support for the format. The driver runs with kernel privileges and may affect the TV until restart. Choose **Maybe later** to keep ordinary playback. Automatic setup still needs testing on a physical TV.
 
@@ -104,8 +104,8 @@ Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOT
 
 **For lossless passthrough on a supported C1**, connect your receiver to the eARC port. Select HDMI ARC on the TV, enable eARC and set **Digital Sound Output** to **Pass Through**.
 
-1. As the primary adult viewer, open a film with a compatible soundtrack. Choose **Enable lossless audio** on the TV or open **Settings → Playback → Advanced → Lossless audio**. This permits Homebrew Channel to set up and repair access for Luge. Setup runs only when requested. A download needs an internet connection.
-2. Luge checks that the public app (`io.github.altheus.luge`) can open the audio device. Access for another app doesn’t carry over. Check your receiver’s format display during playback to confirm what arrived.
+1. As the primary adult viewer, open a film with a compatible soundtrack. Choose **Enable lossless audio** on the TV or open **Settings → Playback → Advanced → Lossless audio**. This permits Homebrew Channel to set up, check and automatically repair access for Luge. A download needs an internet connection.
+2. Luge checks that the public app (`io.github.altheus.luge`) can open the audio device. Access for another app doesn’t carry over. If webOS hides the driver settings, an approved local Play uses Homebrew Channel to check them again before passthrough. If Luge can’t confirm the settings, it avoids that audio route. Your receiver’s display can confirm which format arrived.
 3. After a restart or reinstall, Luge checks access again. It can repair access at the next eligible Play while both records of your permission remain. If the app lost its approval, it asks again before setup.
 4. To withdraw permission, choose **Remove Luge audio access** in Advanced. This removes Luge’s own grant and cached setup files. A shared driver stays loaded until the next TV restart. If cleanup is pending, try Remove again with Homebrew Channel available.
 

@@ -121,13 +121,6 @@ jail_ok || finish ACCESS
 for file in "$dir/grant" "$ko" "$loader" "$ko.new" "$loader.new"; do
     absent "$file" || private "$file" || finish VERIFY
 done
-if [ "$operation" = confirm ]; then
-    private "$dir/grant" && [ "$(cat "$dir/grant")" = luge-grant-v1 ] &&
-        ours && [ "$(stat -c '%u:%a' "$node")" = "$app_uid:600" ] || finish ACCESS
-    printf 'luge-hbr-v1' > "$dir/consent"
-    private "$dir/consent" && [ "$(cat "$dir/consent")" = luge-hbr-v1 ] || finish ACCESS
-    finish APPROVED
-fi
 if [ "$operation" = enable ]; then
     # A new approval supersedes an earlier installation's pending work.
     rm -f "$dir/consent"
@@ -137,9 +130,12 @@ if [ "$operation" = repair ]; then
 fi
 absent "$dir/grant" || [ "$(cat "$dir/grant")" = luge-grant-v1 ] || finish ACCESS
 if absent "$dir/grant"; then absent "$owned" || finish ACCESS; fi
+foreign=0
 if ! absent "$node" && ! ours; then
-    # Another provider owns this app's node. Never remove or chmod it.
-    finish PROVIDER
+    # A provider may already have exposed its device. Check it in place
+    # without claiming ownership. Never replace a mismatched receipt.
+    absent "$dir/grant" && absent "$owned" && [ -c "$node" ] && [ ! -L "$node" ] || finish PROVIDER
+    foreign=1
 fi
 
 valid() {
@@ -183,6 +179,7 @@ load_pinned() {
     printf '1\n' > "$params/enabled"
 }
 if absent /sys/module/earc_route; then
+    [ "$operation" != confirm ] && [ "$foreign" = 0 ] || finish PROVIDER
     absent /dev/earc_route || finish PROVIDER
     load_pinned
 fi
@@ -197,6 +194,22 @@ case "$minor" in ''|*[!0-9]*) finish PROVIDER ;; esac
 device=$(printf 'a:%x' "$minor")
 [ "$(stat -c '%t:%T' /dev/earc_route)" = "$device" ] || finish PROVIDER
 jail_ok || finish ACCESS
+if [ "$foreign" = 1 ]; then
+    [ "$(stat -c '%t:%T' "$node")" = "$device" ] || finish PROVIDER
+fi
+if [ "$operation" = confirm ]; then
+    if [ "$foreign" = 0 ]; then
+        private "$dir/grant" && ours && [ "$(stat -c '%u:%a' "$node")" = "$app_uid:600" ] &&
+            [ "$(stat -c '%t:%T' "$node")" = "$device" ] || finish ACCESS
+    fi
+    printf 'luge-hbr-v1' > "$dir/consent"
+    private "$dir/consent" && [ "$(cat "$dir/consent")" = luge-hbr-v1 ] || finish ACCESS
+    finish APPROVED
+fi
+if [ "$foreign" = 1 ]; then
+    mark "$operation.ready"
+    finish READY
+fi
 if ours && [ "$(stat -c '%t:%T:%u' "$node")" != "$device:$app_uid" ]; then
     rm -f "$node"
 fi

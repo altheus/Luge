@@ -64,7 +64,8 @@ pub fn lossless(req: &plx_os::tv::lossless::Request) -> Result<String, plx_os::t
                 .map_err(|_| Problem::Unsupported),
             Some(command) => {
                 let payload = serde_json::json!({ "command": command }).to_string();
-                bus.call("luna://org.webosbrew.hbchannel.service/exec", &payload, Duration::from_secs(20))
+                let timeout = if req.status_only() { Duration::from_millis(650) } else { Duration::from_secs(20) };
+                bus.call("luna://org.webosbrew.hbchannel.service/exec", &payload, timeout)
                     .map_err(|error| match error {
                         ls2::Fail::Timeout => Problem::Unconfirmed,
                         ls2::Fail::Setup { .. } => Problem::Unavailable,

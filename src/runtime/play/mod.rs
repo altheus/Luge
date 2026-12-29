@@ -43,6 +43,8 @@ fn list(v: &Value) -> &[Value] { v.as_array().map(Vec::as_slice).unwrap_or_defau
 type Reading = Shared<Option<Rc<Value>>>;
 
 struct Run {
+    #[cfg(feature = "player")]
+    driver_check: RefCell<Option<plx_os::tv::lossless::Viewing>>,
     shuffle: Option<super::details::shuffle::Shuffle>,
     room: Option<u64>,
     press: RefCell<std::collections::VecDeque<Value>>,
@@ -77,6 +79,9 @@ struct Launch {
     local_audio: Option<(String, Value)>,
     local_p81: Option<(String, Value)>,
     watch: Option<Value>,
+    // A local lossless setup offer can need the exact mix before opening.
+    // Consume that same answer once when handing Watch to the player.
+    resolved_audio: Option<client::Result<Option<i64>>>,
     remote: Option<Value>,
     played: u64,
     goes_on: bool,
@@ -187,6 +192,8 @@ impl Play {
         self.count.set(n);
         let info = phone::Info::new(&who, &item, self.ui.now());
         let run = Rc::new(Run {
+            #[cfg(feature = "player")]
+            driver_check: RefCell::default(),
             room: launch.room, press: RefCell::default(),
             n, cap: self.ui.resolution_for(&who), who, item, choices, viewer: self.ui.viewer(),
             shuffle: launch.shuffle, captions: RefCell::default(),
@@ -200,6 +207,13 @@ impl Play {
         self.cancel_pending();
         self.runs.borrow_mut().insert(n, run.clone());
         self.active.set(Some(n));
+        // Only a local Details start can use an approved, read-only
+        // driver check. Never transfer one across runs or to a phone.
+        #[cfg(feature = "player")]
+        if launch.watch.is_some() && launch.remote.is_none() && launch.room.is_none()
+            && run.shuffle.is_none() && !launch.convert && launch.local_audio.is_none() && launch.local_p81.is_none() {
+            run.driver_check.replace(self.ui.lossless().local_viewing(&self.ui,&run.who));
+        }
         let fields = run.who.fields();
         let explicit = start.is_object();
         let reduced = local::motion_reduced(&self.ui.saved().store.borrow());
@@ -249,7 +263,10 @@ impl Play {
             if let Some(detail) = watch.as_deref() { mine.facts.replace(title::facts(detail, &mine)); }
             let mut message = json!({"do":"watch", "n":n, "watch":watch.as_deref()});
             if let Some(detail) = watch.as_deref().filter(|_| local_audio) {
-                let saved = playback::audio::replay(&play.ui, &mine.who, &mine.item, detail, &mine.choices, mine.cap).await;
+                let saved = match launch.resolved_audio {
+                    Some(saved) => saved,
+                    None => playback::audio::replay(&play.ui, &mine.who, &mine.item, detail, &mine.choices, mine.cap).await,
+                };
                 if !play.current(&mine) { return }
                 match saved {
                     Ok(Some(at)) => message["savedAudio"] = at.into(),
@@ -265,6 +282,8 @@ impl Play {
     fn close(&self, run: &Run) {
         if self.active.get() != Some(run.n) { return }
         self.active.set(None);
+        #[cfg(feature = "player")]
+        run.driver_check.take();
         run.closed.finish(());
         // Unblock a pending choice and retire signed artwork on close.
         // Only native cleanup and viewer-scoped settlement still need the run.

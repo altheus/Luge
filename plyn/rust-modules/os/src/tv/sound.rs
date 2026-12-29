@@ -153,9 +153,8 @@ pub const EARC_ROUTE_DEV: &str = "/dev/earc_route";
 /// Jail-aware validation result for `/dev/earc_route` and its module parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EarcRouteStatus {
-    /// Valid `earc_route` char device; `params_verified` is true when all three
-    /// `es_ch=8`, `es_rate=192000`, `es_out=1` parameters were read and matched, and false when
-    /// `/sys/module/earc_route/parameters/*` was unreadable from the app sandbox.
+    /// Valid device identity. A current configuration requires all three
+    /// high-bitrate parameters and enabled=1, with arc_type=6 where exposed.
     Ready { params_verified: bool },
     /// `/dev/earc_route` is absent, not a char device, or does not identify as `earc_route` in sysfs.
     NodeInvalid(String),
@@ -169,7 +168,7 @@ pub enum EarcRouteStatus {
 
 impl EarcRouteStatus {
     pub fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready { .. })
+        matches!(self, Self::Ready { params_verified: true })
     }
 }
 
@@ -177,12 +176,12 @@ fn uevent_names_earc_route(text: &str) -> bool {
     text.lines().any(|line| line.trim() == "DEVNAME=earc_route")
 }
 
-/// Validate `(major, minor)` and opportunistic `es_*` module parameters against a sysfs root.
+/// Validate `(major, minor)` and the live module parameters against a sysfs root.
 ///
 /// Checks `{sys_root}/dev/char/{major}:{minor}/uevent` first (mounted in `jail_native_devmode.conf`),
 /// falling back to `{sys_root}/devices/virtual/misc/earc_route/{dev,uevent}` when `/sys/dev` is not
-/// mounted (`jail_native.conf`). Module parameters under `{sys_root}/module/earc_route/parameters/*`
-/// refuse HBR only when positively read and wrong.
+/// mounted (`jail_native.conf`). A sandbox that hides the parameters only
+/// establishes identity. It needs a new, consented check before a lease.
 pub fn validate_earc_route_sysfs(sys_root: &std::path::Path, major: u32, minor: u32) -> EarcRouteStatus {
     let dev_id = format!("{major}:{minor}");
     let dev_char_uevent = sys_root.join("dev").join("char").join(&dev_id).join("uevent");
@@ -217,7 +216,8 @@ pub fn validate_earc_route_sysfs(sys_root: &std::path::Path, major: u32, minor: 
     let mut verified = 0u8;
     for (param, expected) in [("es_ch", "8"), ("es_rate", "192000"), ("es_out", "1"),
         ("enabled", "1"), ("arc_type", "6")] {
-        if let Ok(raw) = std::fs::read_to_string(params_dir.join(param)) {
+        let value = std::fs::read_to_string(params_dir.join(param));
+        if let Ok(raw) = value {
             let actual = raw.trim();
             if actual != expected {
                 return EarcRouteStatus::WrongParams {
@@ -226,10 +226,13 @@ pub fn validate_earc_route_sysfs(sys_root: &std::path::Path, major: u32, minor: 
                     actual: actual.to_string(),
                 };
             }
-            if param.starts_with("es_") { verified += 1; }
+            verified += 1;
+        } else if param == "arc_type" && value.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            // Restore Plus fixes the channel type internally and omits this knob.
+            verified += 1;
         }
     }
-    EarcRouteStatus::Ready { params_verified: verified == 3 }
+    EarcRouteStatus::Ready { params_verified: verified == 5 }
 }
 
 /// Decode Linux `dev_t` major/minor numbers (matching glibc `sys/sysmacros.h` / kernel `new_decode_dev`).
@@ -279,10 +282,10 @@ pub fn probe_earc_route_logged() -> bool {
         EarcRouteStatus::Ready { params_verified: false } => {
             if !LOGGED_SANDBOX_ES_PARAMS.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 plx_base::eventlog::log(
-                    "receiver passthrough: es_* unverifiable from the app sandbox; proceeding with HBR",
+                    "receiver passthrough: driver settings hidden, current provider confirmation required",
                 );
             }
-            true
+            super::lossless::can_check()
         }
         EarcRouteStatus::NodeInvalid(why) => {
             plx_base::eventlog::log(&format!(
@@ -306,20 +309,29 @@ pub fn earc_route_writable() -> bool {
     if let Some(mock) = earc_test_support::try_probe() {
         return mock.is_ready();
     }
-    open_route().is_ok()
+    access_with_confirmation(super::lossless::can_check())
+}
+
+/// Only a positive setup response or an approved local playback scope
+/// can supply the missing evidence. Neither replaces the app's own open.
+pub(super) fn access_with_confirmation(confirmed: bool) -> bool {
+    open_route().is_ok_and(|(_, local)| local || confirmed)
 }
 
 /// Only playback can take the lease. Dropping this file releases it.
 pub fn hbr_lease() -> std::io::Result<std::fs::File> {
     use std::io::Write;
     if !super::receiver::verified_for_load() { return Err(std::io::ErrorKind::PermissionDenied.into()) }
-    let mut file = open_route()?;
+    let (mut file, local) = open_route()?;
+    if !local && !super::lossless::check_now() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
     if super::receiver::held() { return Err(std::io::ErrorKind::PermissionDenied.into()) }
     file.write_all(b"2")?;
     Ok(file)
 }
 
-fn open_route() -> std::io::Result<std::fs::File> {
+fn open_route() -> std::io::Result<(std::fs::File, bool)> {
     match probe_earc_route() {
         EarcRouteStatus::Ready { .. } => {}
         EarcRouteStatus::NodeInvalid(why) => {
@@ -347,8 +359,8 @@ fn open_route() -> std::io::Result<std::fs::File> {
             ));
         }
         let (major, minor) = linux_major_minor(meta.rdev());
-        match validate_earc_route_sysfs(std::path::Path::new("/sys"), major, minor) {
-            EarcRouteStatus::Ready { .. } => {}
+        let local = match validate_earc_route_sysfs(std::path::Path::new("/sys"), major, minor) {
+            EarcRouteStatus::Ready { params_verified } => params_verified,
             EarcRouteStatus::NodeInvalid(why) => {
                 return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why));
             }
@@ -358,8 +370,8 @@ fn open_route() -> std::io::Result<std::fs::File> {
                     format!("earc_route {param}={actual}, expected {expected}"),
                 ));
             }
-        }
-        Ok(file)
+        };
+        Ok((file, local))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -794,17 +806,21 @@ mod tests {
             EarcRouteStatus::NodeInvalid(_)
         ));
 
-        // 3. Module params positively read: exact 8/192000/1 -> verified; wrong value -> WrongParams.
+        // 3. Identity, and even all the es_* fields, cannot establish enabled.
+        assert!(!validate_earc_route_sysfs(&root,10,53).is_ready());
         let params = root.join("module/earc_route/parameters");
         std::fs::create_dir_all(&params).unwrap();
         std::fs::write(params.join("es_ch"), "8\n").unwrap();
         std::fs::write(params.join("es_rate"), "192000\n").unwrap();
         std::fs::write(params.join("es_out"), "1\n").unwrap();
+        assert!(!validate_earc_route_sysfs(&root,10,53).is_ready());
+        std::fs::write(params.join("enabled"), "1\n").unwrap();
         assert_eq!(
             validate_earc_route_sysfs(&root, 10, 53),
             EarcRouteStatus::Ready { params_verified: true }
         );
-        for (param, wrong, valid) in [("enabled", "0", "1"), ("arc_type", "2", "6")] {
+        for (param, wrong, valid) in [("enabled", "0", "1"), ("arc_type", "2", "6"),
+            ("es_ch","0","8"),("es_rate","0","192000"),("es_out","0","1")] {
             std::fs::write(params.join(param), wrong).unwrap();
             assert!(matches!(validate_earc_route_sysfs(&root, 10, 53),
                 EarcRouteStatus::WrongParams { param: name, .. } if name == param));
