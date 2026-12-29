@@ -79,7 +79,9 @@ fn library_positions(value: &Value) -> Result<std::collections::HashMap<u64,usiz
     };
     let mut ids = std::collections::HashMap::new();
     for (index,id) in value.as_array().ok_or_else(|| Failure::invalid(DISPLAY))?.iter().enumerate() {
-        if let Some(id) = id.as_u64().filter(|n| *n > 0) { ids.entry(id).or_insert(index); }
+        let id = id.as_u64().or_else(|| id.as_str()?.parse().ok())
+            .filter(|n| *n > 0).ok_or_else(|| Failure::invalid(DISPLAY))?;
+        ids.entry(id).or_insert(index);
     }
     Ok(ids)
 }
@@ -92,23 +94,24 @@ impl Client<'_> {
             Err(error) if error.status == 404 => return Ok(()),
             other => other?,
         };
-        let items = match data.as_object().ok_or_else(|| Failure::invalid(DISPLAY))?.get("items") {
-            None | Some(Value::Null) => return Ok(()),
-            Some(items) => items.as_array().ok_or_else(|| Failure::invalid(DISPLAY))?,
-        };
+        // A successful yet incomplete answer must not become an unrestricted
+        // navigation list. An explicit null is the server's default.
+        let items = data["items"].as_array().ok_or_else(|| Failure::invalid(DISPLAY))?;
         let mut hidden = None;
         let mut order = None;
         for item in items {
             match item["key"].as_str() {
-                Some("ui.disabled_library_ids") => hidden = Some(library_positions(&item["value"])?),
+                Some("ui.disabled_library_ids") => {
+                    if hidden.is_some() { return Err(Failure::invalid(DISPLAY)) }
+                    hidden = Some(library_positions(item.get("value").ok_or_else(|| Failure::invalid(DISPLAY))?)?);
+                }
                 Some("ui.library_order") => order = Some(library_positions(&item["value"])?),
                 Some(_) => (),
                 None => return Err(Failure::invalid(DISPLAY)),
             }
         }
-        if let Some(hidden) = hidden {
-            rows.retain(|row| row["id"].as_u64().is_some_and(|id| !hidden.contains_key(&id)));
-        }
+        let hidden = hidden.ok_or_else(|| Failure::invalid(DISPLAY))?;
+        rows.retain(|row| row["id"].as_u64().is_some_and(|id| !hidden.contains_key(&id)));
         if let Some(order) = order {
             rows.sort_by_key(|row| row["id"].as_u64().and_then(|id| order.get(&id).copied()).unwrap_or(usize::MAX));
         }
@@ -161,7 +164,7 @@ mod tests {
             }
             let data = match url.strip_prefix("https://silo.test/sub/api/v2").unwrap() {
                 LIST => json!({"items":[{"id":"7","name":"Film","library_type":"MOVIES","box_sets_enabled":true},{"id":9,"type":"series"},{"id":0},{"id":"bad"}]}),
-                DISPLAY_QUERY => json!({"items":[]}),
+                DISPLAY_QUERY => json!({"items":[{"key":"ui.disabled_library_ids","value":null}]}),
                 "/library/7/collections" => json!({"collections":[{"id":42,"title":"Stories","poster_url":"","item_count":0}]}),
                 _ => panic!("unexpected library route"),
             };
@@ -222,6 +225,27 @@ mod tests {
                 .map(|r| r["id"].as_u64().unwrap()).collect::<Vec<_>>();
             assert_eq!(ids(Access::Viewer("account",&profile)),expected);
             assert_eq!(ids(Access::Account("account")),vec![1,2,3]);
+        }
+    }
+
+    #[test]
+    fn incomplete_display_settings_never_make_a_hidden_library_the_default() {
+        let profile = Profile { id:"one".into(), token:None };
+        for bad in [json!({}), json!({"items":null}), json!({"items":[]}),
+            json!({"items":[{"key":"ui.disabled_library_ids"}]}),
+            json!({"items":[{"key":"ui.library_order","value":[1]}]}),
+            json!({"items":[{"key":"ui.disabled_library_ids","value":[1]},
+                {"key":"ui.disabled_library_ids","value":[]}]})] {
+            let first = std::cell::Cell::new(true);
+            let client = Client { server:"https://silo.test", send:&|_,url,_,_| {
+                let data = if url.ends_with(LIST) { json!({"items":[{"id":1},{"id":2}]}) }
+                    else if first.replace(false) { bad.clone() }
+                    else { json!({"items":[{"key":"ui.disabled_library_ids","value":[1]}]}) };
+                Some(Answer { status:200, heads:vec![("Content-Type".into(),"application/json".into())],
+                    body:data.to_string().into_bytes() })
+            }};
+            assert!(client.libraries(Access::Viewer("account",&profile)).is_err());
+            assert_eq!(client.libraries(Access::Viewer("account",&profile)).ok().unwrap()[0]["id"],2);
         }
     }
 

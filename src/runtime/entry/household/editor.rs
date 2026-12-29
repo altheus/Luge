@@ -42,7 +42,9 @@ impl Form {
         if !self.groups.is_empty() { add(Avatar, json!({"label":"Avatar","value":"","more":true})); }
         let pin = if !self.pin_on { "Off" } else if self.pin.is_empty() { "On" } else { "New PIN" };
         add(Pin, json!({"label":"PIN","value":pin,"more":true}));
-        add(Child, json!({"label":"Child Profile","on":self.access.is_child}));
+        if self.id.as_deref() != Some(primary) {
+            add(Child, json!({"label":"Child Profile","on":self.access.is_child}));
+        }
         add(Rating, json!({"label":"Maximum rating","value":self.access.rating.as_deref().unwrap_or("Any"),"more":true}));
         if self.id.as_deref() != Some(primary) {
             add(Libraries, json!({"label":"Libraries","value":self.libraries_label(),"more":true}));

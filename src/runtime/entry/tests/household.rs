@@ -37,23 +37,50 @@ fn pick(app: &Entry, label: &str) {
 }
 
 #[test]
-fn primary_rename_and_child_switch_never_offer_or_send_library_limits() {
+fn primary_rename_preserves_the_adult_manager_and_never_sets_library_limits() {
     let (_disk, mut f, app) = saved(false);
     open_editor(&app,&mut f,"primary",false);
     pick(&app,"Name");
     send(&app,"typed","New name");
-    pick(&app,"Child Profile");
     let page = panel(&app);
     let lines = rows(&page["lines"]);
-    assert!(!lines.iter().any(|r| r["label"]=="Libraries"));
+    assert!(!lines.iter().any(|r| r["label"]=="Libraries" || r["label"]=="Child Profile"));
     app.ui.choose(app.ui.current_panel(),lines.iter().position(|r| r["label"]=="Save Changes").unwrap());
     f.tasks.drain();
-    let (_, command) = f.operation("updateProfile");
+    let (save, command) = f.operation("updateProfile");
     let fields = &command["fields"];
     assert_eq!(fields["name"],"New name");
-    assert_eq!(fields["is_child"],true);
+    assert!(fields.get("is_child").is_none());
     assert!(fields.get("library_restrictions_enabled").is_none());
     assert!(fields.get("allowed_library_ids").is_none());
+    f.reply(save,json!({"ok":{}}));
+    let profiles = f.operation("profiles").0;
+    let updated = json!({"ok":[
+        {"id":"primary","name":"New name","isChild":false,"hasPin":false,"isPrimary":true},
+        {"id":"one","name":"Viewer","isChild":false,"hasPin":false,"isPrimary":false}
+    ]});
+    f.reply(profiles,updated.clone());
+    assert_eq!(app.state.borrow().front["title"],"Manage Profiles");
+    send(&app,"act","doneManaging");
+    f.tasks.drain();
+    let refreshed = f.operation("profiles").0;
+    f.reply(refreshed,updated);
+    assert!(rows(&app.state.borrow().front["actions"]).iter().any(|a| a[1]=="manageProfiles"));
+}
+
+#[test]
+fn silo_receives_a_full_length_decomposed_tag_for_canonical_normalization() {
+    let (_disk, mut f, app) = saved(false);
+    open_editor(&app,&mut f,"one",true);
+    pick(&app,"Excluded tags");
+    pick(&app,"Add tag");
+    let spelling = "e\u{301}".repeat(64);
+    send(&app,"typed",&spelling);
+    app.ui.panel_back(app.ui.current_panel());
+    pick(&app,"Save Changes");
+    f.tasks.drain();
+    let (_, command) = f.operation("updateProfile");
+    assert_eq!(command["fields"]["excluded_tags"],json!(["violence",spelling]));
 }
 
 #[test]

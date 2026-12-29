@@ -13,10 +13,14 @@ impl Form {
             return Err(access::CHOOSE_LIBRARY);
         }
         let mut fields = if self.id.is_some() {
-            // Switching child mode can create a library draft. Silo forbids
-            // either restriction field on the household primary.
-            let mut fields = if manager { self.access.profile_fields(&self.loaded, self.requests) }
-                else { self.access.update_fields(&self.loaded, ids.as_deref(), self.requests) };
+            // A child cannot manage the household, and Silo forbids library
+            // restrictions on the primary. Keep both out of primary edits.
+            let mut fields = if manager {
+                if self.access.is_child { return Err("The primary profile must remain an adult.") }
+                let mut fields = self.access.profile_fields(&self.loaded, self.requests);
+                if let Some(map) = fields.as_object_mut() { map.remove("is_child"); }
+                fields
+            } else { self.access.update_fields(&self.loaded, ids.as_deref(), self.requests) };
             if self.avatar != self.loaded_avatar { fields["avatar"] = json!(self.avatar); }
             if self.pin_on && !self.pin.is_empty() { fields["pin"] = json!(self.pin); }
             else if !self.pin_on && self.had_pin { fields["pin"] = Value::Null; }
