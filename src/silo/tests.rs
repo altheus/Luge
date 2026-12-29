@@ -96,6 +96,71 @@ fn plan(session: &str, file: u64, url: &str) -> Value {
 fn problem(name: &str) -> Value { json!({ "type": format!("/problems/{name}") }) }
 
 #[test]
+fn passthrough_refusal_stops_once_and_never_asks_the_server_to_convert() {
+    let mut t = Trial::playing("/file");
+    let old = t.order().id.clone();
+    t.event(Event::Failed { order_id: "stale".into(), at_ms: 0, why: Failure::Passthrough,
+        renewal_rejected: false, message: String::new() });
+    assert!(t.quiet("/playback/s1"));
+    t.fails(Failure::Passthrough);
+    let offer = t.over().clone();
+    assert_eq!(offer["offerLocalAudio"], "8");
+    assert_eq!(offer["sound"], 0);
+    assert!(!offer["audioMix"].is_null());
+    assert_eq!(offer["at"], 43.0);
+    assert!(offer.get("offerConversion").is_none() && offer.get("offerP81").is_none());
+    t.event(Event::Failed { order_id: old, at_ms: 0, why: Failure::Passthrough,
+        renewal_rejected: false, message: String::new() });
+    assert_eq!(t.player.iter().filter(|c| matches!(c, Command::Stop)).count(), 1);
+    assert_eq!(t.asked("/playback/s1")["method"], "DELETE");
+    assert!(t.quiet("/playback/s1"));
+    assert!(t.quiet("/replan") && t.quiet("/start"));
+    assert_eq!(t.orders(), 1);
+}
+
+#[test]
+fn losing_the_receiver_while_a_version_is_being_replaced_never_offers_the_new_file() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    let start = switch_to(&mut t, 7, "s1");
+    t.fails(Failure::Passthrough);
+    assert!(t.over().get("offerLocalAudio").is_none());
+    t.answer(&start, 200, plan("s2", 7, "/g"));
+    assert_eq!(t.orders(), 1);
+    assert_eq!(t.asked("/playback/s2")["method"], "DELETE");
+}
+
+#[test]
+fn local_audio_retry_is_bound_to_the_mix_and_does_not_rewind_again() {
+    for changed in [false, true] {
+        let mut t = Trial::playing("/file");
+        t.fails(Failure::Passthrough);
+        let offer = t.over().clone();
+        let mut mix = offer["audioMix"].clone();
+        if changed { mix[0] = json!("dts") }
+        t.open(2, json!({"start":43,"localAudio":"8","audioMix":mix,
+            "choices":{"fileId":"8","audioIndex":0,"pinsVersion":true}}));
+        t.watch(2);
+        assert!(t.quiet("/start"), "wait for the previous session to close");
+        let stop = t.asked("/playback/s1");
+        t.answer(&stop, 200, json!({}));
+        if changed {
+            assert!(t.quiet("/start"));
+            assert_eq!(t.over()["n"], 2);
+            continue;
+        }
+        let next = t.asked("/start");
+        t.answer(&next, 200, plan("s2", 8, "/file"));
+        t.dress(2);
+        t.extras(2, json!({}));
+        assert!(t.order().local_audio && !t.order().local_p81);
+        assert_eq!(t.order().start_ms, 43_000);
+        t.fails(Failure::Passthrough);
+        assert!(t.over().get("offerLocalAudio").is_none(), "no loop");
+    }
+}
+
+#[test]
 fn a_new_server_gets_original_sidecars_and_only_the_delivery_gets_the_codec_promise() {
     let offered = ["subrip_sidecar_v1", "multipart_item_timeline_v1", "explicit_codec_lists_v1"];
     for newer in [false, true] {

@@ -161,6 +161,9 @@ pub struct Order {
     /// Allow this original file’s Profile 7 enhancement layer to be dropped locally.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_p81: bool,
+    /// The viewer chose local audio for this play only. Never change the saved receiver mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_audio: bool,
     pub video: Video,
     pub audio: Vec<Audio>,
     /// [`Audio::id`]. None: the file's default.
@@ -674,6 +677,8 @@ pub enum Want {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
+    /// A requested receiver route could not be established or was lost.
+    Passthrough,
     /// The server or the network.
     Network,
     /// The file can't be read.

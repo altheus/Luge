@@ -50,10 +50,17 @@ pub fn eligible_for_hbr_probe(gates: AdmissionGates) -> bool {
     eligible_for_admission(gates) && gates.pref.allows_hbr() && gates.offer.supports_hbr()
 }
 
+// On an HBR-capable set, ARC can carry a PCM-declared DTS burst as ordinary
+// stereo samples. Losing access to the eARC device does not change that.
+// Only optical and the older core-only platforms may use this carrier.
+fn core_carrier_allowed(offer: ReceiverOffer, output: &str) -> bool {
+    offer.supports_dts_core() && receiver_output(output) && !(offer.supports_hbr() && arc_output(output))
+}
+
 /// Combine the press gates with the sound-output watch's initial reply to produce the
 /// session's typed [`ReceiverAdmission`] and confirmed receiver output name.
 /// Fails closed on any non-receiver output or watch failure/refusal; HBR requires `arc_output`
-/// plus `hbr_ready`. When HBR is active over eARC, `dts_core` is left off (`!hbr`) because
+/// plus `hbr_ready`. Even when the HBR probe fails, keep `dts_core` off on this route because
 /// webOS 6 outputs `PCM`-declared bursts over eARC as LPCM (`ct(1), cn(2)`), which eARC
 /// receivers/extractors treat as 2-channel PCM rather than DTS bitstream (#1784); plain DTS
 /// stays on `Standard` (native TV decode where restored, or server conversion on stock codecs).
@@ -71,7 +78,8 @@ pub fn admit_from_watch(
                 && gates.offer.supports_hbr()
                 && gates.hbr_ready
                 && arc_output(output);
-            (ReceiverAdmission { dts_core: !hbr, hbr, truehd: hbr && gates.pref.allows_truehd() }, Some(output.clone()))
+            let dts_core = core_carrier_allowed(gates.offer, output);
+            (ReceiverAdmission { dts_core, hbr, truehd: hbr && gates.pref.allows_truehd() }, Some(output.clone()))
         }
         WatchStart::Active(_)
         | WatchStart::Refused
@@ -129,10 +137,10 @@ pub fn plan(input: PlanInput<'_>) -> ReceiverAudioPlan {
     {
         return ReceiverAudioPlan::HbrDts { output: output.to_string() };
     }
-    // When HBR is active over eARC, do not wrap plain DTS in 48 kHz PCM (`DtsCore`): webOS 6
+    // Even without HBR admission, do not wrap plain DTS in 48 kHz PCM (`DtsCore`): webOS 6
     // marks PCM output over eARC as LPCM (`ct(1), cn(2)`), so plain DTS stays on `Standard`
     // (native TV decode where restored, or server conversion on stock codecs; #1784).
-    if !hbr_allowed && id == "dts" && input.sample_rate == i64::from(AUDIO_RATE_CEILING) {
+    if core_carrier_allowed(input.offer, output) && id == "dts" && input.sample_rate == i64::from(AUDIO_RATE_CEILING) {
         ReceiverAudioPlan::DtsCore { output: output.to_string() }
     } else {
         ReceiverAudioPlan::Standard
@@ -187,10 +195,10 @@ pub enum ReceiverState {
 impl ReceiverState {
     pub fn admission(&self) -> ReceiverAdmission {
         match self {
-            Self::Planned { output, pref, hbr_admitted, .. } => {
+            Self::Planned { output, pref, offer, hbr_admitted, .. } => {
                 let hbr = *hbr_admitted && arc_output(output);
                 ReceiverAdmission {
-                    dts_core: !hbr,
+                    dts_core: core_carrier_allowed(*offer, output),
                     hbr,
                     truehd: hbr && pref.allows_truehd(),
                 }
@@ -208,6 +216,8 @@ impl ReceiverState {
 
     pub fn plan(&self) -> ReceiverAudioPlan {
         match self {
+            Self::Planned { plan: ReceiverAudioPlan::DtsCore { output: target }, output, offer, .. }
+                if target != output || !core_carrier_allowed(*offer, output) => ReceiverAudioPlan::Standard,
             Self::Planned { plan, .. } => plan.clone(),
             Self::Off
             | Self::PendingDowngrade { .. }
@@ -324,16 +334,43 @@ pub enum ReceiverEffect {
     },
 }
 
+/// A forced HBR track may only fall back after the viewer has opted in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CarrierPolicy {
+    #[default]
+    Automatic,
+    Required,
+    Refused,
+}
+
 /// Single-writer Sans-IO machine owning a session's receiver passthrough lifecycle and active
 /// sound-output watch token.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReceiverMachine {
     state: ReceiverState,
+    policy: CarrierPolicy,
 }
 
 impl ReceiverMachine {
     pub const fn new() -> Self {
-        Self { state: ReceiverState::Off }
+        Self { state: ReceiverState::Off, policy: CarrierPolicy::Automatic }
+    }
+
+    pub(super) fn require_hbr(&mut self) {
+        self.policy = CarrierPolicy::Required;
+    }
+
+    /// Keep a refusal across the deferred Load drain. Ordinary tracks remain
+    /// playable even if a receiver disappears while a forced mode is saved.
+    pub(super) fn refuse_if_required(&mut self) -> bool {
+        if self.policy == CarrierPolicy::Required && self.state.plan().declares_hbr_carrier() {
+            self.policy = CarrierPolicy::Refused;
+        }
+        self.policy == CarrierPolicy::Refused
+    }
+
+    pub(super) fn forced_refused(&self) -> bool {
+        self.policy == CarrierPolicy::Refused && matches!(self.state, ReceiverState::Refused { .. })
     }
 
     pub fn admission(&self) -> ReceiverAdmission {
@@ -409,6 +446,7 @@ impl ReceiverMachine {
                 self.state = next;
             }
             ReceiverEvent::Reset => {
+                self.policy = CarrierPolicy::Automatic;
                 if let Some(token) = self.state.watch_token() {
                     fx.push(ReceiverEffect::StopWatch(token));
                 }
@@ -426,14 +464,19 @@ impl ReceiverMachine {
                     } => {
                         let next_hbr = hbr_admitted && arc_output(&new_output);
                         let next_plan = match plan {
+                            ReceiverAudioPlan::DtsCore { .. } if !core_carrier_allowed(offer, &new_output) => {
+                                ReceiverAudioPlan::Standard
+                            }
                             ReceiverAudioPlan::DtsCore { output: _ } => {
                                 ReceiverAudioPlan::DtsCore { output: new_output.clone() }
                             }
                             ReceiverAudioPlan::HbrDts { output: _ } => {
                                 if next_hbr {
                                     ReceiverAudioPlan::HbrDts { output: new_output.clone() }
-                                } else {
+                                } else if core_carrier_allowed(offer, &new_output) {
                                     ReceiverAudioPlan::DtsCore { output: new_output.clone() }
+                                } else {
+                                    ReceiverAudioPlan::Standard
                                 }
                             }
                             ReceiverAudioPlan::HbrTrueHd { output: _ } => {
@@ -752,7 +795,7 @@ mod tests {
             AdmissionGates { hbr_ready: false, ..hbr_gates },
             &WatchStart::Active("external_arc".into()),
         );
-        assert_eq!(admit_unready, ReceiverAdmission { dts_core: true, hbr: false, truehd: false });
+        assert_eq!(admit_unready, ReceiverAdmission::NONE);
 
         for fail in [
             WatchStart::Active("tv_speaker".into()),
@@ -817,7 +860,7 @@ mod tests {
             plan(PlanInput { dts_extension: false, ..hbr_base }),
             ReceiverAudioPlan::Standard
         );
-        // Plain DTS under HBR pref on optical or without HBR admission still takes DtsCore.
+        // Optical can still take core. An unavailable eARC route cannot.
         assert_eq!(
             plan(PlanInput {
                 dts_extension: false,
@@ -832,7 +875,7 @@ mod tests {
                 hbr_admitted: false,
                 ..hbr_base
             }),
-            ReceiverAudioPlan::DtsCore { output: "external_arc".into() }
+            ReceiverAudioPlan::Standard
         );
         // DTS-HD MA / DTS:X (48/96/192 kHz, including `dtshd`/`dtsma` codec aliases) -> HbrDts.
         for rate in [48_000, 96_000, 192_000] {

@@ -285,7 +285,7 @@ pub fn probe_earc_route_logged() -> bool {
         }
         EarcRouteStatus::NodeInvalid(why) => {
             plx_base::eventlog::log(&format!(
-                "receiver passthrough: HBR unavailable — {why} (install with `earc-route-hbr.sh install <app id>`; see README)"
+                "receiver passthrough: HBR unavailable — {why} (check DTS Restore Plus access for io.github.altheus.luge, see README)"
             ));
             false
         }

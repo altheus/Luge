@@ -422,6 +422,8 @@ struct Report {
     told: Option<(u32, u64, State)>,
     /// What the web app believes plays. `None`: it is told in any case.
     tracks: Option<Tracks>,
+    /// A planner-selected sibling is not a request to change the viewer's saved mix.
+    automatic_audio: Option<String>,
     /// A new link was asked for then.
     link: Option<u32>,
     /// The last one asked for, whether nobody pressed for it, and when.
@@ -432,6 +434,15 @@ struct Report {
 }
 
 impl Report {
+    fn planned_audio(&mut self, actual: Option<String>) {
+        if let (Some((wanted, _, _)), Some(actual)) = (&mut self.tracks, actual) {
+            if wanted.as_ref() != Some(&actual) {
+                *wanted = Some(actual.clone());
+                self.automatic_audio = Some(actual);
+            }
+        }
+    }
+
     fn new(order: &Order) -> Report {
         let (audio, primary) = silo::ordered_tracks(order);
         Report { id: order.id.clone(), at_ms: order.start_ms,
@@ -532,7 +543,12 @@ impl Report {
         }
         if self.started && !seen.restoring && state != State::Buffering && self.tracks.as_ref() != Some(&seen.tracks) {
             self.tracks = Some(seen.tracks.clone());
-            let (audio, subtitle, secondary_subtitle) = seen.tracks.clone();
+            let (mut audio, subtitle, secondary_subtitle) = seen.tracks.clone();
+            if self.automatic_audio == audio {
+                audio = None;
+            } else if audio.is_some() {
+                self.automatic_audio = None;
+            }
             out.push(Event::Tracks { order_id: self.id.clone(), audio, subtitle, secondary_subtitle });
         }
         out
@@ -1157,24 +1173,40 @@ impl Spool {
     }
 
     fn start(&mut self, app: &mut App, now: u32) {
-        if self.coming.is_none() {
-            return;
-        }
+        use plx_media::route::AudioStart;
         let Some(order) = self.coming.take() else { return };
+        match self.sound.audio_start(&order, now.wrapping_sub(self.came)) {
+            AudioStart::Probing => {
+                self.coming = Some(order);
+                return;
+            }
+            AudioStart::Unavailable => {
+                self.report = Report::new(&order);
+                if let Some(event) = self.report.fail(Failure::Passthrough, "eARC passthrough unavailable.".into(), false) {
+                    self.emit(event);
+                }
+                self.to_pages(app);
+                return;
+            }
+            AudioStart::Ready => {}
+        }
+        let local = SoundKeeper::default();
+        let sound = if order.local_audio { &local } else { &self.sound };
         let App { player, adapters, pages, runtime, bridge: retained, .. } = &mut *app;
         let (ps, pa) = (&mut player.session, &mut adapters.player);
         playback::close_player_overlays(pages);
         let caps = Arc::new((*playback::start_caps()).clone().with_app_lossy_as_last_resort());
         let television = silo::Television {
-            caps: &self.sound.caps(&caps),
+            caps: &sound.caps(&caps),
             dolby_vision: plx_os::devcaps::dv::capability(),
             dolby_vision_mode: order_dolby_vision_mode(&order),
         };
         let start_ns = order.start_ms as i64 * 1_000_000;
         plx_media::spool::follow(order.settings.clone());
         let plan = silo::plan(&order, &television);
+        let initial_audio = plan.audio.as_ref().and_then(|a| silo::audio_name(&order, a.sid));
         if !self.retiring.stop(|| plx_media::player::stop_for_replacement(ps, pa))
-            || !plx_media::route::play_order(ps, runtime.metadata_mut(), caps.clone(), &self.sound, plan, &order.title.main, &order.title.sub, start_ns)
+            || !plx_media::route::play_order(ps, runtime.metadata_mut(), caps.clone(), sound, plan, &order.title.main, &order.title.sub, start_ns)
         {
             self.coming = Some(order); // The next frame tries again.
             return;
@@ -1185,6 +1217,7 @@ impl Spool {
         bridge.start_store_jobs();
         playback::start_playback(ps, pa, start_ns, playback::Origin::Unchanged, playback::HUD_LINGER_MS, None, pages, &mut bridge);
         self.report = Report::new(&order);
+        self.report.planned_audio(initial_audio);
         self.report.came = self.came;
         self.sound_told = false;
         self.report.took.asked_ms = now.wrapping_sub(self.came).max(1);
@@ -1242,7 +1275,11 @@ impl Spool {
                 other.and_then(|id| silo::subtitle_name(order, id)),
             ),
             reopen,
-            failure: plx_media::route::failure(ps).map(|f| (why(f.kind()), f.shape().readout.to_owned())),
+            failure: if plx_media::route::forced_passthrough_refused(ps) {
+                Some((Failure::Passthrough, "eARC passthrough unavailable.".into()))
+            } else {
+                plx_media::route::failure(ps).map(|f| (why(f.kind()), f.shape().readout.to_owned()))
+            },
             link_refused: plx_media::spool::link_refused() || plx_media::spool::subtitle_refused(),
         };
         // The moment's subtitle is not the viewer's choice, unless they chose another meanwhile.
@@ -1575,6 +1612,42 @@ mod tests {
         // The player lost its place, as it does in the background.
         let gone = Seen { at_ms: None, state: Some(State::Buffering), ..Seen::default() };
         assert_eq!(places(&report.frame(61_000, &gone)), [(State::Buffering, 90_000)]);
+    }
+
+    #[test]
+    fn automatic_sibling_is_never_saved_even_after_a_subtitle_change() {
+        let mut movie = order();
+        movie.audio[0].codec = "dts".into();
+        let mut report = Report::new(&movie);
+        let (chosen, subtitle) = silo::ordered_tracks(&movie);
+        let sibling = movie.audio[1].id.clone();
+        assert_ne!(chosen.as_ref(), Some(&sibling));
+        report.planned_audio(Some(sibling.clone()));
+        let mut at = Seen { tracks: (Some(sibling), subtitle, None), ..playing(1) };
+        assert!(!report.frame(0, &at).iter().any(|e| matches!(e, Event::Tracks { .. })));
+        at.tracks.1 = Some("s99".into());
+        assert!(report.frame(1, &at).iter().any(|e| matches!(e,
+            Event::Tracks { audio: None, subtitle: Some(s), .. } if s == "s99")));
+        at.tracks.0 = chosen.clone();
+        assert!(report.frame(2, &at).iter().any(|e| matches!(e,
+            Event::Tracks { audio, .. } if audio == &chosen)));
+        assert!(!report.frame(3, &at).iter().any(|e| matches!(e, Event::Tracks { .. })));
+    }
+
+    #[test]
+    fn decoded_retry_saves_no_track_until_a_later_manual_change() {
+        let mut movie = order();
+        movie.local_audio = true;
+        let mut report = Report::new(&movie);
+        let (chosen, subtitle) = silo::ordered_tracks(&movie);
+        let at = |audio| Seen { tracks: (audio, subtitle.clone(), None), ..playing(1) };
+        assert!(chosen.is_some());
+        assert!(!report.frame(0, &at(chosen.clone())).iter().any(|e| matches!(e, Event::Tracks { .. })));
+        let other = movie.audio.iter().find(|a| Some(&a.id) != chosen.as_ref()).unwrap().id.clone();
+        let changed = at(Some(other.clone()));
+        assert!(report.frame(1, &changed).iter().any(|e| matches!(e,
+            Event::Tracks { audio: Some(a), .. } if a == &other)));
+        assert!(!report.frame(2, &changed).iter().any(|e| matches!(e, Event::Tracks { .. })));
     }
 
     #[test]

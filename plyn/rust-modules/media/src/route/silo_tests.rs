@@ -61,6 +61,22 @@ fn sound_goes_whole_to_a_receiver_that_is_ready() {
 }
 
 #[test]
+fn decoded_audio_retry_keeps_the_chosen_mix_over_a_native_sibling() {
+    let mut movie = order();
+    movie.local_audio = true;
+    for codec in ["truehd", "dts"] {
+        movie.audio[0].codec = codec.into();
+        let p = planned(&movie);
+        assert_eq!((p.acodec.as_str(), p.feed_audio_ordinal), (codec, Some(0)));
+        assert_eq!(audio_name(&movie, p.audio.unwrap().sid), movie.selected_audio);
+    }
+    movie.audio[0].codec = "wmapro".into();
+    assert!(planned(&movie).url.is_empty());
+    movie.selected_audio = Some("missing".into());
+    assert!(planned(&movie).url.is_empty());
+}
+
+#[test]
 fn sound_this_television_cannot_play_gives_way_to_a_track_like_it() {
     let order = order();
     let p = planned(&order);

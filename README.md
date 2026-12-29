@@ -8,7 +8,7 @@
 <h1 align="center">Your Silo library on LG webOS</h1>
 
 <p align="center">
-  <a href="https://github.com/altheus/Luge/releases/tag/v0.1.4-rc.1"><strong>Download Luge 0.1.4 RC1</strong></a> ·
+  <a href="https://github.com/altheus/Luge/releases"><strong>Download Luge</strong></a> ·
   <a href="#recommended-setup">Install on your TV</a> ·
   <a href="#how-luge-differs-from-hopper-and-other-webos-apps">Compare with Hopper</a> ·
   <a href="#do-i-need-dts-enabler">Lossless audio</a>
@@ -90,7 +90,9 @@ Luge uses Plyn to deliver the original audio track. DTS Enabler provides the und
 
 ### Enabling advanced playback
 
-Open **Settings → Playback → Advanced** in Luge. Enable HDR and Dolby Vision for compatible displays. For lossless audio on a rooted LG C1, install [DTS Enabler](https://github.com/josippapez/dts_restore_plus), enable **DTS-HD** and **Full-rate**, connect a compatible receiver over eARC and set the TV’s Digital Sound Output to **Pass Through**. In Luge, set **Force Audio Passthrough → DTS + TrueHD** to send both formats directly to your receiver. Use **Auto** for ordinary playback and select forced formats to match your receiver.
+Open **Settings → Playback → Advanced** in Luge. Enable HDR and Dolby Vision for compatible displays. Leave **Force Audio Passthrough** on **Auto** for ordinary playback. **Off** uses the TV or player to decode sound. **DTS** requests DTS-HD and **DTS + TrueHD** requests both formats. Only choose formats your receiver can decode.
+
+On the C1, Luge also needs access to the eARC device inside its own app sandbox. Forcing a format cannot grant access. If passthrough is unavailable, choose **Play with decoded audio** for this play or **Back** to return. Decoding can produce stereo. Your saved setting stays the same.
 
 ### Dolby Vision Profile 7 FEL
 
@@ -100,13 +102,16 @@ Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOT
 
 ### Recommended setup
 
-**Without root** — Follow the [webOS Dev Manager guide](https://github.com/webosbrew/dev-manager-desktop) to connect your TV in Developer Mode. Download the .ipk from [GitHub Releases](https://github.com/altheus/Luge/releases/tag/v0.1.4-rc.1), verify its SHA-256 checksum and install it.
+**Without root** — Follow the [webOS Dev Manager guide](https://github.com/webosbrew/dev-manager-desktop) to connect your TV in Developer Mode. Download the .ipk from [GitHub Releases](https://github.com/altheus/Luge/releases), verify its SHA-256 checksum and install it.
 
 **For lossless passthrough on the LG C1**, follow these steps if your TV is already rooted and running [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel).
 
 1. Install [Glasshouse](https://github.com/rorygallagher2024/glasshouse) using its guide.
 2. In Glasshouse, install [DTS Restore Plus](https://github.com/josippapez/dts_restore_plus). Enable DTS-HD and Full-rate.
 3. Download the Luge .ipk from GitHub Releases and check its SHA-256 checksum against the release. In Glasshouse, open **Apps**, enable **Install app from a URL or file**, install the verified file, then turn the setting off again.
+4. Connect an eARC receiver and select HDMI ARC as the TV’s sound output. Enable eARC and set **Digital Sound Output** to **Pass Through**.
+5. Launch Luge once so webOS creates its sandbox. Check that your DTS Restore Plus setup supports giving `io.github.altheus.luge` access to `/dev/earc_route`. Access granted to another player or a development build does not carry over. The Luge installer cannot grant this access itself.
+6. After setup, close and reopen Luge. Check the receiver’s format display with a supported track. If access is missing after installation, a TV restart or a reinstall, use **Auto** or **Off** and check public app support with the DTS Restore Plus maintainer. Enabling DTS-HD on the TV alone does not confirm that Luge can use it.
 
 ### Privacy and security
 

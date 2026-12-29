@@ -375,7 +375,21 @@ pub fn plan(order: &Order, tv: &Television) -> Plan {
         return refused(item, PlayVerdict::Forced(ForcedFailure::Video));
     }
     let wanted = wanted_audio(&item.audio, order);
-    let picked = wanted.and_then(|w| playable(&item.audio, w, tv.caps));
+    // The viewer consented to decoding this mix once. A same-language
+    // sibling would also look like a manual pick to the preference store.
+    let picked = if order.local_audio {
+        let Some(w) = wanted.filter(|&w| {
+            order.delivery == Delivery::File && order.selected_audio.is_some()
+                && audio_name(order, item.audio[w].id) == order.selected_audio
+        }) else {
+            return Plan { playing: Some(item), ..message("The selected audio track is unavailable.") };
+        };
+        let s = &item.audio[w];
+        audio_direct_plays_track_with(tv.caps, DirectPlayMode::Forced, &s.codec, s.channels, s.sampling_rate, false)
+            .then_some(w)
+    } else {
+        wanted.and_then(|w| playable(&item.audio, w, tv.caps))
+    };
     if let (Some(w), None) = (wanted, picked) {
         let codec = plx_data::metadata::friendly_codec(&item.audio[w].codec);
         return refused(item, PlayVerdict::Forced(ForcedFailure::Audio { codec }));

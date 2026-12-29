@@ -686,13 +686,14 @@ fn maybe_withdraw_receiver(
     let Some((reason, new_output, allow_dts_core_fallback)) = trigger else {
         return false;
     };
+    let forced = crate::route::refuse_forced_carrier(ps);
     if !ps.readout().raw().load.load_thread_finished {
         if ps.readout().raw().flags.load_failed {
             crate::route::abandon_receiver_withdrawal(ps, reason);
             return false;
         }
         if pending_why.is_none() {
-            if allow_dts_core_fallback
+            if !forced && allow_dts_core_fallback
                 && crate::route::can_defer_hbr_downgrade(ps, new_output.as_deref())
             {
                 crate::route::defer_receiver_downgrade(ps, reason, new_output);
@@ -708,6 +709,13 @@ fn maybe_withdraw_receiver(
             return false;
         }
         hold_connecting_state(ps, true);
+        return true;
+    }
+    if forced {
+        // A failed lease can arrive after a successful probe (including a
+        // seek or track change). Stop before any feed or implicit reload.
+        crate::route::abandon_receiver_withdrawal(ps, reason);
+        fail_engine_for_good(ps);
         return true;
     }
     match crate::route::withdraw_receiver_with_fallback(
@@ -6407,6 +6415,45 @@ mod flight_tests {
             "stream_pcm_is_lossy must be true once DecodeInApp withdraws receiver passthrough"
         );
         assert_eq!(spy.counts(), (1, 1), "DecodeInApp must stop the active sound-output watch");
+    }
+
+    #[test]
+    fn forced_hbr_lease_and_seam_refusal_stop_without_implicit_reload_or_server_rebuild() {
+        use plx_os::devcaps::{Caps, ReceiverAdmission};
+        use plx_os::tv::sound::{ReceiverOffer, WatchStatus};
+        use plx_playback_contract::demux::DemuxFault;
+        use plx_playback_contract::feed::ReceiverAudioPlan;
+        use plx_plex::plex::session::ReceiverAudio;
+        use std::sync::atomic::Ordering::Release;
+
+        for fault in [DemuxFault::ReceiverLeaseRefused, DemuxFault::ReceiverSeamUnavailable, DemuxFault::ReceiverPackRefused] {
+            let mut rig = Rig::direct(150);
+            let _on = crate::spool::OnForTest::new();
+            crate::route::set_receiver_news_for_test(WatchStatus::Unchanged);
+            rig.flight.begin_attempt(&rig.ps);
+            FlightRig::plan_on(&mut rig.ps, std::sync::Arc::new(Caps::assumed().with_app_lossy_as_last_resort()));
+            FlightRig::declare_audio(&mut rig.ps, "dts", 8);
+            crate::route::require_hbr_for_test(&mut rig.ps);
+            crate::route::set_receiver_state_for_test(
+                &mut rig.ps,
+                crate::route::receiver::ReceiverState::Planned {
+                    plan: ReceiverAudioPlan::HbrDts { output: "external_arc".into() },
+                    output: "external_arc".into(),
+                    pref: ReceiverAudio::HbrDts,
+                    offer: ReceiverOffer::DtsCoreAndHbr,
+                    hbr_admitted: true,
+                    watch_token: None,
+                },
+            );
+            FEED_SHARED.fail_demux_latch(crate::player::demux_session::demux_exit_latch(fault));
+            FEED_SHARED.demux_failed.store(true, Release);
+            rig.frame();
+            assert!(crate::route::forced_passthrough_refused(&rig.ps));
+            assert_eq!(crate::route::receiver_plan(&rig.ps), ReceiverAudioPlan::Standard);
+            assert_eq!(rig.ps.attempt_caps().receiver, ReceiverAdmission::NONE);
+            assert!(!crate::route::flight_outstanding());
+            assert_eq!(crate::player::state(&rig.ps), plx_playback_contract::readout::PlaybackState::Error);
+        }
     }
 
     #[test]

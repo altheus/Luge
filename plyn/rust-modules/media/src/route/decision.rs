@@ -36,7 +36,7 @@ mod memory;
 mod spool;
 #[cfg(test)]
 pub use spool::set_receiver_news_for_test;
-pub use spool::{await_order, not_taken, play_order, receiver_news, show_refusal, Passthrough, SoundKeeper};
+pub use spool::{await_order, not_taken, play_order, receiver_news, show_refusal, AudioStart, Passthrough, SoundKeeper};
 pub use memory::{remember_version_that_played, version_on_trial_pending};
 pub use memory::{attempt_media, attempt_version, begin_recovery, commit_preplay_pick, failed_pick, hold_pick_for_retry, PreplayItem};
 pub use memory::{
@@ -8888,7 +8888,7 @@ pub fn receiver_downgrade_pending(ps: &PlaybackSession) -> Option<(&'static str,
 }
 
 /// Whether switching the active sound output to `next_output` leaves an optical `DtsCore`
-/// (or pending optical downgrade) behind and enters ARC/eARC under `ReceiverAudio::Hbr`,
+/// (or pending optical downgrade) behind and enters ARC/eARC on an HBR-capable set,
 /// where PCM-wrapped `DtsCore` must not be carried over eARC (#1784).
 pub fn receiver_optical_to_arc_needs_withdrawal(ps: &PlaybackSession, next_output: &str) -> bool {
     if !plx_os::tv::sound::arc_output(next_output) {
@@ -8901,11 +8901,24 @@ pub fn receiver_optical_to_arc_needs_withdrawal(ps: &PlaybackSession, next_outpu
         ps.receiver.planned_config(),
         Some((
             prev_output,
-            plx_plex::plex::session::ReceiverAudio::Hbr,
+            _,
             plx_os::tv::sound::ReceiverOffer::DtsCoreAndHbr,
             false,
         )) if !plx_os::tv::sound::arc_output(prev_output)
     )
+}
+
+pub(crate) fn refuse_forced_carrier(ps: &mut PlaybackSession) -> bool {
+    ps.receiver.refuse_if_required()
+}
+
+pub fn forced_passthrough_refused(ps: &PlaybackSession) -> bool {
+    ps.receiver.forced_refused()
+}
+
+#[cfg(test)]
+pub(crate) fn require_hbr_for_test(ps: &mut PlaybackSession) {
+    ps.receiver.require_hbr();
 }
 
 /// Whether an ARC -> optical switch while `Load` is still running can defer into

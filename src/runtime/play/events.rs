@@ -148,14 +148,15 @@ impl Play {
             return
         }
         let local = message["offerP81"].as_str();
-        if let Some(file) = local.or_else(|| message["offerConversion"].as_str()).filter(|s| !s.is_empty()) {
+        let audio = message["offerLocalAudio"].as_str();
+        if let Some(file) = local.or(audio).or_else(|| message["offerConversion"].as_str()).filter(|s| !s.is_empty()) {
             let shuffle = run.shuffle.clone();
             let play = Rc::downgrade(self);
             let (n, viewer, who, item) = (run.n, run.viewer.clone(), run.who.clone(), run.item.clone());
             let mut choices = run.choices.clone();
             // Track numbers belong to a file. Silo may have selected a
             // different copy before the decoder reported the failure.
-            let same_file = local.is_some() && choices["fileId"].is_null() || choices["storedSubtitle"]["fileId"] == file
+            let same_file = local.or(audio).is_some() && choices["fileId"].is_null() || choices["storedSubtitle"]["fileId"] == file
                 || choices["fileId"] == file
                 || choices["fileId"].as_u64().is_some_and(|id| id.to_string() == file);
             if let Some(fields) = choices.as_object_mut().filter(|_| !same_file) {
@@ -164,14 +165,17 @@ impl Play {
                     fields.insert("subtitleOff".into(), true.into());
                 }
             }
-            if local.is_some() && message["sound"].is_i64() {
+            if local.or(audio).is_some() && message["sound"].is_i64() {
                 choices["audioIndex"] = message["sound"].clone();
             }
             choices["fileId"] = file.into();
             choices["pinsVersion"] = true.into();
             let start = json!({"seek":message["at"]});
             let local_p81 = local.map(|file| (file.to_owned(), message["p81Mix"].clone()));
-            let (title, body, accept) = if local_p81.is_some() {
+            let local_audio = audio.map(|file| (file.to_owned(), message["audioMix"].clone()));
+            let (title, body, accept) = if local_audio.is_some() {
+                ("Audio passthrough unavailable", "Luge can’t use eARC. Play with decoded audio this time? Your settings will stay the same.", "Play with decoded audio")
+            } else if local_p81.is_some() {
                 ("Play in Dolby Vision 8.1?", "This TV can’t play Profile 7. For this play only, the TV can drop the enhancement layer and keep the original sound.", "Play in 8.1")
             } else {
                 ("Try a compatible stream?", "Conversion can reduce picture quality and won’t preserve lossless audio.", "Ask Silo to convert")
@@ -181,8 +185,9 @@ impl Play {
                     if play.count.get() != n || play.active.get().is_some() || viewer != play.ui.viewer()
                         || play.ui.client().check(&who).is_err() { return }
                     play.open(who.clone(), item.clone(), start.clone(), choices.clone(),
-                        Launch { convert: local_p81.is_none(), local_p81: local_p81.clone(), shuffle: shuffle.clone(), ..Launch::default() });
-                }, "Cancel", false);
+                        Launch { convert: local_p81.is_none() && local_audio.is_none(), local_p81: local_p81.clone(),
+                            local_audio: local_audio.clone(), shuffle: shuffle.clone(), ..Launch::default() });
+                }, if audio.is_some() { "Back" } else { "Cancel" }, false);
             return
         }
         if how == "cannot" {

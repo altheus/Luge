@@ -508,6 +508,17 @@ impl Play {
         let file = pick::version(watch, &choices, num(&self.open["cap"]).map_or(2160, |n| n as u32)).cloned().unwrap_or_default();
         let only_sound = text(&file["codec_video"]).is_empty() && !list(&file["audio_tracks"]).is_empty();
         if file.is_null() || only_sound { return self.cannot(desk, now) }
+        if let Some(retry) = self.open.get("localAudio") {
+            if self.converting() || self.open.get("localP81").is_some() || !self.pinned()
+                || self.in_room() || self.who.temporary || self.open["remote"].is_object()
+                || Parts::of(watch, &file).is_some() || id(&file["file_id"]).is_empty()
+                || retry.as_str() != Some(id(&file["file_id"]).as_str()) {
+                return self.cannot(desk, now)
+            }
+            if self.open["audioMix"].is_null() || self.open["audioMix"] != p7::mix(&file, choices["audioIndex"].as_i64()) {
+                return self.leave(desk, now, Some(super::phone::NO_MIX))
+            }
+        }
         if self.open.get("localP81").is_some() && (self.converting() || !self.pinned()
             || self.open["localP81"].as_str() != Some(id(&file["file_id"]).as_str())) {
             return self.cannot(desk, now)
@@ -534,7 +545,8 @@ impl Play {
         }
         // From an asked-for place, else the saved one, a little before it: nobody remembers the last seconds.
         let from = num(&self.open["start"]).or_else(|| num(&watch["user_data"]["position_seconds"])).unwrap_or(0.0);
-        let back = if remote.is_object() || self.converting() || self.open.get("localP81").is_some() { 0.0 } else { num(&desk.kept["player.resume_rewind_seconds"]).filter(|s| *s >= 0.0).map_or(7.0, |s| s.min(60.0)) };
+        let retry = self.open.get("localAudio").is_some() || self.open.get("localP81").is_some();
+        let back = if remote.is_object() || self.converting() || retry { 0.0 } else { num(&desk.kept["player.resume_rewind_seconds"]).filter(|s| *s >= 0.0).map_or(7.0, |s| s.min(60.0)) };
         if !choices["audioIndex"].is_null() {
             let at = choices["audioIndex"].as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64);
             if at.and_then(|n| pick::audio_row(&self.file, n)).is_none()
@@ -1090,6 +1102,9 @@ impl Play {
             sound: self.sound, subtitle: target.subtitle, sign_in: self.sign_in, auto_next,
         });
         order.local_p81 = self.local_p81(desk, &target.active.plan);
+        order.local_audio = self.open["localAudio"].as_str().is_some_and(|file| {
+            !file.is_empty() && file == id(&self.file["file_id"]) && file == id(&target.active.plan["effective_media_file_id"])
+        });
         if Parts::of(&self.watch, &self.file).is_some_and(|p| !p.last()) {
             order.next = None;
             order.up_next = None;
@@ -1423,6 +1438,24 @@ impl Play {
     /// Before the first picture a delivery node that can't be reached looks like a file that can't be played, so the main
     /// server is asked for the same file, once.
     fn failed(&mut self, desk: &mut Desk, now: u64, why: Failure) {
+        // Receiver loss says nothing about the video, server or delivery node.
+        // Finish the exact order before offering an explicit, local-only retry.
+        if why == Failure::Passthrough {
+            let file = id(&self.file["file_id"]);
+            let sound = self.sound.or_else(|| self.active.as_ref()?.sound());
+            let mix = p7::mix(&self.file, sound);
+            if file.is_empty() || self.ordered_file != file || self.order.is_none() || self.busy()
+                || mix.is_null() || self.converting() || self.open.get("localAudio").is_some()
+                || self.open.get("localP81").is_some() || self.in_room() || self.who.temporary
+                || self.open["remote"].is_object() || Parts::of(&self.watch, &self.file).is_some() {
+                return self.leave(desk, now, Some("Audio passthrough unavailable. Check eARC access or turn off forced passthrough."))
+            }
+            let at = self.seconds(now);
+            self.finish(desk, now, Player::Stops);
+            desk.page(json!({"is":"over","n":self.who.n,"how":"back","at":at,
+                "offerLocalAudio":file,"sound":sound,"audioMix":mix}));
+            return
+        }
         // A failed native Load may surface as a generic transport failure.
         // Never replan it into an automatic conversion or an unarmed retry.
         if self.p7() && (p7::failed() || matches!(why, Failure::Media | Failure::Decoder | Failure::Player)
@@ -1530,7 +1563,9 @@ impl Play {
     /// Another file at the same place, in a session of its own.
     pub fn switch(&mut self, desk: &mut Desk, now: u64, file: Value) -> Result<(), &'static str> {
         if self.in_room() { return Err("The room uses one shared version.") }
-        if self.converting() || self.open.get("localP81").is_some() { return Err("Choose another version from the title page.") }
+        if self.converting() || self.open.get("localP81").is_some() || self.open.get("localAudio").is_some() {
+            return Err("Choose another version from the title page.")
+        }
         let matched = pick::same_sound(&self.file, &file, self.sound);
         if self.sound.is_some() && matched.is_none() { return Err(super::phone::NO_MIX) }
         self.clear_recovery(desk);
