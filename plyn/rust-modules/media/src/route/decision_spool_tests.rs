@@ -462,8 +462,11 @@ fn auto_does_not_retry_a_refused_watch_or_reconnect_after_off() {
     assert!(keeper.retry.is_none());
     assert!(keeper.sound.watch.is_none());
     keeper.follow(Passthrough::Off);
+    // The replacement is active before the separate disconnect being tested.
+    room.watch.set_poll(PollMock::Unchanged);
     keeper.follow(Passthrough::Auto);
     settle(&mut keeper);
+    assert!(keeper.sound.watch.is_some());
     keeper.follow(Passthrough::Auto);
     room.watch.set_poll(PollMock::Disconnected);
     keeper.frame();
