@@ -397,8 +397,10 @@ pub fn play_order(
     ps.metric_request = Some(request);
     let trace_generation = crate::player::report::requested(ps, ServerId::UNSET, origin);
     ps.begin_attempt(caps.clone());
-    if sound.sound.forced {
-        ps.receiver.require_hbr();
+    if matches!(sound.setting, Some(Passthrough::Dts | Passthrough::DtsTrueHd)) {
+        // The preference also applies to a later track pick when no
+        // receiver was present at the start of this ordinary AC-3 film.
+        ps.receiver.require_hbr(sound.setting == Some(Passthrough::DtsTrueHd));
     }
     ps.attempt_origin = local_attempt_origin(origin);
     // The picture, place and tracks of the film before would pass for this one's until it is open.

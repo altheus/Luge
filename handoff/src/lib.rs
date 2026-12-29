@@ -595,6 +595,9 @@ pub enum Event {
     },
     /// On every change, and every 5 seconds while playing.
     Progress { order_id: String, at_ms: u64, state: State },
+    /// Integrated playback selected a compatible sibling. Synchronize the
+    /// live order and phone without changing a viewer's saved preference.
+    AudioObserved { order_id: String, audio: String },
     /// These tracks play now: the viewer changed one, [`Command::Tracks`] did, or the film started
     /// with another than the order's. Empty subtitle: off.
     Tracks {

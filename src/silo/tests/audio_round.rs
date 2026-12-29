@@ -21,7 +21,32 @@ fn phone_echo_cannot_revert_a_b_a_but_the_next_local_press_can() {
     report(&mut t, 0);
     let picks: Vec<_> = t.pages.iter().filter(|v| v["is"] == "sound")
         .map(|v| v["index"].as_i64().unwrap()).collect();
-    assert_eq!(picks, [1, 0, 1, 0]);
+    assert_eq!(picks, [1, 0], "only confirmed changes write the preference");
+}
+
+#[test]
+fn an_automatic_sibling_updates_the_phone_without_saving_or_swallowing_the_next_pick() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    let order = t.order().id.clone();
+    let writes = |t: &Trial| t.pages.iter().filter(|v| v["is"] == "sound").count();
+    for (id,mix) in [("retired","a1"),(&*order,"a99"),(&*order,"s1")] {
+        t.event(Event::AudioObserved { order_id:id.into(), audio:mix.into() });
+        assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"], 0);
+    }
+    t.event(Event::AudioObserved { order_id:order.clone(), audio:"a1".into() });
+    assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"], 1);
+    assert_eq!(writes(&t),0);
+    assert_eq!(pick(&mut t, 0), Value::Null);
+    assert!(matches!(t.player.last(), Some(Command::Tracks { audio:Some(a), .. }) if a == "a0"));
+    assert_eq!(writes(&t),0);
+    report(&mut t,1);
+    assert_eq!(writes(&t),0, "a refused pick must not be remembered");
+    assert_eq!(pick(&mut t,0),Value::Null);
+    report(&mut t,0);
+    report(&mut t,0);
+    assert_eq!(writes(&t),1);
+    assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"], 0);
 }
 
 #[test]

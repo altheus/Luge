@@ -2403,6 +2403,9 @@ pub fn speed_offer(ps: &crate::route::PlaybackSession) -> Vec<i32> {
 /// Start admission uses this after URI→Feed reconfiguration, while the visible speed menu still
 /// asks [`speed_offer`] about the current executor. It does not certify native application.
 pub(crate) fn feed_speed_offer(ps: &crate::route::PlaybackSession) -> Vec<i32> {
+    // The receiver cannot take a high-bitrate carrier at a different speed.
+    // Do not turn a forced selection into an implicit decoded stream.
+    if crate::route::requires_normal_receiver_speed(ps) { return Vec::new(); }
     let (min_permille, max_permille) = match ps.feed_rate() {
         plx_playback_contract::packet_sink::RateSupport::None => return Vec::new(),
         plx_playback_contract::packet_sink::RateSupport::AtOpen { min_permille, max_permille }

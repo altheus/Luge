@@ -339,7 +339,7 @@ pub enum ReceiverEffect {
 enum CarrierPolicy {
     #[default]
     Automatic,
-    Required,
+    Required { true_hd: bool },
     Refused,
 }
 
@@ -356,14 +356,25 @@ impl ReceiverMachine {
         Self { state: ReceiverState::Off, policy: CarrierPolicy::Automatic }
     }
 
-    pub(super) fn require_hbr(&mut self) {
-        self.policy = CarrierPolicy::Required;
+    pub(super) fn require_hbr(&mut self, true_hd: bool) {
+        self.policy = CarrierPolicy::Required { true_hd };
+    }
+
+    pub(super) fn requires(&self, codec: &str) -> bool {
+        match self.policy {
+            CarrierPolicy::Automatic => false,
+            CarrierPolicy::Required { true_hd } => {
+                let id = plx_os::devcaps::audio_codec_id(codec);
+                id == "dts" || true_hd && id == "truehd"
+            }
+            CarrierPolicy::Refused => true,
+        }
     }
 
     /// Keep a refusal across the deferred Load drain. Ordinary tracks remain
     /// playable even if a receiver disappears while a forced mode is saved.
     pub(super) fn refuse_if_required(&mut self) -> bool {
-        if self.policy == CarrierPolicy::Required && self.state.plan().declares_hbr_carrier() {
+        if matches!(self.policy, CarrierPolicy::Required { .. }) && self.state.plan().declares_hbr_carrier() {
             self.policy = CarrierPolicy::Refused;
         }
         self.policy == CarrierPolicy::Refused

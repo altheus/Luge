@@ -364,7 +364,48 @@ fn a_refusal_says_why_in_our_own_words() {
 }
 
 #[test]
-fn a_track_asked_for_in_the_middle_follows_the_rules_of_the_start() {
+fn forced_live_picks_require_the_exact_carrier_before_track_memory_changes() {
+    let _serial = plx_base::testlock::serial();
+    for mode in [Passthrough::Dts, Passthrough::DtsTrueHd] {
+        for ready in [true, false] {
+            let _room = Room::new("external_arc", if ready { READY } else {
+                EarcRouteStatus::NodeInvalid("missing".into())
+            });
+            let k = keeper(mode);
+            let mut film = with("dts", "DTS");
+            film.selected_audio = Some(film.audio[1].id.clone());
+            let mut ps = play_on(&k, Caps::assumed(), &film);
+            let before = ps.cur_audio.clone().expect("AC-3 control");
+            assert_eq!(before.codec,"ac3");
+            assert!(!requires_normal_receiver_speed(&ps));
+            let mut pick = before.clone();
+            pick.sid += 1;
+            pick.codec = "dts".into();
+            pick.sample_rate = 48_000;
+            pick.channels = 6;
+            pick.dts_extension = false;
+            assert!(!carrier_allows_pick(&ps,"dts",6,48_000,false));
+            assert!(!commit_audio_selection(&mut ps,pick));
+            assert_eq!(ps.cur_audio.as_ref(),Some(&before));
+            assert!(!carrier_allows_pick(&ps,"dts",6,44_100,true));
+            assert_eq!(carrier_allows_pick(&ps,"dts",6,48_000,true),ready);
+            assert_eq!(carrier_allows_pick(&ps,"truehd",8,48_000,false),ready || mode == Passthrough::Dts);
+            assert!(carrier_allows_pick(&ps,"ac3",6,48_000,false));
+            ps.accept_requested_rate(1250);
+            assert!(!carrier_allows_pick(&ps,"dts",6,48_000,true));
+            ps.accept_requested_rate(plx_playback_contract::RATE_NORMAL);
+            assert_eq!(carrier_allows_pick(&ps,"dts",6,48_000,true),ready);
+            if ready {
+                let active = play_on(&k,Caps::assumed(),&with("dts","ma"));
+                assert!(requires_normal_receiver_speed(&active));
+                assert!(crate::player::speed_offer(&active).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_track_asked_for_in_the_middle_uses_the_specific_mix() {
     let _serial = plx_base::testlock::serial();
     let mut order = order();
     order.audio.push(spool_handoff::Audio { id: "a3".into(), ordinal: 2, codec: "truehd".into(), channels: 6, language: "de".into(), ..Default::default() });
@@ -375,7 +416,7 @@ fn a_track_asked_for_in_the_middle_follows_the_rules_of_the_start() {
     {
         let _room = Room::new("tv_speaker", READY);
         let ps = play(&order);
-        assert_eq!(asked(&ps, "a1").as_deref(), Some("a2"), "the television has no TrueHD");
+        assert_eq!(asked(&ps, "a1").as_deref(), Some("a1"), "decode the chosen mix without substitution");
         assert_eq!(asked(&ps, "a3").as_deref(), Some("a3"), "decoded in here rather than another language");
         assert_eq!(asked(&ps, "nothing"), None);
     }

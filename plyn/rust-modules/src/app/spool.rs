@@ -424,6 +424,7 @@ struct Report {
     tracks: Option<Tracks>,
     /// A planner-selected sibling is not a request to change the viewer's saved mix.
     automatic_audio: Option<String>,
+    observed_automatic: bool,
     /// A new link was asked for then.
     link: Option<u32>,
     /// The last one asked for, whether nobody pressed for it, and when.
@@ -543,6 +544,12 @@ impl Report {
         };
         if tell {
             out.push(self.progress(now, state));
+        }
+        if self.started && !seen.restoring && state != State::Buffering && !self.observed_automatic {
+            if let Some(audio) = self.automatic_audio.as_ref().filter(|a| seen.tracks.0.as_ref() == Some(*a)) {
+                self.observed_automatic = true;
+                out.push(Event::AudioObserved { order_id:self.id.clone(), audio:audio.clone() });
+            }
         }
         if self.started && !seen.restoring && state != State::Buffering && self.tracks.as_ref() != Some(&seen.tracks) {
             self.tracks = Some(seen.tracks.clone());
@@ -1635,7 +1642,10 @@ mod tests {
         let mut at = Seen { tracks: (Some(sibling.clone()), subtitle, None), ..playing(1) };
         assert!(standalone.frame(0, &at).iter().any(|e| matches!(e,
             Event::Tracks { audio: Some(a), .. } if a == &sibling)));
-        assert!(!report.frame(0, &at).iter().any(|e| matches!(e, Event::Tracks { .. })));
+        let initial = report.frame(0, &at);
+        assert!(initial.iter().any(|e| matches!(e, Event::AudioObserved { audio, .. } if audio == &sibling)));
+        assert!(!initial.iter().any(|e| matches!(e, Event::Tracks { .. })));
+        assert!(!report.frame(0, &at).iter().any(|e| matches!(e, Event::AudioObserved { .. })));
         at.tracks.1 = Some("s99".into());
         assert!(report.frame(1, &at).iter().any(|e| matches!(e,
             Event::Tracks { audio: None, subtitle: Some(s), .. } if s == "s99")));

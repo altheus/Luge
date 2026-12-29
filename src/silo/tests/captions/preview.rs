@@ -57,6 +57,24 @@ fn original(t: &Trial) {
 }
 
 #[test]
+fn saved_subtitle_refresh_keeps_the_automatic_mix_without_writing_a_preference() {
+    let mut t = playing();
+    t.event(Event::AudioObserved { order_id:t.order().id.clone(), audio:"a1".into() });
+    assert_eq!(t.tell(json!({"do":"snapshot"}))["selectedAudioTrackId"],1);
+    let req = request(&mut t);
+    let mut reply = refreshed();
+    reply["playback_plan"]["selected_tracks"]["audio"]["index"] = 1.into();
+    t.answer(&req, 200, reply);
+    finish(&mut t);
+    let ok = response(&t, true);
+    t.event(ok);
+    let p = t.films.play.as_ref().unwrap();
+    assert_eq!(p.order.as_ref().unwrap().selected_audio.as_deref(),Some("a1"));
+    assert_eq!(p.order.as_ref().unwrap().selected_subtitle.as_deref(),Some("s2"));
+    assert!(t.pages.iter().all(|msg| msg["is"] != "sound"));
+}
+
+#[test]
 fn live_saved_rejects_another_file_session_audio_or_missing_result_before_adoption() {
     for case in 0..6 {
         let mut t = playing();

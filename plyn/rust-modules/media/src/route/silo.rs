@@ -66,12 +66,14 @@ pub fn subtitle_to_show(order: &Order, item: &PlayingItem, name: Option<&str>) -
     (s.sidecar_renderable() || !s.external && embedded_subtitle_renderable(&s.codec)).then_some(id)
 }
 
-/// The player's number for the track that plays when the order's sound `name` is asked for in the
-/// middle of the film, by the same rules as at its start ([`playable`]).
+/// A live pick requests a particular track, never a compatible sibling.
 pub fn sound_to_play(ps: &super::PlaybackSession, order: &Order, item: &PlayingItem, name: &str) -> Option<i64> {
     let id = audio_id(order.audio.iter().position(|a| a.id == name)?);
     let wanted = item.audio.iter().position(|s| s.id == id)?;
-    playable(&item.audio, wanted, &ps.attempt_caps()).map(|i| item.audio[i].id)
+    let track = &item.audio[wanted];
+    if !super::decision::carrier_allows_pick(ps, &track.codec, track.channels, track.sampling_rate,
+        track.has_dts_extension()) { return None }
+    playable(std::slice::from_ref(track), 0, &ps.attempt_caps()).map(|_| id)
 }
 
 fn language(code: &str) -> String {

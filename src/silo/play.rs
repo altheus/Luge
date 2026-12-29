@@ -1207,7 +1207,7 @@ impl Play {
             // Before the first picture the player has no place of its own, nor always for a film that failed.
             Event::Failed { order_id, at_ms, .. } => (Some(order_id), Some(*at_ms).filter(|at| *at > 0)),
             Event::Progress { order_id, at_ms, .. } | Event::Wanted { order_id, at_ms, .. } | Event::Ended { order_id, at_ms } => (Some(order_id), Some(*at_ms).filter(|at| self.started || *at > 0)),
-            Event::Tracks { order_id, .. } | Event::SubtitleTiming { order_id, .. }
+            Event::AudioObserved { order_id, .. } | Event::Tracks { order_id, .. } | Event::SubtitleTiming { order_id, .. }
             | Event::CaptionTool { order_id, .. } | Event::CaptionDismissed { order_id, .. }
             | Event::SavedResponse { order_id, .. }
             | Event::SecondaryAdjustment { order_id, .. } => (Some(order_id), None),
@@ -1268,6 +1268,17 @@ impl Play {
                 if let Some(ms) = delay_ms { edit["delay_ms"] = json!(ms); }
                 if let Some(style) = style { edit["style"] = json!(style); }
                 if self.upper.edit(&edit).is_some() && self.retain_upper { desk.page(edit); }
+            }
+            Event::AudioObserved { audio, .. } => {
+                if self.started && self.ordered_file == id(&self.file["file_id"]) && !self.busy()
+                    && audio.starts_with('a') {
+                    if let Some(at) = order::number(audio).filter(|at| pick::audio_row(&self.file, *at).is_some()) {
+                        if let Some(mounted) = self.order.as_mut().filter(|o| o.audio.iter().any(|a| a.id == *audio)) {
+                            self.sound = Some(at);
+                            mounted.selected_audio = Some(audio.clone());
+                        }
+                    }
+                }
             }
             Event::Tracks { audio, subtitle, secondary_subtitle, .. } => {
                 if self.order.is_some() && self.ordered_file == id(&self.file["file_id"])
