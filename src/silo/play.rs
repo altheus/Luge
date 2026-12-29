@@ -1134,7 +1134,9 @@ impl Play {
     /// A film again, at the same place.
     pub fn order_again(&mut self, desk: &mut Desk, now: u64) { self.move_to(self.place(now), now); self.due = Some(now); self.tick(desk, now) }
     fn project(&self, desk: &Desk, now: u64, target: Target<'_>) -> Mount {
-        let auto_next = self.extras["plays_on"].as_bool().map(|on| on && self.hold(desk, now).is_none());
+        let auto_next = self.extras["plays_on"].as_bool()
+            .filter(|_| self.extras["show_next"] != false || yes(&self.open["shuffle"]))
+            .map(|on| on && self.hold(desk, now).is_none());
         let mounted = order::caption_keys(&target.active.plan, &self.file);
         let mut order = order::order(order::Parts {
             id: target.id, way: &self.way, active: target.active, file: &self.file, dress: target.dress,
@@ -1639,7 +1641,7 @@ impl Play {
         self.tell(desk, "next", at, None, count);
     }
     fn go(&mut self, desk: &mut Desk, now: u64, go: Go) {
-        let hold = self.hold(desk, now).or_else(|| (self.extras["plays_on"] == false).then_some(("Choose Next to go on to the next episode.", None)));
+        let hold = self.hold(desk, now).or_else(|| (self.extras["plays_on"] != true).then_some(("Choose Next to go on to the next episode.", None)));
         let (next, count, at) = (self.extras["next"].is_object(), num(&self.open["count"]).unwrap_or(0.0) as u64 + 1, self.seconds(now));
         match go {
             Go::End if hold.is_none() && next && (self.started || !yes(&self.open["shuffle"])) => self.advance(desk, now, at, count),

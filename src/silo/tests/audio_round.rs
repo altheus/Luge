@@ -42,7 +42,7 @@ fn embedded_retry_needs_an_unambiguous_identity_in_both_inventories() {
 
 #[test]
 fn decoded_retry_follows_the_remapped_caption_not_its_old_number() {
-    for case in ["unchanged","reordered","removed","viewer","old offer",
+    for case in ["live switch","live off","unchanged","reordered","removed","viewer","old offer",
         "shared sync","replaced","duplicate stream","hidden duplicate","old duplicate",
         "number added","number omitted","number added shared"] {
         let mut t = Trial::new();
@@ -89,21 +89,32 @@ fn decoded_retry_follows_the_remapped_caption_not_its_old_number() {
         t.dress(1);
         t.extras(1,json!({}));
         assert_eq!(t.order().selected_subtitle.as_deref(),Some("s1"));
-        t.fails(Failure::Passthrough);
+        if case.starts_with("live ") {
+            t.picture();
+            t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()),
+                subtitle:(case=="live switch").then(|| "s0".into()), secondary_subtitle:None });
+            t.event(Event::Failed { order_id:t.order().id.clone(), at_ms:44_000, why:Failure::Passthrough,
+                attempted_audio:Some("a0".into()), renewal_rejected:false, message:String::new() });
+        } else { t.fails(Failure::Passthrough); }
         let offer=t.over().clone();
         assert_eq!(offer["offerLocalAudio"],"7");
-        assert_eq!(offer["captionFrom"],1);
+        if case=="live off" {
+            assert_eq!(offer["captionOff"],true);
+            assert!(offer.get("captionFrom").is_none());
+        } else { assert_eq!(offer["captionFrom"],1); }
         if case=="viewer" { t.tell(json!({"do":"viewer"})); }
         let from=if case=="old offer" { 99 } else { 1 };
-        t.open(2,json!({"localAudio":"7","audioMix":offer["audioMix"],"captionFrom":from,
-            "choices":{"fileId":"7","pinsVersion":true,"audioIndex":0,"subtitleOff":true}}));
+        let mut retry=json!({"localAudio":"7","audioMix":offer["audioMix"],
+            "choices":{"fileId":"7","pinsVersion":true,"audioIndex":0,"subtitleOff":true}});
+        if case!="live off" { retry["captionFrom"]=from.into(); }
+        t.open(2,retry);
         t.tell(json!({"do":"watch","n":2,"watch":watch}));
         let stop=t.asked("/playback/s1");
         t.answer(&stop,200,json!({}));
         let next=t.asked("/start");
         let mut second=plan("s2",7,"/film");
         let mut tracks=json!([spanish,english]);
-        if case=="reordered" {
+        if matches!(case,"reordered" | "live switch" | "live off") {
             tracks[0]["combined_index"]=1.into();
             tracks[1]["combined_index"]=0.into();
         } else if case=="removed" {
@@ -132,10 +143,10 @@ fn decoded_retry_follows_the_remapped_caption_not_its_old_number() {
         assert!(t.order().local_audio);
         let expected=match case {
             "unchanged" | "number added" | "number omitted" => Some("s1"),
-            "reordered" => Some("s0"), "shared sync" => Some("s2"), _ => None
+            "reordered" => Some("s0"), "live switch" => Some("s1"), "shared sync" => Some("s2"), _ => None
         };
         assert_eq!(t.order().selected_subtitle.as_deref(),expected,"{case}");
-        assert_eq!(t.order().subtitle_notice.is_some(),expected.is_none(),"{case}");
+        assert_eq!(t.order().subtitle_notice.is_some(),expected.is_none() && case!="live off","{case}");
         assert!(t.films.desk.retry_caption.is_none());
     }
 }

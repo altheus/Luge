@@ -1303,3 +1303,36 @@ fn an_unrequested_conversion_on_renewal_leaves_the_original_in_control() {
 }
 
 mod audio_round;
+
+#[test]
+fn a_missing_next_up_answer_cannot_advance_at_the_deadline() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    t.films.play.as_mut().unwrap().extras["plays_on"] = Value::Null;
+    let order_id = t.order().id.clone();
+    t.event(Event::Ended {order_id, at_ms:120_000});
+    assert_eq!(t.over()["how"], "ended");
+}
+
+#[test]
+fn next_up_visibility_is_independent_of_manual_and_automatic_advance() {
+    for (show,auto,shuffle,held,card,advance) in [
+        (false,false,false,false,None,false), (true,false,false,false,Some(false),false),
+        (true,true,false,false,Some(true),true), (false,true,true,false,Some(true),true),
+        (false,true,true,true,Some(false),false),
+    ] {
+        let mut t = Trial::new();
+        t.open(1,json!({"kind":"Episode","shuffle":shuffle,"guided":held}));
+        t.server();
+        t.watch(1);
+        let start = t.asked("/start");
+        t.answer(&start,200,plan("s1",8,"/f"));
+        t.dress(1);
+        t.extras(1,json!({"show_next":show,"plays_on":auto,"next":{"main":"B"}}));
+        assert_eq!(t.order().up_next.as_ref().map(|rule| rule.auto),card);
+        t.picture();
+        let order_id = t.order().id.clone();
+        t.event(Event::Ended {order_id,at_ms:120_000});
+        assert_eq!(t.over()["how"] == "next",advance);
+    }
+}

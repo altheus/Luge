@@ -112,6 +112,7 @@ fn ready_watch_is_the_one_opened_with_manual_original_audio_and_restart_zero() {
         let key = url.split_once("keys=").unwrap().1;
         keys.push(key.to_owned());
         match key {
+            "playback.next_up_enabled" => f.answer(id, 200, json!({"items":[{"key":key,"value":true}]})),
             "playback.auto_play_next" => f.answer(id, 200, json!({"items":[{"key":key,"value":false}]})),
             "playback.next_up_prompt_seconds" => f.answer(id, 200, json!({"items":[{"key":key,"value":20}]})),
             _ => f.answer(id, 404, json!({})),
@@ -754,3 +755,59 @@ fn conversion_keeps_a_verified_stored_pick_only_on_its_own_file() {
 }
 
 mod audio_round;
+
+#[test]
+fn next_up_requires_known_settings_except_on_a_proven_legacy_server() {
+    for (enabled, auto, revision, expected) in [
+        (None, Some(true), 33, false), (Some(true), None, 33, false),
+        (None, Some(true), 32, true), (None, Some(false), 32, false),
+        (None, Some(true), 0, false), (Some(true), Some(true), 33, true),
+    ] {
+        let (mut f, play, host, who) = setup();
+        play.ui.begin_page("film","m");
+        play.start_ready(who, movie(), json!(0), json!({}), watch());
+        for (id, work) in queued(&mut f) {
+            let Work::Fetch { url, .. } = work else { continue };
+            let Some((_,key)) = url.split_once("keys=") else { continue };
+            let value = match key {
+                "playback.next_up_enabled" => enabled,
+                "playback.auto_play_next" => auto,
+                _ => continue,
+            };
+            if let Some(value) = value {
+                f.answer(id,200,json!({"items":[{"key":key,"value":value}]}));
+            } else { f.answer(id,503,json!({})); }
+        }
+        for (id, work) in queued(&mut f) {
+            if matches!(work,Work::Fetch { url,.. } if url.ends_with("/settings/contract")) {
+                f.answer(id,200,json!({"revision":revision}));
+            }
+        }
+        let extras = host.all("extras");
+        let answer = extras.iter().find_map(|e| e["extras"]["plays_on"].as_bool());
+        assert_eq!(answer,Some(expected),"{enabled:?} {auto:?} {revision}");
+    }
+}
+
+#[test]
+fn live_off_replaces_opening_choices_and_consent_cannot_follow_a_viewer() {
+    for leave in [false,true] {
+        let (_f,play,host,who)=setup();
+        play.ui.begin_page("film","m");
+        play.start_ready(who,movie(),json!(0),json!({"subtitleIndex":0,"storedSubtitle":{"fileId":"7"}}),watch());
+        let n=host.last("open")["n"].clone();
+        play.event(&json!({"is":"over","n":n,"how":"back","at":53.5,"offerLocalAudio":"7",
+            "sound":6,"audioMix":["dts"],"captionOff":true}));
+        let panel=play.ui.current_panel();
+        if leave { play.ui.forget(); }
+        play.ui.choose(panel,1);
+        assert_eq!(host.all("open").len(),if leave {1} else {2});
+        if !leave {
+            let again=host.last("open");
+            assert!(again.get("captionFrom").is_none());
+            assert!(again["choices"].get("subtitleIndex").is_none());
+            assert!(again["choices"].get("storedSubtitle").is_none());
+            assert_eq!(again["choices"]["subtitleOff"],true);
+        }
+    }
+}

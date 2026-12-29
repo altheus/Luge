@@ -48,7 +48,7 @@ impl Play {
         }
     }
 
-    async fn read(&self, run: &Run, extra: Extra, enabled: &Cell<Option<bool>>) -> Option<Value> {
+    async fn read(&self, run: &Run, extra: Extra, enabled: &Cell<Option<(&'static str, Option<bool>)>>) -> Option<Value> {
         // The room owns episode transitions, seeks and skips. Keep local caption and display preferences.
         if run.room.is_some() && !matches!(extra, Extra::Setting("look" | "bright" | "skip_back" | "skip_forward", _)) {
             return None
@@ -65,9 +65,19 @@ impl Play {
                 (!value.is_null()).then(|| json!({(name):value}))
             }
             Extra::Continue(key) => {
-                let disabled = self.ui.effective(&run.who, &[key]).await.is_ok_and(|r| r[key]["value"] == false);
-                let first = enabled.replace(Some(!disabled))?;
-                Some(json!({"plays_on":first && !disabled}))
+                let value = self.ui.effective(&run.who, &[key]).await.ok()
+                    .and_then(|rows| rows[key]["value"].as_bool());
+                let (prior, first) = enabled.replace(Some((key, value)))?;
+                let (show, auto) = if prior == "playback.next_up_enabled" { (first, value) } else { (value, first) };
+                // A failed read is not proof that this server predates the visibility setting.
+                let visible = run.shuffle.is_some() || match show {
+                    Some(on) => on,
+                    None if auto.is_some() && self.current(run) =>
+                        self.ui.client().get(&run.who, settings::CONTRACT).await
+                            .is_ok_and(|doc| matches!(doc["revision"].as_u64(), Some(1..=32))),
+                    None => false,
+                };
+                Some(json!({"show_next":visible,"plays_on":visible && auto == Some(true)}))
             }
             Extra::Markers => {
                 let watch = run.watch.wait().await;
