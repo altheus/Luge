@@ -234,12 +234,12 @@ impl Visits {
     fn search(&mut self, query: &str, bearer: &str) -> u64 {
         assert!(self.browse.action("gridType", &[json!(query)]));
         self.elapse(350);
+        self.answer("/catalog/search/capabilities", json!({}));
         let (people, Work::Silo { command, .. }) =
             self.take(|w| matches!(w, Work::Silo { command, .. } if command["op"] == "searchPeople"))
             else { unreachable!() };
         assert!(command["access"] == bearer && command["query"] == query);
         self.f.reply(people, json!({"error":{"status":404}}));
-        self.answer("/catalog/search/capabilities", json!({}));
         self.answer("/images/capabilities", json!({}));
         self.answer("/catalog/box-sets?", json!({"items":[]}));
         let (titles, Work::Fetch { heads, .. }) = self.fetch("/catalog?") else { unreachable!() };
@@ -266,7 +266,7 @@ fn first_search_after_rotation_uses_the_new_grant_and_survives_missing_people() 
     tv.f.answer(titles, 200, movie("film"));
     let grid = tv.last("grid");
     assert_eq!(grid["cards"][0]["id"], "film");
-    assert_eq!(grid["tabs"], json!([]));
+    assert_eq!(grid["tabs"], json!([[{"what":"retry","label":"Retry · People","on":false}]]));
     assert_eq!(grid["error"], "");
 }
 
@@ -624,6 +624,7 @@ fn late_legacy_child_confirmation_keeps_search_responsive() {
     tv.confirm_child_away_from_home(pending);
     assert!(tv.browse.action("gridType", &[json!("north")]));
     tv.elapse(350);
+    tv.answer("/catalog/search/capabilities", json!({}));
     let (_, Work::Silo { command, .. }) = tv.take(|w| matches!(w, Work::Silo { command, .. }
         if command["op"] == "searchPeople")) else { unreachable!() };
     assert!(command["query"] == "north");
@@ -768,9 +769,9 @@ fn same_child_scope_keeps_the_original_search_in_both_orders() {
         let bar = tv.take(profile_read).0;
         assert!(tv.browse.action("gridType", &[json!("north")]));
         tv.elapse(350);
+        tv.answer("/catalog/search/capabilities", json!({}));
         let people = tv.take(|w| matches!(w, Work::Silo { command, .. } if command["op"] == "searchPeople")).0;
         tv.f.reply(people, json!({"error":{"status":404}}));
-        tv.answer("/catalog/search/capabilities", json!({}));
         tv.answer("/catalog/box-sets?", json!({"items":[]}));
         let titles = tv.fetch("/catalog?").0;
         tv.double_child_report(home, bar, sidebar_first);

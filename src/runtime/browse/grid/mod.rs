@@ -25,6 +25,14 @@ enum Source {
     Requests,
 }
 
+#[derive(Default)]
+struct SearchParts {
+    ticket: Option<u64>,
+    boxes: Vec<Value>,
+    pending: usize,
+    failed: Vec<&'static str>,
+}
+
 pub(super) struct Grid {
     id: String,
     source: Source,
@@ -52,11 +60,12 @@ pub(super) struct Grid {
     rest: Option<String>,
     counts: Option<Value>,
     people: Vec<Value>,
-    people_ticket: Option<u64>,
+    parts: SearchParts,
     showing_people: bool,
     library: Value,
     kind: Option<&'static str>,
     options: Option<Value>,
+    loading_options: Option<Shared<()>>,
     ratings: Value,
     scope: Value,
     keep: Option<String>,
@@ -86,8 +95,8 @@ impl Grid {
             empty:["Nothing here yet","Titles show here once the server has some."],
             sort:String::new(), order:"asc".into(), filters:json!({}), all:true, letter:String::new(),
             query:String::new(), words:vec![], person:None, view:json!({"sort":"newest"}),
-            shown:json!({"sort":"newest"}), rest:None, counts:None, people:vec![], people_ticket:None, showing_people:false,
-            library:Value::Null, kind:None, options:None, ratings:Value::Null, scope:Value::Null, keep:None,
+            shown:json!({"sort":"newest"}), rest:None, counts:None, people:vec![], parts:SearchParts::default(), showing_people:false,
+            library:Value::Null, kind:None, options:None, loading_options:None, ratings:Value::Null, scope:Value::Null, keep:None,
             search_params:None, pending_search:false, saving_sort:false,
         }
     }
@@ -156,16 +165,17 @@ impl Browse {
                 grid.title = rest.into();
                 grid.sort = "collection".into();
                 grid.scope = json!({"source":a,"collectionId":first});
-                if !b.is_empty() {
+                if first.is_empty() || !matches!(a,"user_collection" | "library_collection") { return Err(Error::invalid()) }
+                let library = if b.is_empty() {
+                    if a != "user_collection" { return Err(Error::invalid()) }
+                    None
+                } else {
                     let libraries = self.libraries(p).await?;
-                    if let Some(row) = list(&libraries).iter().find(|row| key(&row["id"]) == b) {
-                        grid.library = row.clone();
-                    }
-                }
-                if b.is_empty() && a != "user_collection" || !b.is_empty() && !grid.library["id"].is_i64() {
-                    return Err(Error::invalid())
-                }
-                Source::Catalog(grid.library["id"].as_i64())
+                    grid.library = list(&libraries).iter().find(|row| key(&row["id"]) == b)
+                        .cloned().ok_or_else(Error::invalid)?;
+                    Some(grid.library["id"].as_i64().ok_or_else(Error::invalid)?)
+                };
+                Source::Catalog(library)
             }
             "section" => {
                 grid.title = rest.into();
@@ -323,7 +333,11 @@ impl Browse {
 
     fn tab(&self, p: &Page, handle: &Handle, what: &str) {
         let mut grid = handle.borrow_mut();
-        if grid.id == "search" && !grid.people.is_empty() && !grid.items.is_empty() {
+        if grid.id == "search" && what == "retry" && !grid.parts.failed.is_empty() && !grid.busy {
+            drop(grid);
+            return self.read_grid(p,handle,read::Mode::First)
+        }
+        if grid.id == "search" && !grid.people.is_empty() && (!grid.items.is_empty() || !grid.parts.boxes.is_empty()) {
             grid.showing_people = what == "people";
             drop(grid);
             return self.draw_grid(p,handle)

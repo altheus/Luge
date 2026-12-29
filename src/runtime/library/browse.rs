@@ -204,6 +204,7 @@ impl Library {
 
     pub(crate) async fn get_catalog_filter_options(&self, library: Option<i64>, scope: &Value) -> Result<Value> {
         let data = self.get(scope_params(library, scope).path("/catalog/filters")).await?;
+        if !data.is_object() { return Err(Error::invalid()) }
         let mut result = json!({});
         for (from, to) in [
             ("genres","genres"), ("networks","networks"), ("countries","countries"), ("studios","studios"),
@@ -225,13 +226,15 @@ impl Library {
         Ok(json!({"sources":sources}))
     }
 
-    pub(crate) async fn search_params(&self, query: &str) -> Result<Params> {
-        let search = async {
-            let caps = self.get("/catalog/search/capabilities").await;
-            Ok(caps.is_ok_and(|v| v["video_with_episodes_scope"] == true))
-        };
-        let (episodes, mut params) = together(search,
-            self.artwork_width_params(&[("poster", 282)])).await?;
+    pub(crate) async fn search_capabilities(&self) -> Result<Value> {
+        let caps = self.get("/catalog/search/capabilities").await?;
+        if !caps.is_object() || ["video_with_episodes_scope","people_media_scope"].iter()
+            .any(|k| caps.get(*k).is_some_and(|v| !v.is_boolean())) { return Err(Error::invalid()) }
+        Ok(caps)
+    }
+
+    pub(crate) async fn search_params(&self, query: &str, episodes: bool) -> Result<Params> {
+        let mut params = self.artwork_width_params(&[("poster", 282)]).await?;
         params.add("type", if episodes { "video_with_episodes" } else { "video" });
         params.add("source", "query");
         params.add("q", query);

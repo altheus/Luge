@@ -19,7 +19,6 @@ struct Read {
 struct Reply {
     page: Value,
     params: Option<crate::runtime::library::Params>,
-    people: Option<Shared<Value>>,
 }
 
 fn collection_card(row: &Value, library: u64) -> Value {
@@ -33,7 +32,7 @@ fn collection_card(row: &Value, library: u64) -> Value {
 }
 
 impl Read {
-    async fn get(&self, app: &Browse, p: &Page) -> Result<Reply> {
+    async fn get(&self, app: &Browse, p: &Page, handle: &Handle) -> Result<Reply> {
         let api = app.ui.library(&p.who)?;
         let (client,who,cursor) = (app.ui.client(),&p.who,self.cursor.as_deref());
         let page = match &self.source {
@@ -58,38 +57,38 @@ impl Read {
                 let results = api.search_requests(&self.query).await?;
                 json!({"items":results})
             }
-            Source::Search => return self.search(app,p,api).await,
+            Source::Search => return self.search(app,p,handle,api).await,
         };
-        Ok(Reply { page, params:None, people:None })
+        Ok(Reply { page, params:None })
     }
 
-    async fn search(&self, app: &Browse, p: &Page, api: Library) -> Result<Reply> {
+    async fn search(&self, app: &Browse, p: &Page, handle: &Handle, api: Library) -> Result<Reply> {
         if let Some(cursor) = &self.cursor {
             let params = self.params.clone().ok_or_else(Error::invalid)?;
             let page = api.search_page(params,Some(cursor)).await?;
-            return Ok(Reply { page, params:None, people:None })
+            return Ok(Reply { page, params:None })
         }
-        let people = Shared::default();
-        let (done,ui,who,query) = (people.clone(),app.ui.clone(),p.who.clone(),self.query.clone());
-        app.ui.spawn(async move {
-            done.finish(titles::search_people(ui.client(),&who,&query).await.unwrap_or_default());
+        let caps = api.search_capabilities().await.unwrap_or_default();
+        if !self.accepts(app,p,handle) { return Err(Error::Changed) }
+        let episodes = caps["video_with_episodes_scope"] == true;
+        let scope = if episodes { Some("video_with_episodes") }
+            else if caps["people_media_scope"] == true { Some("video") } else { None };
+        {
+            let mut grid = handle.borrow_mut();
+            if caps.is_null() { grid.parts.failed.push("Episodes"); }
+            grid.parts.ticket = Some(self.ticket);
+            grid.parts.pending = 2;
+        }
+        let (ui,who,query) = (app.ui.clone(),p.who.clone(),self.query.clone());
+        app.search_part(p,handle,self.ticket,"People",async move {
+            titles::search_people(ui.client(),&who,&query,scope).await
         });
-        let sets = Shared::default();
-        let (done,library,query) = (sets.clone(),api.clone(),self.query.clone());
-        app.ui.spawn(async move { done.finish(library.search_box_sets(&query).await.unwrap_or_default()); });
-        let params = api.search_params(&self.query).await?;
-        let mut page = api.search_page(params.clone(),None).await?;
-        if !app.current(p) { return Err(Error::Changed) }
-        let mut sets = pin!(sets.wait());
-        let mut timer = pin!(app.ui.delay(1500));
-        let boxes = poll_fn(|cx| {
-            if let Poll::Ready(value) = sets.as_mut().poll(cx) { return Poll::Ready(value) }
-            timer.as_mut().poll(cx).map(|_| Value::Null)
-        }).await;
-        let mut items = list(&boxes).to_vec();
-        items.extend_from_slice(list(&page["items"]));
-        page["items"] = Value::Array(items);
-        Ok(Reply { page, params:Some(params), people:Some(people) })
+        let (library,query) = (api.clone(),self.query.clone());
+        app.search_part(p,handle,self.ticket,"Box sets",async move { library.search_box_sets(&query).await });
+        let params = api.search_params(&self.query,episodes).await?;
+        if !self.accepts(app,p,handle) { return Err(Error::Changed) }
+        let page = api.search_page(params.clone(),None).await?;
+        Ok(Reply { page, params:Some(params) })
     }
 
     fn accepts(&self, app: &Browse, p: &Page, handle: &Handle) -> bool {
@@ -110,7 +109,12 @@ impl Browse {
             grid.busy = true;
             grid.error.clear();
             if grid.look == "search" && mode == Mode::First { grid.pending_search = true; }
-            if mode != Mode::More { grid.people_ticket = None; }
+            if mode == Mode::First && grid.id == "search" {
+                grid.parts.ticket = None;
+                grid.parts.failed.clear();
+                grid.parts.pending = 0;
+                grid.cursor = None;
+            }
             let cursor = if mode == Mode::More { grid.cursor.clone() } else { None };
             Read { params:grid.search_params.clone(), source:grid.source.clone(), view:grid.view.clone(), options:grid.catalog_options(cursor.as_deref()),
                 query:grid.query.trim().to_owned(), ticket:grid.ticket, cursor, mode }
@@ -120,7 +124,7 @@ impl Browse {
         let serial = self.state.borrow().search.serial;
         self.ui.spawn(async move {
             if !read.accepts(&this,&p,&handle) { return }
-            let result = read.get(&this,&p).await;
+            let result = read.get(&this,&p,&handle).await;
             if !read.accepts(&this,&p,&handle) { return }
             let success = result.is_ok();
             let mut advance = false;
@@ -128,13 +132,6 @@ impl Browse {
                 Ok(reply) => {
                     let mut items = list(&reply.page["items"]).to_vec();
                     if matches!(read.source, Source::Requests) { items = this.request_items(&items); }
-                    if let Some(people) = reply.people {
-                        if items.is_empty() {
-                            let found = people.wait().await;
-                            if !read.accepts(&this,&p,&handle) { return }
-                            handle.borrow_mut().people = list(&found).to_vec();
-                        } else { this.later_people(&p,&handle,read.ticket,people); }
-                    }
                     let mut grid = handle.borrow_mut();
                     if let Source::Person(id) = &read.source {
                         if grid.counts.is_none() && read.cursor.is_none() {
@@ -175,12 +172,15 @@ impl Browse {
                 Err(error) if read.mode == Mode::More && (error.code() == Some("invalid_cursor")
                     || error.status() == Some(410) || matches!(error, Error::Plain("This list has changed. Open it again."))) => {
                     handle.borrow_mut().people.clear();
+                    handle.borrow_mut().parts = SearchParts::default();
                     this.anew(&p,&handle);
                     return
                 }
                 Err(error) => {
                     let mut grid = handle.borrow_mut();
-                    if read.mode == Mode::Tab {
+                    if read.mode == Mode::First && grid.id == "search" {
+                        grid.parts.failed.push("Titles");
+                    } else if read.mode == Mode::Tab {
                         grid.view = grid.shown.clone();
                         grid.cursor = grid.rest.clone();
                         drop(grid);
@@ -191,26 +191,36 @@ impl Browse {
                     } else { grid.error = error.text("This page couldn't be loaded."); }
                 }
             }
-            let matched = {
+            {
                 let mut grid = handle.borrow_mut();
                 grid.busy = false;
                 grid.pending_search = false;
-                grid.id == "search" && (!grid.items.is_empty() || !grid.people.is_empty())
-            };
+            }
             if advance {
                 this.read_page(&p,&handle,Mode::More,false);
                 return
             }
             this.draw_grid(&p,&handle);
             if read.mode == Mode::First { this.grid_options(&p,&handle); }
-            if read.mode == Mode::First && success && matched && !read.query.is_empty() && this.state.borrow().search.serial == serial {
-                this.ui.delay(SEARCH_SETTLED_MS).await;
-                if !this.live(&p) || this.state.borrow().search.serial != serial || handle.borrow().query.trim() != read.query { return }
-                let pause = this.state.borrow().search.pause.clone();
-                let words = remember_search(&mut this.ui.saved().store.borrow_mut(),p.who.fields(),&read.query,pause.as_deref());
-                handle.borrow_mut().words = words;
-                this.state.borrow_mut().search.pause = Some(read.query);
+            if read.mode == Mode::First && success && matches!(read.source, Source::Search) {
+                this.remember_hits(&p,&handle,read.ticket,serial);
             }
+        });
+    }
+
+    fn remember_hits(&self, p: &Page, handle: &Handle, ticket: u64, serial: u64) {
+        let grid = handle.borrow();
+        if grid.parts.ticket != Some(ticket) || grid.items.is_empty() && grid.people.is_empty() && grid.parts.boxes.is_empty()
+            || self.state.borrow().search.serial != serial { return }
+        let query = grid.query.trim().to_owned();
+        let (this,p,handle) = (self.clone(),p.clone(),handle.clone());
+        self.ui.spawn(async move {
+            this.ui.delay(SEARCH_SETTLED_MS).await;
+            if !this.live(&p) || this.state.borrow().search.serial != serial || handle.borrow().parts.ticket != Some(ticket) { return }
+            let pause = this.state.borrow().search.pause.clone();
+            let words = remember_search(&mut this.ui.saved().store.borrow_mut(),p.who.fields(),&query,pause.as_deref());
+            handle.borrow_mut().words = words;
+            this.state.borrow_mut().search.pause = Some(query);
         });
     }
 
@@ -225,15 +235,28 @@ impl Browse {
         }
     }
 
-    fn later_people(&self, p: &Page, handle: &Handle, ticket: u64, pending: Shared<Value>) {
-        handle.borrow_mut().people_ticket = Some(ticket);
+    // Optional hits belong to the query, even across a page turn or a visit to Details.
+    fn search_part(&self, p: &Page, handle: &Handle, ticket: u64, part: &'static str,
+        read: impl Future<Output = Result<Value>> + 'static) {
         let (this,p,handle) = (self.clone(),p.clone(),handle.clone());
+        let serial = self.state.borrow().search.serial;
         self.ui.spawn(async move {
-            let people = pending.wait().await;
-            if this.live(&p) && handle.borrow().people_ticket == Some(ticket) && !list(&people).is_empty() {
-                handle.borrow_mut().people = list(&people).to_vec();
-                this.repaint_cached_grid(&handle);
+            let result = read.await;
+            if !this.live(&p) || handle.borrow().parts.ticket != Some(ticket) { return }
+            let mut grid = handle.borrow_mut();
+            let first_hit = !grid.busy && grid.here && grid.items.is_empty() && grid.people.is_empty() && grid.parts.boxes.is_empty();
+            grid.parts.pending -= 1;
+            match result {
+                Ok(rows) if part == "People" => grid.people = list(&rows).to_vec(),
+                Ok(rows) => {
+                    grid.parts.boxes.clear();
+                    append_distinct(&mut grid.parts.boxes,list(&rows).to_vec());
+                }
+                Err(_) => grid.parts.failed.push(part),
             }
+            drop(grid);
+            this.repaint_cached_grid(&handle);
+            if first_hit { this.remember_hits(&p,&handle,ticket,serial); }
         });
     }
 
@@ -249,23 +272,34 @@ impl Browse {
     }
 
     pub(super) fn grid_options(&self, p: &Page, handle: &Handle) {
-        let (n,scope) = {
-            let grid = handle.borrow();
+        let (n,scope,ready) = {
+            let mut grid = handle.borrow_mut();
             let Source::Catalog(n) = grid.source else { return };
-            if grid.options.is_some() { return }
-            (n,grid.scope.clone())
+            if grid.options.is_some() || grid.loading_options.is_some() { return }
+            let ready = Shared::default();
+            grid.loading_options = Some(ready.clone());
+            (n,grid.scope.clone(),ready)
         };
-        let Ok(api) = self.ui.library(&p.who) else { return };
+        let Ok(api) = self.ui.library(&p.who) else {
+            handle.borrow_mut().loading_options = None;
+            ready.finish(());
+            return
+        };
+        let (this,page,target,ratings) = (self.clone(),p.clone(),handle.clone(),api.clone());
+        self.ui.spawn(async move {
+            if let Ok(data) = ratings.get_ratings_capability().await {
+                if this.live(&page) { target.borrow_mut().ratings = data["sources"].clone(); }
+            }
+        });
         let (this,p,handle) = (self.clone(),p.clone(),handle.clone());
         self.ui.spawn(async move {
-            let options = async { Ok(api.get_catalog_filter_options(n,&scope).await.ok()) };
-            let ratings = async { Ok(api.get_ratings_capability().await.unwrap_or_default()) };
-            if let Ok((options,ratings)) = pair(options,ratings).await {
-                if !this.current(&p) { return }
+            let options = api.get_catalog_filter_options(n,&scope).await.ok();
+            if this.live(&p) {
                 let mut grid = handle.borrow_mut();
                 grid.options = options;
-                grid.ratings = ratings["sources"].clone();
+                grid.loading_options = None;
             }
+            ready.finish(());
         });
     }
 
@@ -282,7 +316,7 @@ impl Browse {
             grid.here = false;
             grid.busy = false;
             grid.people.clear();
-            grid.people_ticket = None;
+            grid.parts = SearchParts::default();
             grid.showing_people = false;
             grid.pending_search = true;
         }

@@ -190,7 +190,12 @@ impl Browse {
         }
     }
 
-    fn filters(&self, draft: Draft, at: usize) {
+    fn filters(&self, mut draft: Draft, at: usize) {
+        let (pending,missing) = {
+            let grid = draft.handle.borrow();
+            if let Some(options) = &grid.options { draft.facets = Rc::new(facets(options)); }
+            (grid.loading_options.clone(),grid.options.is_none())
+        };
         let mut lines: Vec<_> = draft.facets.iter().map(|facet| {
             let value = match list(&draft.filters[facet.id]) {
                 [] => "Any".into(),
@@ -211,6 +216,11 @@ impl Browse {
         let reset = lines.len();
         let can_reset = draft.filters.as_object().is_some_and(|map| map.values().any(|v| !list(v).is_empty()));
         if can_reset { lines.push(json!({"label":"Reset filters"})); }
+        let retry = lines.len();
+        if missing {
+            lines.push(if pending.is_some() { json!({"label":"Loading more filters…","heading":true}) }
+                else { json!({"label":"More filters unavailable · Retry"}) });
+        }
         let (app,done) = (self.clone(),draft.clone());
         let back = Rc::new(move || {
             if !app.current(&done.page) { return }
@@ -224,9 +234,14 @@ impl Browse {
             app.anew(&done.page,&done.handle);
         });
         let this = self.clone();
-        self.ui.panel(json!({"eyebrow":"FILTER BY","title":"Filters","at":at,"lines":lines}),move |i| {
+        let refresh = draft.clone();
+        let revision = self.ui.panel(json!({"eyebrow":"FILTER BY","title":"Filters","at":at,"lines":lines}),move |i| {
             if !this.current(&draft.page) { return }
             let mut next = draft.clone();
+            if missing && i == retry {
+                this.grid_options(&draft.page,&draft.handle);
+                return this.filters(next,0)
+            }
             if i < n { return this.inside(next,i) }
             if i == n + 1 || i == n + 2 { next.all = i == n + 1; }
             else if can_reset && i == reset { next.filters = json!({}); }
@@ -238,6 +253,15 @@ impl Browse {
             } else { return }
             this.filters(next,0);
         },Some(back));
+        if let Some(ready) = pending {
+            let app = self.clone();
+            self.ui.spawn(async move {
+                ready.wait().await;
+                if app.current(&refresh.page) && app.ui.current_panel() == revision {
+                    app.filters(refresh,at);
+                }
+            });
+        }
     }
 
     fn inside(&self, draft: Draft, n: usize) {

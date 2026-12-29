@@ -13,7 +13,7 @@ fn person_card(person: &Value) -> Value {
 
 impl Grid {
     fn shown(&self) -> Vec<&Value> {
-        if self.look != "personal" || self.sort.is_empty() { return self.items.iter().collect() }
+        if self.look != "personal" || self.sort.is_empty() { return self.parts.boxes.iter().chain(&self.items).collect() }
         let filter = text(&self.filters["is"][0]);
         let mut items: Vec<_> = self.items.iter().filter(|item| {
             let data = &item["UserData"];
@@ -37,9 +37,17 @@ impl Grid {
     }
 
     fn tabs(&self) -> Value {
-        if !self.people.is_empty() && !self.items.is_empty() {
-            return json!([[{"what":"titles","label":format!("Titles  {}",self.items.len()),"on":!self.showing_people},
-                {"what":"people","label":format!("People  {}",self.people.len()),"on":self.showing_people}]])
+        if self.id == "search" {
+            let count = self.items.len() + self.parts.boxes.len();
+            let mut tabs = vec![];
+            if !self.people.is_empty() && count > 0 {
+                tabs.push(json!({"what":"titles","label":format!("Titles  {count}"),"on":!self.showing_people}));
+                tabs.push(json!({"what":"people","label":format!("People  {}",self.people.len()),"on":self.showing_people}));
+            }
+            if !self.parts.failed.is_empty() && (count > 0 || !self.people.is_empty()) && !self.busy {
+                tabs.push(json!({"what":"retry","label":format!("Retry · {}",self.parts.failed.join(", ")),"on":false}));
+            }
+            return if tabs.is_empty() { json!([]) } else { json!([tabs]) }
         }
         let controls = metadata::filmography_controls(self.counts.as_ref().unwrap_or(&Value::Null));
         if self.person.is_none() || controls["sort"] != true { return json!([]) }
@@ -61,7 +69,8 @@ impl Grid {
         let shown = self.shown();
         let people = !self.people.is_empty() && (self.showing_people || shown.is_empty());
         let empty = shown.is_empty() && !people;
-        let note = if people { "People".to_string() }
+        let note = if self.parts.pending != 0 && !empty { "Loading more results…".into() }
+            else if people { "People".to_string() }
             else if self.look == "collection" && self.here {
                 format!("{}{} {}",shown.len(),if self.cursor.is_some() { "+" } else { "" },
                     if shown.len() == 1 { "item" } else { "items" })
@@ -83,15 +92,19 @@ impl Grid {
             }
         }
         let letter = LETTERS.iter().position(|&s| s == self.letter).unwrap_or(0);
-        let empty = if self.here && !self.busy && empty && (self.look != "search" || !self.query.trim().is_empty()) {
+        let waiting = self.parts.pending != 0;
+        let error = if empty && !self.busy && !self.parts.failed.is_empty() {
+            format!("Couldn’t load {}",self.parts.failed.join(", "))
+        } else { self.error.clone() };
+        let empty = if self.here && error.is_empty() && !self.busy && !waiting && empty && (self.look != "search" || !self.query.trim().is_empty()) {
             self.empty
         } else { ["",""] };
         let mut data = json!({
             "tabs":self.tabs(),"look":if self.look == "collections" { "collection" } else { self.look },"eyebrow":self.eyebrow,"title":self.title,"pills":self.pills(),
             "letters":if self.look == "browse" { LETTERS } else { &[] as &[&str] },
             "letter":letter,"query":self.query,"words":self.words,"note":note,
-            "awaiting_search":self.pending_search,
-            "more":!people && self.cursor.is_some(),"busy":self.busy && cards.is_empty(),"error":self.error,"empty":empty
+            "awaiting_search":self.pending_search || (waiting && cards.is_empty() && error.is_empty()),
+            "more":!people && self.cursor.is_some(),"busy":(self.busy || waiting) && cards.is_empty() && error.is_empty(),"error":error,"empty":empty
         });
         if let Some(person) = &self.person { data["person"] = person.clone(); }
         data["cards"] = Value::Array(cards);

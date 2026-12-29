@@ -4,8 +4,8 @@ use crate::runtime::catalog::browse::{browse_prefs_key,read_browse_prefs,recent_
 fn search(tv: &mut Tv, query: &str, first: bool) -> u64 {
     tv.act("gridType",&[json!(query)]);
     tv.elapse(350);
-    let people = tv.native("searchPeople");
     tv.answer("/catalog/search/capabilities",json!({}));
+    let people = tv.native("searchPeople");
     if first { tv.answer("/images/capabilities",json!({})); }
     tv.answer("/catalog/box-sets?",json!({"items":[]}));
     people
@@ -30,8 +30,8 @@ fn failed_replacement_search_never_offers_the_previous_titles() {
     assert!(list(&editing["cards"]).is_empty());
     assert_eq!(editing["more"],false);
     tv.elapse(350);
-    let next = tv.native("searchPeople");
     tv.answer("/catalog/search/capabilities",json!({}));
+    let next = tv.native("searchPeople");
     tv.answer("/catalog/box-sets?",json!({"items":[]}));
     tv.f.reply(next,json!({"ok":[]}));
     let request = tv.fetch("/catalog?");
@@ -46,9 +46,9 @@ fn failed_replacement_search_never_offers_the_previous_titles() {
     tv.show("grid","search");
     assert!(!text(&tv.last("grid")["error"]).is_empty());
     tv.act("gridRetry",&[]);
+    tv.answer("/catalog/search/capabilities",json!({}));
     let retry = tv.native("searchPeople");
     tv.f.reply(retry,json!({"ok":[]}));
-    tv.answer("/catalog/search/capabilities",json!({}));
     tv.answer("/catalog/box-sets?",json!({"items":[]}));
     tv.answer("/catalog?",json!({"items":[{"content_id":"b","title":"Meridian","type":"movie"}]}));
     assert_eq!(tv.last("grid")["cards"][0]["id"],"b");
@@ -127,10 +127,10 @@ fn script_rest_waits_from_typing_until_replacement_results_arrive() {
     paint(&mut app, &tv);
     assert!(app.waiting(), "debounce is still pending");
     tv.elapse(350);
+    tv.answer("/catalog/search/capabilities",json!({}));
     let people = tv.native("searchPeople");
     paint(&mut app, &tv);
     assert!(app.waiting(), "the replacement request is in flight");
-    tv.answer("/catalog/search/capabilities",json!({}));
     tv.f.reply(people,json!({"ok":[]}));
     tv.answer("/catalog/box-sets?",json!({"items":[]}));
     tv.answer("/catalog?",json!({"items":[]}));
@@ -212,6 +212,109 @@ fn search_restarts_an_expired_cursor_and_ignores_a_page_after_edit() {
 }
 
 #[test]
+fn missing_search_capabilities_offer_retry_while_unsupported_episodes_are_complete() {
+    for failed in [false,true] {
+        let mut tv = Tv::new();
+        tv.show("grid","search");
+        tv.act("gridType",&[json!("Only")]);
+        tv.elapse(350);
+        let caps = tv.fetch("/catalog/search/capabilities");
+        tv.f.answer(caps,if failed { 503 } else { 200 },json!({"people_media_scope":true,"video_with_episodes_scope":false}));
+        let (people,Work::Silo{command,..}) = tv.work(|w| matches!(w,Work::Silo{command,..} if command["op"] == "searchPeople")) else { unreachable!() };
+        assert_eq!(command["scope"].as_str(),(!failed).then_some("video"));
+        tv.f.reply(people,json!({"ok":[]}));
+        tv.answer("/images/capabilities",json!({}));
+        tv.answer("/catalog/box-sets?",json!({"items":[]}));
+        tv.answer("/catalog?type=video&",json!({"items":[]}));
+        let frame = tv.last("grid");
+        if !failed {
+            assert_eq!(frame["empty"][0],"No matches");
+            assert_eq!(frame["error"],"");
+            continue
+        }
+        assert!(text(&frame["error"]).contains("Episodes"));
+        assert_eq!(frame["empty"][0],"");
+        tv.act("gridRetry",&[]);
+        tv.answer("/catalog/search/capabilities",json!({"video_with_episodes_scope":true}));
+        tv.reply("searchPeople",json!([]));
+        tv.answer("/catalog/box-sets?",json!({"items":[]}));
+        tv.answer("/catalog?type=video_with_episodes&",json!({"items":[{"content_id":"episode","type":"episode","title":"Only"}]}));
+        assert_eq!(tv.last("grid")["cards"][0]["id"],"episode");
+    }
+}
+
+#[test]
+fn partial_search_preserves_hits_exposes_retry_and_accepts_late_boxes_only_for_this_query() {
+    let mut tv = Tv::new();
+    tv.show("grid","search");
+    tv.act("gridType",&[json!("Same")]);
+    tv.elapse(350);
+    tv.answer("/catalog/search/capabilities",json!({}));
+    tv.answer("/images/capabilities",json!({}));
+    let people = tv.native("searchPeople");
+    let sets = tv.fetch("/catalog/box-sets?");
+    tv.answer("/catalog?",movies());
+    let partial = tv.last("grid");
+    assert_eq!(partial["cards"][0]["id"],"hd");
+    assert!(text(&partial["note"]).contains("Loading"));
+    tv.f.reply(people,json!({"error":{"status":503}}));
+    tv.f.answer(sets,503,json!({}));
+    let retry = tv.last("grid");
+    assert_eq!(retry["tabs"][0][0]["what"],"retry");
+    assert!(text(&retry["tabs"][0][0]["label"]).contains("People"));
+    assert!(text(&retry["tabs"][0][0]["label"]).contains("Box sets"));
+    assert_eq!(retry["cards"][1]["id"],"uhd");
+    tv.act("gridTab",&[json!("retry")]);
+    tv.answer("/catalog/search/capabilities",json!({}));
+    tv.reply("searchPeople",json!([]));
+    tv.answer("/catalog?",movies());
+    let boxes = json!({"items":[{"id":"s","library_id":"4","title":"Set"}]});
+    tv.answer("/catalog/box-sets?",boxes.clone());
+    let all = tv.last("grid");
+    assert_eq!(all["cards"][0]["id"],"box:4:s");
+    assert_eq!(all["tabs"],json!([]));
+    tv.act("gridType",&[json!("Second")]);
+    tv.elapse(350);
+    tv.answer("/catalog/search/capabilities",json!({}));
+    tv.reply("searchPeople",json!([{"id":"one","name":"One"}]));
+    let req = tv.fetch("/catalog?");
+    tv.f.answer(req,503,json!({}));
+    let result = tv.last("grid");
+    assert_eq!(result["cards"][0]["id"],"person:one");
+    assert!(text(&result["tabs"][0][0]["label"]).contains("Titles"));
+    tv.act("gridType",&[json!("Third")]);
+    tv.answer("/catalog/box-sets?",boxes);
+    assert_eq!(tv.last("grid")["cards"],json!([]));
+}
+
+#[test]
+fn filter_panel_keeps_static_choices_during_failure_and_refreshes_only_the_same_panel() {
+    let mut tv = Tv::new();
+    tv.show("grid","browse:movies:4");
+    tv.reply("libraries",json!([{"id":4,"type":"mixed"}]));
+    tv.answer("/images/capabilities",json!({}));
+    tv.answer("/catalog?",movies());
+    tv.act("gridPill",&[json!("filter")]);
+    let loading = tv.last("panel");
+    assert_eq!(loading["lines"][1]["label"],"Watch Status");
+    assert!(text(&loading["lines"][8]["label"]).contains("Loading"));
+    let req = tv.fetch("/catalog/filters");
+    tv.f.answer(req,503,json!({}));
+    let failed = tv.last("panel");
+    assert!(text(&failed["lines"][8]["label"]).contains("Retry"));
+    tv.choose(8);
+    tv.choose(1);
+    let inside = tv.app.ui.current_panel();
+    tv.answer("/catalog/filters",json!({"genres":["Comedy"]}));
+    assert_eq!(tv.app.ui.current_panel(),inside);
+    tv.choose(0);
+    tv.back();
+    let recovered = tv.last("panel");
+    assert_eq!(recovered["lines"][0]["label"],"Genre");
+    assert_eq!(recovered["lines"][2]["value"],"Unwatched");
+}
+
+#[test]
 fn people_only_search_waits_for_names_and_drops_the_old_reply() {
     let mut tv = Tv::new();
     tv.show("grid","search");
@@ -226,6 +329,9 @@ fn people_only_search_waits_for_names_and_drops_the_old_reply() {
     assert_eq!(found["note"],"People");
     assert_eq!(found["tabs"],json!([]));
     assert_eq!(found["empty"],json!(["",""]));
+    tv.elapse(5000);
+    tv.elapse(5000);
+    assert_eq!(recent_searches(&tv.f.saved.store.borrow(),&viewer()),["Second"]);
 }
 
 #[test]
@@ -260,8 +366,8 @@ fn same_id_in_a_library_and_search_keeps_the_selected_copy_on_back() {
     tv.show("grid","search");
     tv.act("gridType",&[json!("Same")]);
     tv.elapse(350);
-    tv.reply("searchPeople",json!([]));
     tv.answer("/catalog/search/capabilities",json!({}));
+    tv.reply("searchPeople",json!([]));
     tv.answer("/catalog/box-sets?",json!({"items":[]}));
     tv.answer("/catalog?",movies());
     let cards = tv.app.ui.cards(&tv.app.ui.session().unwrap()).unwrap();

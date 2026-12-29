@@ -335,7 +335,7 @@ impl Page {
         spot(506.0, KEYS.1 - 32.0, 908.0, 440.0, WALL);
         for (n, b) in self.boxes().into_iter().enumerate() {
             spot(b.x, b.y, b.w, b.h, on(Zone::Keys, n));
-            let word = match &b.act { Act::Type(s) if s == " " => "Space", Act::Type(s) => s, Act::Clear => "Clear", Act::Go => "Done", _ => "" };
+            let word = match &b.act { Act::Type(s) if s == " " => "Space", Act::Type(s) => s, Act::Clear => "Clear", Act::Go if !self.data.error.is_empty() => "Retry", Act::Go => "Done", _ => "" };
             cap(ui, &b, word, !ui.away && b.act == self.key);
         }
     }
@@ -445,7 +445,7 @@ impl Screen for Page {
         }
         unclip();
         let d = &self.data;
-        if !d.error.is_empty() { spot(480.0, 400.0, 960.0, 240.0, on(Zone::Cards, 0)); self.middle(&d.error, "Press OK to try again") } else if d.busy { self.middle("Loading…", "") } else if !d.empty.0.is_empty() { self.middle(&d.empty.0, &d.empty.1) } else if d.look == Look::Search && self.typed.is_empty() {
+        if !d.error.is_empty() { spot(480.0, 400.0, 960.0, 240.0, on(Zone::Cards, 0)); self.middle(&d.error, if self.typing() { "Choose Retry on the keyboard" } else { "Press OK to try again" }) } else if d.busy { self.middle("Loading…", "") } else if !d.empty.0.is_empty() { self.middle(&d.empty.0, &d.empty.1) } else if d.look == Look::Search && self.typed.is_empty() {
             if voice::busy() {
                 put("Press Back to stop listening.", 88.0, 290.0, face(24, 400), GREY);
             } else if d.words.is_empty() {

@@ -10,7 +10,7 @@ const PERSON: &str = "/catalog/people/:id";
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub(super) enum Operation {
-    SearchPeople { access: String, profile: Profile, query: String },
+    SearchPeople { access: String, profile: Profile, query: String, scope: Option<String> },
     Person { access: String, profile: Profile, id: String },
 }
 
@@ -38,10 +38,15 @@ fn person(item: &Value, full: bool) -> Option<Value> {
 impl Client<'_> {
     pub(super) fn people(&self, op: Operation) -> Result<Value> {
         match op {
-            Operation::SearchPeople { access, profile, query } => {
+            Operation::SearchPeople { access, profile, query, scope } => {
                 let query = query.trim();
                 if query.is_empty() { return Ok(json!([])) }
-                let url = format!("{PEOPLE}?q={}&limit=20&media_scope=video_with_episodes", encoded(query));
+                let suffix = match scope.as_deref() {
+                    Some("video_with_episodes") => "&media_scope=video_with_episodes",
+                    Some("video") => "&media_scope=video",
+                    _ => "",
+                };
+                let url = format!("{PEOPLE}?q={}&limit=20{suffix}", encoded(query));
                 let data = self.json(PEOPLE, &url, Request::Get, Access::Viewer(&access, &profile))?;
                 let hits = data["items"].as_array().ok_or_else(|| Failure::invalid(PEOPLE))?;
                 let mut seen = std::collections::HashSet::new();
@@ -79,7 +84,11 @@ mod tests {
 
     #[test]
     fn search_keeps_rank_and_signed_photos_but_only_sends_usable_cards() {
-        let op = json!({"op":"searchPeople","query":" Léa + A&B "});
+        for (scope,suffix) in [(Value::Null,""),(json!("video"),"&media_scope=video")] {
+            let path = format!("/catalog/people?q=a&limit=20{suffix}");
+            assert_eq!(read(json!({"op":"searchPeople","query":"a","scope":scope}),&path,200,json!({"items":[]})).ok(),Some(json!([])));
+        }
+        let op = json!({"op":"searchPeople","query":" Léa + A&B ","scope":"video_with_episodes"});
         let path = "/catalog/people?q=L%C3%A9a%20%2B%20A%26B&limit=20&media_scope=video_with_episodes";
         let result = read(op.clone(), path, 200, json!({"items":[
             {"id":7, "name":"Léa", "photo_url":"/image?test=1", "bio":"Detail only"},

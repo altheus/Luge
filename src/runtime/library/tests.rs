@@ -344,7 +344,8 @@ fn global_search_keeps_duplicate_title_ids_and_retries_failed_image_discovery() 
     let (api, mut server) = fixture();
     for retry in [false, true] {
         let cards = server.drive(async {
-            let params = api.search_params("A +~!").await?;
+            let caps = api.search_capabilities().await.unwrap_or_default();
+            let params = api.search_params("A +~!",caps["video_with_episodes_scope"] == true).await?;
             Ok::<_,crate::runtime::client::Error>(api.search_page(params,None).await?["items"].take())
         }, |_, path, _| {
             match path {

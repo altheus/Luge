@@ -352,7 +352,7 @@ fn library_ids_and_people_keep_native_types_and_signed_image_queries() {
     let libraries = f.one(get_libraries(client, who), json!({"op":"libraries"}), json!([{"id":7}]));
     assert_eq!(libraries[0]["id"], 7);
     f.one(get_library_collections(client, who, 7), json!({"op":"collections","library":7}), json!([]));
-    let people = f.one(search_people(client, who, "A + B"), json!({"op":"searchPeople","query":"A + B"}),
+    let people = f.one(search_people(client, who, "A + B",Some("video")), json!({"op":"searchPeople","query":"A + B","scope":"video"}),
         json!([{"id":"7","photoUrl":"/images/a?x=a%2Bb&y=1"},{"id":"8","photoUrl":"//bad"}]));
     assert_eq!(people[0]["photoUrl"], "https://example.test/sub/images/a?x=a%2Bb&y=1");
     assert!(people[1].get("photoUrl").is_none());
