@@ -121,6 +121,7 @@ impl Cache {
 #[derive(Clone)]
 pub(crate) struct Details {
     ui: Ui,
+    browse: crate::runtime::browse::Browse,
     pages: Rc<RefCell<Cache>>,
     play_revision: Rc<Cell<u64>>,
     shuffle_panel: Rc<Cell<u64>>,
@@ -140,7 +141,12 @@ struct Page {
 }
 
 impl Details {
+    #[cfg(test)]
     pub(crate) fn new(ui: Ui) -> Self {
+        Self::with_browse(ui.clone(), crate::runtime::browse::Browse::new(ui))
+    }
+
+    pub(crate) fn with_browse(ui: Ui, browse: crate::runtime::browse::Browse) -> Self {
         let pages = Rc::new(RefCell::new(Cache::default()));
         let weak = Rc::downgrade(&pages);
         ui.on_watched(move |who, change| {
@@ -173,7 +179,7 @@ impl Details {
                 }
             }))
         });
-        Self { ui, pages, shuffle_panel: Rc::default(), play_revision: Rc::default(), focus: Rc::default(), captions: Rc::default(),
+        Self { ui, browse, pages, shuffle_panel: Rc::default(), play_revision: Rc::default(), focus: Rc::default(), captions: Rc::default(),
             aligning: Rc::default() }
     }
 

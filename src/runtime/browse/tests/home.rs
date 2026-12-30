@@ -136,7 +136,7 @@ fn series_uses_recent_home_progress_before_the_server_target_until_outdated() {
 
         let series = json!({"Id":"s","Type":"Series","LibraryId":"4","Name":"Title"});
         ui.cards(&who).unwrap().borrow_mut().card(&series, false, false).unwrap();
-        let details = Details::new(ui.clone());
+        let details = Details::with_browse(ui.clone(),tv.app.clone());
         tv.app.on_show("series");
         ui.begin_page("series", "s");
         details.on_show("series");

@@ -773,16 +773,7 @@ mod stored;
 #[test]
 fn gap_offers_only_the_scoped_season_body_and_never_plays() {
     let (mut f,pages) = setup(false);
-    set_show_missing_episodes(&mut f.saved.store.borrow_mut(),true);
-    review::series(&mut f,&pages,false,true);
-    let title = pages.record("series","s").unwrap();
-    {
-        let mut title = title.borrow_mut();
-        let show = title.show.as_mut().unwrap();
-        show.seasons = vec![json!({"Id":"two/a","IndexNumber":2,"LibraryId":"4"}),json!({"Id":"three","IndexNumber":3})];
-        show.away.insert(2,vec![json!({"IndexNumber":1,"ParentIndexNumber":2,"AirDate":"2001-01-01"})]);
-    }
-    pages.action("seriesOn",&[json!("")]);
+    pages.prime_missing_season(&mut f);
     assert!(pages.action("seasonRequest",&[json!("s"),json!("two/a")]));
     f.tasks.drain();
     let (id,Work::Fetch {url,..}) = f.fetch() else { unreachable!() };
@@ -875,5 +866,21 @@ fn translation_uses_detail_target_once_and_refreshes_only_the_same_visit() {
         reply(&mut f, id, json!({"item":{"type":"movie","content_id":"m","title":"Title","overview":"Inhalt"}}));
         assert_eq!(last_page(&pages,"film")["overview"], "Inhalt");
         assert!(f.io.take().is_none());
+    }
+}
+
+impl Details {
+    pub(crate) fn prime_missing_season(&self, f: &mut Fixture) {
+        let pages = self;
+        set_show_missing_episodes(&mut f.saved.store.borrow_mut(),true);
+        review::series(f,pages,false,true);
+        let title = pages.record("series","s").unwrap();
+        {
+            let mut title = title.borrow_mut();
+            let show = title.show.as_mut().unwrap();
+            show.seasons = vec![json!({"Id":"two/a","IndexNumber":2,"LibraryId":"4"}),json!({"Id":"three","IndexNumber":3})];
+            show.away.insert(2,vec![json!({"IndexNumber":1,"ParentIndexNumber":2,"AirDate":"2001-01-01"})]);
+        }
+        pages.action("seriesOn",&[json!("")]);
     }
 }

@@ -40,7 +40,7 @@ impl Driver {
         let owners = Rc::new_cyclic(|weak| {
             let entry = Entry::new(ui.clone());
             let browse = Browse::new(ui.clone());
-            let details = Details::new(ui.clone());
+            let details = Details::with_browse(ui.clone(),browse.clone());
             let links = Rc::new(Links {
                 owners: weak.clone(), ui: ui.clone(), native,
                 entry: entry.clone(), browse: browse.clone(), details: details.clone(),

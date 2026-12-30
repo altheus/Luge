@@ -136,7 +136,7 @@ impl Read {
             let (library,query,owner,page) = (api.clone(),self.query.clone(),app.clone(),p.clone());
             let (origin,ticket) = (handle.clone(),self.ticket);
             app.search_part(p,handle,ticket,"Requests",async move {
-                let current = || owner.request_grant(&page) == Some(grant)
+                let current = || owner.current(&page) && owner.request_grant(&page) == Some(grant)
                     && origin.borrow().parts.ticket == Some(ticket);
                 let result = library.requests_while(&current).search_requests(&query).await;
                 // The refusal applies to the issuing grant even if typing has

@@ -744,7 +744,7 @@ fn copy_lines(tv: &mut Tv, details: &crate::runtime::details::Details) -> Vec<(u
 fn back_reopens_the_pinned_4k_file_only_in_its_original_grid_even_after_late_watch() {
     use crate::runtime::details::Details;
     let mut tv = Tv::new();
-    let details = Details::new(tv.app.ui.clone());
+    let details = Details::with_browse(tv.app.ui.clone(),tv.app.clone());
     let first_page = json!({"items":[{"content_id":"same","type":"movie","title":"Meridian"}],
         "page":{"has_more":true,"next_cursor":"more"}});
     let files = |a: i32, b: i32| json!({"ok":{"content_id":"same","versions":[
@@ -806,7 +806,7 @@ fn back_reopens_the_pinned_4k_file_only_in_its_original_grid_even_after_late_wat
 fn undated_air_date_specials_use_a_trimmed_title_or_the_full_episode_range() {
     use crate::runtime::details::Details;
     let mut tv = Tv::new();
-    let details = Details::new(tv.app.ui.clone());
+    let details = Details::with_browse(tv.app.ui.clone(),tv.app.clone());
     tv.app.ui.begin_page("series", "s");
     details.on_show("series");
     assert!(details.show("series", "s"));
@@ -1229,21 +1229,23 @@ fn revoked_during_optional_lookup_cannot_authorize_the_next_search() {
     assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch {url,..} if url.contains("/requests/search"))));
 }
 
-fn two_queries() -> (Tv,u64) {
+fn two_queries(paged: bool) -> (Tv,u64) {
     let mut tv = Tv::new();
     tv.app.bar();
     tv.answer("/requests/status",json!({"state":"available","allowed":true,"requests_enabled":true}));
     tv.show("grid","search");
     let people = search(&mut tv,"Earlier",true);
     tv.f.reply(people,json!({"ok":[]}));
-    tv.answer("/catalog?",json!({"items":[]}));
+    let mut first = movies();
+    first["page"] = json!({"has_more":true,"next_cursor":"opaque"});
+    tv.answer("/catalog?",if paged { first } else { json!({"items":[]}) });
     let delayed = tv.fetch("/requests/search?q=Earlier");
     (tv,delayed)
 }
 
 #[test]
 fn older_query_refusal_during_typing_prevents_the_next_request() {
-    let (mut tv,delayed) = two_queries();
+    let (mut tv,delayed) = two_queries(false);
     tv.act("gridType",&[json!("Second")]);
     tv.f.answer(delayed,403,json!({}));
     tv.elapse(350);
@@ -1258,7 +1260,7 @@ fn older_query_refusal_during_typing_prevents_the_next_request() {
 fn older_query_refusal_retires_only_its_grant_even_after_results_paint() {
     for replacement in [false,true] {
         for library in [false,true] {
-            let (mut tv,delayed) = two_queries();
+            let (mut tv,delayed) = two_queries(false);
             if replacement {
                 tv.app.bar();
                 tv.answer("/requests/status",json!({"state":"available","allowed":true,"requests_enabled":true}));
@@ -1283,12 +1285,20 @@ fn older_query_refusal_retires_only_its_grant_even_after_results_paint() {
 
 #[test]
 fn renewal_rechecks_the_search_ticket_and_grant_before_resending() {
-    for mode in ["same","denied","new query","new grant"] {
-        let (mut tv,id) = two_queries();
+    for mode in ["same","denied","new query","new grant","left","page"] {
+        let (mut tv,id) = two_queries(mode=="page");
         tv.f.answer(id,401,json!({}));
         let renewal = tv.native("renew");
         match mode {
             "new query" => tv.act("gridType",&[json!("Later")]),
+            "left" => {
+                tv.app.on_show("film");
+                tv.app.ui.begin_page("film","a");
+            }
+            "page" => {
+                tv.act("gridMore",&[]);
+                tv.answer("/catalog?",movies());
+            }
             "denied" | "new grant" => {
                 tv.app.bar();
                 tv.answer("/requests/status",json!({"state":"available","allowed":mode=="new grant","requests_enabled":true}));
@@ -1298,6 +1308,95 @@ fn renewal_rechecks_the_search_ticket_and_grant_before_resending() {
         tv.f.reply(renewal,json!({"ok":{"accessToken":"new","refreshToken":"replacement"}}));
         tv.drain();
         assert_eq!(tv.queue.iter().filter(|(_,w)| matches!(w,Work::Fetch {url,..} if url.contains("/requests/search?q=Earlier"))).count(),
-            usize::from(mode=="same"),"{mode}");
+            usize::from(matches!(mode,"same"|"page")),"{mode}");
+    }
+}
+
+fn open_gap(tv: &mut Tv) -> u64 {
+    tv.drain();
+    let pages = crate::runtime::details::Details::with_browse(tv.app.ui.clone(),tv.app.clone());
+    tv.app.on_show("series");
+    pages.prime_missing_season(&mut tv.f);
+    assert!(pages.action("seasonRequest",&[json!("s"),json!("two/a")]));
+    tv.fetch("/catalog/items/two%2Fa/request-state?")
+}
+
+fn wait_for_follow(tv: &mut Tv) -> u64 {
+    let offer = open_gap(tv);
+    tv.f.answer(offer,200,json!({"state":"requested","season_number":2,"tmdb_id":8,
+        "requested_by_viewer":false,"following":false}));
+    tv.fetch("/requests/status")
+}
+
+fn follow_allowed() -> Value {
+    json!({"requests_enabled":true,"allowed":true,"state":"available","follow_supported":true})
+}
+
+#[test]
+fn season_refusals_invalidate_search_even_after_navigation_but_keep_fresh_grants() {
+    for case in ["forbidden","disallowed","outage","missing","replaced","follow"] {
+        let mut tv = search_with_requests(false);
+        if case=="missing" {
+            let id = open_gap(&mut tv);
+            tv.f.answer(id,404,json!({}));
+        } else {
+            let id = wait_for_follow(&mut tv);
+            if case=="follow" {
+                tv.f.answer(id,200,follow_allowed());
+                tv.choose(0);
+                let write = tv.fetch("/requests/follows/");
+                tv.f.answer(write,403,json!({}));
+            } else {
+                if case=="replaced" {
+                    tv.app.bar();
+                    tv.answer("/requests/status",follow_allowed());
+                }
+                tv.app.on_show("grid");
+                tv.app.ui.begin_page("grid","search");
+                tv.f.answer(id,match case { "disallowed"=>200, "outage"=>503, _=>403 },json!({"allowed":false}));
+            }
+        }
+        let allowed = matches!(case,"outage"|"missing"|"replaced");
+        tv.elapse(5000);
+        let page = tv.app.page().unwrap();
+        assert_eq!(tv.app.request_grant(&page).is_some(),allowed,"{case}");
+        let history = recent_searches(&tv.f.saved.store.borrow(),&viewer());
+        assert_eq!(history.len(),usize::from(matches!(case,"outage"|"missing")),"{case}");
+        tv.show("grid","search");
+        search(&mut tv,"Further",false);
+        tv.drain();
+        assert_eq!(tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch {url,..}
+            if url.contains("/requests/search?q=Further"))),allowed,"{case}");
+    }
+}
+
+#[test]
+fn delayed_search_denial_retires_season_offers_and_queued_sends() {
+    for when in ["selection","dispatch","replacement","outage","create"] {
+        let (mut tv,delayed) = two_queries(false);
+        if when=="create" {
+            let id = open_gap(&mut tv);
+            tv.f.answer(id,200,json!({"state":"requestable","season_number":2,"request":{
+                "catalog_season_id":"two/a","media_type":"series","tmdb_id":8,"title":"Eight","seasons":[2]}}));
+        } else {
+            let id = wait_for_follow(&mut tv);
+            tv.f.answer(id,200,follow_allowed());
+        }
+        let panel = tv.app.ui.current_panel();
+        assert_ne!(panel,0);
+        if when=="replacement" {
+            tv.app.bar();
+            tv.answer("/requests/status",follow_allowed());
+        }
+        if when=="dispatch" {
+            tv.app.ui.choose(panel,0);
+            tv.app.bar();
+        }
+        tv.f.answer(delayed,if when=="outage" {503} else {403},json!({}));
+        if when!="dispatch" { tv.app.ui.choose(panel,0); }
+        tv.drain();
+        assert_eq!(tv.queue.iter().filter(|(_,w)| matches!(w,Work::Fetch {method,..} if *method!="GET")).count(),
+            usize::from(when=="outage"),"{when}");
+        if when=="replacement" { assert!(tv.app.request_grant(&tv.app.page().unwrap()).is_some()); }
     }
 }
