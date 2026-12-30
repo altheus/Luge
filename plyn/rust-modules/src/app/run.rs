@@ -913,7 +913,7 @@ fn hud_model(
         detail: !is_live && plx_appkit::info_panel::detail_rk(meta).is_some(),
         skip_secs: skip_secs(true),
         skip_back_secs: skip_secs(false),
-        stats: crate::app::diagnostics::enabled(),
+        stats: crate::app::diagnostics::stats_enabled(),
         bitmap_key: plx_media::player::active_bitmap_key(playpos_ns),
         bitmap_by_key: plx_media::player::bitmap_by_key,
     }
@@ -1508,6 +1508,7 @@ unsafe fn host_background(app: &mut App, fr: &mut Frame, edge: Lifecycle, playin
     end_route_visit(app, false);
     app.runtime.bridge(&mut app.bridge).watch_party_background(clock::now());
     app.instr.set_suspended(true);
+    app.diagnostics.spool.clear_signal();
     log(&format!(
         "LIFECYCLE: background (playing={})",
         matches!(app.route(), AppArg::Player) as i32
@@ -1624,6 +1625,7 @@ unsafe fn host_background(app: &mut App, fr: &mut Frame, edge: Lifecycle, playin
 unsafe fn host_foreground(app: &mut App, edge: Lifecycle, playing: bool,
     restore_window: impl FnOnce(*mut c_void)) {
     app.instr.set_suspended(false);
+    app.diagnostics.spool.clear_signal();
     log(&format!(
         "LIFECYCLE: foreground (wasPlaying={})",
         app.player.lifecycle.awaiting_load() as i32

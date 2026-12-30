@@ -818,3 +818,34 @@ pub fn build_open_payload_for_mode(
         is_vp9,
     })
 }
+
+/// Read only numeric fields from the actual load. Some payload templates
+/// deliberately omit videoFpsValue. The adaptive ceiling never replaces it.
+pub(crate) fn video_declaration(bytes: &[u8]) -> (Option<(u32,u32)>,Option<u32>) {
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(bytes) else { return (None,None) };
+    let Some(option) = payload.pointer("/args/0/option") else { return (None,None) };
+    let positive = |key| option.pointer(key)?.as_u64()?.try_into().ok().filter(|n:&u32| *n>0);
+    let num = positive("/externalStreamingInfo/contents/esInfo/videoFpsValue");
+    let den = positive("/externalStreamingInfo/contents/esInfo/videoFpsScale");
+    (num.zip(den), positive("/adaptiveStreaming/maxFrameRate"))
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::*;
+
+    #[test]
+    fn video_signal_declaration_uses_the_sent_payload_and_never_the_limit_as_a_rate() {
+        for (num,den) in [(24000,1001),(24,1),(25,1),(50,1),(30000,1001),(60000,1001),(0,1),(30,0)] {
+            let value = serde_json::json!({"args":[{"option":{
+                "externalStreamingInfo":{"contents":{"esInfo":{"videoFpsValue":num,"videoFpsScale":den}}},
+                "adaptiveStreaming":{"maxFrameRate":60}
+            }}]});
+            assert_eq!(video_declaration(value.to_string().as_bytes()),
+                ((num>0 && den>0).then_some((num,den)),Some(60)));
+        }
+        assert_eq!(video_declaration(PAYLOAD_AV.as_bytes()),(None,Some(30)));
+        assert_eq!(video_declaration(b"{}"),(None,None));
+        assert_eq!(video_declaration(b"not-json"),(None,None));
+    }
+}

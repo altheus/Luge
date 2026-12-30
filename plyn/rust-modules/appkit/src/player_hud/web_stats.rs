@@ -253,22 +253,33 @@ pub fn rows(f: &Facts<'_>) -> Vec<Vec<Row>> {
     groups.into_iter().map(|rows| rows.into_iter().filter(|(_, value)| !value.is_empty()).collect::<Vec<_>>()).filter(|rows| !rows.is_empty()).collect()
 }
 
-/// The panel's place around `groups`.
-pub fn place(groups: &[Vec<Row>], measure: &dyn Measure) -> Rect {
+#[derive(Clone, Copy)]
+pub struct Layout {
+    bounds: Rect,
+    names: f32,
+}
+
+/// Size the columns with the same font used to draw them.
+pub fn place(groups: &[Vec<Row>], measure: &dyn Measure) -> Layout {
+    let names = groups.iter().flatten()
+        .map(|(name, _)| measure.width_str(name, spool::STATS, false) + 20.0)
+        .fold(NAME_W, f32::max).ceil();
     let widest = groups.iter().flatten().map(|(_, value)| measure.width_str(value, spool::STATS, false)).fold(0.0, f32::max).ceil();
     let lines = groups.iter().map(Vec::len).sum::<usize>() as f32;
     let gaps = groups.len().saturating_sub(1) as f32;
-    Rect::new(LEFT, TOP, 2.0 * PAD.0 + NAME_W + widest, 2.0 * PAD.1 + lines * LINE + gaps * GROUP_GAP)
+    let bounds = Rect::new(LEFT, TOP, 2.0 * PAD.0 + names + widest, 2.0 * PAD.1 + lines * LINE + gaps * GROUP_GAP);
+    Layout { bounds, names }
 }
 
-pub fn draw(p: Painter, r: Rect, groups: &[Vec<Row>]) {
+pub fn draw(p: Painter, layout: Layout, groups: &[Vec<Row>]) {
+    let Layout { bounds: r, names } = layout;
     p.rect(r, RADIUS, theme::scrim_black(0.72), theme::scrim_black(0.72), 0.0);
     let x = r.x + PAD.0;
     let mut y = r.y + PAD.1;
     for rows in groups {
         for (name, value) in rows {
             text(p, name, x, (y, LINE), spool::STATS, at(spool::INK, 0.66), 0.0);
-            text(p, value, x + NAME_W, (y, LINE), spool::STATS, spool::INK, 0.0);
+            text(p, value, x + names, (y, LINE), spool::STATS, spool::INK, 0.0);
             y += LINE;
         }
         y += GROUP_GAP;

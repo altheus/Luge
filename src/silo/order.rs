@@ -6,6 +6,7 @@
 use super::{index, list, low, num, pick, plan::Active, sound, text, yes};
 use serde_json::Value;
 use spool_handoff::*;
+mod signal;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod paired;
@@ -542,6 +543,7 @@ fn words(active: &Active, file: &Value, video: &Video, dolby_vision: bool, node:
     let kbps = num(either(&plan["source"]["bitrate_kbps"], &file["bitrate"])).unwrap_or(0.0);
     Words {
         picture: joined(&[size(video.width, video.height), range.into()]),
+        signal: Some(signal::source(plan, file)),
         route: format!("Direct play, file untouched · {}", if node { "delivery node" } else { "main server" }),
         file: joined(&[text(either(&file["container"], &plan["stream"]["container"])).to_uppercase(),
             if bytes >= 1e9 { format!("{:.1} GB", bytes / 1e9) } else if bytes > 0.0 { format!("{:.0} MB", bytes / 1e6) } else { String::new() },
@@ -747,6 +749,7 @@ pub fn order(p: Parts) -> Order {
         order.words = Words {
             route: if plan["delivery"] == "server_remux_hls" { "Silo remux" } else { "Silo transcode" }.into(),
             picture: size(order.video.width, order.video.height), file: "HLS · H.264 · AAC".into(),
+            signal: order.words.signal,
         };
         let index = p.active.sound().or(p.sound).unwrap_or(0);
         let id = sound_id(index);
@@ -769,6 +772,52 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn way() -> Way { Way { server: "https://silo.test".into(), heads: [("Authorization".to_string(), Secret("Bearer x".into()))].into() } }
+
+    #[test]
+    fn signal_raster_needs_both_reported_dimensions() {
+        let active = active(json!({"frame_rate":24, "width":3840}));
+        let read = |file: &Value| {
+            let item = order(Parts { id: "o", way: &way(), active: &active, file,
+                dress: &Value::Null, extras: &Value::Null, kept: &Value::Null, opening: &Value::Null, at_ms: 0,
+                sound: None, subtitle: None, sign_in: false, auto_next: None });
+            let s = item.words.signal.unwrap();
+            (s.width, s.height)
+        };
+        assert_eq!(read(&json!({"resolution":"2160p"})), (0,0));
+        assert_eq!(read(&json!({"video_tracks":[{"height":1600}]})), (0,0));
+        assert_eq!(read(&json!({"video_tracks":[{"width":3840,"height":1600}]})), (3840,1600));
+    }
+
+    #[test]
+    fn signal_original_rate_survives_the_delivery_recipe_without_inference() {
+        for (rate, expected) in [("24000/1001",(24000,1001)),("24",(24,1)),("25",(25,1)),
+            ("50",(50,1)),("30000/1001",(30000,1001)),("60000/1001",(60000,1001))] {
+            for (method,label) in [("original_http","direct"), ("server_remux_hls","remux"),
+                ("server_remux_progressive","remux"), ("server_transcode_hls","transcode"), ("other","unknown")] {
+                let mut active = active(json!({"frame_rate":rate,"width":3840,"height":1600}));
+                active.plan["delivery"] = json!(method);
+                active.plan["effective_recipe"] = json!({"width":1920,"height":800,"frame_rate":"25/1"});
+                let order = order(Parts { id: "o", way: &way(), active: &active, file: &Value::Null,
+                    dress: &Value::Null, extras: &Value::Null, kept: &Value::Null, opening: &Value::Null, at_ms: 0,
+                    sound: None, subtitle: None, sign_in: false, auto_next: None });
+                let words = serde_json::to_value(&order.words).unwrap();
+                let signal = &words["signal"];
+                assert_eq!(signal["delivery"],label);
+                assert_eq!(signal["source"]["ratio"],json!(expected));
+                assert_eq!(signal["width"],3840);
+                assert_eq!(signal["height"],1600);
+                let delivered = if label=="direct" { expected } else { (25,1) };
+                if label == "unknown" {
+                    assert!(signal["stream"].is_null());
+                } else {
+                    assert_eq!(signal["stream"]["ratio"],json!(delivered));
+                }
+                assert_eq!(order.words,serde_json::from_value::<Words>(words).unwrap());
+            }
+        }
+        let old: Words = serde_json::from_value(json!({"picture":"4K"})).unwrap();
+        assert!(serde_json::to_value(old).unwrap().get("signal").is_none());
+    }
 
     #[test]
     fn the_sign_in_goes_to_its_own_server_only() {

@@ -1,0 +1,228 @@
+//! Per-playback observations. The stream clock, decoder and compositor
+//! answer different questions. None establishes physical refresh or film lock.
+
+use super::{About, Diag, PlaybackSession, PlayerAdapter, Row};
+use plx_media::player;
+use plx_media::spool::{SignalDelivery, SignalRate};
+use plx_os::tv::signal::Picture;
+use plx_playback_contract::feed::VideoSignal;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+const UNKNOWN: &str = "Unknown";
+const GAP: Duration = Duration::from_millis(2500);
+const SAMPLE: Duration = Duration::from_secs(4);
+const READ_TIMEOUT: Duration = Duration::from_millis(1500);
+const REFRESH: Duration = Duration::from_millis(2500);
+const EXPIRY: Duration = Duration::from_secs(4);
+type Key = (u32, u64);
+
+fn key(f: VideoSignal) -> Key { (f.epoch, f.revision) }
+
+pub(super) fn rate(value: Option<SignalRate>) -> String {
+    match value {
+        Some(SignalRate::Ratio(n, d)) if n > 0 && d > 0 && n as u64 <= d as u64 * 1000 => {
+            if d == 1 { format!("{n} fps") } else { format!("{n}/{d} fps") }
+        }
+        Some(SignalRate::Decimal { units, places }) if units > 0 && places <= 18 => {
+            let divisor = 10u64.pow(places as u32);
+            let whole = units / divisor;
+            if whole > 1000 { return UNKNOWN.into() }
+            if places == 0 { return format!("{units} fps") }
+            let tail = units % divisor;
+            format!("{whole}.{tail:0width$} fps", width=places as usize)
+        }
+        Some(SignalRate::Variable) => "Variable".into(),
+        _ => UNKNOWN.into(),
+    }
+}
+
+fn recent(now: Instant, at: Option<Instant>) -> bool {
+    at.and_then(|t| now.checked_duration_since(t)).is_some_and(|age| age <= GAP)
+}
+
+pub(super) fn drops(f: VideoSignal, now: Instant) -> String {
+    if f.bound && f.drop_events > 0 && recent(now, f.last_drop) {
+        format!("{} reported", f.drops)
+    } else {
+        UNKNOWN.into()
+    }
+}
+
+pub(super) struct Reading {
+    pub(super) frames: u64,
+    pub(super) interval: Duration,
+}
+
+impl Reading {
+    pub(super) fn text(&self) -> String {
+        let seconds = self.interval.as_secs_f64();
+        format!("~{:.3} fps ({} in {:.2} s)", self.frames as f64 / seconds, self.frames, seconds)
+    }
+}
+
+/// A rolling window of positive display callbacks. Retain the supplied frame
+/// sums at the two endpoints, never substitute callback counts for frames.
+#[derive(Default)]
+pub(super) struct Window(std::collections::VecDeque<VideoSignal>);
+
+impl Window {
+    pub(super) fn observe(&mut self, f: VideoSignal, now: Instant) -> Option<Reading> {
+        if !f.bound || f.shown == 0 || !recent(now, f.last) {
+            self.0.clear();
+            return None;
+        }
+        let last = f.last?;
+        if self.0.back().is_some_and(|p| {
+            key(*p) != key(f) || f.shown < p.shown || f.batches < p.batches ||
+                !recent(last, p.last)
+        }) {
+            self.0.clear();
+        }
+        if self.0.back().is_none_or(|p| p.last != f.last) { self.0.push_back(f); }
+        while self.0.len() > 16 || self.0.get(1).and_then(|v| v.last)
+            .is_some_and(|t| last.saturating_duration_since(t) >= SAMPLE) {
+            self.0.pop_front();
+        }
+        let first = self.0.front()?;
+        let interval = last.checked_duration_since(first.last?)?;
+        let frames = f.shown.checked_sub(first.shown)?;
+        let batches = f.batches.checked_sub(first.batches)?;
+        (interval >= SAMPLE && batches >= 3 && frames > 0).then_some(Reading { frames, interval })
+    }
+}
+
+// Keep bus registration, all reads and teardown off the rendering thread.
+// Even if the platform blocks inside registration, there is at most one worker.
+// Replacing the receiver discards a late result without joining the thread.
+static READING: AtomicBool = AtomicBool::new(false);
+struct ReadingGuard;
+impl Drop for ReadingGuard {
+    fn drop(&mut self) { READING.store(false, Ordering::Release); }
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    window: Window,
+    feed: Option<Key>,
+    speed: Option<i32>,
+    pending: Option<(Key, Instant, Receiver<Option<Picture>>)>,
+    sample: Option<(Key, Instant, Picture)>,
+    polled: Option<Instant>,
+    dirty: bool,
+}
+
+impl Panel {
+    pub(super) fn clear(&mut self) { *self = Self::default(); }
+    pub(super) fn dirty(&self) -> bool { self.dirty }
+
+    pub(super) fn frame(&mut self, ps: &PlaybackSession, pa: &PlayerAdapter, wait: bool) -> Option<VideoSignal> {
+        let v = pa.video_signal();
+        let speed = player::effective_playback_rate(ps);
+        let active = v.filter(|v| !wait && v.bound && player::seek_pending(ps).is_none());
+        let next = active.map(key);
+        if self.feed != next || self.speed != speed {
+            self.clear();
+            self.dirty = true;
+            self.feed = next;
+            self.speed = speed;
+        }
+        if let Some(k) = next {
+            self.poll(k, Instant::now());
+        }
+        v
+    }
+
+    pub(super) fn accept(&mut self, k: Key, at: Instant, value: Option<Picture>, current: Key, now: Instant) {
+        self.sample = value.filter(|_| k == current &&
+            now.checked_duration_since(at).is_some_and(|age| age <= READ_TIMEOUT))
+            .map(|p| (k, at, p));
+        self.dirty = true;
+    }
+
+    pub(super) fn picture(&self, k: Key, now: Instant) -> Option<Picture> {
+        let (seen, at, value) = self.sample?;
+        (seen == k && now.checked_duration_since(at)? < EXPIRY).then_some(value)
+    }
+
+    fn poll(&mut self, current: Key, now: Instant) {
+        if let Some((k, at, rx)) = self.pending.take() {
+            match rx.try_recv() {
+                Ok(value) => self.accept(k, at, value, current, now),
+                Err(TryRecvError::Empty) if now.saturating_duration_since(at) < READ_TIMEOUT => {
+                    self.pending = Some((k, at, rx));
+                }
+                Err(_) => self.accept(k, at, None, current, now),
+            }
+        }
+        if self.sample.is_some() && self.picture(current, now).is_none() {
+            self.sample = None;
+            self.dirty = true;
+        }
+        if self.pending.is_some() || self.polled.is_some_and(|t| now.saturating_duration_since(t) < REFRESH) {
+            return;
+        }
+        self.polled = Some(now);
+        if READING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() { return }
+        let guard = ReadingGuard;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let started = std::thread::Builder::new().name("video-info".into()).spawn(move || {
+            let _guard = guard;
+            let _ = tx.try_send(plx_os::tv::signal::read());
+        });
+        if started.is_ok() { self.pending = Some((current, now, rx)); }
+    }
+
+    pub(super) fn rows(&mut self, about: Option<&About>, v: Option<VideoSignal>, d: &Diag) -> Vec<Vec<Row>> {
+        self.dirty = false;
+        let now = Instant::now();
+        let src = about.and_then(|a| a.words.signal);
+        let label = |v: Option<&'static str>| v.unwrap_or(UNKNOWN).to_owned();
+        let delivery = src.map(|s| match s.delivery {
+            SignalDelivery::Direct => "Direct play",
+            SignalDelivery::Remux => "Silo remux",
+            SignalDelivery::Transcode => "Silo transcode",
+            SignalDelivery::Unknown => UNKNOWN,
+        });
+        let source_size = src.filter(|s| s.width > 0 && s.height > 0)
+            .map(|s| format!("{} × {}", s.width, s.height)).unwrap_or_else(|| UNKNOWN.into());
+        let declared = v.and_then(|f| f.declared).map(|(n, den)| SignalRate::Ratio(n, den));
+        let limit = v.and_then(|f| f.limit).map(|v| format!("{v} fps max")).unwrap_or_else(|| UNKNOWN.into());
+        let active = v.filter(|f| self.feed == Some(key(*f)));
+        let pts = if active.is_some() && d.fed_v > 0 && d.fed_v_pts >= 0 {
+            format!("{} ns", d.fed_v_pts)
+        } else { UNKNOWN.into() };
+        let report = active.and_then(|f| f.decoder_milli)
+            .map(|milli| format!("{}.{:03} fps", milli / 1000, milli % 1000))
+            .unwrap_or_else(|| UNKNOWN.into());
+        let shown = active.and_then(|f| self.window.observe(f, now))
+            .map(|v| v.text()).unwrap_or_else(|| UNKNOWN.into());
+        let lost = active.map(|v| drops(v, now)).unwrap_or_else(|| UNKNOWN.into());
+        let matched = active.and_then(|f| self.picture(key(f), now)).filter(|p| {
+            (d.video_w <= 0 || p.width == d.video_w as u32) &&
+            (d.video_h <= 0 || p.height == d.video_h as u32)
+        });
+        let tv = matched.unwrap_or_default();
+        let main = matched.map(|p| format!("{} × {} · {}", p.width, p.height, label(p.range)))
+            .unwrap_or_else(|| UNKNOWN.into());
+        let fps = tv.rate.map(|v| format!("{v} fps")).unwrap_or_else(|| UNKNOWN.into());
+        let mut picture = vec![
+            ("Main video", main), ("Main rate", fps), ("Picture", label(tv.mode)),
+            ("Real Cinema", label(tv.cinema)), ("TruMotion", label(tv.motion)),
+        ];
+        if tv.motion == Some("User") {
+            let value = |x: Option<u8>| x.map(|n| n.to_string()).unwrap_or_else(|| UNKNOWN.into());
+            picture.push(("Judder/Blur", format!("{} / {}", value(tv.judder), value(tv.blur))));
+        }
+        picture.push(("Motion Pro", label(tv.pro)));
+        vec![
+            vec![("Source size", source_size), ("Source rate", rate(src.and_then(|s| s.source))),
+                 ("Delivery", label(delivery)), ("Stream rate", rate(src.and_then(|s| s.stream)))],
+            vec![("Sent to LG", rate(declared)), ("Decoder limit", limit), ("Feed PTS", pts),
+                 ("Decoder", report), ("Displayed", shown), ("Dropped", lost)],
+            picture,
+            vec![("Panel refresh", UNKNOWN.into())],
+        ]
+    }
+}

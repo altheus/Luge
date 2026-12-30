@@ -95,6 +95,8 @@ pub enum Action {
     None,
     /// flip `crate::app::diagnostics`'s overlay on/off
     ToggleStats,
+    /// Live, read-only picture information in the native video player.
+    Signal,
     /// select a rung of the playback-quality ladder ([`plx_media::route::set_quality`])
     SetQuality(plx_media::route::Quality),
     /// select a playback speed, in thousandths (one of [`plx_media::player::PLAY_RATES`];
@@ -295,6 +297,7 @@ impl FormId for Action {
         RowKey(match self {
             Action::None => 0,
             Action::ToggleStats => 1,
+            Action::Signal => 3,
             Action::SendDiagnostics => 2,
             Action::OpenWatchParty => 5,
             // 30..=45: the folded commands, one key each (the ones a package can never fold are listed so a
@@ -357,6 +360,7 @@ impl MoreRow {
             MoreRow::Act(action) => match action {
                 Action::None => path.name("none"),
                 Action::ToggleStats => path.name("stats"),
+                Action::Signal => path.name("signal"),
                 Action::SendDiagnostics => path.name("diagnostics"),
                 Action::OpenWatchParty => path.name("watch_party"),
                 Action::SetQuality(quality) => path.name("rung").name(match quality {
@@ -844,6 +848,7 @@ fn rows_for(forced: bool) -> Vec<Action> {
     };
     if plx_media::spool::on() {
         v.push(NATIVE_PLAYER);
+        v.push(Action::Signal);
     }
     v.push(Action::ToggleStats);
     if plx_os::labcfg::menu_row_enabled() && !plx_media::spool::on() {
@@ -858,6 +863,7 @@ const NATIVE_PLAYER: Action = Action::Hud(HudCommand::WebPlayer);
 fn label(a: Action) -> std::borrow::Cow<'static, str> {
     match a {
         Action::ToggleStats => plx_os::i18n::msg::widgets_menu_stats().into(),
+        Action::Signal => "Signal Information".into(),
         // the rung names itself — rate and frame in one string, because the row already carries
         // the picker's leading mark (see this module's doc)
         Action::SetQuality(q) => q.label().into(),
@@ -884,6 +890,12 @@ pub fn install_stats_reader(read: fn() -> bool) {
     let _ = STATS_READER.set(read);
 }
 
+static SIGNAL_READER: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+pub fn install_signal_reader(read: fn() -> bool) {
+    let _ = SIGNAL_READER.set(read);
+}
+
 fn stats_on() -> bool {
     STATS_READER.get().is_some_and(|read| read())
 }
@@ -897,6 +909,7 @@ fn stats_on() -> bool {
 fn is_on(a: Action) -> bool {
     match a {
         Action::ToggleStats => stats_on(),
+        Action::Signal => SIGNAL_READER.get().is_some_and(|read| read()),
         // this is that player
         NATIVE_PLAYER => true,
         // a rung is not a switch — see `row_for`, which gives it the leading mark instead
@@ -1377,7 +1390,7 @@ mod tests {
         plx_media::speed_audio::force_speed_decoder_for_test(true); // a host test loads no FFmpeg
         let mut keys: Vec<u32> = plx_media::player::PLAY_RATES.iter().map(|r| Action::SetSpeed(*r).key().0).collect();
         keys.extend([MoreRow::OpenQuality.key().0, MoreRow::OpenSpeed.key().0]);
-        keys.extend([Action::None, Action::ToggleStats, Action::SendDiagnostics].iter().map(|a| a.key().0));
+        keys.extend([Action::None, Action::Signal, Action::ToggleStats, Action::SendDiagnostics].iter().map(|a| a.key().0));
         keys.extend(plx_media::route::QUALITY_LADDER.iter().map(|q| Action::SetQuality(*q).key().0));
         let mut sorted = keys.clone();
         sorted.sort_unstable();
@@ -2439,7 +2452,7 @@ mod folded_tests {
     #[test]
     fn every_action_has_its_own_key() {
         use plx_media::route::QUALITY_LADDER;
-        let mut all: Vec<Action> = vec![Action::None, Action::ToggleStats, Action::SendDiagnostics];
+        let mut all: Vec<Action> = vec![Action::None, Action::Signal, Action::ToggleStats, Action::SendDiagnostics];
         all.extend(QUALITY_LADDER.iter().map(|q| Action::SetQuality(*q)));
         all.extend(plx_media::player::PLAY_RATES.iter().map(|r| Action::SetSpeed(*r)));
         all.extend([
@@ -2526,5 +2539,18 @@ mod folded_tests {
                 assert_eq!(watch, None, "{n}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod video_signal_tests {
+    use super::*;
+    #[test]
+    fn video_signal_has_its_own_player_action_and_accessible_name() {
+        let signal = Action::Signal;
+        assert_ne!(signal.key().0,Action::ToggleStats.key().0);
+        assert_ne!(signal.key().0,Action::SendDiagnostics.key().0);
+        assert_eq!(label(signal).as_ref(),"Signal Information");
+        assert_eq!(rows_for(true).contains(&signal),plx_media::spool::on());
     }
 }

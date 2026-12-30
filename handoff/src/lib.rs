@@ -242,6 +242,30 @@ pub struct Took {
     pub picture_ms: u32,
 }
 
+/// Keep fractions as supplied. A decimal report does not identify a
+/// particular film time base, even if it is close to a common one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalRate {
+    Ratio(u32, u32),
+    Decimal { units: u64, places: u8 },
+    Variable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalDelivery { Direct, Remux, Transcode, Unknown }
+
+/// Technical metadata only. Never include a media URL, title or viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSignal {
+    pub delivery: SignalDelivery,
+    pub source: Option<SignalRate>,
+    pub stream: Option<SignalRate>,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// What the web app says about the file, ready to show. Empty: nothing to say.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -252,6 +276,8 @@ pub struct Words {
     /// Two rows of Stats: `Direct play, file untouched · main server`, and `MKV · 61.2 GB · 73.4 Mbps average`.
     pub route: String,
     pub file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal: Option<SourceSignal>,
 }
 
 /// The viewer's settings that the player follows. Spool is the only place that keeps them: the player

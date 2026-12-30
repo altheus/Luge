@@ -70,6 +70,7 @@ static SERVICES: Services = Services {
     },
     secure: SecureHooks::NONE,
     system: SystemHooks {
+        signal_info: SystemHooks::NONE.signal_info,
         go_home,
         poll_home: SystemHooks::NONE.poll_home,
         deliver_toast,

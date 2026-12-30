@@ -134,6 +134,7 @@ enum Action {
     BadgeSelect(&'static str, String, &'static str),
     Exceptions(Option<String>),
     Picture,
+    Signal,
     Close,
     #[cfg(feature = "player")]
     Audio(audio::Choice),
@@ -372,6 +373,7 @@ impl Editor {
             Report(details, at) => self.report(details, at),
             Privacy => self.privacy(),
             Picture => self.picture_output(),
+            Signal => self.signal_information(),
             Source => self.source(),
             Thanks(at) => self.thanks(at),
             Licenses => self.licenses(),

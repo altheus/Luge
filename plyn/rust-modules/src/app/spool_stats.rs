@@ -8,8 +8,11 @@ use plx_media::player::{Diag, PlaybackState};
 use plx_media::route::{self, PlaybackSession};
 use plx_media::spool::About;
 use plx_playback_contract::feed::ReceiverAudioPlan;
-use plx_ui::{Painter, Rect};
+use plx_ui::Painter;
 use std::cell::Cell;
+mod signal;
+#[cfg(test)]
+mod video_signal_tests;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -79,13 +82,15 @@ impl Arrival {
 #[derive(Default)]
 pub(crate) struct Stats {
     film: Option<Arc<About>>,
+    signal: signal::Panel,
+    video: bool,
     stalls: Stalls,
     arrival: Arrival,
     shown: bool,
     next: u32,
     rows: Vec<Vec<Row>>,
     /// Measured at the first draw of the rows.
-    place: Cell<Option<Rect>>,
+    place: Cell<Option<web_stats::Layout>>,
 }
 
 pub(super) fn vision(ps: &PlaybackSession) -> Vision {
@@ -117,27 +122,51 @@ fn sound(plan: &ReceiverAudioPlan, payload: u8, profile: &str) -> Sound {
 }
 
 impl Stats {
+    pub(super) fn clear_signal(&mut self) {
+        self.signal.clear();
+        if self.video {
+            self.video = false;
+            self.rows.clear();
+            self.place.set(None);
+        }
+    }
+
     /// Every frame. True when the panel changed.
     pub(crate) fn update(&mut self, ps: &PlaybackSession, pa: &PlayerAdapter, meta: MetadataView<'_>, on: bool, paused: bool, now: u32) -> bool {
         let film = plx_media::spool::about();
-        if let Some(film) = film.filter(|film| self.film.as_ref().is_none_or(|before| !Arc::ptr_eq(before, film))) {
-            *self = Stats { film: Some(film), shown: self.shown, ..Stats::default() };
+        let replaced = match (&self.film, &film) {
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            (None, None) => false,
+            _ => true,
+        };
+        if replaced {
+            *self = Stats { film, ..Stats::default() };
         }
-        self.stalls.frame(plx_media::player::state(ps), plx_media::player::rebuffering(ps) == Some(true), paused, now);
-        let opened = on && !self.shown;
+        let state = plx_media::player::state(ps);
+        let stalled = plx_media::player::rebuffering(ps) == Some(true);
+        self.stalls.frame(state, stalled, paused, now);
+        let video = on && super::diagnostics::signal_enabled();
+        let opened = on && (!self.shown || self.video != video);
+        if self.video && !video { self.clear_signal(); }
+        self.video = video;
         self.shown = on;
-        if !on {
-            return false;
-        }
+        if !on { return false }
+        let snapshot = if video {
+            self.signal.frame(ps, pa, paused || stalled || state != PlaybackState::Playing)
+        } else { None };
         if opened {
             self.arrival = Arrival::default();
-        } else if (now.wrapping_sub(self.next) as i32) < 0 {
+        } else if (now.wrapping_sub(self.next) as i32) < 0 && !self.signal.dirty() {
             return false;
         }
         self.next = now.wrapping_add(EVERY_MS);
         let d = plx_media::player::diag(ps, pa);
-        self.arrival.sample(now, d.net_rx);
-        let rows = self.look(ps, meta, &d, now);
+        let rows = if video {
+            self.signal.rows(self.film.as_deref(), snapshot, &d)
+        } else {
+            self.arrival.sample(now, d.net_rx);
+            self.look(ps, meta, &d, now)
+        };
         let changed = rows != self.rows;
         if changed {
             self.rows = rows;

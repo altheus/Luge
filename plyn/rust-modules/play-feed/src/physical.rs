@@ -82,6 +82,7 @@ impl PhysicalSet for FeedSet {
     fn feed_display_facts(&self) -> Option<DisplayFacts> { Some(self.feed.display_facts()) }
 
     fn feed_acb_ok(&self) -> bool { self.feed.acb_ok() }
+    fn feed_video_signal(&self) -> Option<plx_playback_contract::feed::VideoSignal> { self.feed.video_signal() }
 
     fn feed_rate_support(&self) -> plx_playback_contract::packet_sink::RateSupport {
         self.feed.rate_support()

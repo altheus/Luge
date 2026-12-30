@@ -21,6 +21,7 @@ impl Editor {
                 "This profile shares the title artwork choice across devices."
             } else { "This TV has its own title artwork choice." },
             QUALITY => return Some(resolution_words(&s.value(QUALITY))),
+            "signal-info" => "Find the source frame rate, decoder readings and motion settings during playback.",
             "picture-output" => "See which formats the TV reports and how your HDR and Dolby Vision choices affect playback.",
             #[cfg(feature = "player")]
             "receiver-output" => {

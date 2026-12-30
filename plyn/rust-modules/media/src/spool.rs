@@ -4,7 +4,7 @@
 //! Addresses and headers stay in here. The rest of the player names the film
 //! [`FILM_URL`] and its other files by [`key`], so neither can reach a log or a screen.
 use plx_net::range_io::parallel::{fetch, Config, ParallelFactory, RenewableLink};
-pub use spool_handoff::{Audio, DolbyVision, Layer, Subtitle, SubtitleSource};
+pub use spool_handoff::{Audio, DolbyVision, Layer, SignalDelivery, SignalRate, SourceSignal, Subtitle, SubtitleSource};
 use spool_handoff::{Delivery, Link, Order, Settings, SubtitleLook, Title, UpNext, Video, Words};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};

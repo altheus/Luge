@@ -67,6 +67,7 @@ static SERVICES: plx_os::tv::Services = plx_os::tv::Services {
         mode: plx_os::tv::secure::StoreMode::Durable,
     } },
     system: plx_os::tv::SystemHooks {
+        signal_info: crate::webos::signal_info,
         go_home: crate::webos::go_home,
         poll_home: crate::webos::poll_home,
         deliver_toast: crate::webos::toast::deliver,

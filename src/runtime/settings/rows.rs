@@ -197,6 +197,7 @@ impl Editor {
         drop(store);
         #[cfg(feature = "player")]
         self.audio_rows(s, &mut rows);
+        rows.push(Row::value("signal-info", "Signal Information", "Video and motion".into(), Action::Signal));
         rows.push(Row::value("picture-output", "Picture output",
             crate::runtime::picture::label(self.ui.video_settings(&self.who)), Action::Picture));
         vec![Group::new("Advanced", rows)]

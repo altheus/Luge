@@ -154,6 +154,7 @@ fn advanced_offers_only_supported_choices_and_never_acts_on_retired_keys() {
     let mut expected = vec!["playback-advanced-back", HDR_KEY, DV_KEY, "force-audio-passthrough"];
     #[cfg(feature = "player")]
     expected.push("receiver-output");
+    expected.push("signal-info");
     expected.push("picture-output");
     assert_eq!(keys, expected);
     for key in ["player.dv_profile7_hdr10_fallback", "player.force_hdr_passthrough",
@@ -477,4 +478,22 @@ fn rc2_enabler_refresh_does_not_repeat_a_stale_receiver_claim() {
     let first = page(&app);
     assert_eq!(row(&first,"receiver-output")["value"],"Checking…");
     receiver::publish(Status::default(),receiver::request());
+}
+
+#[test]
+fn signal_information_explains_live_measurements_without_profile_or_tv_changes() {
+    let (mut f, app, _) = ready();
+    let _ = page(&app);
+    let original = active(&app);
+    ok(&app,"signal-info");
+    let doc = page(&app);
+    assert_eq!(doc["over"]["kind"], "read");
+    assert_eq!(doc["over"]["title"], "Signal Information");
+    assert!(doc["over"]["parts"].to_string().contains("More"));
+    assert!(doc["over"]["parts"].to_string().contains("Unknown"));
+    pick(&app,0);
+    assert!(page(&app)["over"].is_null());
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
+    assert_eq!(original,active(&app));
 }

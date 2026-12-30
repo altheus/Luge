@@ -68,6 +68,26 @@ pub fn receiver_info() -> plx_os::tv::receiver::Link {
     }
     plx_os::tv::receiver::Link::default()
 }
+/// Lazy, read-only snapshot for an open information panel. Called on a worker only.
+pub fn signal_info() -> Option<plx_os::tv::signal::Picture> {
+    #[cfg(not(test))]
+    if plx_base::flavor::SPOOL_ONLY {
+        use std::time::{Duration, Instant};
+        let until = Instant::now() + Duration::from_millis(1200);
+        let bus = ls2::register().ok()?;
+        return plx_os::tv::signal::sample(plx_base::paths::app_id(), |uri, body| {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining < Duration::from_millis(5) {
+                return serde_json::Value::Null;
+            }
+            bus.call(uri, body, remaining.min(Duration::from_millis(180))).ok()
+                .filter(|s| s.len() <= 65536 && Instant::now() <= until)
+                .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        });
+    }
+    None
+}
+
 pub mod toast;
 #[cfg(not(test))]
 pub mod video_sink;

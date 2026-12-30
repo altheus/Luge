@@ -9,6 +9,9 @@ pub mod packet_probe;
 pub mod secure;
 pub mod sound;
 pub mod receiver;
+pub mod signal;
+#[cfg(test)]
+mod video_signal_tests;
 pub mod toast;
 pub mod updater;
 
@@ -90,8 +93,9 @@ pub struct SecureHooks {
     pub mode: secure::StoreMode,
 }
 
-/// The platform's Home key, its system toast, and its updater launcher.
+/// The platform's Home key, system toast, updater launcher and read-only video information.
 pub struct SystemHooks {
+    pub signal_info: fn() -> Option<signal::Picture>,
     pub go_home: fn(),
     pub poll_home: fn(),
     pub deliver_toast: fn(&str, toast::Identity) -> toast::Sent,
@@ -149,6 +153,7 @@ impl SystemHooks {
     /// No Home key and no system bus: the toast says so in the log and reports it was not sent, and
     /// launching an updater answers [`updater::Opened::Unsupported`].
     pub const NONE: Self = Self {
+        signal_info: || None,
         go_home: nothing,
         poll_home: nothing,
         deliver_toast: toast::deliver_without_port,
@@ -229,7 +234,7 @@ mod tests {
                 device_id,
             },
             secure: SecureHooks { seal, open, remove, mode },
-            system: SystemHooks { go_home, poll_home, deliver_toast, open_updater },
+            system: SystemHooks { signal_info, go_home, poll_home, deliver_toast, open_updater },
             storage: StorageHooks { authority },
             layout: Layout { payload_dir, state_root, fallback_dir },
             libraries: Libraries { curl, egl },
@@ -283,6 +288,7 @@ mod tests {
         remove(&secure::Backend::PALM_KEYMANAGER, "k");
         assert_eq!(mode, secure::StoreMode::Durable, "no key manager is not a memory-only platform");
 
+        assert_eq!(signal_info(), None);
         go_home();
         poll_home();
         assert_eq!(

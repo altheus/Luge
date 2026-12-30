@@ -47,6 +47,25 @@
 use std::sync::atomic::{AtomicI32, AtomicU32};
 use std::time::Duration;
 
+/// One Load's actual Starfish declaration and post-bind callback totals.
+/// Never infer panel refresh from these decoder observations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoSignal {
+    pub epoch: u32,
+    pub revision: u64,
+    pub declared: Option<(u32,u32)>,
+    pub limit: Option<u32>,
+    /// Decoder report for this load, independent of the feed declaration.
+    pub decoder_milli: Option<i64>,
+    pub bound: bool,
+    pub shown: u64,
+    pub batches: u64,
+    pub last: Option<std::time::Instant>,
+    pub drops: u64,
+    pub drop_events: u64,
+    pub last_drop: Option<std::time::Instant>,
+}
+
 use plx_base::task::MainThread;
 
 use crate::adaptive::{AdaptiveSession, OriginalSession};
@@ -1081,6 +1100,9 @@ pub trait PhysicalSet: DriverSet<Context = MainThread> {
 
     /// Whether an ACB plane handle has been created for the installed feed backend.
     fn feed_acb_ok(&self) -> bool { false }
+
+    /// Current decoder observations, if this backend can report them.
+    fn feed_video_signal(&self) -> Option<VideoSignal> { None }
 
     /// Playback speed capability advertised by the installed feed backend's sink traits.
     fn feed_rate_support(&self) -> crate::packet_sink::RateSupport {

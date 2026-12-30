@@ -175,6 +175,14 @@ impl Editor {
             "buttons":buttons,"at":if toggle { at } else { 0 }}), actions));
     }
 
+    pub(super) fn signal_information(&self) {
+        self.over(Sheet::new(json!({"kind":"read","title":"Signal Information","parts":[
+            ["During playback","Open More and turn on Signal Information in the native video player. Turn it off there when you finish.",""],
+            ["Video","Compare the file’s frame rate with the stream and the LG decoder. Unknown means there is no current reading.",""],
+            ["Motion","Frame counts and picture settings cannot confirm how often the screen refreshes. This view makes no changes.",""]],
+            "buttons":[button("Done")]}), vec![Action::Close]));
+    }
+
     pub(super) fn picture_output(&self) {
         use crate::runtime::picture;
         let saved = self.ui.video_settings(&self.who);

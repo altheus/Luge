@@ -1005,6 +1005,8 @@ impl PacketSink for StarfishPacketSink {
             let _ = self.shared.arm_isolated_epoch(epoch.0);
         }
         self.shared.sink_mailbox.arm_epoch(epoch);
+        let (rate,limit) = crate::payload::video_declaration(built.payload_c.as_bytes());
+        self.shared.sink_mailbox.declare_video(epoch,rate,limit);
         self.epoch.store(epoch.0, Ordering::Release);
 
         let audio_lead = if !built.no_audio {
@@ -1238,6 +1240,9 @@ impl PacketSink for StarfishPacketSink {
         if self.is_fenced() {
             return Verb::Refused(0);
         }
+        if let Some(ep) = self.active_epoch() {
+            self.shared.sink_mailbox.reset_video(ep,false);
+        }
         if unsafe { self.fenced_sink().pause(mt) } != 0 {
             Verb::Ok
         } else {
@@ -1248,6 +1253,9 @@ impl PacketSink for StarfishPacketSink {
     fn resume(&self, mt: &MainThread) -> Verb {
         if self.is_fenced() {
             return Verb::Refused(0);
+        }
+        if let Some(ep) = self.active_epoch() {
+            self.shared.sink_mailbox.reset_video(ep,false);
         }
         if unsafe { self.fenced_sink().play(mt) } != 0 {
             Verb::Ok
@@ -1284,6 +1292,9 @@ impl PacketSink for StarfishPacketSink {
     fn seek(&self, mt: &MainThread, target: Timestamp) -> SeekAnswer {
         if self.is_fenced() {
             return SeekAnswer::Refused;
+        }
+        if let Some(ep) = self.active_epoch() {
+            self.shared.sink_mailbox.reset_video(ep,false);
         }
         match self.current_seek_mode() {
             SeekMode::Reload => SeekAnswer::NeedsReopen,
@@ -1388,6 +1399,10 @@ impl PacketSink for StarfishPacketSink {
         self.shared.dg_placed_h.store(h, Ordering::Relaxed);
         log(&format!("vplane: exported window placed src={w}x{h} rv={rv}"));
         if rv != 0 {
+            // Exported planes do not use the legacy ACB bind fence.
+            if let Some(ep) = self.active_epoch() {
+                self.shared.sink_mailbox.reset_video(ep,true);
+            }
             Verb::Ok
         } else {
             Verb::Refused(rv)
