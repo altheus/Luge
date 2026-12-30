@@ -522,6 +522,38 @@ unsafe fn permitted(io: *mut AvioState) -> bool {
             .is_some_and(|s| !s.hit && Instant::now() < s.until)
 }
 
+// Some Matroska files have audio at zero and the first video packet
+// slightly later. The stream can declare zero for both. Only consider
+// a verified key inside the first 100 ms of the file.
+fn at_video_start(goal: i64, time: i64, tb: AVRational) -> bool {
+    tb.num > 0
+        && tb.den > 0
+        && goal >= 0
+        && time > goal
+        && i128::from(time) * i128::from(tb.num) * 1_000 <= 100 * i128::from(tb.den)
+}
+
+unsafe fn read_key(
+    io: *mut AvioState,
+    fmt: *mut AVFormatContext,
+    pkt: *mut AVPacket,
+    vi: i32,
+) -> Option<i64> {
+    for _ in 0..1024 {
+        if !permitted(io) || av_read_frame(fmt, pkt) < 0 {
+            return None;
+        }
+        let video = (*pkt).stream_index == vi;
+        let time = (*pkt).pts;
+        let key = (*pkt).flags & AV_PKT_FLAG_KEY != 0;
+        av_packet_unref(pkt);
+        if video {
+            return (key && time >= 0).then_some(time);
+        }
+    }
+    None
+}
+
 // A positive seek return can mean only that the index claimed a position.
 // Verify the video packet before publishing any audio, text or clock change.
 // Seek back through the demuxer so its normal interleaving is preserved.
@@ -535,38 +567,36 @@ unsafe fn verify(
     tb: AVRational,
     expected: Option<i64>,
 ) -> bool {
-    for _ in 0..1024 {
-        if !permitted(io) || av_read_frame(fmt, pkt) < 0 {
-            return false;
-        }
-        let video = (*pkt).stream_index == vi;
-        let time = (*pkt).pts;
-        let key = (*pkt).flags & AV_PKT_FLAG_KEY != 0;
-        av_packet_unref(pkt);
-        if video {
-            // Honour a real long GOP when the demuxer landed on its
-            // indexed key. Keep the same stale-frame guard as the feed.
-            let ns = (i128::from(goal) - i128::from(time)) * i128::from(tb.num) * 1_000_000_000
-                / i128::from(tb.den);
-            let behind = if expected.is_some() {
-                crate::native_executor::SEEK_STALE_BEHIND_NS
-            } else {
-                10_000_000_000
-            };
-            if !key
-                || time < 0
-                || time > goal
-                || ns > i128::from(behind)
-                || expected.is_some_and(|stamp| stamp != time)
-            {
-                return false;
-            }
-            return permitted(io)
-                && av_seek_frame(fmt, vi, point, AVSEEK_FLAG_BACKWARD) >= 0
-                && permitted(io);
-        }
+    let Some(time) = read_key(io, fmt, pkt, vi) else {
+        return false;
+    };
+    if time > goal {
+        // With no earlier index entry, prove that a demuxer seek to
+        // zero returns this same first key. Keep the requested output
+        // time and replay from zero so leading audio stays available.
+        return expected.is_none()
+            && at_video_start(goal, time, tb)
+            && permitted(io)
+            && av_seek_frame(fmt, vi, 0, AVSEEK_FLAG_BACKWARD) >= 0
+            && read_key(io, fmt, pkt, vi) == Some(time)
+            && permitted(io)
+            && av_seek_frame(fmt, vi, 0, AVSEEK_FLAG_BACKWARD) >= 0
+            && permitted(io);
     }
-    false
+    // Honour a real long GOP when the demuxer landed on its indexed key.
+    // Keep the same stale-frame guard as the feed.
+    let ns = (i128::from(goal) - i128::from(time)) * i128::from(tb.num) * 1_000_000_000
+        / i128::from(tb.den);
+    let behind = if expected.is_some() {
+        crate::native_executor::SEEK_STALE_BEHIND_NS
+    } else {
+        10_000_000_000
+    };
+    ns <= i128::from(behind)
+        && expected.is_none_or(|stamp| stamp == time)
+        && permitted(io)
+        && av_seek_frame(fmt, vi, point, AVSEEK_FLAG_BACKWARD) >= 0
+        && permitted(io)
 }
 
 pub(super) unsafe fn land(
@@ -711,6 +741,26 @@ mod tests {
         }
         rows.extend(item(&[0x18, 0x53, 0x80, 0x67], &body));
         rows
+    }
+
+    #[test]
+    fn remux_sparse_started_audio_may_precede_the_first_video_key() {
+        let ms = AVRational { num: 1, den: 1000 };
+        for ts in 0..5 {
+            assert!(at_video_start(ts, 5, ms));
+        }
+        assert!(at_video_start(0, 23, ms));
+        for (target, start) in [(-1, 5), (5, 5), (6, 5), (0, 0), (0, -1), (0, i64::MIN),
+                               (0, 101), (1100, 1101), (99, i64::MAX)] {
+            assert!(!at_video_start(target, start, ms));
+        }
+        let ticks = AVRational { num: 1, den: 90_000 };
+        assert!(at_video_start(0, 9_000, ticks));
+        assert!(!at_video_start(0, 9_001, ticks));
+        assert!(!at_video_start(0, 3, AVRational { num: 1001, den: 30_000 }));
+        for (num, den) in [(0, 1), (-1, 1), (1, 0), (1, -1), (i32::MAX, 1)] {
+            assert!(!at_video_start(0, i64::MAX, AVRational { num, den }));
+        }
     }
 
     #[test]
