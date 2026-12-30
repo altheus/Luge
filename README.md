@@ -84,21 +84,21 @@ If you already use [DTS Restore Plus (DTS Enabler)](https://repo.webosbrew.org/a
 
 ### Enabling advanced playback
 
-Open **Settings → Playback → Advanced** in Luge. **Picture output** explains the display capabilities and your HDR and Dolby Vision settings. For an automatic choice, Luge looks for a compatible version of the same cut within your quality preference. Selecting a specific version keeps your choice.
+Open **Settings → Playback → Advanced** in Luge. **Picture output** explains the display capabilities and your HDR and Dolby Vision settings. Auto chooses the highest playable resolution of the same cut within your quality limit. When resolutions match, it prefers the higher bitrate. For audio, Auto prefers the highest known compatible bitrate for your language and track type. A saved or manual choice takes priority. Selecting a specific version keeps your choice.
 
-Leave **Force Audio Passthrough** on **Auto** to check the current receiver, format, channel count and app access at Play. **Audio output** shows what Luge detected. **Off** uses the TV or player to decode sound. **DTS** requires passthrough for DTS tracks. **DTS + TrueHD** requires it for both formats.
+Leave **Force Audio Passthrough** on **Auto** to check the current receiver, format, channel count and app access at Play. Select **Auto** to see how Luge can play each format and the channel limits it found. Reopen the report from **Audio output**. The report lists TV decoders, the connected receiver and HDMI inputs separately. The receiver still decides how to render Atmos or DTS:X. **Off** uses the TV or player to decode sound. **DTS** requires passthrough for DTS tracks. **DTS + TrueHD** requires it for both formats.
 
 Forcing a format cannot grant eARC access. If a required format is unavailable, choose **Play with decoded audio** for this play or **Back** to return. Decoding can produce stereo. Your saved setting stays the same.
 
 ### Dolby Vision Profile 7 FEL
 
-Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOTICE.md) from DTS Restore Plus. Enable **HDR** and **Dolby Vision** under **Settings → Playback → Advanced**. For compatible Profile 7 remuxes, Luge automatically selects the FEL playback path on supported TVs and firmware.
+Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOTICE.md) from DTS Restore Plus. Enable **HDR** and **Dolby Vision** under **Settings → Playback → Advanced**. For compatible Profile 7 remuxes, Luge automatically selects the FEL playback path on supported TVs and firmware. Open **Dolby Vision Profile 7 FEL** in **Advanced** to check availability. Detecting the parser alone cannot confirm how the screen processes a film.
 
 **No root, separate DTS Enabler installation or additional FEL switch is required for this feature.**
 
 ### Checking video and motion
 
-During playback, open **More → Signal Information**. Compare the original frame rate with the stream and the rate sent to LG. When available, the panel also shows decoder readings, displayed frames, drops and the TV’s current motion settings. **Unknown** means there’s no current reading. Displayed frame counts don’t establish how often the screen refreshes. Open the same menu to hide the panel.
+During playback, open **More → Signal Information**. Compare the original frame rate with the stream and the rate sent to LG. When available, the panel also shows decoder readings, displayed frames, drops and the TV’s current motion settings. **Unknown** means there’s no current reading. **OSD timing (est.)** estimates the timing of the on-screen display when the TV provides a steady reading. Neither this estimate nor displayed frame counts establish the panel refresh rate. Open the same menu to hide the panel.
 
 ### Recommended setup
 

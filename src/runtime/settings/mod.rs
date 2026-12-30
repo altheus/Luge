@@ -15,6 +15,8 @@ mod rows;
 mod help;
 #[cfg(feature = "player")]
 mod audio;
+#[cfg(feature = "player")]
+mod fel;
 mod support;
 mod writes;
 #[cfg(test)]
@@ -138,6 +140,8 @@ enum Action {
     Close,
     #[cfg(feature = "player")]
     Audio(audio::Choice),
+    #[cfg(feature = "player")]
+    Fel,
     Retry,
     Choose(&'static str, String),
     Save(&'static str, Value),
@@ -322,6 +326,8 @@ impl Editor {
             Close => self.draw(),
             #[cfg(feature = "player")]
             Audio(choice) => self.audio_choice(choice),
+            #[cfg(feature = "player")]
+            Fel => self.fel_details(),
             Retry => {
                 if self.state.borrow().retrying { return }
                 self.state.borrow_mut().retrying = true;
@@ -346,6 +352,11 @@ impl Editor {
                         "subtitles-after-skip-back" => local::set_local_subtitles_after_skip_back(&mut store, value == true),
                         _ => return,
                     }
+                }
+                #[cfg(feature = "player")]
+                if key == "force-audio-passthrough" && value == "auto" {
+                    self.show_audio_report();
+                    return
                 }
                 self.draw();
             }

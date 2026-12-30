@@ -1,6 +1,7 @@
 use super::{Action, Editor, Row, Sheet, State};
+mod report;
 use crate::runtime::lossless as audio;
-use plx_os::tv::{receiver, updater};
+use plx_os::tv::updater;
 use serde_json::json;
 use std::{rc::Rc, sync::mpsc::{sync_channel, TryRecvError}};
 
@@ -55,28 +56,7 @@ impl Editor {
 
     pub(super) fn audio_choice(&self, choice: Choice) {
         if matches!(choice, Choice::Refresh) {
-            let mode = audio::mode(&self.ui);
-            if mode != "off" { receiver::refresh(); }
-            let request = receiver::request();
-            let revision = self.sheet_revision.get();
-            let status = audio::status();
-            self.ui.notice(audio::reason(status, mode));
-            self.draw();
-            if status.checking && mode != "off" {
-                self.spawn(move |e| async move {
-                    for _ in 0..40 {
-                        e.ui.delay(100).await;
-                        if !e.visible() || revision != e.sheet_revision.get()
-                            || request != receiver::request() || mode != audio::mode(&e.ui) { return }
-                        let fresh = audio::status();
-                        if !fresh.checking {
-                            e.ui.notice(audio::reason(fresh, mode));
-                            e.draw();
-                            return
-                        }
-                    }
-                });
-            }
+            self.show_audio_report();
             return
         }
         if !self.visible() || !self.state.borrow().primary || !self.ui.lossless().primary(&self.ui, &self.who)

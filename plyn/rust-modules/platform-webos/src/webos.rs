@@ -89,6 +89,29 @@ pub fn signal_info() -> Option<plx_os::tv::signal::Picture> {
     None
 }
 
+/// Called off the UI thread, only from the open audio report. The shared
+/// diagnostics registration gate covers failures and stalled service calls.
+#[cfg(feature = "spool-only")]
+pub fn audio_report() -> Option<plx_os::tv::receiver::declarations::Report> {
+    #[cfg(not(test))]
+    {
+        use std::time::{Duration, Instant};
+        let until = Instant::now() + Duration::from_millis(1200);
+        ls2::with_signal(|call| {
+            let info = plx_os::tv::receiver::declarations::collect(plx_os::tv::device::device(), |uri,body| {
+                let left = until.saturating_duration_since(Instant::now());
+                if left < Duration::from_millis(5) { return serde_json::Value::Null }
+                call(uri,body,left.min(Duration::from_millis(180)))
+                    .filter(|s| s.len() <= 65536 && Instant::now() <= until)
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+            });
+            (Instant::now() <= until).then_some(info)
+        })
+    }
+    #[cfg(test)]
+    { None }
+}
+
 pub mod toast;
 #[cfg(not(test))]
 pub mod video_sink;

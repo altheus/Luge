@@ -1,4 +1,5 @@
 //! Evidence from the current sound system, separate from the TV's decoder table.
+pub mod declarations;
 use serde_json::Value;
 use std::sync::Mutex;
 

@@ -156,6 +156,8 @@ fn advanced_offers_only_supported_choices_and_never_acts_on_retired_keys() {
     expected.push("receiver-output");
     expected.push("signal-info");
     expected.push("picture-output");
+    #[cfg(feature = "player")]
+    expected.push("fel-availability");
     assert_eq!(keys, expected);
     for key in ["player.dv_profile7_hdr10_fallback", "player.force_hdr_passthrough",
         "player.force_dv_profile7", "direct-play", "player.true_black_bars"] {
@@ -449,8 +451,12 @@ fn delayed_owner_reply(cancel: &str) {
 }
 
 #[cfg(feature = "player")]
+static OUTPUT_CHECK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(feature = "player")]
 #[test]
 fn rc2_enabler_refresh_does_not_repeat_a_stale_receiver_claim() {
+    let _guard = OUTPUT_CHECK.lock().unwrap_or_else(|e| e.into_inner());
     use plx_os::tv::receiver::{self, Link, Output, Status};
     let (mut f, app, _) = ready();
     let before = Status { link: Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8 },
@@ -461,8 +467,10 @@ fn rc2_enabler_refresh_does_not_repeat_a_stale_receiver_claim() {
     assert!(text(&row(&page(&app),"receiver-output")["value"]).contains("TrueHD"));
     ok(&app,"receiver-output");
     f.tasks.drain();
-    assert!(matches!(app.ui.take(),Some(Effect::Notice(s)) if s.contains("Checking")));
-    assert_eq!(row(&page(&app),"receiver-output")["value"],"Checking…");
+    let detail=page(&app);
+    assert_eq!(detail["over"]["kind"], "read");
+    assert!(detail["over"]["parts"].to_string().contains("Checking"));
+    assert_eq!(row(&detail,"receiver-output")["value"],"Checking…");
     receiver::publish(before,previous);
     assert!(receiver::menu_status().checking);
     let after = Status { link: Link { true_hd: 0, dts_hd: 0, ..before.link }, device: false, checking: false };
@@ -471,7 +479,10 @@ fn rc2_enabler_refresh_does_not_repeat_a_stale_receiver_claim() {
     assert!(matches!(work,Work::Timer(_)));
     f.io.deliver(id, Reply::Elapsed);
     f.tasks.drain();
-    assert!(matches!(app.ui.take(),Some(Effect::Notice(s)) if s.contains("hasn’t confirmed")));
+    let detail=page(&app);
+    assert!(detail["over"]["parts"].to_string().contains("hasn’t confirmed"));
+    assert!(!detail["over"]["parts"].to_string().contains("TrueHD · Pass"));
+    assert!(app.action("settingsClose",&[]));
     assert!(!text(&row(&page(&app),"receiver-output")["value"]).contains("TrueHD"));
     receiver::publish(before,receiver::request());
     app.show();
@@ -496,4 +507,59 @@ fn signal_information_explains_live_measurements_without_profile_or_tv_changes()
     f.tasks.drain();
     assert!(f.io.take().is_none());
     assert_eq!(original,active(&app));
+}
+
+#[cfg(feature = "player")]
+#[test]
+fn auto_immediately_opens_the_read_only_audio_breakdown_and_back_retires_it() {
+    let _guard = OUTPUT_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+    use plx_os::tv::receiver::{self,Status};
+    let (mut f,app,_) = ready();
+    local::set_local_force_audio_passthrough(&mut f.saved.store.borrow_mut(),"off");
+    app.editor().unwrap().draw();
+    assert_eq!(row(&page(&app),"force-audio-passthrough")["at"],0);
+    ok(&app,"force-audio-passthrough");
+    let doc = page(&app);
+    assert_eq!(row(&doc,"force-audio-passthrough")["at"],1);
+    let over = &doc["over"];
+    assert_eq!(over["kind"],"read");
+    assert_eq!(over["title"],"Audio output · Auto");
+    let detail = over["parts"].to_string();
+    for format in ["PCM","AAC","FLAC","ALAC","Opus","Dolby Digital 5.1","Dolby Digital Plus 7.1",
+        "Atmos over DD+","TrueHD","Atmos over TrueHD","DTS core","DTS-HD HR","DTS-HD MA","DTS:X",
+        "Receiver","TV","HDMI inputs","DTS Enabler","Unknown"] {
+        assert!(detail.contains(format),"missing {format}");
+    }
+    assert_eq!(over["buttons"],json!([]));
+    f.tasks.drain();
+    let (id,Work::Timer(_)) = f.io.take().unwrap() else { panic!("no refresh") };
+    assert!(app.action("settingsClose",&[]));
+    assert!(page(&app)["over"].is_null());
+    receiver::publish(Status::default(),receiver::request());
+    f.io.deliver(id,Reply::Elapsed);
+    f.tasks.drain();
+    assert!(app.state.borrow().over.is_none());
+    assert!(app.ui.take().is_none() && f.io.take().is_none());
+    assert_eq!(local::local_force_audio_passthrough(&f.saved.store.borrow()),"auto");
+}
+
+#[cfg(feature = "player")]
+#[test]
+fn fel_row_is_informational_and_never_arms_the_parser_or_changes_preferences() {
+    let (mut f, app, _) = ready();
+    let before=active(&app);
+    let doc=page(&app);
+    let field=row(&doc,"fel-availability");
+    assert_eq!(field["label"],"Dolby Vision Profile 7 FEL");
+    assert_eq!(field["kind"],"value");
+    assert!(text(&field["value"]).contains("Unknown"));
+    ok(&app,"fel-availability");
+    let doc=page(&app);
+    let detail=doc["over"]["parts"].to_string();
+    for label in ["Auto","Parser","Unknown","processing","output"] { assert!(detail.contains(label),"{label}") }
+    assert!(app.action("settingsClose",&[]));
+    assert!(page(&app)["over"].is_null());
+    assert_eq!(active(&app),before);
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
 }

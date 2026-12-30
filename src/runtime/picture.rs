@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) struct Display {
     hdr: Option<bool>,
-    dv: Option<bool>,
+    pub(super) dv: Option<bool>,
 }
 
 pub(super) fn display() -> Display {

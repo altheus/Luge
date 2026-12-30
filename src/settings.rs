@@ -431,6 +431,10 @@ fn answers(over: &Over) -> &[Button] { match over { Over::Pick { .. } => &[], Ov
 
 /// What lies over the page: which of its choices or buttons has the focus, and how far its text is moved up.
 struct Top { on: usize, slide: Move, qr: Option<(Vec<String>, Tex)>, /** A long text in lines, each with its place. */ text: Vec<(f32, bool, String)>, tall: f32 }
+fn reader_line(y: f32, top: f32, bottom: f32) -> bool {
+    y >= top + 22.0 && y + 51.0 <= bottom
+}
+
 const STEP: f32 = 360.0;
 impl Top {
     fn new(over: &Over) -> Top {
@@ -619,12 +623,19 @@ impl Top {
             fill(x + 37.0, first - 18.0, w - 74.0, last - first + 36.0, 12.0, white(0.06));
         } else { outline(x, y, w, h, 20.0, 1.0, rgb(35, 36, 38), rgb(16, 17, 19)) }
         clip(x, first, w, last - first);
-        if !log { put(title, inner, y + 51.0 - by, face(32, 600), TEXT); }
+        if !log && by <= 24.0 { put(title, inner, y + 51.0 - by, face(32, 600), TEXT); }
         let from = self.text.partition_point(|l| l.0 - by < -40.0);
         for (at, head, words) in self.text[from..].iter().take_while(|l| l.0 - by < last - first) {
+            if !log && !reader_line(first + at - by,first,last) { continue }
             put(words, inner, first + at - by, face(if *head { 24 } else { 22 }, if *head { 600 } else { 400 }), if *head { TEXT } else { faint(TEXT, 0.8) });
         }
         unclip();
+        if !log && self.tall > 0.0 {
+            let track = h - 48.0;
+            let thumb = (track * h / (h + self.tall)).max(32.0);
+            let start = y + 24.0 + (track - thumb) * (by / self.tall).clamp(0.0,1.0);
+            fill(x + w - 24.0, start, 4.0, thumb, 2.0, white(0.35));
+        }
         self.buttons(buttons, x + 37.0, y + h - 78.0);
     }
 }
@@ -786,6 +797,23 @@ mod tests {
             }
         }
         assert_eq!(p.slide.to, 0.0);
+    }
+
+
+    #[test]
+    fn a_long_information_page_shows_complete_lines_when_scrolled() {
+        let top = 151.0;
+        let bottom = 929.0;
+        assert!(!reader_line(149.0,top,bottom));
+        assert!(!reader_line(152.0,top,bottom));
+        assert!(reader_line(182.0,top,bottom));
+        assert!(reader_line(871.0,top,bottom));
+        assert!(!reader_line(903.0,top,bottom));
+        assert!(!reader_line(924.0,top,bottom));
+        // Even a single step overlaps enough to read a line clipped at either end.
+        for n in 0..1800 {
+            assert!((0..=4).any(|i| reader_line(top+119.0+n as f32-i as f32*STEP,top,bottom)));
+        }
     }
 
     #[test]

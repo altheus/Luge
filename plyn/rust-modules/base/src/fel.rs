@@ -66,11 +66,34 @@ mod native {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Progress { Ready, Paired, Draining, Failed }
 
-pub use native::{failed, kept, progress};
+pub use native::{failed, progress};
+
+use std::sync::atomic::{AtomicU8, Ordering};
+static OBSERVATION: AtomicU8 = AtomicU8::new(0);
+
+/// Only a real playback check can publish parser availability. Settings
+/// must never call plx_fel_ready, which prepares and arms the native path.
+pub fn kept() -> bool {
+    let ok = native::kept();
+    #[cfg(all(target_arch = "arm", target_os = "linux",
+        not(any(test, feature = "sim", feature = "test-support"))))]
+    OBSERVATION.store(if ok { 1 } else { 2 }, Ordering::Release);
+    ok
+}
+
+pub fn observed() -> Option<bool> {
+    match OBSERVATION.load(Ordering::Acquire) {
+        1 => Some(!failed()),
+        2 => Some(false),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 #[test]
 fn host_has_no_native_parser_or_failed_load() {
+    assert_eq!(observed(),None);
     assert!(!kept());
+    assert_eq!(observed(),None);
     assert!(!failed());
 }
