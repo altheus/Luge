@@ -12,8 +12,8 @@ They also name parts that this package doesn't hold: the crash reporter, libswsc
 | Plyn native storage service | `plxnative-storage` | GPL-3.0-or-later, `licenses/LICENSE` |
 | Reading ahead over several connections | in `plxnative` | GPL-3.0-or-later |
 | The agreement with the Luge app | in `plxnative` | GPL-3.0-or-later |
-| Dolby Vision Profile 7 FEL parser (`dovifelparse`) from DTS Restore Plus, with two sandbox path changes for GStreamer 1.16 | `libgstdovifel.so` | LGPL-2.1-or-later, `licenses/LGPL-2.1.txt` |
-| The same project’s unmodified GStreamer 1.24 parser | `fel/gst124/libgstdovifel.so` | LGPL-2.1-or-later, `licenses/LGPL-2.1.txt` |
+| Dolby Vision Profile 7 FEL parser (`dovifelparse`) from DTS Restore Plus, with the reference-picture fix and two sandbox path changes for GStreamer 1.16 | `libgstdovifel.so` | LGPL-2.1-or-later, `licenses/LGPL-2.1.txt` |
+| The same project’s GStreamer 1.24 parser with the reference-picture fix | `fel/gst124/libgstdovifel.so` | LGPL-2.1-or-later, `licenses/LGPL-2.1.txt` |
 
 See [FEL-NOTICE.md](FEL-NOTICE.md) for the corresponding sources and instructions for replacing either parser.
 

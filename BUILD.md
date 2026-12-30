@@ -14,18 +14,16 @@ docker run --rm --platform linux/arm64 -v "$PWD:/source:ro" -v "$PWD/out:/out" l
 
 ### Package both FEL parsers
 
-Use the two original ARM plugins linked in [FEL-NOTICE.md](FEL-NOTICE.md). Keep them in different directories outside the source tree. Set `LEGACY_FEL` and `MODERN_FEL` to their respective file paths. The older parser must come from its own pinned revision. The newer revision also has a legacy build with a different digest.
-
-The packaging helper checks both SHA-256 values, applies the legacy sandbox path changes and checks the resulting digest. It copies the modern parser unchanged. Swapping the inputs or omitting either file stops packaging.
-
-To rebuild the parsers from source, use Bash with Docker or Podman and network access to the upstream toolchains. Run from the extracted source directory and keep the output directories separate.
+Build both ARM plugins from the included sources. They contain the reference-picture correction described in [FEL-NOTICE.md](FEL-NOTICE.md). Use Bash, Docker or Podman on ARM64, and network access to the Debian snapshots. Run from the extracted source directory.
 
 ```sh
 bash fel/build-fel-114.sh "$PWD/out/fel-legacy"
 bash fel/gst124/build-fel.sh "$PWD/out/fel-modern"
+export LEGACY_FEL="$PWD/out/fel-legacy/libgstdovifel.so"
+export MODERN_FEL="$PWD/out/fel-modern/libgstdovifel.so"
 ```
 
-Compare each `libgstdovifel.so` and its build report with the references in [FEL-NOTICE.md](FEL-NOTICE.md). Container tags and toolchains can change. If the hashes match, use these outputs as the two inputs above. For a compatible modified build, update the corresponding expected hashes in your local copy of `fel/plugin.py`. For the legacy build, retain the two path substitutions and update the post-substitution digest too.
+Compare each `libgstdovifel.so` and its build report with the references in [FEL-NOTICE.md](FEL-NOTICE.md). Container tags and toolchains can change. The packaging helper verifies the hashes, applies the two legacy sandbox path changes and checks the result. It copies the modern binary as built. Swapping the inputs or omitting either file stops packaging. For a compatible modified build, update the corresponding expected hashes in your local copy of `fel/plugin.py`. For the legacy build, retain the two path substitutions and update the post-substitution digest too.
 
 Package the selected files from the extracted source directory.
 
