@@ -175,6 +175,33 @@ fn outage_retries_twelve_times_then_waits_for_the_current_viewer() {
 }
 
 #[test]
+fn original_retry_distinguishes_an_explicit_zero_seek_from_an_unknown_failure_clock() {
+    for explicit in [false, true] {
+        let mut t = Trial::playing("/original");
+        t.picture();
+        t.progress(61_250, State::Paused);
+        if explicit { t.progress(0, State::Buffering); }
+        t.fails(Failure::Network);
+        let seconds = if explicit { 0.0 } else { 61.25 };
+        let replan = t.asked("/replan");
+        assert_eq!(replan["body"]["position_seconds"], seconds);
+        t.answer(&replan, 404, json!({}));
+        let stop = t.asked("/playback/s1");
+        assert_eq!(stop["body"]["position"], seconds);
+        assert!(t.quiet("/start"));
+        t.answer(&stop, 404, json!({}));
+        let restart = t.asked("/start");
+        assert_eq!(restart["body"]["start_position"], seconds);
+        assert_eq!(restart["body"]["file_id"], "8");
+        t.answer(&restart, 200, plan("s2", 8, "/continued"));
+        t.dress(1);
+        assert_eq!(t.order().start_ms, if explicit { 0 } else { 61_250 });
+        assert_eq!(t.player.last(), Some(&Command::Pause));
+        assert_eq!(t.orders(), 2);
+    }
+}
+
+#[test]
 fn outage_lost_session_keeps_file_position_manual_tracks_and_pause() {
     for off in [false, true] {
         let mut t = Trial::new();

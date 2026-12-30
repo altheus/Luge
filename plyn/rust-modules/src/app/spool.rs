@@ -342,6 +342,8 @@ type Tracks = (Option<String>, Option<String>, Option<String>);
 struct Seen {
     /// `None` while the player doesn't know.
     at_ms: Option<u64>,
+    // A terminal decoder clock can reset to zero. Only a viewer seek owns a new position.
+    unconfirmed_seek: bool,
     picture: bool,
     /// `None` when nothing plays.
     state: Option<State>,
@@ -510,6 +512,16 @@ impl Report {
         let mut out = Vec::new();
         if self.failed {
             return out;
+        }
+        if self.started && seen.unconfirmed_seek && (seen.reopen || seen.failure.is_some()) {
+            if let Some(target) = seen.at_ms {
+                self.at_ms = target;
+                if target == 0 {
+                    // Failed(0) alone cannot distinguish a reset decoder from an explicit
+                    // rewind. Buffering reports the position without changing pause intent.
+                    out.push(self.progress(now, State::Buffering));
+                }
+            }
         }
         // The accepted replacement could not be spliced into this reader.
         // Luge owns the new address and reopens it at the last shown position.
@@ -1310,6 +1322,8 @@ impl Spool {
             restoring,
             node_lost,
             at_ms: plx_media::player::intended_pos_known_ns(ps).filter(|_| shown).map(|ns| (ns.max(0) / 1_000_000) as u64),
+            unconfirmed_seek: ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Feed)
+                && ps.readout().unconfirmed_seek_target().is_some(),
             picture,
             state: state_of(plx_media::player::state(ps), held),
             tracks: (
@@ -1837,6 +1851,44 @@ mod tests {
             assert!(matches!(&report.frame(3, &failed)[..],
                 [Event::Failed { why: Failure::Network, renewal_rejected: true, at_ms, .. }] if *at_ms == at));
             assert!(report.frame(4, &failed).is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_visible_unconfirmed_seek_updates_terminal_progress_once() {
+        for reopen in [false, true] {
+            for (started, pending, position, expected) in [
+                (false, true, Some(415_123), 1_800_000),
+                (true, false, Some(0), 229_000),
+                (true, false, Some(415_123), 229_000),
+                (true, true, None, 229_000),
+                (true, true, Some(415_123), 415_123),
+                (true, true, Some(0), 0),
+            ] {
+                let mut report = Report::new(&order());
+                if started { report.frame(0, &playing(229_000)); }
+                let failed = Seen {
+                    at_ms: position, unconfirmed_seek: pending, reopen,
+                    failure: Some((Failure::Media, "source failed".into())),
+                    ..Seen::default()
+                };
+                assert_eq!(failed.unconfirmed_seek, pending);
+                let events = report.frame(1, &failed);
+                // A bare Failed(0) means unknown to the application. Explicit zero must
+                // arrive as an addressed position first, even on a failed renewal.
+                let events = if started && pending && position == Some(0) {
+                    assert!(matches!(events.first(), Some(Event::Progress { order_id, at_ms: 0,
+                        state: State::Buffering }) if order_id == &report.id));
+                    &events[1..]
+                } else { &events[..] };
+                assert!(matches!(events, [Event::Failed { at_ms, renewal_rejected, .. }]
+                    if *at_ms == expected && *renewal_rejected == reopen),
+                    "started={started} seek={pending} position={position:?} reopen={reopen} saved={}", report.at_ms);
+                assert_eq!(report.at_ms, expected);
+                assert!(report.frame(2, &playing(9_000)).is_empty());
+                assert!(report.frame(3, &failed).is_empty());
+                assert_eq!(report.at_ms, expected);
+            }
         }
     }
 

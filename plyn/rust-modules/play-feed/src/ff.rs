@@ -7763,6 +7763,73 @@ mod audio_codec_name_tests {
     }
 }
 
+/// Matroska may give several ALAC packets one block timestamp. Advance only
+/// consecutive duplicates by the PCM actually decoded, including short frames.
+/// Every different timestamp (even a backward jump) is a new anchor.
+struct AlacBlockClock {
+    rate: u32,
+    stride: usize,
+    anchor: Option<i64>,
+    frames: u64,
+    packets: u16,
+}
+
+impl AlacBlockClock {
+    fn new(formats: &[u8], out: crate::ff_pcm::PcmOut) -> Option<Self> {
+        if !formats.split(|&b| b == b',').any(|name| name == b"matroska")
+            || out.rate == 0 || !matches!(out.bits, 16 | 32) || !(1..=8).contains(&out.channels) {
+            return None;
+        }
+        Some(Self { rate: out.rate, stride: (out.bits / 8 * out.channels) as usize,
+            anchor: None, frames: 0, packets: 0 })
+    }
+
+    fn reset(&mut self) {
+        self.anchor = None;
+        self.frames = 0;
+        self.packets = 0;
+    }
+
+    fn stamp(&mut self, time: Option<i64>) -> i64 {
+        // The Matroska lace count minus one occupies a single byte.
+        if self.anchor != time || time.is_none() || self.packets == 256 {
+            self.reset();
+            self.anchor = time;
+        }
+        self.packets += 1;
+        let delta = self.frames.saturating_mul(1_000_000_000) / u64::from(self.rate);
+        time.unwrap_or(0).saturating_add(delta.min(i64::MAX as u64) as i64)
+    }
+
+    fn decoded(&mut self, bytes: usize) {
+        self.frames = self.frames.saturating_add((bytes / self.stride) as u64);
+    }
+}
+
+#[test]
+fn alac_only_advances_equal_matroska_times_and_restarts_at_seek() {
+    let shape = crate::ff_pcm::PcmOut::exact(48_000, 16, 2);
+    assert!(AlacBlockClock::new(b"mov,mp4,m4a", shape).is_none());
+    let mut c = AlacBlockClock::new(b"matroska,webm", shape).unwrap();
+    let at = Some(2_789_000_000);
+    for expected in [2_789_000_000, 2_874_333_333, 2_959_666_666] {
+        assert_eq!(c.stamp(at), expected);
+        c.decoded(4096 * 4);
+    }
+    assert_eq!(c.stamp(at), 3_045_000_000);
+    c.decoded(480 * 4);
+    assert_eq!(c.stamp(at), 3_055_000_000);
+    assert_eq!(c.stamp(Some(9_000_000_000)), 9_000_000_000);
+    c.decoded(4096 * 4);
+    assert_eq!(c.stamp(at), 2_789_000_000);
+    c.decoded(4096 * 4);
+    c.reset();
+    assert_eq!(c.stamp(at), 2_789_000_000);
+    c.decoded(4096 * 4);
+    assert_eq!(c.stamp(None), 0);
+    assert_eq!(c.stamp(at), 2_789_000_000);
+}
+
 /// PURE: whether the demuxer would hand the TV this stream's packets RAW although the Load declared
 /// PCM. `pcm_declared`: `pcm_out()` is set (1x, an app-decoded codec was planned); `audio_fed`:
 /// audio goes to the TV at all; `app_decoded`: the stream's own FFmpeg codec has an app decoder
@@ -8488,10 +8555,12 @@ pub fn demux(
                     break;
                 }
                 let mut pcm_dec: Option<crate::ff_pcm::PcmDecoder> = None;
+                let mut alac_clock = None;
                 if let Some(name) = app_decoded.as_deref().filter(|_| {
                     FEED_AUDIO.load(Ordering::Relaxed) && speed_permille == crate::shared::RATE_NORMAL
                 }) {
-                    let opened = match pcm_out() {
+                    let shape = pcm_out();
+                    let opened = match shape {
                         Some(out) => crate::ff_pcm::PcmDecoder::open_for_sink(
                             stream_codecpar(*streams.add(ai as usize)),
                             out,
@@ -8505,6 +8574,15 @@ pub fn demux(
                                 "ff: {name} -> PCM decoding on{}",
                                 if d.core_only() { " (core only)" } else { "" }
                             ));
+                            if name == "alac" && !(*fmt).iformat.is_null() {
+                                // SAFETY: the opened context owns a live AVInputFormat. Its
+                                // first public field is const char *name (comma-separated).
+                                let names = (*fmt).iformat.cast::<*const std::os::raw::c_char>().read();
+                                if !names.is_null() {
+                                    let formats = std::ffi::CStr::from_ptr(names).to_bytes();
+                                    alac_clock = shape.and_then(|out| AlacBlockClock::new(formats, out));
+                                }
+                            }
                             pcm_dec = Some(d);
                         }
                         Err(why) => {
@@ -8837,6 +8915,7 @@ pub fn demux(
                 } else {
                     parse_extradata(extradata.as_ptr(), extradata.len(), is_hevc)
                 };
+                sub_tracks.set_video_transfer((*vcp).color_trc);
                 let mut rpu_scan = if is_hevc && conf.is_none() {
                     let (trc, from_sps) = stream_transfer((*vcp).color_trc, &param_blob);
                     if from_sps {
@@ -9106,6 +9185,7 @@ pub fn demux(
                         crate::aq::aq_set_seek(aqa_p, seek_ns);
                         headroom.restart(aq_p);
                         annexb_wait_key = framing.initial_keyframe_wait();
+                        if let Some(clock) = &mut alac_clock { clock.reset(); }
                         if let Some(dec) = pcm_dec.as_mut() {
                             dec.reset_stream();
                         }
@@ -9319,7 +9399,8 @@ pub fn demux(
                         headroom.video_pushed(pts);
                     } else if si == ai && FEED_AUDIO.load(Ordering::Relaxed) {
                         let ast = *streams.add(ai as usize);
-                        let pts = pts_ns(pkt, ast);
+                        let time = pts_ns_opt(pkt, ast);
+                        let pts = time.unwrap_or(0);
                         let dur_ns = pkt_duration_ns(pkt, ast);
                         // The audio lane runs past its soft cap while the video lane is starved
                         // ([`AUDIO_AHEAD_HEADROOM`]); the gate is what makes that decision, here.
@@ -9354,6 +9435,7 @@ pub fn demux(
                                 || state.drain_wire(),
                             )
                         } else if let Some(dec) = pcm_dec.as_mut() {
+                            let pts = alac_clock.as_mut().map_or(pts, |clock| clock.stamp(time));
                             let (pcm_pts, pcm) = match dec.decode(pkt, pts) {
                                 Ok(decoded) => decoded,
                                 Err(why) => {
@@ -9367,6 +9449,7 @@ pub fn demux(
                                     break;
                                 }
                             };
+                            if let Some(clock) = &mut alac_clock { clock.decoded(pcm.len()); }
                             match pcm_batch.as_mut().and_then(|b| b.push(pcm_pts, pcm)) {
                                 None => 0,
                                 Some((au_pts, au)) => push_progressive_audio_au(

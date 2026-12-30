@@ -48,6 +48,44 @@ fn released(t: &Trial) -> usize {
 }
 
 #[test]
+fn original_keeps_probed_he_aac_across_a_transient_buffer_and_link_refresh() {
+    let mut t = Trial::new();
+    t.open(1, json!({"choices":{"fileId":"8","audioIndex":1,"subtitleOff":true}}));
+    t.server();
+    let mut f = file(8, "1080p");
+    f["audio_tracks"] = json!([
+        {"codec":"aac","profile":"LC","sample_rate":24000,"channels":1},
+        {"codec":"AAC","profile":"HE-AACv2","sample_rate":48000,"channels":2}
+    ]);
+    t.tell(json!({"do":"watch","n":1,"watch":{"versions":[f]}}));
+    let ask = t.asked("/start");
+    assert_eq!(ask["body"]["audio_track_id"], "file:8:audio:1");
+    t.answer(&ask, 200, mix("s1", "/original"));
+    t.dress(1);
+    t.extras(1, json!({}));
+    t.picture();
+    let id = t.order().id.clone();
+    t.progress(12_000, State::Playing);
+    t.progress(12_000, State::Buffering);
+    t.wait(1_000);
+    t.progress(12_500, State::Playing);
+    assert!(t.quiet("/replan") && t.quiet("/start"));
+    t.wants(Want::NewLink, false);
+    let req = t.asked("/replan");
+    assert_eq!(req["body"]["quality_preference"], "original");
+    t.answer(&req, 200, mix("s1", "/renewed"));
+    assert!(matches!(t.player.last(), Some(Command::Renew { order_id, .. }) if order_id == &id));
+    assert_eq!(t.orders(), 1);
+    let order = t.order();
+    assert_eq!(order.delivery, Delivery::File);
+    assert_eq!(order.selected_audio.as_deref(), Some("a1"));
+    let a = &order.audio[1];
+    assert_eq!((a.codec.as_str(), a.profile.as_str(), a.sample_rate, a.channels),
+        ("aac", "HE-AACv2", 48000, 2));
+    assert_eq!((order.audio[0].sample_rate, order.audio[0].channels), (24000, 1));
+}
+
+#[test]
 fn rc50_original_survives_renewal_seek_outage_and_manual_retry() {
     for (kind, codec) in [("Movie", "truehd"), ("Episode", "dts")] {
         let mut t = original(kind, codec, false);
