@@ -407,9 +407,13 @@ fn main_audio(file: &Value, original: bool, confirmed: Option<i64>) -> Option<Ma
         let tag = variant(&track["language"]);
         let comparable = matches_base && (region.is_empty() || tag.is_empty() || tag == region);
         if declared && !mixed && !comparable { continue }
-        let kbps = rate(&track["bitrate"]).unwrap_or(0.0);
-        let priority = (!region.is_empty() && tag != region, std::cmp::Reverse(kbps.to_bits()),
-            !yes(&track["default"]), Some(n) != effective);
+        let kbps = rate(&track["bitrate"]);
+        // A missing measurement cannot establish that the main default
+        // is worse. Keep it, or the effective mix if there is no default.
+        // Compare the remaining known rates without guessing from a codec.
+        let preserve = kbps.is_none() && Some(n) == default.or(effective);
+        let priority = (!region.is_empty() && tag != region, !preserve,
+            std::cmp::Reverse(kbps.map(f64::to_bits)), !yes(&track["default"]), Some(n) != effective);
         ranked.push((priority,at,comparable));
     }
     let choose = !mixed && (declared || one_language);

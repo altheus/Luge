@@ -584,3 +584,39 @@ fn quality_mixed_conversion_never_invents_a_local_decoder_or_authorises_a_role()
     assert!(t.quiet("/start"));
     assert!(t.over()["offerConversion"].is_null());
 }
+
+#[test]
+fn quality_auto_preserves_an_unmeasured_main_default_without_guessing_a_codec_rate() {
+    use super::super::pick::auto_sounds;
+    for absent in [Value::Null, json!(0), json!(-1), json!("unknown")] {
+        for (primary, alternate) in [("truehd", "ac3"), ("ac3", "truehd")] {
+            let mut w = versions();
+            let m = &mut w["versions"][2];
+            m["effective_audio_track_index"] = 1.into();
+            m["audio_tracks"] = json!([
+                {"language":"en","codec":primary,"channels":6,"bitrate":absent,"default":true},
+                {"language":"en","codec":alternate,"channels":6,"bitrate":640}
+            ]);
+            assert_eq!(auto_sounds(m), [0,1]);
+            for start in [false, true] {
+                play_auto(w.clone(), json!({"fileId":"8","pinsVersion":true}), start, None, 8, 0, 0, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn quality_auto_unknown_sibling_does_not_displace_measured_main_tracks() {
+    use super::super::pick::auto_sounds;
+    let mut m = versions()["versions"][2].take();
+    m["audio_tracks"][2]["bitrate"] = Value::Null;
+    assert_eq!(auto_sounds(&m), [0,1,3,2]);
+    m["audio_tracks"][0]["default"] = false.into();
+    assert_eq!(auto_sounds(&m), [2,0,1,3]);
+    m["audio_tracks"][2]["title"] = "English commentary".into();
+    assert_eq!(auto_sounds(&m), [0,1,3]);
+    m["audio_tracks"][0]["bitrate"] = Value::Null;
+    m["audio_tracks"][0]["language"] = "de".into();
+    m["audio_tracks"][0]["default"] = true.into();
+    assert_eq!(auto_sounds(&m), [1,3]);
+}
