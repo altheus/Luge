@@ -4,6 +4,7 @@ mod accounts;
 mod appearance;
 mod connection;
 mod data;
+mod devices;
 mod document;
 mod manifest;
 mod metadata;
@@ -154,6 +155,7 @@ enum Action {
     SetLaunch(Launch),
     Navigate(&'static str),
     Pin(&'static str),
+    Devices(devices::Command),
     SignOut(Account),
     Remove(Account, Departure),
     PhoneCode,
@@ -348,6 +350,7 @@ impl Editor {
             }
             Navigate(name) => self.ui.action(name, vec![]),
             Pin(mode) => self.pin(mode),
+            Devices(command) => self.devices(command),
             SignOut(account) => self.sign_out(account),
             Remove(account, owner) => self.remove(account, owner),
             PhoneCode => self.phone_code(),

@@ -35,20 +35,7 @@ impl Editor {
             // and the controls it enables belong to this particular visit.
             let Ok(Value::Array(rows)) = e.ui.client().guarded(&e.who, "profiles", json!({}), &|| e.live()).await
                 else { return };
-            // Learning the restriction invalidates the current editor too.
-            let current = e.settings.editor();
-            let Some(live) = crate::runtime::entry::observe_profiles(&e.ui, &e.who, &e.login, &rows) else { return };
-            if live.fields()["profileIsChild"] != e.who.fields()["profileIsChild"] {
-                e.host.entry().restrict_viewer();
-                if !e.host.entry().allows_phone_rebind() { return }
-                e.ui.bar();
-                if let Some(editor) = current {
-                    e.settings.show_with_sign_out(editor.pending_sign_out());
-                } else {
-                    e.ui.again();
-                }
-                return;
-            }
+            let Some(live) = e.observe_viewer(&rows) else { return };
             if !e.visible() { return }
             let adult = live.fields()["profileIsChild"] == false
                 && crate::runtime::account::profile::reported_child(&rows, id) == Some(false);
@@ -58,6 +45,25 @@ impl Editor {
             if !adult { e.host.entry().retire_child_pin_edit(); }
             e.draw();
         });
+    }
+
+    // Every profile read can withdraw access, including a device confirmation.
+    pub(super) fn observe_viewer(&self, rows: &[Value]) -> Option<Session> {
+        // Learning the restriction invalidates the current editor too.
+        let current = self.settings.editor();
+        let live = crate::runtime::entry::observe_profiles(&self.ui, &self.who, &self.login, rows)?;
+        if live.fields()["profileIsChild"] != self.who.fields()["profileIsChild"] {
+            self.host.entry().restrict_viewer();
+            if !self.host.entry().allows_phone_rebind() { return None }
+            self.ui.bar();
+            if let Some(editor) = current {
+                self.settings.show_with_sign_out(editor.pending_sign_out());
+            } else {
+                self.ui.again();
+            }
+            return None;
+        }
+        Some(live)
     }
 
     pub(super) fn load(&self) {
@@ -223,7 +229,7 @@ impl Editor {
         self.request_until(request, &|| false).await
     }
 
-    async fn request_until(&self, request: Request, retired: &dyn Fn() -> bool) -> Result<Value> {
+    pub(super) async fn request_until(&self, request: Request, retired: &dyn Fn() -> bool) -> Result<Value> {
         let reply = self.ui.client().response(&self.who, &request, &|| !self.live() || retired()).await?;
         request.json(&reply)
     }

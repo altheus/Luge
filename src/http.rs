@@ -122,7 +122,10 @@ unsafe fn once(curl: &Curl, easy: *mut c_void, method: &str, url: &str, heads: &
     // spend quota or cancel someone else's work even if its reply is lost.
     let stop = method == "DELETE" && playback_path(url).is_some_and(|s| !s.is_empty() && !s.contains('/'));
     let job = url.split(['?', '#']).next().is_some_and(|s| s.contains("/api/v2/subtitles/ai/"));
-    if stop || (method == "POST" && (timeout.is_some() || job)) {
+    // A lost response must never repeat an account or device change.
+    let device_write = matches!(method, "PATCH" | "DELETE") && url.split(['?', '#']).next()
+        .is_some_and(|s| s.contains("/api/v2/devices/") || s.contains("/api/v2/auth/sessions/"));
+    if stop || device_write || (method == "POST" && (timeout.is_some() || job)) {
         set(easy, FRESH_CONNECT, 1 as c_long);
     }
     let counting = method == "COUNT";
@@ -253,6 +256,14 @@ mod tests {
     fn lost_job_receipt_never_replays_a_charge_or_a_cancellation() {
         one_write("POST", "subtitles/ai/translate");
         one_write("POST", "subtitles/ai/jobs/9007199254740995/cancel");
+    }
+
+    #[test]
+    fn lost_device_change_receipts_do_not_repeat_writes() {
+        one_write("PATCH", "devices/fixture");
+        one_write("DELETE", "devices/fixture/settings");
+        one_write("DELETE", "devices/fixture");
+        one_write("DELETE", "auth/sessions/fixture");
     }
 
     fn one_write(method: &'static str, path: &'static str) {

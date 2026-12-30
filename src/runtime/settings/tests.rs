@@ -9,6 +9,7 @@ use crate::runtime::{
 
 mod changes;
 mod coverage;
+mod devices;
 mod performance;
 mod privacy;
 mod review;
