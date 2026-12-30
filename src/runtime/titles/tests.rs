@@ -463,7 +463,7 @@ fn home_preview_replacement_is_filtered_before_the_wide_row_is_drawn() {
         let reply = match url.split_once("/api/v2").unwrap().1 {
             "/home/layout" => json!({"sections":[{"id":"s","title":"Shows","featured":true}]}),
             "/images/capabilities" => json!({"state":"available","slot_width_params":{"backdrop":"backdrop_width"}}),
-            "/home/sections/s/items?backdrop_width=1920" => json!({"items":[{
+            "/home/sections/s/items?backdrop_width=1280" => json!({"items":[{
                 "type":"episode","content_id":"e","backdrop_url":"/series","backdrop_is_episode_still":false
             }]}),
             "/home/sections/s/items?backdrop_width=368" => json!({"items":[{

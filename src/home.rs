@@ -96,8 +96,8 @@ pub struct Page {
     band: Move,
     /// Since when this card has the focus.
     since: Instant,
-    /// Only a true row step can start a hero decode during the row movement.
-    row_step: bool,
+    direction: Option<crate::Key>,
+    warmed: bool,
     /// The backdrop on the screen, and how much of it.
     back: backdrop::Backdrop,
     /// The pointer chose the card: nothing moves under it.
@@ -113,10 +113,18 @@ fn slide(row: &Row, n: usize) -> f32 {
     let most = (count(row) as f32 * step - (step - w) - (RIGHT - LEFT)).max(0.0);
     (n as f32 * step + w / 2.0 - (RIGHT - LEFT) / 2.0).clamp(0.0, most)
 }
+fn neighbour_index(col: usize, direction: Option<crate::Key>, count: usize) -> Option<usize> {
+    match direction? {
+        crate::Key::Left => col.checked_sub(1),
+        crate::Key::Right => col.checked_add(1),
+        _ => None,
+    }.filter(|&n| n < count)
+}
+
 impl Page {
     pub fn new(data: Rails, now: Instant) -> Page {
         let rows = data.rows.len();
-        Page { data, row: 0, cols: vec![0; rows], slides: vec![Move::at(0.0); rows], band: Move::at(0.0), since: now, row_step: false, back: backdrop::Backdrop::default(), pointed: false }
+        Page { data, row: 0, cols: vec![0; rows], slides: vec![Move::at(0.0); rows], band: Move::at(0.0), since: now, direction: None, warmed: false, back: backdrop::Backdrop::default(), pointed: false }
     }
     /// The same place in newer rows, where it still is.
     fn take(&mut self, data: Rails, now: Instant) -> bool {
@@ -156,7 +164,7 @@ impl Page {
         next.back = std::mem::take(&mut self.back);
         let same = self.same_target(&next);
         if !same || next.art_url() != self.art_url() { next.since = now; }
-        else { next.row_step = self.row_step; }
+        else { next.direction = self.direction; }
         *self = next;
         same
     }
@@ -183,7 +191,17 @@ impl Page {
             let url = self.art_url().to_owned();
             self.back.focus(url, self.since);
         }
-        self.back.draw(ui, &self.band, self.row_step);
+        let neighbour = self.neighbour(ui);
+        if self.art_url().is_empty() { ui.art.leave_home(); }
+        else { ui.art.select_home(self.art_url(), neighbour); }
+        self.back.draw(ui, &self.band);
+    }
+
+    fn neighbour(&self, ui: &Ui) -> Option<&str> {
+        if ui.away || self.pointed || ui.now.saturating_duration_since(self.since) < backdrop::REST { return None }
+        let row = self.data.rows.get(self.row)?;
+        let n = neighbour_index(self.cols[self.row], self.direction, row.cards.len())?;
+        row.cards[n].hero.as_ref()?.backdrop.as_deref().filter(|url| !url.is_empty() && *url != self.art_url())
     }
 
     fn focused(&self) -> Option<&crate::view::Hero> {
@@ -289,7 +307,8 @@ impl Screen for Page {
         }
         let r = self.row;
         self.slides[r].go(slide(&self.data.rows[r], self.cols[r]), 110, now);
-        self.row_step = matches!(key, Up | Down);
+        self.direction = Some(key);
+        self.warmed = false;
         self.band.go(self.top(r), 170, now);
         self.since = now;
         Did::Moved
@@ -297,7 +316,7 @@ impl Screen for Page {
     fn point(&mut self, (r, n): Spot, _: bool, now: Instant) -> Did {
         let r = r as usize;
         if r >= self.cols.len() || n >= count(&self.data.rows[r]) { return Did::Nothing }
-        if (self.row, self.cols[r]) != (r, n) { self.since = now; self.row_step = false; }
+        if (self.row, self.cols[r]) != (r, n) { self.since = now; self.direction = None; }
         (self.row, self.cols[r], self.pointed) = (r, n, true);
         Did::Moved
     }
@@ -309,6 +328,12 @@ impl Screen for Page {
         self.backdrop(ui);
         self.hero(ui);
         self.rows(ui);
+        // Give visible covers and the logo first refusal on every draw.
+        if let Some(url) = self.neighbour(ui) {
+            if !self.warmed && ui.art.there(self.art_url(), backdrop::W, backdrop::H, Fit::Home).is_some() {
+                self.warmed = ui.art.warm_home(url, backdrop::W, backdrop::H);
+            }
+        }
     }
     fn renew(&mut self, data: Data, now: Instant) { if let Data::Rails(d) = data { self.take(d, now); } }
     fn renew_front(&mut self, data: Data, now: Instant) -> Did {
@@ -406,20 +431,20 @@ mod tests {
         assert_eq!(slide(&row(3, true), 2), 0.0);
     }
     #[test]
-    fn only_a_real_row_step_starts_prefetch_during_the_scroll() {
+    fn row_steps_and_pointer_do_not_predict_horizontal_art() {
         let now = Instant::now();
         let mut p = Page::new(Rails { rows: vec![row(2, true), row(2, false)] }, now);
-        assert!(!p.row_step);
+        assert!(p.direction.is_none());
         assert_eq!(p.key(crate::Key::Down, now), Did::Moved);
-        assert!(p.row_step);
+        assert!(matches!(p.direction, Some(crate::Key::Up | crate::Key::Down)));
         assert_eq!(p.key(crate::Key::Down, now), Did::Nothing);
-        assert!(p.row_step);
+        assert!(matches!(p.direction, Some(crate::Key::Up | crate::Key::Down)));
         p.key(crate::Key::Right, now);
-        assert!(!p.row_step);
+        assert_eq!(p.direction, Some(crate::Key::Right));
         p.key(crate::Key::Up, now);
-        assert!(p.row_step);
+        assert!(matches!(p.direction, Some(crate::Key::Up | crate::Key::Down)));
         p.point((1, 0), false, now);
-        assert!(!p.row_step);
+        assert!(p.direction.is_none());
     }
 
     #[test]
@@ -567,4 +592,14 @@ mod tests {
         assert_eq!((page.row, page.cols[0]), (0, 0));
         assert_eq!(page.key(crate::Key::Ok, now), Did::Open(("film".into(), "x".into())));
     }
+}
+
+#[test]
+fn neighbour_follows_horizontal_input_and_stops_at_row_edges() {
+    assert_eq!(neighbour_index(1, Some(crate::Key::Right), 3), Some(2));
+    assert_eq!(neighbour_index(1, Some(crate::Key::Left), 3), Some(0));
+    assert_eq!(neighbour_index(0, Some(crate::Key::Left), 3), None);
+    assert_eq!(neighbour_index(2, Some(crate::Key::Right), 3), None);
+    assert_eq!(neighbour_index(1, Some(crate::Key::Down), 3), None);
+    assert_eq!(neighbour_index(1, None, 3), None);
 }

@@ -174,7 +174,7 @@ fn home_uses_matching_preview_ids_and_preserves_card_library_through_explore() {
                 {"id":"changed","section_type":"latest"}, {"id":"empty","section_type":"latest"}
             ]}),
             "/images/capabilities" => widths(),
-            "/home/sections/a%2Fb%20%3F/items?poster_width=188&backdrop_width=1920&logo_width=880" =>
+            "/home/sections/a%2Fb%20%3F/items?poster_width=188&backdrop_width=1280&logo_width=880" =>
                 json!({"id":"a/b ?", "library_id":"73", "items":[
                     {"content_id":"a","backdrop_url":"/large"}, {"content_id":"b","backdrop_url":"/other"}
                 ]}),
@@ -564,7 +564,7 @@ fn home_layout_library_is_a_card_hint_and_small_art_is_optional() {
         "/home/layout" => (200, json!({"sections":[
             {"id":"new","section_type":"latest","featured":true,"library_id":73}
         ]})),
-        "/home/sections/new/items?backdrop_width=1920" =>
+        "/home/sections/new/items?backdrop_width=1280" =>
             (200, json!({"items":[{"content_id":"m","backdrop_url":"large"}]})),
         "/home/sections/new/items?backdrop_width=368" => (500, json!({})),
         _ => panic!("unexpected route"),

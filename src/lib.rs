@@ -171,6 +171,7 @@ pub fn main() {
         for m in messages.try_iter().collect::<Vec<_>>() { app.take(m, now); dirty = true }
         dirty |= app.held(now) | app.hear(now);
         ui.now = now;
+        app.prepare_art(&mut ui);
         ui.art.begin(now);
         let moving = app.moving(now) || ui.art.busy || draw::another_frame();
         // The clock on Home.

@@ -6,6 +6,7 @@ use crate::runtime::client::{Error, Request, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+const HOME_HERO: &[(&str, u32)] = &[("poster", 188), ("backdrop", 1280), ("logo", 880)];
 const HERO: &[(&str, u32)] = &[("poster", 188), ("backdrop", 1920), ("logo", 880)];
 
 pub(crate) fn catalog_page(data: &Value, library: Option<&str>, cursor: Option<&str>) -> Result<Value> {
@@ -328,7 +329,7 @@ impl Library {
 
     async fn rails(&self, library: Option<i64>) -> Result<SectionRead> {
         let root = rail_root(library);
-        let (layout, widths) = together(self.get(format!("{root}/layout")), self.artwork_width_params(HERO)).await?;
+        let (layout, widths) = together(self.get(format!("{root}/layout")), self.artwork_width_params(if library.is_none() { HOME_HERO } else { HERO })).await?;
         // Only individual sections settle independently. Their errors are data
         // until we know whether the layout has any populated rows.
         let rows = ordered(array(&layout["sections"])?.iter().map(|s| {

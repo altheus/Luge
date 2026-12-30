@@ -5,9 +5,9 @@ use crate::perf;
 use crate::pictures::Fit;
 use std::time::{Duration, Instant};
 
-const W: u32 = 1228;
-const H: u32 = 626;
-const REST: Duration = Duration::from_millis(150);
+pub(super) const W: u32 = 1228;
+pub(super) const H: u32 = 626;
+pub(super) const REST: Duration = Duration::from_millis(150);
 const CAP: Duration = Duration::from_millis(320);
 const SWAP: Duration = Duration::from_millis(240);
 const WASH: Duration = Duration::from_millis(700);
@@ -133,7 +133,7 @@ impl Backdrop {
             || self.ambient.moving(now))
     }
 
-    pub(super) fn draw(&mut self, ui: &mut Ui, band: &Move, row_step: bool) {
+    pub(super) fn draw(&mut self, ui: &mut Ui, band: &Move) {
         let (now, still) = (ui.now, reduced());
         if still {
             if let Some((start, _)) = self.compact { self.compact(start + REST); }
@@ -155,12 +155,9 @@ impl Backdrop {
                     perf::hero_request(req.id, now, cached, extra);
                     req.requested = true;
                 } else {
-                    // Hold only the swap while scrolling. Start one load and
-                    // keep the texture resident until this row can be shown.
-                    if row_step {
-                        req.cached_at_start.get_or_insert_with(|| ui.art.there(&self.url, W, H, Fit::Home).is_some());
-                        ui.art.get(&self.url, W, H, Fit::Home, now);
-                    }
+                    // Dwell gates the blend only. Repeated draws join the same job.
+                    req.cached_at_start.get_or_insert_with(|| ui.art.there(&self.url, W, H, Fit::Home).is_some());
+                    ui.art.get(&self.url, W, H, Fit::Home, now);
                     ui.wake();
                 }
             }
@@ -184,7 +181,7 @@ impl Backdrop {
             if let Some(p) = ui.art.get(&layer.url, W, H, Fit::Home, now) {
                 let alpha = if drawn { layer.alpha } else { 1.0 };
                 if alpha <= 0.0 { continue }
-                picture(p, 692.0, 0.0, p.w, p.h, 0.0, alpha);
+                picture(p, 692.0, 0.0, W as f32, H as f32, 0.0, alpha);
                 drawn = true;
                 if layer.url == self.url {
                     target_drawn = true;

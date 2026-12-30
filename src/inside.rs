@@ -93,6 +93,9 @@ impl Pages for Inside {
         say(&format!("launch {phase} after {} ms frames={frames} stalls={stalls} gap={worst_ms}", self.began.elapsed().as_millis()));
     }
     fn suspended(&mut self, hidden: bool) {
+        if hidden && !self.hidden {
+            if let Some(ui) = &mut self.ui { ui.art.leave_home(); }
+        }
         self.hidden = hidden;
         crate::perf::visible(self.visible && !hidden);
     }
@@ -107,6 +110,9 @@ impl Pages for Inside {
     fn tick(&mut self, front: bool) -> bool {
         let now = Instant::now();
         if front != std::mem::replace(&mut self.front, front) {
+            if !front {
+                if let Some(ui) = &mut self.ui { ui.art.leave_home(); }
+            }
             self.dirty = true;
             if crate::perf::enabled() { crate::perf::visible(self.visible && !self.hidden) }
             match *self.asked.lock().unwrap() {
@@ -130,6 +136,7 @@ impl Pages for Inside {
         let now = Instant::now();
         let ui = self.ui.get_or_insert_with(|| { say(&format!("first drawing after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3)); Ui::new() });
         ui.now = now;
+        self.app.prepare_art(ui);
         ui.art.begin(now);
         ui.launch_frame(self.launching && self.app.home_visible());
         self.dirty = false;

@@ -171,9 +171,11 @@ pub struct App {
     hold: Option<Hold>,
     /// That hold is over and OK may still be down: its repeats press nothing.
     spent: bool,
+    drawing_rails: bool,
+    retire_art: bool,
 }
 impl App {
-    pub fn new(core: Core) -> App { App { core, group: None, #[cfg(feature = "player")] recovery: None, start: None, bar: Bar::new(), up: false, panel: None, overlay: crate::panel::Overlay::new(), section_reveal: SectionReveal::new(), stack: vec![], asked: None, notice: None, leave: false, focus_change: FocusChange::Keep, pointer: None, came: WAKES, on: None, depressed: false, hold: None, spent: false } }
+    pub fn new(core: Core) -> App { App { core, group: None, #[cfg(feature = "player")] recovery: None, start: None, bar: Bar::new(), up: false, panel: None, overlay: crate::panel::Overlay::new(), section_reveal: SectionReveal::new(), stack: vec![], asked: None, notice: None, leave: false, focus_change: FocusChange::Keep, pointer: None, came: WAKES, on: None, depressed: false, hold: None, spent: false, drawing_rails: false, retire_art: false } }
     fn top(&self) -> Option<&dyn Screen> { self.stack.last()?.screen.as_deref() }
     fn barred(&self) -> bool { self.top().map_or(self.stack.len() < 2, |s| s.barred()) }
     pub fn still(&self) -> Option<&str> { self.top()?.still() }
@@ -189,6 +191,16 @@ impl App {
     /// profile selection, an empty library or a recoverable connection error.
     /// The intermediate sign-in wait and an empty Home request are still loading.
     #[cfg(any(feature = "player", test))]
+    // Discard pending backdrops before draining uploads. A full account
+    // change can begin and finish between two frames on the same screen.
+    pub fn prepare_art(&mut self, ui: &mut Ui) {
+        let rails = !self.leave && self.start.is_none() && self.top().is_some_and(|s| s.has_rails());
+        if std::mem::take(&mut self.retire_art) || (self.drawing_rails && !rails) {
+            ui.art.leave_home();
+        }
+        self.drawing_rails = rails;
+    }
+
     pub fn launch_ready(&self) -> bool {
         // On startup the account chooser owns input above an empty Wait page.
         if self.panel.is_some() { return true }
@@ -443,6 +455,7 @@ impl App {
         match message {
             Message::Start(step) if step.kind == start::Kind::None => { self.start = None; if self.stack.is_empty() { self.stack.push(Level::new(first())) } }
             Message::Start(step) => {
+                self.retire_art = true;
                 crate::perf::reset();
                 // The overlay can arrive and leave between two frames.
                 self.covered();
