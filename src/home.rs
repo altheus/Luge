@@ -40,26 +40,32 @@ fn hero_lines_keep_words_and_split_long_tokens_without_losing_text() {
     assert_eq!(title_line("  ", 7., width), ("", ""));
 }
 
-struct Heading<'a> {
-    first: &'a str,
-    last: &'a str,
+struct Heading<S> {
+    first: S,
+    last: S,
     font: i32,
     step: f32,
 }
 
-impl Heading<'_> {
+impl<S: AsRef<str>> Heading<S> {
     fn height(&self) -> f32 {
-        self.step * if self.last.is_empty() { 1.0 } else { 2.0 } + 6.0
+        self.step * if self.last.as_ref().is_empty() { 1.0 } else { 2.0 } + 6.0
     }
 }
 
 // Use existing title sizes and at most two lines in the existing hero box.
 // Normal names keep the original face. A very long second line gets an ellipsis.
-fn hero_heading(title: &str) -> Heading<'_> {
-    fit_heading(title, |s, px| wide(s, face(px, 900)))
+fn hero_heading(title: &str) -> Heading<String> {
+    let h = fit_heading(title, |s, px| wide(s, face(px, 900)));
+    Heading {
+        first: h.first.to_owned(),
+        last: if h.last.is_empty() { String::new() } else { cut(h.last, 880.0, h.font) },
+        font: h.font,
+        step: h.step,
+    }
 }
 
-fn fit_heading(title: &str, width: impl Fn(&str, i32) -> f32) -> Heading<'_> {
+fn fit_heading(title: &str, width: impl Fn(&str, i32) -> f32) -> Heading<&str> {
     let title = title.trim();
     for px in [76, 52, 40, 36] {
         let (first, last) = title_line(title, 880.0, |s| width(s, px));
@@ -88,8 +94,25 @@ fn hero_keeps_regular_names_and_fits_long_names_in_two_lines() {
     assert_eq!(unbroken.last.chars().count(), 136);
 }
 
+// One layout per immutable page, for the current card only. A renewal
+// constructs a new Page even when the selected ID has not changed.
+// Faces, pixel size and column width are fixed in the native 1920-wide UI.
+struct HeroLayout {
+    at: (usize, usize),
+    lines: Vec<String>,
+    heading: Option<Heading<String>>,
+}
+
+impl HeroLayout {
+    fn for_card(previous: Option<Self>, at: (usize, usize), lines: impl FnOnce() -> Vec<String>) -> Self {
+        previous.filter(|old| old.at == at)
+            .unwrap_or_else(|| Self { at, lines: lines(), heading: None })
+    }
+}
+
 pub struct Page {
-    pub data: Rails,
+    data: Rails,
+    layout: Option<HeroLayout>,
     row: usize,
     cols: Vec<usize>,
     slides: Vec<Move>,
@@ -106,6 +129,14 @@ pub struct Page {
 
 /// Size of a card, its step, how much it grows.
 fn shape(wide: bool) -> (f32, f32, f32, (f32, f32)) { if wide { (352.0, 198.0, 392.0, (8.0, 5.0)) } else { (176.0, 264.0, 216.0, (6.0, 9.0)) } }
+// Invert the inclusive clipping test, including one extra card on each
+// side. Keep the final coordinate check below for fractional edge cases.
+fn visible_cards(from: f32, w: f32, step: f32, count: usize) -> std::ops::Range<usize> {
+    let first = ((-step - w - from) / step).ceil() as usize;
+    let end = (1.0 + ((1920.0 + step - from) / step).floor()) as usize;
+    first.min(count)..end.min(count)
+}
+
 fn count(row: &Row) -> usize { row.cards.len() + row.explore.is_some() as usize }
 /// How far a row is moved so that card `n` stands in the middle, as far as its ends allow.
 fn slide(row: &Row, n: usize) -> f32 {
@@ -124,7 +155,7 @@ fn neighbour_index(col: usize, direction: Option<crate::Key>, count: usize) -> O
 impl Page {
     pub fn new(data: Rails, now: Instant) -> Page {
         let rows = data.rows.len();
-        Page { data, row: 0, cols: vec![0; rows], slides: vec![Move::at(0.0); rows], band: Move::at(0.0), since: now, direction: None, warmed: false, back: backdrop::Backdrop::default(), pointed: false }
+        Page { data, layout: None, row: 0, cols: vec![0; rows], slides: vec![Move::at(0.0); rows], band: Move::at(0.0), since: now, direction: None, warmed: false, back: backdrop::Backdrop::default(), pointed: false }
     }
     /// The same place in newer rows, where it still is.
     fn take(&mut self, data: Rails, now: Instant) -> bool {
@@ -211,21 +242,25 @@ impl Page {
     }
 
     fn hero(&mut self, ui: &mut Ui) {
+        let previous = self.layout.take();
         let Some(hero) = self.focused() else { return };
         let soft: Ink = faint(rgb(237, 237, 237), 0.75);
-        let about = wrap(&hero.overview, 780.0, face(22, 400), 2);
+        let at = (self.row, self.cols[self.row]);
+        let mut layout = HeroLayout::for_card(previous, at, || wrap(&hero.overview, 780.0, face(22, 400), 2));
+        let about = &layout.lines;
         let logo = hero.logo.as_deref().unwrap_or("");
         let ready = ui.art.ready(logo, 880, 162, Fit::Whole, ui.now);
-        let heading = ready.is_none().then(|| hero_heading(&hero.title));
+        // The logo can arrive or be evicted during a fade. Its readiness
+        // changes what is drawn, never the selection or the measured text.
+        let heading = ready.is_none().then(|| layout.heading.get_or_insert_with(|| hero_heading(&hero.title)));
         let head = heading.as_ref().map_or(162.0, |h| h.height());
         let y = 260.0f32.min(520.0 - head - 12.0 - 30.0 - 12.0 - about.len() as f32 * 29.0);
         if let Some(p) = ready {
             picture(p, LEFT, (y + 162.0 - p.h).round(), p.w, p.h, 0.0, 1.0);
         } else if let Some(h) = heading {
-            put(h.first, LEFT, y - 4.0, h.font, TEXT);
+            put(&h.first, LEFT, y - 4.0, h.font, TEXT);
             if !h.last.is_empty() {
-                let last = cut(h.last, 880.0, h.font);
-                put(&last, LEFT, y - 4.0 + h.step, h.font, TEXT);
+                put(&h.last, LEFT, y - 4.0 + h.step, h.font, TEXT);
             }
         }
         let y = (y + head + 12.0).round();
@@ -245,6 +280,7 @@ impl Page {
             put(&l.text, x + 36.0, y + 1.0, face(24, 600), white(1.0));
         }
         for (n, line) in about.iter().enumerate() { put(line, LEFT, y + 43.0 + n as f32 * 29.0, face(22, 400), soft); }
+        self.layout = Some(layout);
     }
 
     fn rows(&mut self, ui: &mut Ui) {
@@ -253,12 +289,13 @@ impl Page {
         if !ui.away { expect_cue() }
         let mut y = BAND - self.band.px(now);
         for (r, row) in self.data.rows.iter().enumerate() {
+            if y >= 1080.0 { break }
             let (w, h, step, grow) = shape(row.wide);
             let (top, next) = (y + HEAD, y + HEAD + h + BELOW);
-            if next > 560.0 && y < 1080.0 {
+            if next > 560.0 {
                 put(&row.title, LEFT, y - 1.0, face(32, 600), TEXT);
                 let from = LEFT - self.slides[r].sample(now, r == self.row).round();
-                for n in 0..count(row) {
+                for n in visible_cards(from, w, step, count(row)) {
                     let x = from + n as f32 * step;
                     // One card more on each side is asked for, so it is there when it slides in.
                     if x + w < -step || x > 1920.0 + step { continue }
@@ -354,6 +391,46 @@ mod tests {
     fn row(cards: usize, wide: bool) -> Row {
         Row { id: None, title: "r".into(), wide, explore: None, cards: (0..cards).map(|n| crate::view::Card { id: n.to_string(), open: ("film".into(), n.to_string()), title: String::new(), meta: String::new(), image: None, media_badge: None, progress: 0.0, watched: false, hero: None, hold: None }).collect() }
     }
+    #[test]
+    fn hero_layout_is_scoped_to_the_current_page_and_position() {
+        let now = Instant::now();
+        let data = Rails { rows: vec![row(2, false), row(2, true)] };
+        let mut p = Page::new(data.clone(), now);
+        let text = HeroLayout::for_card(None, (0, 0), || vec!["Old text".into()]);
+        let saved = HeroLayout::for_card(Some(text), (0, 0), || panic!("measured twice"));
+        assert_eq!(saved.lines, ["Old text"]);
+        let across = HeroLayout::for_card(Some(saved), (0, 1), || vec!["Another".into()]);
+        let down = HeroLayout::for_card(Some(across), (1, 1), || vec!["Translated".into()]);
+        assert_eq!(down.lines, ["Translated"]);
+        p.layout = Some(HeroLayout::for_card(Some(down), (0, 0), Vec::new));
+        // A refresh may change the language or text without changing the card ID.
+        p.take(data, now);
+        assert!(p.layout.is_none());
+    }
+
+    #[test]
+    fn visible_cards_preserve_edge_prefetch_and_focus_on_long_rails() {
+        for wide in [false, true] {
+            let (w, _, step, _) = shape(wide);
+            for count in [0usize, 1, 5, 13, 20, 101, 1000] {
+                for col in [0, 1, count / 2, count.saturating_sub(1)] {
+                    for edge in [-w - step, 1920.0 + step, LEFT] {
+                        for dx in [-1.0, 0.0, 1.0] {
+                            let from = edge + dx - step * col as f32;
+                            let before = (0..count).filter(|&n| {
+                                let x = from + n as f32 * step;
+                                x + w >= -step && x <= 1920.0 + step
+                            });
+                            let after = visible_cards(from, w, step, count);
+                            assert!(after.len() <= 13);
+                            assert!(before.eq(after));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_reordered_card_keeps_the_focus_measurement_but_a_replacement_cannot_finish_it() {
         let now = Instant::now();
