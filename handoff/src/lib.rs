@@ -732,6 +732,8 @@ pub enum Failure {
     Media,
     /// The TV refused it.
     Decoder,
+    /// The file could not supply a verified random access point.
+    Position,
     /// Any other fault in the player.
     Player,
 }

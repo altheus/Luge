@@ -812,10 +812,12 @@ pub enum DemuxExitClass {
     ReceiverLeaseRefused = 19,
     /// `KADP_AUDIO_FeedRenderer` interposer seam could not resolve `libkadaptor.so.2`.
     ReceiverSeamUnavailable = 20,
+    /// The bounded file seek could not confirm a random access point.
+    SeekUnavailable = 21,
 }
 
 impl DemuxExitClass {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::None,
         Self::HttpsReserveFailed,
         Self::HttpsOpenFailed,
@@ -837,6 +839,7 @@ impl DemuxExitClass {
         Self::ReceiverPackRefused,
         Self::ReceiverLeaseRefused,
         Self::ReceiverSeamUnavailable,
+        Self::SeekUnavailable,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -862,6 +865,7 @@ impl DemuxExitClass {
             Self::ReceiverPackRefused => "receiver_pack_refused",
             Self::ReceiverLeaseRefused => "receiver_lease_refused",
             Self::ReceiverSeamUnavailable => "receiver_seam_unavailable",
+            Self::SeekUnavailable => "seek_unavailable",
         }
     }
 
@@ -894,6 +898,7 @@ impl DemuxExitClass {
             18 => Self::ReceiverPackRefused,
             19 => Self::ReceiverLeaseRefused,
             20 => Self::ReceiverSeamUnavailable,
+            21 => Self::SeekUnavailable,
             _ => Self::Other,
         }
     }

@@ -208,6 +208,9 @@ pub struct Play {
     pub dress: Value,
     pub extras: Value,
     pub started: bool,
+    // The local rewind is a seek target, not a new viewer position. Until
+    // the first picture, a failed/aborted resume still owns the old bookmark.
+    unplayed_resume: Option<f64>,
     pub state: State,
     at_ms: u64,
     heard: u64,
@@ -333,7 +336,7 @@ impl Films {
         let mut play = Play {
             upper, retain_upper,
             who, way: Way { server: text(&message["server"]).into(), ..Way::default() }, open, watch: Value::Null, file: Value::Null, active: None, control: Control::default(), preview: preview::Preview::default(), order_id: name(), order: None, ordered_file: String::new(), ordered_captions: Vec::new(), paired: None, dress: Value::Null, extras: json!({}),
-            started: false, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
+            started: false, unplayed_resume: None, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
             reported: now, reporting: None, report_again: false, node: String::new(), node_renewed: None, failed_meanwhile: None, renewed: None, restarted: None, recovery: None, sign_in: false, over: false,
         };
         if let Some(selected) = retry {
@@ -469,6 +472,7 @@ impl Play {
         let at = self.at_ms.saturating_add(now.saturating_sub(self.heard).min(BETWEEN_REPORTS));
         self.order.as_ref().and_then(|o| o.duration_ms).map_or(at, |end| at.min(end)).max(self.at_ms)
     }
+    fn bookmark(&self) -> f64 { self.unplayed_resume.unwrap_or(self.at_ms as f64 / 1000.0) }
     fn move_to(&mut self, at: u64, now: u64) { (self.at_ms, self.heard) = (at, now) }
 
     fn auto_mix(&self) -> bool {
@@ -623,6 +627,14 @@ impl Play {
                 return self.leave(desk, now, Some(parts::MISSING));
             }
         } else {
+            if !remote.is_object() && !self.in_room() {
+                // Start Over and accepted compatibility offers have a new
+                // target but still refer to the same item's saved progress.
+                self.unplayed_resume = num(&watch["user_data"]["position_seconds"])
+                    .filter(|&saved| saved >= 0.0)
+                    .or_else(|| (from > 0.0 && !yes(&self.open["explicit"])
+                        && !self.converting() && !retry).then_some(from));
+            }
             self.move_to(((from - back).max(0.0) * 1000.0).round() as u64, now);
         }
         if !self.converting() && (order::needs_another(&self.open, &self.file)
@@ -661,7 +673,7 @@ impl Play {
     fn change_part(&mut self, desk: &mut Desk, now: u64, file: Value, local: f64) {
         if order::needs_another(&self.open, &file) { return self.cannot(desk, now) }
         self.control.close(desk);
-        if let Some(mut active) = self.active.take() { desk.stop(&self.who, &mut active, self.at_ms as f64 / 1000.0, now) }
+        if let Some(mut active) = self.active.take() { desk.stop(&self.who, &mut active, self.bookmark(), now) }
         self.clear_recovery(desk);
         if !self.use_part(file) { return self.leave(desk, now, Some(super::phone::NO_MIX)) }
         self.move_to((local * 1000.0).round() as u64, now);
@@ -849,7 +861,7 @@ impl Play {
     }
     /// The same as a new attempt, in a session of its own.
     fn anew(&mut self, desk: &mut Desk, now: u64) {
-        let (at, Some(job)) = (self.at_ms as f64 / 1000.0, &mut self.job) else { return };
+        let (at, Some(job)) = (self.bookmark(), &mut self.job) else { return };
         self.control.close(desk);
         (self.reporting, self.report_again) = (None, false);
         if let Some(mut active) = self.active.take() { desk.log("the session can't go on; starting another"); desk.stop(&self.who, &mut active, at, now) }
@@ -1312,6 +1324,15 @@ impl Play {
         };
         // Something the last film still had to say.
         if order.is_some_and(|o| *o != self.order_id) { return }
+        // A pre-roll sample (even a non-zero one) must not move either the
+        // bookmark or the target of an origin retry. A stale order was
+        // discarded above, so only this film's Started can take ownership.
+        let at = if self.unplayed_resume.is_some() && !matches!(event, Event::Started { .. }) {
+            if matches!(event, Event::Ended { .. }) {
+                return self.leave(desk, now, Some(LOST))
+            }
+            None
+        } else { at };
         if let Event::Failed { order_id, why: Failure::Network, renewal_rejected: true, .. } = event {
             // Only a reader rejecting this order's accepted renewal can reuse
             // the origin plan. Ordinary network loss follows normal recovery.
@@ -1399,6 +1420,7 @@ impl Play {
             }
             Event::Started { .. } => {
                 self.subtitle_notice = None;
+                self.unplayed_resume = None;
                 (self.started, self.state) = (true, State::Playing);
                 self.confirmed_pause.get_or_insert(false);
                 if !self.busy() {
@@ -1567,6 +1589,9 @@ impl Play {
     /// Before the first picture a delivery node that can't be reached looks like a file that can't be played, so the main
     /// server is asked for the same file, once.
     fn failed(&mut self, desk: &mut Desk, now: u64, why: Failure, attempted_audio: Option<&str>) {
+        if why == Failure::Position {
+            return self.leave(desk, now, Some("Couldn’t find that position in this file."))
+        }
         // Receiver loss says nothing about the video, server or delivery node.
         // Finish the exact order before offering an explicit, local-only retry.
         if why == Failure::Passthrough {
@@ -1648,11 +1673,12 @@ impl Play {
         let since = now - self.reported.min(now);
         if self.over || self.recovery.is_some() || !at_once && since < REPORT_EVERY { return }
         if self.reporting.is_some() && since < REPORT_STUCK { self.report_again |= at_once; return }
+        let position = self.bookmark();
         let Some(active) = &mut self.active else { return };
         let Some(server) = desk.server(&self.who) else { return self.reported = now };
         active.sequence += 1;
         (self.reported, self.report_again) = (now, false);
-        let body = json!({ "installation_id": server.installation, "sequence": active.sequence, "position": self.at_ms as f64 / 1000.0, "is_paused": self.confirmed_pause == Some(true) });
+        let body = json!({ "installation_id": server.installation, "sequence": active.sequence, "position": position, "is_paused": self.confirmed_pause == Some(true) });
         let session = active.session();
         self.reporting = Some(desk.ask(&self.who, For::Report { session: session.clone() }, "POST", format!("/playback/{}/progress", super::encoded(&session)), Some(&body)));
     }
@@ -1721,7 +1747,7 @@ impl Play {
         self.clear_recovery(desk);
         self.move_to(self.place(now), now);
         self.control.close(desk);
-        if let Some(mut active) = self.active.take() { desk.stop(&self.who, &mut active, self.at_ms as f64 / 1000.0, now) }
+        if let Some(mut active) = self.active.take() { desk.stop(&self.who, &mut active, self.bookmark(), now) }
         let was = Box::new(Was { file: std::mem::replace(&mut self.file, file), sound: self.sound });
         self.sound = matched;
         self.begin(Ask::Start, Then::Switch { was, back: false }, now);
@@ -1788,12 +1814,12 @@ impl Play {
         };
         self.control.close(desk);
         if let Some(mut active) = self.active.take() {
-            desk.stop_until(&self.who, &mut active, self.at_ms as f64 / 1000.0, now, cleanup_until, reader)
+            desk.stop_until(&self.who, &mut active, self.bookmark(), now, cleanup_until, reader)
         }
     }
     fn tell(&self, desk: &mut Desk, how: &str, at: f64, notice: Option<&str>, count: u64) {
         let at = match Parts::of(&self.watch, &self.file) {
-            None => at,
+            None => self.unplayed_resume.unwrap_or(at),
             Some(parts) => self.resume.map(|(saved, _)| saved).or_else(|| parts.clock(at).map(|p| p.0))
                 .or_else(|| num(&self.watch["user_data"]["position_seconds"])).unwrap_or_default(),
         };

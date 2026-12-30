@@ -1246,9 +1246,12 @@ pub fn exploration_timeout_is_final(
     })
 }
 
+mod remux;
+
 /// AVIO backing state: wraps the demux transport so libavformat reads through it and can seek by
 /// byte offset. Boxed so its address is stable for the C callbacks.
 pub struct AvioState {
+    pub seek_limit: Option<remux::Limit>,
     pub src: Src,
     pub range: Arc<dyn RangeFactory>,
     pub credential_gate: plx_net::stream::redirect::CredentialGate,
@@ -1808,6 +1811,7 @@ mod curl_cut_reopen_tests {
             parked_at_end: false,
             body_silence: super::BODY_SILENCE,
             heal: super::HealBudget::default(),
+            seek_limit: None,
         }
     }
 
@@ -1898,9 +1902,17 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 s.clear_bounce();
                 return AVERROR_EOF;
             }
+            let n = if let Some(budget) = &mut s.seek_limit {
+                let allowed = budget.room(s.body_bytes, n);
+                if allowed <= 0 { return AVERROR_EOF }
+                allowed
+            } else { n };
             let bounced = s.take_bounce(std::slice::from_raw_parts_mut(dst, n.max(0) as usize));
             if bounced > 0 {
                 s.off += bounced as i64;
+                if let Some(limit) = &mut s.seek_limit {
+                    limit.observe(std::slice::from_raw_parts(dst, (bounced as usize).min(n as usize).min(12)));
+                }
                 s.body_bytes = s.body_bytes.saturating_add(bounced as u64);
                 return bounced as c_int;
             }
@@ -1950,14 +1962,18 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
             // head). It keeps the pre-heal behaviour.
             let direct_play = s.acquisition.is_none();
             let silence_deadline = (s.may_heal_at_offset() && blocking_deadline.is_none()).then(|| std::time::Instant::now() + s.body_silence);
-            let live_deadline = blocking_deadline.map(|deadline| deadline.at).or(silence_deadline);
+            let mut live_deadline = blocking_deadline.map(|deadline| deadline.at).or(silence_deadline);
+            let mut seek_wake = s.seek_limit.as_ref().map(|limit| remux::Wake { aq: s.aq, until: limit.until });
+            if let Some(wake) = &seek_wake {
+                live_deadline = Some(live_deadline.map_or(wake.until, |other| other.min(wake.until)));
+            }
             // Both sources use the same three-way return — >0 bytes, 0 clean end, <0 error — so
             // the EOF decision below stays one branch rather than one per transport.
             let read_started = std::time::Instant::now();
             let mut unarmed = plx_base::checkpoint::NoCheckpoint;
             let checkpoint: &mut dyn plx_base::checkpoint::Checkpoint = match &mut s.acquisition {
                 Some(acquisition) => acquisition,
-                None => &mut unarmed,
+                None => match seek_wake.as_mut() { Some(wake) => wake, None => &mut unarmed },
             };
             let r = match &mut s.src {
                 // Parked at the end by `seek_cb`: the clean end, without asking a transport whose
@@ -1979,6 +1995,9 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 ),
                 Src::Idle => return AVERROR_EOF,
             };
+            if s.seek_limit.as_ref().is_some_and(|budget| std::time::Instant::now() >= budget.until) {
+                return AVERROR_EOF
+            }
             let wake =
                 if r == plx_net::stream::HTTP_READ_DEADLINE || r == range_io::READ_DEADLINE {
                     let Some(current_rebuffering) = s.observer.rebuffering() else {
@@ -2103,6 +2122,9 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
             if s.first_byte_at.is_none() {
                 s.first_byte_at = Some(std::time::Instant::now());
             }
+            if let Some(limit) = &mut s.seek_limit {
+                limit.observe(std::slice::from_raw_parts(dst, (r as usize).min(n as usize).min(12)));
+            }
             s.body_bytes = s.body_bytes.saturating_add(r as u64);
             s.off += r as i64;
             if !s.observer.publish(DemuxCallbackEffect::NetworkBytes(r as i64)) {
@@ -2138,6 +2160,7 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
             s.clear_bounce();
             return -1;
         }
+        if s.seek_limit.as_mut().is_some_and(|budget| !budget.jump()) {return -1}
         s.clear_bounce();
         let target = match whence {
             SEEK_SET => offset,
@@ -2196,7 +2219,7 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
                     path: &from,
                     credentials: None,
                     range_from: Some(target),
-                    deadline: None,
+                    deadline: s.seek_limit.as_ref().map(|limit| limit.until),
                     same_origin_only: false,
                     credential_gate: s.credential_gate,
                 };
@@ -2233,7 +2256,8 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
                         crossed
                     }
                     Ok(plx_net::stream::redirect::Opened::Tls(t)) => {
-                        match open_curl_hop(s.range.as_ref(), &t.url(), target, aq) {
+                        match open_curl_hop(s.range.as_ref(), &t.url(), target, aq,
+                            s.seek_limit.as_ref().map(|limit| limit.until)) {
                             Ok(cs) => {
                                 hopped_to_tls = Some(cs);
                                 true
@@ -2260,7 +2284,7 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
                     cs.note_reopen_unsent(target);
                     false
                 } else {
-                    cs.seek(target)
+                    cs.seek_until(target, s.seek_limit.as_ref().map(|limit| limit.until))
                 }
             }
             Src::Idle => false,
@@ -4468,12 +4492,16 @@ fn open_curl_hop(
     url: &str,
     at: i64,
     aq: *mut AuQueue,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Box<dyn RangeReader>, range_io::OpenErr> {
     let reservation = range.reserve_open()?;
     if unsafe { crate::aq::aq_is_aborted(aq) } {
         return Err(range_io::OpenErr::Aborted);
     }
-    range.open_reserved(url, at, reservation)
+    match deadline {
+        Some(until) => range.open_reserved_until(url, at, reservation, until, &mut remux::Wake { aq, until }),
+        None => range.open_reserved(url, at, reservation),
+    }
 }
 
 /// The progressive (direct-play) open of a PLAINTEXT part URL, redirects followed. A PMS-hosted
@@ -4519,7 +4547,7 @@ pub fn open_plain_progressive(
                 size,
             ))
         }
-        Ok(Opened::Tls(t)) => match open_curl_hop(transport.range.as_ref(), &t.url(), 0, aq_p) {
+        Ok(Opened::Tls(t)) => match open_curl_hop(transport.range.as_ref(), &t.url(), 0, aq_p, None) {
             Ok(cs) => {
                 let (st, size) = (cs.status(), cs.size());
                 observer.publish(DemuxCallbackEffect::FileSize(size));
@@ -4886,6 +4914,7 @@ unsafe fn hls_input(
             parked_at_end: false,
             body_silence: BODY_SILENCE,
             heal: HealBudget::default(),
+            seek_limit: None,
         }),
         avio: std::ptr::null_mut(),
         fmt: std::ptr::null_mut(),
@@ -8326,6 +8355,7 @@ pub fn demux(
                     parked_at_end: false,
                     body_silence: BODY_SILENCE,
                     heal: HealBudget::default(),
+                    seek_limit: None,
                 });
                 let buf = av_malloc(65536) as *mut u8;
                 if buf.is_null() {
@@ -9157,17 +9187,21 @@ pub fn demux(
                         sub_tracks.discard_held();
                         session.media().record(&format!("ff: seek begin {}s", seek_ns / 1_000_000_000));
                         let seek_began = std::time::Instant::now();
+                        let bounded = remux::eligible(fmt, state.size, seek_ns);
                         // Only an in-flight original with a known file clock.
                         // A cold resume, remux and rebased capture are unaffected.
                         if anchor_taken && !side_owner && carried_ask.is_none() && origin_ns == 0 {
                             let intent = session.clock().user_sequence();
                             let current = session.clock().user_sequence_sampler();
+                            if bounded { state.seek_limit = Some(remux::Limit::captions(state.body_bytes)); }
                             sub_tracks.seek_text(fmt, pkt, vi, seek_ns, session.subtitle(),
                                 ass_generation, || crate::aq::aq_is_aborted(aq_p) || current() != Some(intent));
                             if crate::aq::aq_is_aborted(aq_p) { break }
                         }
                         // Always land normally. No preroll packet goes to A/V.
-                        let sr = av_seek_frame(fmt, vi, ts, AVSEEK_FLAG_BACKWARD);
+                        // Subtitle look-behind has a separate time and byte allowance.
+                        if bounded { state.seek_limit = Some(remux::Limit::new(state.body_bytes)); }
+                        let sr = remux::land(&mut *state, fmt, pkt, vi, ts);
                         session.media().record(&format!(
                             "ff: seek {}s rv={sr} ms={}",
                             seek_ns / 1_000_000_000,
@@ -9177,6 +9211,11 @@ pub fn demux(
                         // as this seek's A/V. Shutdown already owns an abort.
                         if crate::aq::aq_is_aborted(aq_p) { break }
                         if sr < 0 {
+                            // A missing landing with working transport is a
+                            // file limitation. A new URL cannot repair it.
+                            if bounded && !state.io_failed {
+                                session.media().publish(DemuxEffect::NoteFault(DemuxFault::SeekUnavailable));
+                            }
                             session.media().publish(DemuxEffect::IoFailed);
                             break;
                         }
@@ -9824,6 +9863,45 @@ mod progressive_demux_exit_tests {
         let node = crate::aq::aq_pop(q, &mut eof);
         assert!(node.is_null());
         eof != 0
+    }
+
+    #[test]
+    fn remux_renegotiated_range_is_bounded_even_while_waiting_for_headers() {
+        use std::{net::TcpListener, time::{Duration, Instant}};
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() || !range_io::available() { return }
+        struct LocalOnly;
+        impl range_io::UrlAuthorizer for LocalOnly {
+            fn allows(url: &str) -> bool { url.starts_with("http://127.0.0.1:") }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/seek", listener.local_addr().unwrap());
+        // Keep the connection open but return no headers. The curl source is
+        // the one that handles the new target after a change of scheme.
+        let (done, rx) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(2) {
+                if let Ok((_client, _)) = listener.accept() {
+                    let _ = rx.recv_timeout(Duration::from_millis(850));
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            false
+        });
+        let mut aq = crate::aq::aq_new(1024);
+        let factory = range_io::AuthorizingRangeFactory::<LocalOnly>::new();
+        let start = Instant::now();
+        let until = start + Duration::from_millis(150);
+        let result = open_curl_hop(&factory, &url, 679_162, &mut *aq, Some(until));
+        let elapsed = start.elapsed();
+        let _ = done.send(());
+        crate::aq::aq_destroy(&mut *aq);
+        assert!(peer.join().unwrap());
+        assert!(elapsed < Duration::from_millis(550), "range hop waited {elapsed:?} past {until:?}");
+        assert!(matches!(result, Err(range_io::OpenErr::Deadline | range_io::OpenErr::Stopped)));
     }
 
     #[test]

@@ -1338,3 +1338,4 @@ fn next_up_visibility_is_independent_of_manual_and_automatic_advance() {
 }
 
 mod quality;
+mod remux;

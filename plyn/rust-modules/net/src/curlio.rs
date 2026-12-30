@@ -817,6 +817,13 @@ pub trait RangeReader {
     fn read_until(&mut self, dst: &mut [u8], deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint) -> c_int;
     fn seek(&mut self, to: i64) -> bool;
+    /// Suppress speculative playback prefetch during sparse index probes.
+    fn set_seeking(&mut self, _seeking: bool) {}
+    /// Buffered readers reposition locally. Readers that dial on seek
+    /// override this to bound the blocking header exchange too.
+    fn seek_until(&mut self, to: i64, deadline: Option<std::time::Instant>) -> bool {
+        deadline.is_none_or(|at| std::time::Instant::now() < at) && self.seek(to)
+    }
     fn reopen_until(&mut self, url: &str, deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint) -> Result<(), OpenErr>;
     fn size(&self) -> i64;
@@ -837,6 +844,13 @@ pub trait RangeFactory: Send + Sync {
     fn reserve_open(&self) -> Result<OpenReservation, OpenErr>;
     fn open_reserved(&self, url: &str, at: i64, reservation: OpenReservation)
         -> Result<Box<dyn RangeReader>, OpenErr>;
+    /// A redirect during a bounded seek inherits the absolute deadline.
+    /// No fallback to a blocking open if this reader cannot enforce it.
+    fn open_reserved_until(&self, _url: &str, _at: i64, _reservation: OpenReservation,
+        _until: std::time::Instant, _checkpoint: &mut dyn Checkpoint)
+        -> Result<Box<dyn RangeReader>, OpenErr> {
+        Err(OpenErr::Local)
+    }
     /// Open at byte zero and confine this reader's requests, including reopens and seeks, to `origin`.
     fn open_reserved_on_origin(&self, url: &str, origin: &Origin, reservation: OpenReservation,
         deadline: Option<std::time::Instant>, checkpoint: &mut dyn Checkpoint)
@@ -858,6 +872,12 @@ impl<A: UrlAuthorizer + Send + Sync + 'static> RangeFactory for AuthorizingRange
     fn open_reserved(&self, url: &str, at: i64, reservation: OpenReservation)
         -> Result<Box<dyn RangeReader>, OpenErr> {
         CurlSource::<A>::open_reserved(url, at, reservation).map(|reader| reader as Box<dyn RangeReader>)
+    }
+    fn open_reserved_until(&self, url: &str, at: i64, reservation: OpenReservation,
+        until: std::time::Instant, checkpoint: &mut dyn Checkpoint)
+        -> Result<Box<dyn RangeReader>, OpenErr> {
+        CurlSource::<A>::open_reserved_checked(url, at, reservation, Some(until), checkpoint)
+            .map(|reader| reader as Box<dyn RangeReader>)
     }
     fn open_reserved_on_origin(&self, url: &str, origin: &Origin, reservation: OpenReservation,
         deadline: Option<std::time::Instant>, checkpoint: &mut dyn Checkpoint)
@@ -2107,6 +2127,9 @@ impl<A: UrlAuthorizer> CurlSource<A> {
     /// answered with a brand-new connection the main thread's join is already waiting behind — the
     /// same invariant `ff.rs`'s `seek_cb` carries for the socket source, and for the same reason.
     pub fn seek(&mut self, to: i64) -> bool {
+        self.seek_before(to, None)
+    }
+    fn seek_before(&mut self, to: i64, deadline: Option<std::time::Instant>) -> bool {
         if self.abort.is_set() || self.poisoned {
             if self.poisoned && !self.abort.is_set() {
                 self.note_reopen_refused(to, "the source refuses ranges");
@@ -2120,7 +2143,11 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         // away from it); the line says so, with the cause, so the log shows whether the heal was
         // tried and how it ended. Any other seek keeps the one line it always had.
         let after = self.failure.filter(|_| self.heal_pending).map(|f| f.rc);
-        match self.start(to) {
+        let opened = match deadline {
+            None => self.start(to),
+            Some(_) => self.start_until(to, deadline),
+        };
+        match opened {
             Ok(()) => {
                 if let Some(rc) = after {
                     plx_base::eventlog::log(&format!(
@@ -2556,6 +2583,9 @@ impl<A: UrlAuthorizer> RangeReader for CurlSource<A> {
         CurlSource::<A>::read_until(self, dst, deadline, checkpoint)
     }
     fn seek(&mut self, to: i64) -> bool { CurlSource::<A>::seek(self, to) }
+    fn seek_until(&mut self, to:i64, deadline:Option<std::time::Instant>) -> bool {
+        self.seek_before(to,deadline)
+    }
     fn reopen_until(&mut self, url: &str, deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint) -> Result<(), OpenErr> {
         CurlSource::<A>::reopen_until(self, url, deadline, checkpoint)

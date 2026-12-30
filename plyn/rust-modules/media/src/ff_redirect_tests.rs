@@ -305,6 +305,7 @@ fn a_seek_reopen_follows_a_relative_302_and_keeps_its_range() {
         parked_at_end: false,
         body_silence: super::test_support::fixture_body_silence(),
         heal: HealBudget::default(),
+        seek_limit: None,
     };
     let at = seek_cb(&mut state as *mut AvioState as *mut c_void, 2, SEEK_SET);
     let kept_path = match &state.src {

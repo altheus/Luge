@@ -180,6 +180,7 @@ fn demux_exit_class(fault: DemuxFault) -> DemuxExitClass {
         DemuxFault::ReceiverPackRefused => DemuxExitClass::ReceiverPackRefused,
         DemuxFault::ReceiverLeaseRefused => DemuxExitClass::ReceiverLeaseRefused,
         DemuxFault::ReceiverSeamUnavailable => DemuxExitClass::ReceiverSeamUnavailable,
+        DemuxFault::SeekUnavailable => DemuxExitClass::SeekUnavailable,
         DemuxFault::Other => DemuxExitClass::Other,
     }
 }

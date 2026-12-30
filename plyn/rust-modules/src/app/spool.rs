@@ -513,6 +513,12 @@ impl Report {
         if self.failed {
             return out;
         }
+        // An unavailable seek never confirms a new clock. Report the last
+        // picture and leave without invoking a connection renewal.
+        if let Some((Failure::Position, message)) = &seen.failure {
+            out.extend(self.fail(Failure::Position, message.clone(), false, None));
+            return out;
+        }
         if self.started && seen.unconfirmed_seek && (seen.reopen || seen.failure.is_some()) {
             if let Some(target) = seen.at_ms {
                 self.at_ms = target;
@@ -1335,7 +1341,13 @@ impl Spool {
             failure: if plx_media::route::forced_passthrough_refused(ps) {
                 Some((Failure::Passthrough, "eARC passthrough unavailable.".into()))
             } else {
-                plx_media::route::failure(ps).map(|f| (why(f.kind()), f.shape().readout.to_owned()))
+                plx_media::route::failure(ps).map(|f| {
+                    use plx_telemetry::telemetry::classes::DemuxExitClass;
+                    let exit = ps.attempt_view().facts().demux_exit;
+                    if exit == Some(DemuxExitClass::SeekUnavailable.latch()) {
+                        (Failure::Position, "Couldn’t find that position in this file.".into())
+                    } else { (why(f.kind()), f.shape().readout.to_owned()) }
+                })
             },
             link_refused: plx_media::spool::link_refused() || plx_media::spool::subtitle_refused(),
         };
@@ -1890,6 +1902,17 @@ mod tests {
                 assert_eq!(report.at_ms, expected);
             }
         }
+    }
+
+    #[test]
+    fn invalid_remux_seek_preserves_the_last_confirmed_picture() {
+        let mut report = Report::new(&order());
+        report.frame(0, &playing(7_000));
+        let bad = Seen { failure: Some((Failure::Position, "position".into())),
+            unconfirmed_seek: true, ..playing(99_000) };
+        assert!(matches!(&report.frame(1, &bad)[..],
+            [Event::Failed { at_ms: 7_000, why: Failure::Position, .. }]));
+        assert!(report.frame(2, &bad).is_empty());
     }
 
     #[test]
