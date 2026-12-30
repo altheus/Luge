@@ -1816,6 +1816,23 @@ mod curl_cut_reopen_tests {
     }
 
     #[test]
+    fn remux_sparse_failed_range_reopen_is_a_transport_failure() {
+        let mut aq = crate::aq::aq_new(1 << 16);
+        let (curl, recorded) = CuttingCurl::new(b"ABCDEFGH", 4);
+        // The size came from the initial response. This simulated source
+        // rejects a later in-bounds request, as when a connection expires.
+        let mut state = make_avio(super::Src::Curl(Box::new(curl)), 64, 4, &mut *aq);
+        state.seek_limit = Some(super::remux::Limit::new(0));
+        let opaque = std::ptr::addr_of_mut!(state).cast();
+        assert_eq!(super::seek_cb(opaque, 32, super::SEEK_SET), -1);
+        assert!(state.io_failed);
+        assert_eq!(super::seek_cb(opaque, 2, super::SEEK_SET), 2);
+        assert!(!state.io_failed);
+        assert_eq!(*recorded.lock().unwrap(), vec![32, 2]);
+        crate::aq::aq_destroy(&mut *aq);
+    }
+
+    #[test]
     fn may_heal_at_offset_allows_sized_direct_play_curl_sources() {
         let mut aq = crate::aq::aq_new(1 << 16);
         let (curl, _) = CuttingCurl::new(b"ABCDEFGH", 4);
@@ -1996,7 +2013,13 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 Src::Idle => return AVERROR_EOF,
             };
             if s.seek_limit.as_ref().is_some_and(|budget| std::time::Instant::now() >= budget.until) {
-                return AVERROR_EOF
+                // A deadline while waiting on transport is not a malformed
+                // cue. Leave an interrupted connection eligible for renewal.
+                if r < 0 && !crate::aq::aq_is_aborted(s.aq) {
+                    s.io_failed = true;
+                    return AVERROR_IO;
+                }
+                return AVERROR_EOF;
             }
             let wake =
                 if r == plx_net::stream::HTTP_READ_DEADLINE || r == range_io::READ_DEADLINE {
@@ -2298,6 +2321,9 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
             reopen_began.elapsed().as_millis()
         ));
         if !ok {
+            if s.seek_limit.is_some() && !crate::aq::aq_is_aborted(aq) {
+                s.io_failed = true;
+            }
             return -1;
         }
         s.off = target;

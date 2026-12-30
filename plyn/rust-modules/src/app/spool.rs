@@ -541,7 +541,10 @@ impl Report {
             return out;
         }
         // Before the first picture the place is the one the order asked for.
-        if let Some(at) = seen.at_ms.filter(|_| self.started || seen.picture) {
+        // The Feed readout deliberately carries intent while landing. Use
+        // it for an explicit link retry above, but never for periodic
+        // progress, a Position failure or Back before a picture confirms it.
+        if let Some(at) = seen.at_ms.filter(|_| !seen.unconfirmed_seek && (self.started || seen.picture)) {
             self.at_ms = at;
         }
         if (seen.link_refused || seen.node_lost) && self.link.is_none() {
@@ -1901,6 +1904,34 @@ mod tests {
                 assert!(report.frame(3, &failed).is_empty());
                 assert_eq!(report.at_ms, expected);
             }
+        }
+    }
+
+    #[test]
+    fn pending_seek_ticks_do_not_move_progress_or_close_before_landing() {
+        for target in [0, 99_000, 415_123] {
+            let mut r = Report::new(&order());
+            r.frame(0, &playing(7_000));
+            let jump = Seen {
+                state: Some(State::Buffering), picture: false,
+                unconfirmed_seek: true, ..playing(target)
+            };
+            let updates = r.frame(100, &jump);
+            assert!(matches!(updates.first(), Some(Event::Progress { at_ms: 7_000, state: State::Buffering, .. })));
+            assert_eq!(r.at_ms, 7_000, "Back before the seek completed");
+            let second = jump;
+            r.frame(600, &second);
+            let failure = Seen { failure: Some((Failure::Position, "position".into())), ..second };
+            assert!(matches!(&r.frame(700, &failure)[..],
+                [Event::Failed { at_ms: 7_000, why: Failure::Position, .. }]));
+            assert_eq!(r.at_ms, 7_000);
+
+            let mut r = Report::new(&order());
+            r.frame(0, &playing(7_000));
+            r.frame(100, &Seen { state: Some(State::Buffering), unconfirmed_seek: true, ..playing(target) });
+            let updates = r.frame(600, &playing(target));
+            assert!(matches!(updates.first(), Some(Event::Progress { at_ms, state: State::Playing, .. }) if *at_ms == target));
+            assert_eq!(r.at_ms, target);
         }
     }
 

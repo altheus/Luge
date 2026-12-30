@@ -319,7 +319,12 @@ fn find<'a>(
     let dur =
         i64::try_from(i128::from(duration_us) * i128::from(den) / (1_000_000 * i128::from(num)))
             .ok()?;
-    let close = per_second * 10;
+    // A real key may lie more than ten seconds back. Use the same
+    // tolerance as Feed while retaining short forward walks for dense
+    // streams. Both indexed and recovered keys are re-read for proof.
+    let close = i64::try_from(i128::from(crate::native_executor::SEEK_STALE_BEHIND_NS)
+        * i128::from(den) / (1_000_000_000 * i128::from(num))).ok()?;
+    let walk = per_second * 10;
     let (mut lo, mut hi) = (first, end);
     let mut last = (first, 0i64);
     let mut scale = (end - first, dur);
@@ -327,7 +332,9 @@ fn find<'a>(
     let mut forward = false;
     let mut step = WINDOW as i64;
     let mut earlier = 0;
-    for _ in 0..48 {
+    // Several dozen tiny clusters can fit in a single buffer.
+    // The byte, transport jump and time limits are independent.
+    for _ in 0..128 {
         if lo >= hi {
             break;
         }
@@ -383,7 +390,10 @@ fn find<'a>(
         } else {
             earlier = base;
             lo = e.end;
-            forward = ts - base <= close;
+            // The interval narrowed while we backed up over dependent
+            // frames. Once at an earlier key or the lower edge, follow
+            // element lengths to recover any nearer key we jumped over.
+            forward = ts - base <= walk || best.is_some() || lo >= hi;
             step = WINDOW as i64;
             if forward {
                 hi = end;
@@ -576,6 +586,14 @@ pub(super) unsafe fn land(
     let rv = locate(io, fmt, pkt, vi, ts, start);
     if let Src::Curl(cs) = &mut (*io).src {
         cs.set_seeking(false)
+    }
+    // libavformat can reopen while unwinding a timed-out read and clear
+    // io_failed. Keep elapsed time distinct from a responsive file that
+    // ran out of valid keys, probes or byte budget.
+    if rv.is_none() && (*io).seek_limit.as_ref().is_some_and(|s| Instant::now() >= s.until)
+        && !crate::aq::aq_is_aborted((*io).aq)
+    {
+        (*io).io_failed = true;
     }
     (*io).seek_limit = None;
     if rv.is_some() {
