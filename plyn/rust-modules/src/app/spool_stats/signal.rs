@@ -1,6 +1,8 @@
 //! Per-playback observations. The stream clock, decoder and compositor
 //! answer different questions. None establishes physical refresh or film lock.
 
+mod osd;
+
 use super::{About, Diag, PlaybackSession, PlayerAdapter, Row};
 use plx_media::player;
 use plx_media::spool::{SignalDelivery, SignalRate};
@@ -115,6 +117,8 @@ impl Drop for ReadingGuard {
 #[derive(Default)]
 pub(super) struct Panel {
     window: Window,
+    osd: osd::Timing,
+    timing: Option<(Option<(u32,u32)>, Option<i64>, Option<u32>)>,
     feed: Option<Key>,
     busy: bool,
     speed: Option<i32>,
@@ -127,7 +131,9 @@ pub(super) struct Panel {
 impl Panel {
     pub(super) fn clear(&mut self) {
         // A reset invalidates all values, not the limit on new bus calls.
-        *self = Self { polled: self.polled, ..Self::default() };
+        let mut osd = std::mem::take(&mut self.osd);
+        osd.reset();
+        *self = Self { polled: self.polled, osd, ..Self::default() };
     }
     pub(super) fn dirty(&self) -> bool { self.dirty }
 
@@ -136,7 +142,9 @@ impl Panel {
         let wait = wait || player::seek_pending(ps).is_some();
         let value = self.observe(pa.video_signal(), speed, wait);
         if let Some(k) = self.feed.filter(|_| !self.busy) {
-            self.poll(k, Instant::now());
+            let now = Instant::now();
+            self.dirty |= self.osd.poll(now);
+            self.poll(k, now);
         }
         value
     }
@@ -159,13 +167,23 @@ impl Panel {
             self.feed = next;
             self.speed = speed;
         }
+        let timing = v.filter(|_| next.is_some()).map(|f| (f.declared, f.decoder_milli, f.limit));
+        if self.timing != timing {
+            self.osd.reset();
+            self.timing = timing;
+            self.dirty = true;
+        }
         v
     }
 
     pub(super) fn accept(&mut self, k: Key, at: Instant, value: Option<Picture>, current: Key, now: Instant) {
+        let prior = self.sample.and_then(|(_,_,p)| p.rate);
         self.sample = value.filter(|_| k == current &&
             now.checked_duration_since(at).is_some_and(|age| age <= READ_TIMEOUT))
             .map(|p| (k, at, p));
+        if let (Some(a), Some(b)) = (prior, self.sample.and_then(|(_,_,p)| p.rate)) {
+            if a != b { self.osd.reset(); }
+        }
         self.dirty = true;
     }
 
@@ -253,7 +271,9 @@ impl Panel {
             vec![("Sent to LG", rate(declared)), ("Decoder limit", limit), ("Feed PTS", pts),
                  ("Decoder", report), ("Displayed", shown), ("Dropped", lost)],
             picture,
-            vec![("Panel refresh", UNKNOWN.into())],
+            vec![("OSD timing (est.)", active.and_then(|_| self.osd.label(now))
+                        .unwrap_or_else(|| UNKNOWN.into())),
+                 ("Panel refresh", UNKNOWN.into())],
         ]
     }
 }
@@ -262,6 +282,72 @@ impl Panel {
 mod tests {
     use super::*;
     use plx_playback_contract::feed::SignalBusy;
+
+    #[test]
+    fn video_signal_osd_follows_active_session_timing_and_resets_on_pause_or_seek() {
+        let t=Instant::now()+Duration::from_secs(8);
+        let d=Diag::default();
+        for change in 0..10 {
+            let mut panel=Panel::default();
+            let mut v=VideoSignal { epoch:8, revision:1, bound:true, declared:Some((24000,1001)),
+                decoder_milli:Some(23976), ..VideoSignal::default() };
+            let frame=panel.observe(Ok(Some(v)),Some(1000),false);
+            panel.osd=osd::fixture(t);
+            let rows=panel.rows_at(None,frame,&d,t);
+            let read=|rows:Vec<Vec<Row>>| rows.into_iter().flatten().find(|row| row.0=="OSD timing (est.)").unwrap().1;
+            assert_eq!(rows.last().unwrap().last().unwrap().1,UNKNOWN);
+            assert!(read(rows).starts_with("100.0 ±"));
+            let mut speed=Some(1000);
+            let mut wait=false;
+            match change {
+                0=>v.epoch+=1,
+                1=>v.revision+=1,
+                2=>v.declared=Some((24,1)),
+                3=>v.decoder_milli=Some(24000),
+                4=>v.bound=false,
+                5=>speed=Some(500),
+                6=>wait=true,
+                7=>panel.clear(),
+                8=>v.limit=Some(60),
+                _=>{
+                    let mut p=Picture{rate:Some(24.0),..Picture::default()};
+                    panel.accept(key(v),t,Some(p),key(v),t);
+                    p.rate=Some(25.0);
+                    panel.accept(key(v),t,Some(p),key(v),t);
+                }
+            };
+            let frame=panel.observe(Ok(Some(v)),speed,wait);
+            assert_eq!(read(panel.rows_at(None,frame,&d,t)),UNKNOWN,"case {change}");
+            assert!(panel.osd.label(t).is_none());
+        }
+    }
+
+    #[test]
+    fn video_signal_osd_hides_on_contention_and_rechecks_when_observation_returns() {
+        let t=Instant::now()+Duration::from_secs(8);
+        let mut panel=Panel::default();
+        let mut v=VideoSignal { epoch:9,revision:0,bound:true,..VideoSignal::default() };
+        panel.observe(Ok(Some(v)),Some(1000),false);
+        panel.osd=osd::fixture(t);
+        let read=|rows:Vec<Vec<Row>>| rows.into_iter().flatten().find(|row| row.0=="OSD timing (est.)").unwrap().1;
+        let frame=panel.observe(Err(SignalBusy),Some(1000),false);
+        assert_eq!(read(panel.rows_at(None,frame,&Diag::default(),t)),UNKNOWN);
+        v.revision+=1;
+        let frame=panel.observe(Ok(Some(v)),Some(1000),false);
+        assert_eq!(read(panel.rows_at(None,frame,&Diag::default(),t)),UNKNOWN);
+    }
+
+    #[test]
+    fn video_signal_osd_estimate_is_separate_from_panel_refresh_and_unknown_before_sampling() {
+        let t = Instant::now();
+        let mut panel = Panel::default();
+        let v = VideoSignal { epoch: 5, revision: 1, bound: true, ..VideoSignal::default() };
+        let frame = panel.observe(Ok(Some(v)), Some(1000), false);
+        let rows = panel.rows_at(None, frame, &Diag::default(), t);
+        let read = |key| rows.iter().flatten().find(|row| row.0 == key).map(|row| row.1.as_str());
+        assert_eq!(read("OSD timing (est.)"), Some("Unknown"));
+        assert_eq!(read("Panel refresh"), Some("Unknown"));
+    }
 
     #[test]
     fn video_signal_frequent_busy_redraws_preserve_four_seconds_of_displayed_frames() {

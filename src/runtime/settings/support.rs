@@ -179,7 +179,7 @@ impl Editor {
         self.over(Sheet::new(json!({"kind":"read","title":"Signal Information","parts":[
             ["During playback","Open More and turn on Signal Information in the native video player. Turn it off there when you finish.",""],
             ["Video","Compare the file’s frame rate with the stream and the LG decoder. Unknown means there is no current reading.",""],
-            ["Motion","Frame counts and picture settings cannot confirm how often the screen refreshes. This view makes no changes.",""]],
+            ["Motion","OSD timing estimates the graphics layer rate. It cannot confirm panel refresh or frame repeats. This view makes no changes.",""]],
             "buttons":[button("Done")]}), vec![Action::Close]));
     }
 
