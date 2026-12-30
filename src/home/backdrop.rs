@@ -40,6 +40,7 @@ struct Request {
     id: u64,
     since: Instant,
     requested: bool,
+    coalesce: bool,
     cached_at_start: Option<bool>,
     visible: bool,
 }
@@ -66,6 +67,10 @@ impl Backdrop {
     }
 
     pub(super) fn focus(&mut self, url: String, since: Instant) {
+        // A second move inside the dwell interval is usually a held
+        // direction. Let the next horizontal stop choose the cold image.
+        let coalesce = self.request.as_ref().is_some_and(|previous|
+            since.saturating_duration_since(previous.since) < REST);
         self.cancel();
         self.url = url;
         // Freeze at the last drawn blend. Never promote a zero-opacity layer
@@ -77,7 +82,7 @@ impl Backdrop {
         if self.url.is_empty() { self.clear(); return }
         if self.layers.len() == 1 && self.layers[0].url == self.url { return }
         self.request = Some(Request {
-            id: perf::hero_start(since), since, requested: false, cached_at_start: None, visible: false,
+            id: perf::hero_start(since), since, requested: false, coalesce, cached_at_start: None, visible: false,
         });
         if self.layers.len() == 3 {
             self.compact = Some((since, self.layers[1].alpha));
@@ -155,9 +160,14 @@ impl Backdrop {
                     perf::hero_request(req.id, now, cached, extra);
                     req.requested = true;
                 } else {
-                    // Dwell gates the blend only. Repeated draws join the same job.
+                    // Singles and row changes may start immediately. Rapid
+                    // moves can reuse a warm result without fetching each
+                    // intervening image. First paint and reduced motion
+                    // already bypass dwell above.
                     req.cached_at_start.get_or_insert_with(|| ui.art.there(&self.url, W, H, Fit::Home).is_some());
-                    ui.art.get(&self.url, W, H, Fit::Home, now);
+                    if !req.coalesce || band.moving(req.since) {
+                        ui.art.get(&self.url, W, H, Fit::Home, now);
+                    }
                     ui.wake();
                 }
             }
@@ -272,6 +282,21 @@ mod tests {
         assert_eq!(b.layers[0].alpha, 1.0);
         assert!(b.fade.is_none());
         b
+    }
+
+    #[test]
+    fn coalesce_only_rapid_focus_changes_and_keep_the_final_deadline() {
+        let now = Instant::now();
+        let mut b = initial(now);
+        for (t, expected) in [(200,false),(290,true),(370,true),(512,true),(662,false)] {
+            b.focus(t.to_string(),now + ms(t));
+            let next = b.request.as_ref().unwrap();
+            assert_eq!(next.coalesce,expected);
+            assert_eq!(next.since,now + ms(t));
+            assert_eq!(eligibility(next.since,now + ms(t+150), |_| false),Some(Duration::ZERO));
+            assert_eq!(b.layers.len(),1);
+            assert_eq!(b.layers[0].url,"a");
+        }
     }
 
     #[test]
