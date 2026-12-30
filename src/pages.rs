@@ -331,6 +331,9 @@ impl App {
         }
         if let Some(panel) = &mut self.panel {
             let did = panel.key(key, now);
+            // A fast reply can replace this menu while OK is still
+            // held. Wait for a new press before acting on that reply.
+            if key == Key::Ok { self.spent = true; }
             return self.did(did, now);
         }
         // The outstanding push owns Back even when its source (such as
@@ -648,6 +651,27 @@ mod tests {
             assert!(!app.release(now + HELD));
             assert!(app.asked.is_none());
         }
+    }
+
+    #[test]
+    fn held_ok_on_a_menu_action_cannot_accept_the_following_dialog() {
+        let now = Instant::now();
+        let mut app = App::new(Core::fixture());
+        let menu = |revision, title: &str| {
+            let list = serde_json::json!({"revision":revision,"reset":true,"eyebrow":"","title":title,"text":"","at":0,
+                "lines":[{"label":"Confirm","heading":false,"value":"","more":false,"tick":0,
+                    "round":false,"danger":false,"under":""}]});
+            Message::read("panel", String::new(), &list.to_string()).unwrap()
+        };
+        app.take(menu(7, "Remove"), now);
+        assert!(app.key(Key::Ok, now));
+        app.take(Message::Panel(None), now);
+        app.take(menu(8, "Removed from Home"), now);
+        assert!(app.spent(Key::Ok));
+        assert!(!app.spent(Key::Down));
+        assert!(!app.release(now + HELD));
+        assert!(!app.spent(Key::Ok));
+        assert!(app.key(Key::Ok, now + HELD));
     }
 
     #[test]
