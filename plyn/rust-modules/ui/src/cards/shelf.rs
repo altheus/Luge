@@ -49,7 +49,17 @@ pub(super) fn note_focused<H: Host, S: CardSource<H>>(pr: Painter, rect: Rect, i
     crate::card_probe::focused(at.x, at.y, at.w, i, src.len(), src.global(i));
 }
 
+// Only the player shelves opt in. This draw witness never drives layout or a wake.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollFrame {
+    Off,
+    Idle,
+    Moving(u32),
+    Visible(u32),
+}
+
 pub struct Shelf {
+    scroll_frame: std::cell::Cell<ScrollFrame>,
     entry: EntryId,
     /// By value ([`RowStyle`] is `Copy`): a strip's cards may be sized at runtime, by a HUD package.
     style: RowStyle,
@@ -309,7 +319,8 @@ struct WalkKey {
 
 impl Shelf {
     pub const fn new(entry: EntryId, style: RowStyle) -> Self {
-        Self { entry, style, row: CardRow::new(), seen: Seen::Nothing, landed: None, left: false, paging: ShelfPaging::new(), head: 0, anchor: None,
+        Self { scroll_frame: std::cell::Cell::new(ScrollFrame::Off),
+            entry, style, row: CardRow::new(), seen: Seen::Nothing, landed: None, left: false, paging: ShelfPaging::new(), head: 0, anchor: None,
             margin: 0.0, unfocused_label_h: 0.0, dormant: false, slept: false, arriving: false, returning: false, pool: RowPool::new(),
             warm: Warm { last: None, forward: true, walk: None }, landing: Landing::new() }
     }
@@ -729,6 +740,17 @@ impl Shelf {
         }
         let at_rest = if focus.is_some() || !self.row.at_exact_rest() {
             self.row.update(src.len(), focus, &self.style, dt);
+            if self.scroll_frame.get() == ScrollFrame::Idle {
+                if let Some(i) = focus {
+                    // Compare across the spring step only, excluding any landing shift above.
+                    let x = self.scroll();
+                    let target = self.style.rest_scroll(scroll, i, src.len());
+                    let settled = plx_machine::motion::report::settled;
+                    if x != scroll && (!settled(x, target, 0.0) || !settled(x, scroll, 0.0)) {
+                        self.scroll_frame.set(ScrollFrame::Moving(cx.tick.ms));
+                    }
+                }
+            }
             focus.is_none() && self.row.park()
         } else {
             true
@@ -1286,6 +1308,7 @@ impl Shelf {
             a if a < 1.0 => pr.alpha(a),
             _ => pr,
         };
+        self.note_scroll_paint(f.cx.tick.ms, pr, rect);
         let label = focused.then(|| self.focused_label(src, i, at));
         if focused {
             #[cfg(feature = "devtriggers")]
@@ -1369,6 +1392,29 @@ impl Shelf {
             len,
             elem: ElemKind::Card,
         }
+    }
+
+    /// Arm immediately before each tracked tick, even when two turns share a millisecond.
+    pub fn track_focus_scroll(&mut self) {
+        self.scroll_frame.set(ScrollFrame::Idle);
+    }
+
+    /// Called only after the loaded, lifted-out and paint culls.
+    fn note_scroll_paint(&self, now: u32, p: Painter, rect: Rect) {
+        if self.scroll_frame.get() != ScrollFrame::Moving(now) || p.opacity() <= 0.0
+            || p.is_recording() || crate::frame::backdrop::discovering()
+        {
+            return;
+        }
+        let visible = p.to_screen(rect).0.intersect(p.clip_rect()).intersect(Rect::FULL);
+        if visible.w > 0.0 && visible.h > 0.0 {
+            self.scroll_frame.set(ScrollFrame::Visible(now));
+        }
+    }
+
+    /// Read after paint with the draw tick. A clock advancing on its own cannot set this.
+    pub fn focus_motion_active(&self, now: u32) -> bool {
+        self.scroll_frame.get() == ScrollFrame::Visible(now)
     }
 
     pub fn scroll(&self) -> f32 {

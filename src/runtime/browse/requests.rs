@@ -71,6 +71,17 @@ impl Requests {
         let mut item = json!({"Id":id,"Name":data["title"],
             "Type":if data["mediaType"] == "series" { "Series" } else { "Movie" },
             "Overview":data["overview"],"CardCaption":caption(&data["year"],&label)});
+        // The caption fallback "Pending" is not evidence that a request exists.
+        let has_status = data["availability"] == "available"
+            || matches!(text(&data["watchlistStatus"]), "needs_review" | "removed")
+            || !text(&data["reason"]).is_empty() || !key(&data["requestId"]).is_empty();
+        if has_status && !label.is_empty() { item["RequestStatus"] = label.into(); }
+        if let Some(rating) = data["voteAverage"].as_f64().or_else(|| data["vote_average"].as_f64()) {
+            item["TmdbRating"] = rating.into();
+        }
+        if let Some(rating) = data["contentRating"].as_str().or_else(|| data["content_rating"].as_str()) {
+            item["ContentRating"] = rating.into();
+        }
         if let Some(year) = data.get("year") { item["ProductionYear"] = year.clone(); }
         for (from,to,size) in [("posterPath","PosterUrl","w342"),("backdropPath","BackdropUrl","w1280")] {
             let path = request_artwork_url(text(&data[from]));
@@ -90,6 +101,7 @@ impl Requests {
         });
         let mut item = self.item(&found);
         item["CardCaption"] = caption(&row["year"], &status).into();
+        item["RequestStatus"] = words(&row["state"], &row["status"]).into();
         item
     }
 
@@ -117,6 +129,7 @@ struct Dialog {
 impl Browse {
     fn draw_requests(&self, p: &Page) -> Result<()> {
         let cards = self.ui.cards(&p.who)?;
+        cards.borrow_mut().begin_badge_page(p.visit);
         let rails = self.state.borrow_mut().requests.rows();
         let mut rows = vec![];
         for (i,rail) in rails.iter().enumerate() {
@@ -132,6 +145,12 @@ impl Browse {
             if !list(&row["cards"]).is_empty() { rows.push(row); }
         }
         self.ui.page("rails", "requests", json!({"rows":rows}));
+        let (this,page) = (self.clone(),p.clone());
+        self.ui.read_card_badges(&p.who,false,move |enabled| {
+            if enabled && this.current(&page) && this.ui.at("rails","requests") {
+                let _ = this.draw_requests(&page);
+            }
+        });
         Ok(())
     }
 

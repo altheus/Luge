@@ -128,6 +128,10 @@ impl std::ops::Deref for Editor {
 #[derive(Clone)]
 enum Action {
     BadgeOptions(&'static str),
+    BadgeField(&'static str),
+    BadgeList(&'static str),
+    BadgeItem(&'static str, String),
+    BadgeSelect(&'static str, String, &'static str),
     Exceptions(Option<String>),
     Picture,
     Close,
@@ -304,6 +308,10 @@ impl Editor {
         use Action::*;
         match action {
             BadgeOptions(key) => self.badge_options(key),
+            BadgeField(field) => self.badge_field(field),
+            BadgeList(key) => self.badge_list(key),
+            BadgeItem(key,id) => self.badge_item(key,&id),
+            BadgeSelect(key,id,field) => self.badge_select(key,&id,field),
             Exceptions(source) => self.exceptions(source),
             Close => self.draw(),
             #[cfg(feature = "player")]

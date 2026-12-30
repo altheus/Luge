@@ -93,5 +93,61 @@ fn ranked_custom_and_technical_badges_follow_profile_order_and_combination_rules
     assert_eq!(rows[2]["position"], "bottom-left");
     cards.badges.custom = json!({"items":{"custom:chart":{"enabled":false},"custom:other":{"enabled":false}}});
     cards.badges.document = json!({"items":{"resolution_hdr_audio":{"enabled":true}}});
-    assert_eq!(cards.card(&item,false,false).unwrap()["mediaBadge"], "4K HDR10 Atmos");
+    assert_eq!(cards.card(&item,false,false).unwrap()["mediaBadge"], "4K HDR Atmos");
+}
+
+#[test]
+fn profile_badges_keep_style_and_metadata_separate_from_watch_status() {
+    let f = fixture::Fixture::new(fixture::viewer());
+    let mut cards = Cards::new(&f.client, &f.client.session().unwrap());
+    let item = catalog_card(&json!({"content_id":"s","type":"series","title":"The Coast",
+        "year":2024,"runtime":55,"networks":["","HBO"],"show_status":"Returning Series",
+        "rating_rt_critic":94,"advisory_age":13,"content_rating":"PG-13",
+        "user_state":{"watched_count":2,"unplayed_count":3},
+        "overlay_summary":{"resolution":"2160p","hdr":"DV","audio":"Atmos","audio_channels":"7.1"}}));
+    assert_eq!(cards.card(&item,false,false).unwrap()["mediaBadge"]["remaining"],3);
+    assert!(cards.card(&item,true,false).unwrap().get("mediaBadge").is_none());
+    cards.badges.enabled = true;
+    cards.badges.document = json!({"version":2,"preset":"square","style":{
+        "size":0.75,"shape":"pill","fontWeight":"regular","background":"#00000000","uppercase":false},
+        "order":["resolution_hdr_audio","audio_channels","show_status","runtime","network","rating_rt","content_rating","advisory_age"],
+        "items":{"resolution_hdr_audio":{"enabled":true},"audio_channels":{"enabled":true},
+        "show_status":{"enabled":true,"position":"top-right"},"runtime":{"enabled":true},
+        "network":{"enabled":true},"rating_rt":{"enabled":true},"advisory_age":{"enabled":true},"content_rating":{"enabled":true}}});
+    let doc = cards.card(&item,false,false).unwrap();
+    let _: Card = serde_json::from_value(doc.clone()).unwrap();
+    let badges = doc["mediaBadge"]["items"].as_array().unwrap();
+    assert_eq!(badges.iter().map(|r| text(&r["label"])).collect::<Vec<_>>(),
+        ["4K DV Atmos","7.1","Returning","55m","HBO","RT 94%","PG-13","13+"]);
+    assert_eq!(badges[0]["style"]["size"],0.75);
+    assert_eq!(badges[0]["style"]["background"],"#00000000");
+    assert_eq!(badges[2]["position"],"right-edge");
+    assert_eq!(badges[4]["position"],"bottom-right");
+    assert_eq!(doc["mediaBadge"]["remaining"],3);
+}
+
+#[test]
+fn compact_format_keeps_raw_image_keys_and_sparse_custom_overrides() {
+    let f = fixture::Fixture::new(fixture::viewer());
+    let mut cards = Cards::new(&f.client, &f.client.session().unwrap());
+    cards.badges.enabled = true;
+    cards.badges.images.insert("listed".to_owned(),"local-image".to_owned());
+    cards.badges.document = json!({"preset":"minimal","items":{
+        "resolution_hdr_audio":{"enabled":true,"valueImages":{"2160p DV HDR10 TrueHD Atmos":"listed"}},
+        "rating_tmdb":{"enabled":true}}});
+    cards.badges.definitions = json!([{"id":"custom:chart","name":"Rank","label_mode":"rank",
+        "label":"Chart","default_enabled":true,"default_accent":"#ffdd00","image":"listed",
+        "value_images":{"7":"listed"}}]);
+    cards.badges.custom = json!({"items":{"custom:chart":{"image":null,"accentColor":null}}});
+    let item = catalog_card(&json!({"content_id":"m","type":"movie","title":"Test","rating_tmdb":7.35,
+        "overlay_summary":{"resolution":"2160p","hdr":"DV HDR10","audio":"TrueHD Atmos"},
+        "custom_overlays":[{"id":"custom:chart","rank":7}]}));
+    let doc = cards.card(&item,false,false).unwrap();
+    let rows = doc["mediaBadge"].as_array().unwrap();
+    assert_eq!(rows[0]["label"],"4K DV TrueHD Atmos");
+    assert_eq!(rows[0]["replacement"],"local-image");
+    assert_eq!(rows[0]["second"],"TrueHD Atmos");
+    assert_eq!(rows[1]["label"],"TMDB 7.4");
+    assert!(rows[2]["image"].is_null() && rows[2]["accentColor"].is_null());
+    assert_eq!(rows[2]["replacement"],"local-image");
 }

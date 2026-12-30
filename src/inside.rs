@@ -86,8 +86,9 @@ impl Pages for Inside {
     fn player_displaced(&mut self, count: u32) { crate::perf::player_displaced(count) }
     fn player_interrupted(&mut self) { crate::perf::focus_replaced(true) }
     fn player_direction(&mut self, at: Instant) { crate::perf::input(at, true) }
-    fn submitted(&mut self, now: Instant, period: Option<std::time::Duration>, hud: bool) {
-        crate::perf::submitted(now, period, hud);
+    fn submitted_motion(&mut self, now: Instant, period: Option<std::time::Duration>,
+                        hud: bool, focus: bool, picker: bool) {
+        crate::perf::submitted(now, period, hud, focus, picker);
     }
     fn text(&mut self, text: Option<&str>) { self.dirty |= self.app.write(text, Instant::now()) }
     fn tick(&mut self, front: bool) -> bool {

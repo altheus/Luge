@@ -357,7 +357,8 @@ impl Screen for Page {
         let end = key == Key::Down && self.zone == Zone::Cards && did == Did::Nothing;
         if (did == Did::Moved || end) && self.data.more && self.wanted != self.data.cards.len() && self.at / COLUMNS + 4 > self.rows() {
             self.wanted = self.data.cards.len();
-            return Did::Call(Action::new("gridMore"));
+            let fetch = Action::new("gridMore");
+            return if end { Did::Retry(fetch) } else { Did::Call(fetch) };
         }
         did
     }
@@ -398,6 +399,19 @@ impl Screen for Page {
         (self.at, self.word) = (0, 0);
         self.typed()
     }
+    fn renew_front(&mut self, data: Data, now: Instant) -> Did {
+        let owner = self.surface();
+        if self.zone != Zone::Cards || crate::perf::ticket() == 0 {
+            self.renew(data, now);
+            return Did::Nothing;
+        }
+        let previous = self.data.cards.get(self.at).map(|c| c.id.clone());
+        self.renew(data, now);
+        if self.zone != Zone::Cards || self.data.cards.get(self.at).map(|c| &c.id) != previous.as_ref() {
+            crate::perf::target_replaced(owner);
+        }
+        Did::Nothing
+    }
     fn renew(&mut self, data: Data, now: Instant) {
         let Data::Grid(data) = data else { return };
         // A focused card follows its title through a refresh. From the sort and filter
@@ -435,13 +449,16 @@ impl Screen for Page {
         let top = if self.barred { TOP } else { 0.0 };
         clip(0.0, top, 1920.0, 1080.0 - top);
         self.head(ui, up);
+        if !ui.away && self.zone == Zone::Cards { expect_cue() }
         for (n, c) in self.data.cards.iter().enumerate() {
             let (x, y) = (s.x + (n % COLUMNS) as f32 * s.step, s.y + (n / COLUMNS) as f32 * s.row - up);
             // One row more on each side is asked for, so it is there when it comes in.
             if y + s.row < -s.row || y > 1080.0 + s.row { continue }
             if y + s.row < 0.0 || y > 1080.0 { ui.art.ready(c.image.as_deref().unwrap_or(""), s.size.0 as u32, s.size.1 as u32, crate::pictures::Fit::Cover, ui.now); continue }
             spot(x, y, s.size.0, s.size.1 + 80.0, on(Zone::Cards, n));
-            card(ui, on(Zone::Cards, n), c, x, y, s.size, s.grow, !ui.away && self.zone == Zone::Cards && n == self.at);
+            let focused = !ui.away && self.zone == Zone::Cards && n == self.at;
+            if focused { cue(x, y, s.size.0, s.size.1, top, 1080.0) }
+            card(ui, on(Zone::Cards, n), c, x, y, s.size, s.grow, focused);
         }
         unclip();
         let d = &self.data;
@@ -509,7 +526,9 @@ mod tests {
         let now = Instant::now();
         let mut p = Page::new(wall(Look::Browse, 1),true);
         for _ in 0..2 {
-            assert_eq!(p.key(Key::Down,now),Did::Call(Action::new("gridMore")));
+            let retry = p.key(Key::Down, now);
+            assert_eq!(retry, Did::Retry(Action::new("gridMore")));
+            assert!(!retry.moves_focus());
             assert_eq!(p.key(Key::Down,now),Did::Nothing);
             p.renew(Data::Grid(Box::new(wall(Look::Browse,1))),now);
         }

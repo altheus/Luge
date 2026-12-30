@@ -14,9 +14,14 @@ pub(super) struct Badges {
     pub(super) document: Value,
     pub(super) custom: Value,
     pub(super) definitions: Value,
+    pub(super) images: std::collections::HashMap<String, String>,
 }
 
 impl Cards {
+    pub(crate) fn invalidate_badges(&mut self) {
+        let revision = self.badges.revision + 1;
+        self.badges = Badges { revision, visit: self.badges.visit, ..Badges::default() };
+    }
     pub(crate) fn begin_badge_page(&mut self, visit: u64) {
         if self.badges.visit != Some(visit) {
             self.badges = Badges { visit: Some(visit), ..Badges::default() };
@@ -57,6 +62,16 @@ impl Ui {
                 state.document = profile(settings::OVERLAYS).unwrap_or_else(|| config["defaults"].clone());
                 state.custom = profile(settings::CUSTOM).unwrap_or_default();
                 state.definitions = config["custom_overlays"].clone();
+                // Only use references listed by the signed-in server. Never follow
+                // arbitrary image URLs from a profile or the configuration.
+                state.images = config["images"].as_array().into_iter().flatten().take(256)
+                    .filter_map(|image| {
+                        let name = image["ref"].as_str()?;
+                        let hash = name.strip_suffix(".webp")?;
+                        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return None }
+                        let url = super::server_image_url(&who, &format!("/api/v2/overlay-images/{name}"));
+                        (!url.is_empty()).then(|| (name.to_owned(), url))
+                    }).collect();
                 state.enabled = settings::card_overlay_settings(&rows, &config)["enabled"] == true;
                 state.enabled
             } else { false };

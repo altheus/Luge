@@ -35,6 +35,12 @@ pub struct Pill {
     pub taken: bool,
 }
 
+/// Only the inert backing can outlive a dismissed offer.
+pub(super) fn backing(p: Painter, r: Rect) {
+    let ground = theme::scrim_black(0.65);
+    p.rect(r, RADIUS, ground, ground, 0.0);
+}
+
 impl Pill {
     pub fn new(prompt: Prompt, held: bool, alone: bool) -> Pill {
         Pill { prompt, left_us: TIME_US, held, alone, taken: false }
@@ -75,13 +81,17 @@ impl Pill {
     }
 
     pub fn draw(&self, p: Painter, measure: &dyn Measure) {
-        self.draw_focus(p, measure, if self.held { 1.0 } else { 0.0 });
+        self.draw_focus(p, self.rect(measure), if self.held { 1.0 } else { 0.0 });
     }
 
-    pub(super) fn draw_focus(&self, p: Painter, measure: &dyn Measure, focus: f32) {
-        let r = self.rect(measure);
-        let ground = theme::scrim_black(0.65);
-        p.rect(r, RADIUS, ground, ground, 0.0);
+    /// The pointer and remote continue to use rect() and STOP at their fixed endpoints.
+    pub(super) fn paint_rect(&self, measure: &dyn Measure, lift: f32) -> Rect {
+        let y = (FOOT.0 + (FOOT.1 - FOOT.0) * lift).round() - H;
+        Rect { y, ..self.rect(measure) }
+    }
+
+    pub(super) fn draw_focus(&self, p: Painter, r: Rect, focus: f32) {
+        backing(p, r);
         if self.timed() {
             let inside = Rect::new(r.x + EDGE, r.y + EDGE, r.w - 2.0 * EDGE, r.h - 2.0 * EDGE);
             let w = self.filled(inside.w);

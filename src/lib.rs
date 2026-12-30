@@ -209,7 +209,7 @@ pub fn main() {
         frames.push(at.elapsed().as_secs_f64() * 1e3);
         if let Some(f) = save { shot(&f) }
         win.swap();
-        if perf::ticket() != 0 { perf::submitted(Instant::now(), None, false) }
+        if perf::ticket() != 0 { perf::submitted(Instant::now(), None, false, false, false) }
         if let Some(p) = pressed.take() { say(&format!("key answered in {:.1} ms", p.elapsed().as_secs_f64() * 1e3)) }
         if app.mark_home(&mut whole) { say(&format!("Home drawn after {:.0} ms", began.elapsed().as_secs_f64() * 1e3)) }
         // Where the swap doesn't wait for a display.

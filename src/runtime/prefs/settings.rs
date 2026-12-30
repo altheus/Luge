@@ -234,19 +234,34 @@ pub(crate) fn sleep_choice_label(choice: Option<&Value>) -> String {
 }
 
 pub(crate) const TECHNICAL: &[(&str, &str, u64)] = &[
-    ("resolution", "Resolution", 1), ("hdr", "HDR", 1), ("audio", "Audio format", 1),
-    ("availability", "Availability", 29), ("resolution_hdr", "Resolution and HDR", 1),
-    ("resolution_hdr_audio", "Resolution, HDR and audio", 26),
-    ("audio_channels", "Audio channels", 1), ("video_codec", "Video codec", 1),
-    ("container", "Container", 1), ("aspect_ratio", "Aspect ratio", 1),
+    ("resolution", "Resolution", 1), ("hdr", "HDR", 1),
+    ("resolution_hdr", "Resolution and HDR", 1), ("resolution_hdr_audio", "Resolution, HDR and audio", 26),
+    ("audio", "Audio format", 1), ("audio_channels", "Audio channels", 1),
+    ("video_codec", "Video codec", 1), ("container", "Container", 1), ("aspect_ratio", "Aspect ratio", 1),
     ("release_type", "Release type", 1), ("edition", "Edition", 1),
     ("multi_audio", "Multiple languages", 1), ("multi_sub", "Subtitles", 1),
+    ("rating_imdb", "IMDb", 1), ("rating_tmdb", "TMDB", 1),
+    ("rating_rt", "Rotten Tomatoes critics", 1), ("rating_rt_audience", "Rotten Tomatoes audience", 1),
+    ("content_rating", "Content rating", 1), ("advisory_age", "Advisory age", 13),
+    ("year", "Year", 1), ("runtime", "Runtime", 1), ("original_language", "Original language", 1),
+    ("studio", "Studio", 1), ("network", "Network", 1), ("show_status", "Series status", 1),
+    ("request_status", "Request status", 15), ("availability", "Availability", 29),
 ];
+
+pub(crate) fn badge_position(id: &str) -> &'static str {
+    match id {
+        "container" | "release_type" | "edition" | "year" | "runtime" | "original_language" => "bottom-left",
+        "aspect_ratio" | "multi_audio" | "multi_sub" | "content_rating" | "advisory_age" | "studio" | "network" => "bottom-right",
+        "show_status" => "right-edge",
+        id if id.starts_with("rating_") => "left-edge",
+        _ => "top-left",
+    }
+}
 
 pub(crate) fn badge_item<'a>(doc: &'a Value, id: &str) -> &'a Value {
     if doc["items"].is_object() { &doc["items"][id] } else { &doc[id] }
 }
 
 pub(crate) fn badge_on(doc: &Value, id: &str) -> bool {
-    badge_item(doc, id)["enabled"].as_bool().unwrap_or(matches!(id, "resolution" | "hdr" | "audio"))
+    badge_item(doc, id)["enabled"].as_bool().unwrap_or(matches!(id, "resolution" | "hdr" | "audio" | "release_type" | "request_status"))
 }

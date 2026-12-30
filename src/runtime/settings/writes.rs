@@ -45,6 +45,9 @@ impl Editor {
     }
 
     fn refresh(&self, key: &str) {
+        if matches!(key, api::OVERLAY_KEY | api::OVERLAYS | api::CUSTOM) {
+            if let Ok(cards) = self.ui.cards(&self.who) { cards.borrow_mut().invalidate_badges(); }
+        }
         if HOME_ROWS.contains(&key) {
             // Silo recomputes membership and ordering. Never re-sort a page
             // here or change the player's separate Next Up preferences.

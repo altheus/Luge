@@ -34,11 +34,14 @@ impl Page {
         if !self.current() { return }
         let fractions = self.title.borrow().show.as_ref().is_some_and(|show|
             show.seasons.iter().any(|s| s["Availability"].is_string()));
-        if fractions {
-            if let Ok(cards) = self.ui().cards(&self.who) { cards.borrow_mut().want_season_badges(self.visit); }
+        if let Ok(cards) = self.ui().cards(&self.who) {
+            let mut cards = cards.borrow_mut();
+            cards.begin_badge_page(self.visit);
+            if fractions { cards.want_season_badges(self.visit); }
         }
         if let Ok(data) = self.payload() { self.ui().page(self.kind, &self.id, data); }
-        if fractions {
+        // The payload can also have related or franchise posters without seasons.
+        {
             let page = self.clone();
             self.ui().read_card_badges(&self.who, false, move |enabled| {
                 if enabled && page.current() { page.draw(); }

@@ -40,6 +40,7 @@ struct Request {
     id: u64,
     since: Instant,
     requested: bool,
+    cached_at_start: Option<bool>,
     visible: bool,
 }
 
@@ -72,13 +73,13 @@ impl Backdrop {
         self.fade = None;
         self.layers.retain(|l| l.alpha > 0.0);
         self.compact = None;
+        // There is no request to time when the new card has no art.
+        if self.url.is_empty() { self.clear(); return }
         if self.layers.len() == 1 && self.layers[0].url == self.url { return }
         self.request = Some(Request {
-            id: perf::hero_start(since), since, requested: false, visible: false,
+            id: perf::hero_start(since), since, requested: false, cached_at_start: None, visible: false,
         });
-        if self.url.is_empty() {
-            self.clear();
-        } else if self.layers.len() == 3 {
+        if self.layers.len() == 3 {
             self.compact = Some((since, self.layers[1].alpha));
         }
     }
@@ -132,7 +133,7 @@ impl Backdrop {
             || self.ambient.moving(now))
     }
 
-    pub(super) fn draw(&mut self, ui: &mut Ui, band: &Move) {
+    pub(super) fn draw(&mut self, ui: &mut Ui, band: &Move, row_step: bool) {
         let (now, still) = (ui.now, reduced());
         if still {
             if let Some((start, _)) = self.compact { self.compact(start + REST); }
@@ -150,10 +151,16 @@ impl Backdrop {
                 let hold = if still || self.layers.is_empty() { Some(Duration::ZERO) }
                     else { eligibility(req.since, now, |at| band.moving(at)) };
                 if let Some(extra) = hold {
-                    let cached = ui.art.there(&self.url, W, H, Fit::Home).is_some();
+                    let cached = req.cached_at_start.unwrap_or_else(|| ui.art.there(&self.url, W, H, Fit::Home).is_some());
                     perf::hero_request(req.id, now, cached, extra);
                     req.requested = true;
                 } else {
+                    // Hold only the swap while scrolling. Start one load and
+                    // keep the texture resident until this row can be shown.
+                    if row_step {
+                        req.cached_at_start.get_or_insert_with(|| ui.art.there(&self.url, W, H, Fit::Home).is_some());
+                        ui.art.get(&self.url, W, H, Fit::Home, now);
+                    }
                     ui.wake();
                 }
             }
@@ -198,8 +205,8 @@ impl Backdrop {
     }
 }
 
-// Interpolate the worker's average independently of image opacity. Feather
-// the temporary tint back to the existing baked shade at rest.
+// Keep the palette behind the title between swaps. Only the exposed
+// left corner needs paint, since the hero texture is already opaque.
 #[derive(Default)]
 struct Ambient {
     from: [f32; 3],
@@ -214,10 +221,11 @@ impl Ambient {
     }
 
     fn sample(&self, now: Instant) -> ([f32; 3], f32) {
-        let Some(start) = self.start else { return (self.to, 0.0) };
+        let opacity = if self.to == [0.0; 3] { 0.0 } else { 0.32 };
+        let Some(start) = self.start else { return (self.to, opacity) };
         let t = smooth(now.saturating_duration_since(start), WASH);
         let colour = std::array::from_fn(|i| self.from[i] + (self.to[i] - self.from[i]) * t);
-        (colour, (1.0 - t) * (self.strength + (0.32 - self.strength) * t))
+        (colour, self.strength + (opacity - self.strength) * t)
     }
 
     fn go(&mut self, colour: [f32; 3], now: Instant, instant: bool) {
@@ -226,13 +234,18 @@ impl Ambient {
         self.start = (!instant && self.from != colour).then_some(now);
     }
 
+    fn finish(&mut self, now: Instant, still: bool) {
+        if still || !self.moving(now) { self.start = None; }
+    }
+
     fn draw(&mut self, now: Instant, still: bool) {
-        if still || !self.moving(now) { self.start = None; return }
+        self.finish(now, still);
         let ([r, g, b], alpha) = self.sample(now);
+        if alpha <= 0.0 { return }
         let tint = [r, g, b, alpha];
         let clear = [r, g, b, 0.0];
-        plx_gfx::gfx::draw_grad4(0.0, 0.0, 1920.0, H as f32,
-            tint.as_ptr(), tint.as_ptr(), clear.as_ptr(), clear.as_ptr());
+        plx_gfx::gfx::draw_grad4(0.0, 0.0, 1920.0 - W as f32, H as f32,
+            tint.as_ptr(), clear.as_ptr(), clear.as_ptr(), clear.as_ptr());
     }
 }
 
@@ -314,7 +327,7 @@ mod tests {
         b.focus("b".into(), now);
         b.ready(now, false, [1.0; 3]);
         b.advance(now + ms(40), true);
-        b.ambient.draw(now + ms(40), true);
+        b.ambient.finish(now + ms(40), true);
         assert_eq!(b.layers.len(), 1);
         assert_eq!(b.layers[0].url, "b");
         assert!(!b.moving(now + ms(40)));
@@ -328,6 +341,20 @@ mod tests {
         b.ready(now, false, [0.5; 3]);
         b.focus(String::new(), now);
         assert!(b.request.is_none() && b.layers.is_empty());
+    }
+
+    #[test]
+    fn ambient_is_visible_on_first_art_and_remains_after_the_swap() {
+        let now = Instant::now();
+        let mut wash = Ambient::default();
+        wash.go([0.3; 3], now, true);
+        let first = wash.sample(now);
+        assert!(first.1 > 0.0 && !wash.moving(now));
+        wash.go([0.7; 3], now, false);
+        assert_eq!(wash.sample(now), first);
+        let end = wash.sample(now + WASH);
+        assert!(end.1 > 0.0 && !wash.moving(now + WASH));
+        assert_eq!(end, wash.sample(now + ms(1200)));
     }
 
     #[test]

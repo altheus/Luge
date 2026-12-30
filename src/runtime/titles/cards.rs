@@ -279,8 +279,8 @@ impl Cards {
             "id":id, "open":leads(item), "hold":hold, "title":item["Name"], "meta":meta(item, !wide),
             "image":image, "progress":progress, "watched":item["UserData"]["Played"] == true, "hero":hero
         });
-        if title || item["Type"] == "Season" {
-            if let Some(badges) = self.badges.project(item) { card["mediaBadge"] = badges; }
+        if title || item["Type"] == "Season" || id.starts_with("request:") {
+            if let Some(badges) = self.badges.project(item, wide) { card["mediaBadge"] = badges; }
         }
         card
     }

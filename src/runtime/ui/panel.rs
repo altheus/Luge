@@ -37,6 +37,7 @@ impl Ui {
         };
         self.0.panel.replace(Some(shown));
         self.page("panel", "", json!({
+            "action_menu":list["action_menu"] == true,
             "revision":revision, "reset":list["resetFocus"] == true, "at":list["at"].as_i64().unwrap_or(-1),
             "eyebrow":string(&list,"eyebrow"), "title":title, "text":string(&list,"text"), "lines":lines,
         }));

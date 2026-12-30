@@ -586,6 +586,17 @@ impl HudMotion {
         self.play_at = Some(at);
     }
 
+    /// Sample with the same Tick::ms as the draw. Only the focus faces painted
+    /// on this frame count, never an old ramp hidden by a section or scrub.
+    pub fn focus_motion_active(&self, now: u32) -> bool {
+        self.presentation.focus_frame == Some(now)
+    }
+
+    /// A departing HUD only paints its remaining anonymous backings.
+    pub fn departure_visible(&self) -> bool {
+        self.presentation.active && (self.presentation.scrim.is_some() || self.presentation.plate.is_some())
+    }
+
     /// Sample after drawing the visible HUD. Never count dwell or the playback clock.
     pub fn visual_motion_active(&self, now: u32) -> bool {
         let moving = |spring: &PopoverMotion| !spring.held() && !spring.settled();

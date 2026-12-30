@@ -186,7 +186,7 @@ fn preference(key: &str, value: Option<&str>) {
 const STILL: &str = "luge-reduce-motion-v1";
 fn still(value: Option<&str>) {
     let reduced = value == Some("1");
-    crate::draw::STILL.store(reduced, std::sync::atomic::Ordering::Relaxed);
+    crate::draw::set_reduced(reduced);
     plx_base::motion::set_reduced(reduced);
 }
 

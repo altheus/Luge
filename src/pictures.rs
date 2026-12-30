@@ -62,7 +62,7 @@ enum Key {
     Settings,
 }
 enum State {
-    Asked(Reveal),
+    Asked { reveal: Reveal, origin: u64 },
     Failed,
     Ready { tex: u32, w: u32, h: u32, since: Instant, reveal: Reveal, ambient: Option<[f32; 3]> },
 }
@@ -78,6 +78,11 @@ pub struct Picture {
     /// 0..1 since it came.
     pub shown: f32,
 }
+// Keep the worker ticket immutable. A later hero can join even unmeasured work.
+fn reused_ticket(origin: u64, current: u64) -> Option<u64> {
+    (current != 0 && current != origin).then_some(current)
+}
+
 struct Wish {
     key: Key,
     run: u64,
@@ -132,7 +137,7 @@ impl Pictures {
         self.busy = std::mem::take(&mut self.animating);
         for (key, run, made, ambient) in self.done.try_iter().take(PER_FRAME).collect::<Vec<_>>() {
             let Some(e) = self.all.get_mut(&key) else { continue };
-            let State::Asked(reveal) = e.state else { continue };
+            let State::Asked { reveal, .. } = e.state else { continue };
             self.busy = true;
             e.state = made.map_or(State::Failed, |m| {
                 let start = (run != 0).then(Instant::now);
@@ -151,7 +156,7 @@ impl Pictures {
             total -= size(&e);
             if let State::Ready { tex, .. } = e.state { gfx::delete_tex(tex) }
         }
-        self.busy |= self.all.values().any(|e| matches!(e.state, State::Asked(_)));
+        self.busy |= self.all.values().any(|e| matches!(e.state, State::Asked { .. }));
     }
 
     /// Only visual work requested during this draw, never pending I/O.
@@ -166,12 +171,40 @@ impl Pictures {
     /// Cache warming and callers that supply their own opacity.
     pub fn ready(&mut self, url: &str, w: u32, h: u32, fit: Fit, now: Instant) -> Option<Picture> {
         if url.is_empty() { return None }
+        if fit == Fit::Whole {
+            return self.logo(url, w, h, now, Reveal::Immediate)
+        }
         self.ask(Key::Remote(url.to_string(), w, h, fit), now, Reveal::Immediate)
     }
 
     pub fn detail_logo(&mut self, url: &str, w: u32, h: u32, now: Instant) -> Option<Picture> {
         if url.is_empty() { return None }
-        self.ask(Key::Remote(url.to_string(), w, h, Fit::Whole), now, Reveal::Logo)
+        self.logo(url, w, h, now, Reveal::Logo)
+    }
+
+    fn logo(&mut self, url: &str, w: u32, h: u32, now: Instant, reveal: Reveal) -> Option<Picture> {
+        let mut key = Key::Remote(url.to_string(), w, h, Fit::Whole);
+        // Keep a resident detail texture stable. Otherwise borrow Home's texture
+        // directly, with one owner for eviction and one entry in the byte budget.
+        if w == 500 && matches!(h, 120 | 156)
+            && !matches!(self.all.get(&key), Some(Entry { state: State::Ready { .. }, .. })) {
+            // Reuse the lookup string on every frame.
+            if let Key::Remote(_, x, y, _) = &mut key { (*x, *y) = (880, 162) }
+            let home = self.all.get_mut(&key);
+            if let Key::Remote(_, x, y, _) = &mut key { (*x, *y) = (w, h) }
+            if let Some(Entry { state: State::Ready { tex, w: tw, h: th, .. }, used }) = home {
+                *used = self.frame;
+                let scale = (w as f64 / *tw as f64).min(h as f64 / *th as f64);
+                let fit = |v: u32| (v as f64 * scale).round().max(1.0) as f32;
+                let picture = Picture { tex: *tex, w: fit(*tw), h: fit(*th), shown: 1.0 };
+                // A previously queued detail decode must not fade over visible art.
+                if let Some(Entry { state: State::Asked { reveal, .. }, .. }) = self.all.get_mut(&key) {
+                    *reveal = Reveal::Immediate;
+                }
+                return Some(picture)
+            }
+        }
+        self.ask(key, now, reveal)
     }
 
     pub fn settings(&mut self, now: Instant) -> Option<Picture> { self.ask(Key::Settings, now, Reveal::Regular) }
@@ -190,15 +223,21 @@ impl Pictures {
                     }
                     Some(Picture { tex: *tex, w: *w as f32, h: *h as f32, shown })
                 }
-                State::Asked(reveal) => { *reveal = requested; None }
+                State::Asked { reveal, origin } => {
+                    *reveal = requested;
+                    if matches!(key, Key::Remote(_, _, _, Fit::Home)) {
+                        if let Some(id) = reused_ticket(*origin, perf::artwork_ticket()) { perf::hero_reused(id) }
+                    }
+                    None
+                }
                 State::Failed => None,
             };
         }
         self.busy = true;
-        self.all.insert(key.clone(), Entry { state: State::Asked(requested), used: frame });
+        let run = if matches!(key, Key::Remote(_, _, _, Fit::Home)) { perf::artwork_ticket() } else { 0 };
+        self.all.insert(key.clone(), Entry { state: State::Asked { reveal: requested, origin: run }, used: frame });
         {
             let mut list = self.wishes.0.lock().unwrap();
-            let run = if matches!(key, Key::Remote(_, _, _, Fit::Home)) { perf::artwork_ticket() } else { 0 };
             list.push(Wish { key, run, queued: (run != 0).then(Instant::now) });
         }
         self.wishes.1.notify_one();
@@ -347,6 +386,59 @@ fn shaded(mut art: RgbaImage, strength: f32, shade: impl Fn(f32, f32) -> (f32, f
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn logo_cache(now: Instant, w: u32, h: u32) -> Pictures {
+        let mut art = Pictures { all: HashMap::new(), wishes: Arc::default(), done: channel().1, frame: 7, animating: false, busy: false };
+        let state = State::Ready { tex: 9, w, h, since: now, reveal: Reveal::Immediate, ambient: None };
+        art.all.insert(Key::Remote("logo".into(), 880, 162, Fit::Whole), Entry { state, used: 1 });
+        art
+    }
+
+    #[test]
+    fn home_logo_is_borrowed_at_integer_detail_sizes_without_a_second_texture() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 405, 162);
+        for (height, width) in [(120, 300.0), (156, 390.0)] {
+            let p = art.detail_logo("logo", 500, height, now).unwrap();
+            assert_eq!((p.tex, p.w, p.h, p.shown), (9, width, height as f32, 1.0));
+        }
+        assert_eq!(art.all.values().next().unwrap().used, art.frame);
+        assert_eq!(art.held(), (1, 405 * 162 * 4));
+        assert!(art.wishes.0.lock().unwrap().is_empty());
+        assert!(!art.busy && !art.animating());
+        let mut wide = logo_cache(now, 880, 162);
+        let p = wide.ready("logo", 500, 120, Fit::Whole, now).unwrap();
+        assert_eq!((p.w, p.h, p.shown), (500.0, 92.0, 1.0));
+        assert!(wide.detail_logo("other", 500, 120, now).is_none());
+        assert!(wide.detail_logo("logo", 500, 121, now).is_none());
+        assert_eq!(wide.wishes.0.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn late_home_hit_settles_pending_detail_and_existing_detail_wins() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 405, 162);
+        let key = Key::Remote("logo".into(), 500, 120, Fit::Whole);
+        let state = State::Asked { reveal: Reveal::Logo, origin: 0 };
+        art.all.insert(key.clone(), Entry { state, used: 6 });
+        assert_eq!(art.detail_logo("logo", 500, 120, now).unwrap().tex, 9);
+        let State::Asked { reveal, .. } = art.all[&key].state else { panic!() };
+        assert!(reveal == Reveal::Immediate);
+        art.all.get_mut(&key).unwrap().state = State::Ready { tex: 4, w: 300, h: 120, since: now, reveal, ambient: None };
+        let p = art.detail_logo("logo", 500, 120, now).unwrap();
+        assert_eq!((p.tex, p.shown), (4, 1.0));
+        assert!(art.wishes.0.lock().unwrap().is_empty());
+        assert!(!art.animating());
+    }
+
+    #[test]
+    fn returning_to_an_inflight_hero_reports_only_a_different_active_ticket() {
+        assert_eq!(reused_ticket(7, 7), None);
+        assert_eq!(reused_ticket(7, 0), None);
+        assert_eq!(reused_ticket(0, 0), None);
+        assert_eq!(reused_ticket(0, 9), Some(9));
+        assert_eq!(reused_ticket(7, 9), Some(9));
+    }
+
     #[test]
     fn new_art_eases_out_and_detail_logos_ease_both_ways() {
         let ms = Duration::from_millis;

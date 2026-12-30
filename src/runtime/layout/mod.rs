@@ -199,12 +199,21 @@ impl Layout {
                     busy = data["busy"] == true;
                     if let Some(releases) = data.get_mut("cards").and_then(Value::as_array_mut) {
                         let Ok(cards) = self.ui.cards(who) else { return };
+                        cards.borrow_mut().begin_badge_page(self.ui.visit());
                         for release in releases {
                             let Ok(card) = cards.borrow_mut().card(&release["card"], false, false) else { return };
                             release["card"] = card;
                         }
                     }
                     self.ui.page(page.name(), "", data);
+                    if matches!(page, Page::Calendar) {
+                        let (layout, viewer) = (self.clone(), owner.clone());
+                        self.ui.read_card_badges(who, false, move |enabled| {
+                            if enabled && layout.ui.open().0 == "calendar" {
+                                layout.dispatch(Page::Calendar, &viewer, json!({"op":"badgesReady"}));
+                            }
+                        });
+                    }
                 }
                 Some("notice") => {
                     if let Some(words) = effect["words"].as_str() { self.ui.notice(words) }

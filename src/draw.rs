@@ -97,36 +97,52 @@ pub fn ease(t: f32) -> f32 { 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3) }
 /// even on a frame that was skipped by the compositor.
 #[derive(Clone, Copy)]
 pub struct Move {
-    from: f32, pub to: f32, since: Option<Instant>, took: Duration, curve: Curve,
+    from: f32, pub to: f32, since: Option<Instant>, took: Duration, settle: Duration, curve: Curve, epoch: u32,
 }
 #[derive(Clone, Copy)]
-enum Curve { Out, Smooth, Spring }
+enum Curve { Out, Smooth, Spring(f32) }
 impl Curve {
     fn sample(self, t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0);
         match self {
             Self::Out => ease(t),
             Self::Smooth => t * t * (3.0 - 2.0 * t),
-            // Unit step of a critically damped spring, normalised so the
-            // last whole pixel arrives within the response window.
-            Self::Spring => {
+            // Damped unit step, t in response periods. The response is
+            // the natural period, not the end of the animation.
+            Self::Spring(d) => {
                 let x = t * std::f32::consts::TAU;
-                let end = std::f32::consts::TAU;
-                (1.0 - (1.0 + x) * (-x).exp()) / (1.0 - (1.0 + end) * (-end).exp())
+                let q = (1.0 - d * d).sqrt();
+                let (s, c) = (x * q).sin_cos();
+                1.0 - (-d * x).exp() * (c + d * s / q)
             }
         }
     }
+    fn settle(self, response: Duration, distance: f32) -> Duration {
+        let Self::Spring(d) = self else { return response };
+        // Finish only once the remaining envelope cannot move a whole
+        // pixel or contribute a full tint step, including after reversal.
+        let q = (1.0 - d * d).sqrt();
+        let periods = ((distance.abs() * 2.0).max(255.0) / q).ln() / (d * std::f32::consts::TAU);
+        response.mul_f32(periods)
+    }
 }
 
-pub static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub fn reduced() -> bool { STILL.load(std::sync::atomic::Ordering::Relaxed) }
+// An old clock must stay settled after a brief Reduce Motion toggle,
+// even if its control was offscreen the entire time.
+static PREFERENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn epoch() -> u32 { PREFERENCE.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn reduced() -> bool { epoch() & 1 != 0 }
+pub fn set_reduced(value: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = PREFERENCE.try_update(Relaxed, Relaxed, |old|
+        ((old & 1 != 0) != value).then(|| old.wrapping_add(1)));
+}
 
 // A pending lookup, menu dwell or toast needs another opportunity to draw,
 // but it is not an animated frame. Only values sampled during paint count.
 #[derive(Clone, Copy, Default)]
-struct Paint { drawing: bool, wake: bool, motion: bool, focus: bool }
+struct Paint { drawing: bool, wake: bool, motion: bool, focus: bool, clipped: bool }
 thread_local! { static PAINT: std::cell::Cell<Paint> = const { std::cell::Cell::new(Paint {
-    drawing: false, wake: false, motion: false, focus: false
+    drawing: false, wake: false, motion: false, focus: false, clipped: false
 }) }; }
 fn mark(active: bool, focus: bool) {
     PAINT.with(|clock| {
@@ -139,31 +155,68 @@ fn mark(active: bool, focus: bool) {
         }
     })
 }
+// Only the front layer can own a focus sample. Artwork and layers behind
+// it may still be moving. A scrolling control must intersect its real clip.
+pub fn foreground() {
+    PAINT.with(|clock| clock.set(Paint { focus: false, clipped: false, ..clock.get() }))
+}
+pub fn expect_cue() {
+    PAINT.with(|clock| clock.set(Paint { clipped: true, ..clock.get() }))
+}
+pub fn cue(x: f32, y: f32, w: f32, h: f32, top: f32, bottom: f32) {
+    if x < 1920.0 && x + w > 0.0 && y < bottom && y + h > top {
+        PAINT.with(|clock| clock.set(Paint { clipped: false, ..clock.get() }));
+    }
+}
+#[cfg(test)]
+pub fn motion_while(draw: impl FnOnce()) -> (bool, bool) {
+    PAINT.with(|clock| {
+        let prev = clock.replace(Paint { drawing: true, ..Paint::default() });
+        draw();
+        let frame = clock.replace(prev);
+        (frame.motion, frame.focus)
+    })
+}
+
 pub fn another_frame() -> bool { PAINT.with(|clock| clock.get().wake) }
 
 impl Move {
     pub const fn at(v: f32) -> Move {
-        Move { from: v, to: v, since: None, took: Duration::ZERO, curve: Curve::Out }
+        Move { from: v, to: v, since: None, took: Duration::ZERO, settle: Duration::ZERO, curve: Curve::Out, epoch: 0 }
     }
     pub fn go(&mut self, to: f32, ms: u64, now: Instant) { self.target(to, ms, now, Curve::Out) }
     pub fn go_smooth(&mut self, to: f32, ms: u64, now: Instant) { self.target(to, ms, now, Curve::Smooth) }
-    pub fn go_spring(&mut self, to: f32, ms: u64, now: Instant) { self.target(to, ms, now, Curve::Spring) }
+    pub fn go_spring(&mut self, to: f32, response_ms: u64, damping: f32, now: Instant) {
+        debug_assert!(damping > 0.0 && damping < 1.0);
+        self.target(to, response_ms, now, Curve::Spring(damping))
+    }
     fn target(&mut self, to: f32, ms: u64, now: Instant, curve: Curve) {
         if reduced() {
             *self = Self::at(to);
         } else if to != self.to {
-            let from = self.now(now);
+            let from = self.value(now);
             *self = if from == to || ms == 0 { Self::at(to) }
-                else { Move { from, to, since: Some(now), took: Duration::from_millis(ms), curve } };
+                else {
+                    let took = Duration::from_millis(ms);
+                    Move { from, to, since: Some(now), took, curve, settle: curve.settle(took, to - from), epoch: epoch() }
+                };
         }
     }
     pub fn moving(&self, now: Instant) -> bool {
-        !reduced() && self.since.is_some_and(|s| now.saturating_duration_since(s) < self.took)
+        self.since.is_some_and(|s| self.epoch == epoch() && now.saturating_duration_since(s) < self.settle)
     }
     pub fn px(&self, now: Instant) -> f32 { self.now(now).round() }
-    pub fn now(&self, now: Instant) -> f32 {
+    pub fn now(&self, now: Instant) -> f32 { self.sample(now, true) }
+    pub fn decorative(&self, now: Instant) -> f32 { self.sample(now, false) }
+    pub fn sample(&self, now: Instant, focus: bool) -> f32 {
         if !self.moving(now) { return self.to }
-        mark(true, true);
+        mark(true, focus);
+        self.interpolate(now)
+    }
+    fn value(&self, now: Instant) -> f32 {
+        if self.moving(now) { self.interpolate(now) } else { self.to }
+    }
+    fn interpolate(&self, now: Instant) -> f32 {
         let t = now.saturating_duration_since(self.since.unwrap()).as_secs_f32() / self.took.as_secs_f32();
         self.from + (self.to - self.from) * self.curve.sample(t)
     }
@@ -189,17 +242,18 @@ impl Lifts {
         let (_, lift, seen) = &mut self.active[idx];
         *seen = true;
         lift.go(target, 120, now);
-        lift.now(now)
+        lift.sample(now, on)
     }
 }
 
 impl Ui {
+    pub fn pressed(&self) -> bool { self.lifts.pressed && !self.away }
     pub fn begin_motion(&mut self, pressed: bool) {
         PAINT.with(|clock| clock.set(Paint { drawing: true, ..Paint::default() }));
         self.lifts.pressed = pressed;
         for lift in &mut self.lifts.active { lift.2 = false }
     }
-    pub fn end_motion(&mut self) {
+    pub fn end_motion(&mut self, view: crate::perf::Surface) {
         self.lifts.active.retain(|(_, lift, seen)| *seen && (lift.to != 0.0 || lift.moving(self.now)));
         let frame = PAINT.with(|clock| {
             let mut end = clock.get();
@@ -207,7 +261,7 @@ impl Ui {
             clock.set(end);
             end
         });
-        crate::perf::drawn(frame.motion || self.art.animating(), frame.focus);
+        crate::perf::drawn(view, frame.motion || self.art.animating(), frame.focus, !frame.clipped);
     }
     pub fn animate(&self) { mark(true, true) }
     pub fn animate_art(&self) { mark(true, false) }
@@ -218,9 +272,25 @@ impl Ui {
 mod motion_tests {
     use super::*;
     #[test]
+    fn only_a_visible_destination_on_the_front_layer_counts() {
+        let prior = PAINT.with(|c| c.replace(Paint {drawing: true, ..Paint::default()}));
+        expect_cue();
+        cue(88.0, 1508.0, 352.0, 198.0, 576.0, 1080.0);
+        cue(-352.0, 650.0, 352.0, 198.0, 576.0, 1080.0);
+        cue(88.0, 378.0, 352.0, 198.0, 576.0, 1080.0);
+        assert!(PAINT.with(|c| c.get().clipped));
+        cue(88.0, 1079.0, 352.0, 198.0, 576.0, 1080.0);
+        assert!(!PAINT.with(|c| c.get().clipped));
+        mark(true, true);
+        foreground();
+        let delivered = PAINT.with(|c| c.replace(prior));
+        assert!(delivered.motion && !delivered.focus);
+    }
+
+    #[test]
     fn response_curves_land_and_reversals_keep_position() {
         let zero = Instant::now();
-        for curve in [Curve::Out,Curve::Smooth,Curve::Spring] {
+        for curve in [Curve::Out,Curve::Smooth] {
             assert_eq!(curve.sample(0.0),0.0);
             assert_eq!(curve.sample(1.0),1.0);
             assert!((1..=100).all(|n|curve.sample(n as f32/100.0)>=curve.sample((n-1) as f32/100.0)));
@@ -231,6 +301,26 @@ mod motion_tests {
             v.target(-20.0,120,midway,curve);
             assert_eq!(v.now(midway),old);
             assert_eq!(v.now(midway + Duration::from_millis(120)),-20.0);
+        }
+    }
+    #[test]
+    fn response_is_a_period_and_old_moves_cannot_restart() {
+        let zero = Instant::now();
+        for (ms, damping) in [(220, 0.82), (280, 0.84)] {
+            let at = |n| zero + Duration::from_millis(n);
+            let mut knob = Move::at(0.0);
+            knob.go_spring(100.0, ms, damping, zero);
+            assert_eq!(knob.now(zero), 0.0);
+            assert!(knob.now(at(ms / 2)) > 80.0 && knob.now(at(ms / 2)) < 100.0);
+            assert!(knob.now(at(ms)) > 100.0 && knob.moving(at(ms)));
+            assert_eq!(knob.now(at(2 * ms)), 100.0);
+            let old = knob.now(at(ms / 3));
+            knob.go_spring(0.0, ms, damping, at(ms / 3));
+            assert_eq!(knob.now(at(ms / 3)), old);
+            // Represent two toggles without changing another test's preference.
+            knob.epoch = knob.epoch.wrapping_sub(2);
+            assert!(!knob.moving(at(ms / 2)));
+            assert_eq!(knob.now(at(ms / 2)), 0.0);
         }
     }
     #[test]
@@ -361,7 +451,19 @@ impl Ui {
 
 /// How a card with the focus stands out: how far it grows on each side.
 pub type Grow = (f32, f32);
-/// A card's art, its marks and its two lines. A line without words takes no room of its own.
+
+// A title stays on its own card even on focus. Longer Home names use the hero.
+fn caption(card: &crate::view::Card, x: f32, y: f32, w: f32, on: bool, portrait: bool) {
+    let font = face(22, 600);
+    let name = cut(&card.title, w, font);
+    put(&name, x, y + 21.0, font, white(if on || card.meta.is_empty() { 1.0 } else { 0.78 }));
+    if !portrait && !card.meta.is_empty() {
+        let meta = face(22, 400);
+        put(&cut(&card.meta, w, meta), x, y + 50.0, meta, white(0.7));
+    }
+}
+
+/// A card's art, badges, single-line title and optional metadata.
 pub fn card(ui: &mut Ui, slot: Spot, card: &crate::view::Card, x: f32, top: f32, size: (f32, f32), grow: Grow, on: bool) {
     // Keep a portrait and its initial at the same size as focus moves.
     let portrait = card.open.0 == "grid" && card.open.1.starts_with("person:");
@@ -376,92 +478,16 @@ pub fn card(ui: &mut Ui, slot: Spot, card: &crate::view::Card, x: f32, top: f32,
             let initial = card.title.chars().next().unwrap_or('?').to_uppercase().to_string();
             centred(&initial, x + w / 2.0, top + (h / 2.0).floor() - 24.0, face(40, 600), GREY);
         }
-        put(&cut(&card.title, w, face(27, 600)), x, top + h + 21.0, face(27, 600), white(if on { 1.0 } else { 0.78 }));
-        return;
+    } else {
+        // Lift the artwork only. Reflowing text with each animated pixel
+        // changes line breaks, sizes and even which labels fit on that frame.
+        badges::draw(ui, card.media_badge.as_ref(), x.round(), top.round(), w, h, card.watched);
+        if !card.watched { over(card.progress, false, ax, ay, aw, ah); }
     }
-    if let Some(badges) = &card.media_badge {
-        poster_badges(badges, ax.round(), ay.round(), aw, ah, card.watched);
-    }
-    over(card.progress, card.watched, ax, ay, aw, ah);
-    if card.meta.is_empty() { put(&cut(&card.title, w, face(22, 600)), x, top + h + 22.0, face(22, 600), TEXT); return }
-    put(&cut(&card.title, w, face(27, 600)), x, top + h + 21.0, face(27, 600), white(if on { 1.0 } else { 0.78 }));
-    put(&cut(&card.meta, w, face(24, 400)), x, top + h + 55.0, face(24, 400), white(0.7));
+    caption(card, x, top + h, w, on, portrait);
 }
 
-// Each mark is 32 px tall with a 4 px gap. Prefer a full label on the
-// next row to abbreviating it alongside the check or an opposite badge.
-fn badge_row(slot: usize, first: usize, w: f32, h: f32, natural: f32,
-    used: &[(f32, f32, f32)]) -> Option<(usize, f32, f32)> {
-    let right = matches!(slot, 2 | 4);
-    let mut fallback = None;
-    let limit = if slot >= 3 { 4 } else { 3 };
-    for row in first..limit {
-        let top = match slot {
-            0 => 8.0 + row as f32 * 36.0,
-            1 | 2 => h - 44.0 - row as f32 * 36.0,
-            _ => (h / 2.0).round() - 16.0 + [0.0, -36.0, 36.0, -72.0][row],
-        };
-        if top < 8.0 || top + 44.0 > h { continue }
-        let mut room = w - 16.0;
-        for &(x, y, width) in used {
-            if (top - y).abs() < 36.0 {
-                room = room.min(if right { w - x - width - 12.0 } else { x - 12.0 });
-            }
-        }
-        if room >= natural { return Some((row, top, room)) }
-        if room >= 42.0 && fallback.is_none_or(|(_, _, best)| room > best) {
-            fallback = Some((row, top, room));
-        }
-    }
-    fallback
-}
-
-#[test]
-fn ranked_badges_wrap_around_audio_and_preserve_the_watched_corner() {
-    // At 176 px, Atmos and #7 Chart cannot share the bottom line in either order.
-    let audio = (83.0, 220.0, 85.0);
-    let chart = (8.0, 220.0, 108.0);
-    assert_eq!(badge_row(1, 0, 176., 264., 108., &[audio]), Some((1, 184., 160.)));
-    assert_eq!(badge_row(2, 0, 176., 264., 85., &[chart]), Some((1, 184., 160.)));
-    assert_eq!(badge_row(1, 0, 176., 264., 68., &[audio]), Some((0, 220., 71.)));
-    let check = (140., 8., 28.);
-    assert_eq!(badge_row(0, 0, 176., 264., 145., &[check]), Some((1, 44., 160.)));
-    assert_eq!(badge_row(0, 2, 176., 264., 54., &[check]), Some((2, 80., 160.)));
-    assert_eq!(badge_row(0, 0, 176., 60., 145., &[check]), Some((0, 8., 128.)));
-    assert_eq!(badge_row(1, 0, 176., 60., 108., &[(83., 16., 85.)]), Some((0, 16., 71.)));
-    assert_eq!(badge_row(1, 0, 176., 60., 108., &[(8., 16., 130.)]), None);
-}
-
-// Lay out in rank order. Keep the watched corner and progress bar clear
-// even when opposite edges or centred rails compete for a narrow poster.
-fn poster_badges(badges: &crate::view::MediaBadges, x: f32, y: f32, w: f32, h: f32, watched: bool) {
-    use crate::view::MediaBadges;
-    if w < 62.0 || h < 56.0 { return }
-    let font = face(22, 700);
-    let mut counts = [0; 5];
-    let mut used = Vec::new();
-    if watched { used.push((w - 36.0, 8.0, 28.0)); }
-    let mut draw = |label: &str, position: &str| {
-        let slot = match position {
-            "bottom-left" => 1, "bottom-right" => 2, "left-edge" => 3, "right-edge" => 4, _ => 0,
-        };
-        if label.is_empty() { return }
-        let natural = wide(label, font).ceil() + 16.0;
-        let Some((row, top, room)) = badge_row(slot, counts[slot], w, h, natural, &used) else { return };
-        let label = cut(label, room - 16.0, font);
-        let width = wide(&label, font).ceil() + 16.0;
-        if width > room { return }
-        let left = if matches!(slot, 2 | 4) { w - width - 8.0 } else { 8.0 };
-        used.push((left, top, width));
-        counts[slot] = row + 1;
-        fill(x + left, y + top, width, 32.0, 6.0, faint(rgb(8, 9, 10), 0.90));
-        put(&label, x + left + 8.0, y + top + 3.0, font, TEXT);
-    };
-    match badges {
-        MediaBadges::Single(label) => draw(label, "top-left"),
-        MediaBadges::Positioned(items) => for item in items { draw(&item.label, &item.position); },
-    }
-}
+mod badges;
 
 /// What lies on a card's art: the line of what is seen, or the mark that all is.
 pub fn over(progress: f32, watched: bool, x: f32, y: f32, w: f32, h: f32) {
@@ -473,8 +499,8 @@ pub fn over(progress: f32, watched: bool, x: f32, y: f32, w: f32, h: f32) {
         gfx::rclip_set(None);
     }
     if watched {
-        fill(x + w - 36.0, y + 8.0, 28.0, 28.0, 14.0, white(1.0));
-        centred("✓", x + w - 22.0, y + 9.0, face(22, 900), [0.0, 0.0, 0.0, 1.0]);
+        fill(x + w - 30.0, y + 8.0, 22.0, 22.0, 11.0, white(1.0));
+        centred("✓", x + w - 19.0, y + 6.0, face(22, 900), [0.0, 0.0, 0.0, 1.0]);
     }
 }
 

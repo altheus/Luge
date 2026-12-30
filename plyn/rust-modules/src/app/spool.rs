@@ -67,6 +67,12 @@ pub trait Pages: Send {
     fn measuring(&self) -> bool { false }
     /// After a real window swap returns. The panel's presentation time is unknown.
     fn submitted(&mut self, _now: std::time::Instant, _interval: Option<Duration>, _hud_active: bool) {}
+    /// Keep a focused control's progress separate from longer-lived decoration.
+    /// Hosts implementing just the original callback still receive submissions.
+    fn submitted_motion(&mut self, now: std::time::Instant, interval: Option<Duration>,
+                        active: bool, _focus: bool, _picker: bool) {
+        self.submitted(now, interval, active)
+    }
     /// Discard any partial frame on loss or restoration of visibility.
     fn suspended(&mut self, _hidden: bool) {}
     /// The previously drawn player focus was covered or displaced.

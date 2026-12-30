@@ -12,23 +12,27 @@ const W: f32 = 480.0;
 const MOST: f32 = 560.0;
 const INK: Ink = rgb(17, 18, 20);
 
-pub struct Panel { data: List, on: usize, slide: Move, /** The pointer chose the line: nothing moves under it. */ pointed: bool }
+pub struct Panel { data: List, action_entry: Option<u64>, on: usize, slide: Move, /** The pointer chose the line: nothing moves under it. */ pointed: bool }
 fn under(line: &Line) -> Vec<String> { if line.under.is_empty() { vec![] } else { wrap(&line.under, 420.0, face(22, 400), 2) } }
 fn tall(line: &Line) -> f32 { if line.heading { 50.0 } else { 48.0 + under(line).len() as f32 * 26.0 } }
 impl Panel {
     pub fn new(data: List) -> Panel {
         let on = if data.at >= 0 { data.at as usize } else { 0 };
-        let mut p = Panel { on: 0, slide: Move::at(0.0), pointed: false, data };
+        let action_entry = data.action_menu.then_some(data.revision);
+        let mut p = Panel { action_entry, on: 0, slide: Move::at(0.0), pointed: false, data };
         p.on = p.from(on.min(p.data.lines.len().saturating_sub(1)), 1).or(p.from(0, 1)).unwrap_or(0);
         p.slide = Move::at(p.wanted());
         p
     }
     /// The same list with news, or another in its place.
     pub fn renew(&mut self, data: List, now: Instant) {
-        let same = !data.reset && self.data.title == data.title && self.data.eyebrow == data.eyebrow;
+        let same = !data.reset && self.data.action_menu == data.action_menu && self.data.title == data.title && self.data.eyebrow == data.eyebrow;
         let (on, slide, pointed) = (self.on, self.slide, self.pointed);
         let keep = same && (data.at < 0 || data.at == self.data.at);
+        let entry = self.action_entry;
         *self = Panel::new(data);
+        // Membership arrives as a new revision of the same visible menu.
+        if same && entry.is_some() && self.action_entry.is_some() { self.action_entry = entry }
         if keep { self.on = self.from(on.min(self.data.lines.len().saturating_sub(1)), 1).unwrap_or(self.on); self.slide = slide; self.pointed = pointed; if !pointed { self.slide.go(self.wanted(), 110, now) } }
     }
     /// The next line from `n` on that can have the focus.
@@ -79,10 +83,12 @@ impl Panel {
         let from = y + self.head();
         fill(X + 17.0, from, 446.0, 1.0, 0.0, dim(0.12));
         let (first, last) = (from + 5.0, y + h - 6.0);
+        expect_cue();
         clip(X, first, W, last - first);
         let mut top = from + 9.0 - self.slide.px(ui.now);
         for (n, line) in d.lines.iter().enumerate() {
             let next = top + tall(line);
+            if n == self.on && !line.heading && alpha > 0.0 { cue(X, top, W, tall(line), first, last) }
             if next > first && top < last { if !line.heading { spot(X, top, W, tall(line), (0, n)) } self.line(ui, line, n == self.on, top, alpha) }
             top = next;
         }
@@ -121,10 +127,11 @@ pub struct Overlay {
     menu: Move,
     scrim: Move,
     height: f32,
+    action_entry: Option<u64>,
 }
 impl Overlay {
     pub fn new() -> Self {
-        Self { menu: Move::at(0.0), scrim: Move::at(0.0), height: 0.0 }
+        Self { menu: Move::at(0.0), scrim: Move::at(0.0), height: 0.0, action_entry: None }
     }
 
     fn sample(&mut self, height: Option<f32>, now: Instant) -> (f32, f32) {
@@ -132,11 +139,27 @@ impl Overlay {
         let target = if height.is_some() { 1.0 } else { 0.0 };
         self.menu.go(target, 180, now);
         self.scrim.go(target, 150, now);
-        (self.menu.now(now), self.scrim.now(now))
+        (self.menu.decorative(now), self.scrim.decorative(now))
+    }
+
+    fn presentation(&mut self, height: Option<f32>, entry: Option<u64>, now: Instant) -> (f32, f32) {
+        // Action popovers have no backdrop or animated dismissal. Keep
+        // the independent dimmer and exit for Luge dialogs and pickers.
+        if self.action_entry != entry {
+            *self = Self::new();
+            self.action_entry = entry;
+        }
+        if entry.is_some() {
+            self.height = height.unwrap_or_default();
+            self.menu.go(1.0, 180, now);
+            return (self.menu.decorative(now), 0.0);
+        }
+        self.sample(height, now)
     }
 
     pub fn draw(&mut self, ui: &mut Ui, panel: Option<&Panel>) {
-        let (alpha, shade) = self.sample(panel.map(|p| p.high().round()), ui.now);
+        let entry = panel.and_then(|p| p.action_entry);
+        let (alpha, shade) = self.presentation(panel.map(|p| p.high().round()), entry, ui.now);
         if shade > 0.0 { fill(0.0, 0.0, 1920.0, 1080.0, 0.0, [0.0, 0.0, 0.0, 0.55 * shade]) }
         if panel.is_none() && alpha == 0.0 { return }
         let h = self.height;
@@ -146,8 +169,11 @@ impl Overlay {
         let dx = (W * 0.02 * (1.0 - alpha)).round();
         let dy = (h * 0.02 * (1.0 - alpha)).round();
         let (w, high) = (W - dx * 2.0, h - dy * 2.0);
-        gfx::draw_shadow(X + dx, y + dy + 20.0, w, high, 14.0, 70.0, 0.0, -1.0, [0.0, 0.0, 0.0, 0.55 * a].as_ptr());
-        slope(X + dx, y + dy, w, high, 14.0, faint(rgb(36, 38, 43), a), faint(rgb(23, 25, 29), a), 0.1 * a);
+        // The native popover grows from its top leading edge. Keep
+        // the final text grid and pointer bounds fixed during the lift.
+        let (left, top) = if entry.is_some() { (X, y) } else { (X + dx, y + dy) };
+        gfx::draw_shadow(left, top + 20.0, w, high, 14.0, 70.0, 0.0, -1.0, [0.0, 0.0, 0.0, 0.55 * a].as_ptr());
+        slope(left, top, w, high, 14.0, faint(rgb(36, 38, 43), a), faint(rgb(23, 25, 29), a), 0.1 * a);
         if let Some(p) = panel {
             no_spots();
             p.contents(ui, y, h, a);
@@ -158,6 +184,39 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn menu_and_scrim_request_frames_without_owning_focus_latency() {
+        for entry in [None, Some(1)] {
+            let mut overlay = Overlay::new();
+            let start = Instant::now();
+            let mut draw = |ms| crate::draw::motion_while(|| {
+                overlay.presentation(Some(250.0), entry, start + std::time::Duration::from_millis(ms));
+            });
+            assert_eq!(draw(0), (true, false));
+            assert_eq!(draw(140), (true, false));
+            assert_eq!(draw(180), (false, false));
+        }
+    }
+
+    #[test]
+    fn only_action_menus_skip_the_scrim_and_exit() {
+        let mut overlay = Overlay::new();
+        let start = Instant::now();
+        let ms = |n| start + std::time::Duration::from_millis(n);
+        let mut panel = Panel::new(List { action_menu: true, ..list(0) });
+        let h = Some(250.0);
+        assert_eq!(overlay.presentation(h, panel.action_entry, start), (0.0, 0.0));
+        panel.renew(List { action_menu: true, revision: 2, ..list(0) }, ms(60));
+        let (mid, shade) = overlay.presentation(h, panel.action_entry, ms(60));
+        assert!(mid > 0.0 && mid < 1.0);
+        assert_eq!(shade, 0.0);
+        assert_eq!(overlay.presentation(h, panel.action_entry, ms(180)), (1.0, 0.0));
+        assert_eq!(overlay.presentation(None, None, ms(181)), (0.0, 0.0));
+        assert!(!overlay.menu.moving(ms(181)) && !overlay.scrim.moving(ms(181)));
+        overlay.presentation(h, None, ms(182));
+        assert_eq!(overlay.presentation(h, None, ms(362)), (1.0, 1.0));
+    }
+
     #[test]
     fn overlay_reverses_without_restarting_or_retaining_a_list() {
         let mut overlay = Overlay::new();
@@ -179,7 +238,7 @@ mod tests {
     }
 
     fn line(label: &str, heading: bool) -> Line { Line { label: label.into(), heading, value: String::new(), more: false, tick: 0, round: false, danger: false, under: String::new() } }
-    fn list(at: i32) -> List { List { revision: 1, reset: false, eyebrow: String::new(), title: "t".into(), text: String::new(), at, lines: vec![line("a", false), line("H", true), line("b", false)] } }
+    fn list(at: i32) -> List { List { action_menu: false, revision: 1, reset: false, eyebrow: String::new(), title: "t".into(), text: String::new(), at, lines: vec![line("a", false), line("H", true), line("b", false)] } }
     #[test]
     fn right_opens_submenus_and_left_returns_the_full_revision() {
         let now = Instant::now();

@@ -14,6 +14,80 @@ const BAND: f32 = 596.0;
 const HEAD: f32 = 84.0;
 const BELOW: f32 = 132.0;
 
+// Prefer word boundaries, with UTF-8 character boundaries for unspaced names.
+fn title_line(s: &str, room: f32, measure: impl Fn(&str) -> f32) -> (&str, &str) {
+    let s = s.trim();
+    if measure(s) <= room { return (s, "") }
+    let ends: Vec<_> = s.char_indices().map(|(i, _)| i).collect();
+    let n = ends.partition_point(|&i| measure(&s[..i]) <= room);
+    let at = ends.get(n.saturating_sub(1).max(1)).copied().unwrap_or(s.len());
+    let prefix = &s[..at];
+    let split = if s[at..].starts_with(char::is_whitespace) || prefix.ends_with('-') {
+        at
+    } else {
+        prefix.rfind([' ', '-']).map_or(at, |i| i + 1)
+    };
+    (s[..split].trim_end(), s[split..].trim_start())
+}
+
+#[test]
+fn hero_lines_keep_words_and_split_long_tokens_without_losing_text() {
+    let width = |s: &str| s.chars().count() as f32;
+    assert_eq!(title_line("Harbour Lights", 7., width), ("Harbour", "Lights"));
+    assert_eq!(title_line("The Quiet Harbour", 11., width), ("The Quiet", "Harbour"));
+    assert_eq!(title_line("東京の夜明け", 3., width), ("東京の", "夜明け"));
+    assert_eq!(title_line("Été-à-Paris", 6., width), ("Été-à-", "Paris"));
+    assert_eq!(title_line("  ", 7., width), ("", ""));
+}
+
+struct Heading<'a> {
+    first: &'a str,
+    last: &'a str,
+    font: i32,
+    step: f32,
+}
+
+impl Heading<'_> {
+    fn height(&self) -> f32 {
+        self.step * if self.last.is_empty() { 1.0 } else { 2.0 } + 6.0
+    }
+}
+
+// Use existing title sizes and at most two lines in the existing hero box.
+// Normal names keep the original face. A very long second line gets an ellipsis.
+fn hero_heading(title: &str) -> Heading<'_> {
+    fit_heading(title, |s, px| wide(s, face(px, 900)))
+}
+
+fn fit_heading(title: &str, width: impl Fn(&str, i32) -> f32) -> Heading<'_> {
+    let title = title.trim();
+    for px in [76, 52, 40, 36] {
+        let (first, last) = title_line(title, 880.0, |s| width(s, px));
+        if last.is_empty() || px == 36 || width(last, px) <= 880.0 {
+            let step = (px as f32 * 1.12).round();
+            return Heading { first, last, font: face(px, 900), step };
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn hero_keeps_regular_names_and_fits_long_names_in_two_lines() {
+    let measure = |s: &str, px: i32| s.chars().count() as f32 * px as f32 * 0.53;
+    let short = fit_heading("Harbour Lights", measure);
+    assert_eq!((short.font, short.first, short.last), (face(76, 900), "Harbour Lights", ""));
+    let name = "The Extraordinarily Long and Winding Journey of the Lighthouse Keeper’s Daughter";
+    let longer = fit_heading(name, measure);
+    assert!(longer.height() <= 176.0);
+    assert_eq!(format!("{} {}", longer.first, longer.last), name);
+    assert!([face(40, 900), face(36, 900)].contains(&longer.font));
+    let name = "夜".repeat(160);
+    let unbroken = fit_heading(&name, |s,px| s.chars().count() as f32 * px as f32);
+    assert_eq!(unbroken.font, face(36, 900));
+    assert_eq!(unbroken.first.chars().count(), 24);
+    assert_eq!(unbroken.last.chars().count(), 136);
+}
+
 pub struct Page {
     pub data: Rails,
     row: usize,
@@ -22,6 +96,8 @@ pub struct Page {
     band: Move,
     /// Since when this card has the focus.
     since: Instant,
+    /// Only a true row step can start a hero decode during the row movement.
+    row_step: bool,
     /// The backdrop on the screen, and how much of it.
     back: backdrop::Backdrop,
     /// The pointer chose the card: nothing moves under it.
@@ -40,7 +116,7 @@ fn slide(row: &Row, n: usize) -> f32 {
 impl Page {
     pub fn new(data: Rails, now: Instant) -> Page {
         let rows = data.rows.len();
-        Page { data, row: 0, cols: vec![0; rows], slides: vec![Move::at(0.0); rows], band: Move::at(0.0), since: now, back: backdrop::Backdrop::default(), pointed: false }
+        Page { data, row: 0, cols: vec![0; rows], slides: vec![Move::at(0.0); rows], band: Move::at(0.0), since: now, row_step: false, back: backdrop::Backdrop::default(), pointed: false }
     }
     /// The same place in newer rows, where it still is.
     fn take(&mut self, data: Rails, now: Instant) -> bool {
@@ -80,6 +156,7 @@ impl Page {
         next.back = std::mem::take(&mut self.back);
         let same = self.same_target(&next);
         if !same || next.art_url() != self.art_url() { next.since = now; }
+        else { next.row_step = self.row_step; }
         *self = next;
         same
     }
@@ -106,7 +183,7 @@ impl Page {
             let url = self.art_url().to_owned();
             self.back.focus(url, self.since);
         }
-        self.back.draw(ui, &self.band);
+        self.back.draw(ui, &self.band, self.row_step);
     }
 
     fn focused(&self) -> Option<&crate::view::Hero> {
@@ -116,18 +193,22 @@ impl Page {
     }
 
     fn hero(&mut self, ui: &mut Ui) {
-        let Some(hero) = self.focused().cloned() else { return };
+        let Some(hero) = self.focused() else { return };
         let soft: Ink = faint(rgb(237, 237, 237), 0.75);
-        let title = wrap(&hero.title, 880.0, face(76, 900), 2);
-        let about = wrap(&hero.overview, 780.0, face(27, 400), 2);
+        let about = wrap(&hero.overview, 780.0, face(22, 400), 2);
         let logo = hero.logo.as_deref().unwrap_or("");
         let ready = ui.art.ready(logo, 880, 162, Fit::Whole, ui.now);
-        let head = if ready.is_none() { title.len() as f32 * 85.12 + 6.08 } else { 162.0 };
-        let y = 260.0f32.min(520.0 - head - 12.0 - 30.0 - 12.0 - about.len() as f32 * 36.0);
+        let heading = ready.is_none().then(|| hero_heading(&hero.title));
+        let head = heading.as_ref().map_or(162.0, |h| h.height());
+        let y = 260.0f32.min(520.0 - head - 12.0 - 30.0 - 12.0 - about.len() as f32 * 29.0);
         if let Some(p) = ready {
             picture(p, LEFT, (y + 162.0 - p.h).round(), p.w, p.h, 0.0, 1.0);
-        } else {
-            for (n, line) in title.iter().enumerate() { put(line, LEFT, (y - 4.0 + n as f32 * 85.12).floor(), face(76, 900), TEXT); }
+        } else if let Some(h) = heading {
+            put(h.first, LEFT, y - 4.0, h.font, TEXT);
+            if !h.last.is_empty() {
+                let last = cut(h.last, 880.0, h.font);
+                put(&last, LEFT, y - 4.0 + h.step, h.font, TEXT);
+            }
         }
         let y = (y + head + 12.0).round();
         let mut x = LEFT;
@@ -145,25 +226,27 @@ impl Page {
             ui.icon(Icon::Ring((l.part * 100.0).round() as u8), x, y, 28, 28, white(1.0));
             put(&l.text, x + 36.0, y + 1.0, face(24, 600), white(1.0));
         }
-        for (n, line) in about.iter().enumerate() { put(line, LEFT, y + 43.0 + n as f32 * 36.0, face(27, 400), soft); }
+        for (n, line) in about.iter().enumerate() { put(line, LEFT, y + 43.0 + n as f32 * 29.0, face(22, 400), soft); }
     }
 
     fn rows(&mut self, ui: &mut Ui) {
         let now = ui.now;
         clip(0.0, 576.0, 1920.0, 504.0);
+        if !ui.away { expect_cue() }
         let mut y = BAND - self.band.px(now);
         for (r, row) in self.data.rows.iter().enumerate() {
             let (w, h, step, grow) = shape(row.wide);
             let (top, next) = (y + HEAD, y + HEAD + h + BELOW);
             if next > 560.0 && y < 1080.0 {
                 put(&row.title, LEFT, y - 1.0, face(32, 600), TEXT);
-                let from = LEFT - self.slides[r].px(now);
+                let from = LEFT - self.slides[r].sample(now, r == self.row).round();
                 for n in 0..count(row) {
                     let x = from + n as f32 * step;
                     // One card more on each side is asked for, so it is there when it slides in.
                     if x + w < -step || x > 1920.0 + step { continue }
                     spot(x, top, w, h + 76.0, (r as u8, n));
                     let on = !ui.away && r == self.row && n == self.cols[r];
+                    if on { cue(x, top, w, h, 576.0, 1080.0) }
                     let Some(card) = row.cards.get(n) else {
                         let (gx, gy) = if on { grow } else { (0.0, 0.0) };
                         let (ax, ay, aw, ah) = (x - gx, top - gy, w + 2.0 * gx, h + if row.wide { 1.8 * gy } else { 2.0 * gy });
@@ -185,6 +268,7 @@ impl Page {
 }
 
 impl Screen for Page {
+    fn surface(&self) -> crate::perf::Surface { crate::perf::Surface::Home }
     fn has_rails(&self) -> bool { self.data.rows.iter().any(|row| !row.cards.is_empty()) }
     fn key(&mut self, key: crate::Key, now: Instant) -> Did {
         use crate::Key::*;
@@ -205,6 +289,7 @@ impl Screen for Page {
         }
         let r = self.row;
         self.slides[r].go(slide(&self.data.rows[r], self.cols[r]), 110, now);
+        self.row_step = matches!(key, Up | Down);
         self.band.go(self.top(r), 170, now);
         self.since = now;
         Did::Moved
@@ -212,7 +297,7 @@ impl Screen for Page {
     fn point(&mut self, (r, n): Spot, _: bool, now: Instant) -> Did {
         let r = r as usize;
         if r >= self.cols.len() || n >= count(&self.data.rows[r]) { return Did::Nothing }
-        if (self.row, self.cols[r]) != (r, n) { self.since = now; }
+        if (self.row, self.cols[r]) != (r, n) { self.since = now; self.row_step = false; }
         (self.row, self.cols[r], self.pointed) = (r, n, true);
         Did::Moved
     }
@@ -227,9 +312,10 @@ impl Screen for Page {
     }
     fn renew(&mut self, data: Data, now: Instant) { if let Data::Rails(d) = data { self.take(d, now); } }
     fn renew_front(&mut self, data: Data, now: Instant) -> Did {
+        let owner = self.surface();
         if let Data::Rails(d) = data {
             if !self.take(d, now) {
-                crate::perf::focus_replaced(false);
+                crate::perf::target_replaced(owner);
                 crate::perf::hide_artwork();
             }
         }
@@ -319,6 +405,35 @@ mod tests {
         assert_eq!(slide(&r, 19), slide(&r, 18));
         assert_eq!(slide(&row(3, true), 2), 0.0);
     }
+    #[test]
+    fn only_a_real_row_step_starts_prefetch_during_the_scroll() {
+        let now = Instant::now();
+        let mut p = Page::new(Rails { rows: vec![row(2, true), row(2, false)] }, now);
+        assert!(!p.row_step);
+        assert_eq!(p.key(crate::Key::Down, now), Did::Moved);
+        assert!(p.row_step);
+        assert_eq!(p.key(crate::Key::Down, now), Did::Nothing);
+        assert!(p.row_step);
+        p.key(crate::Key::Right, now);
+        assert!(!p.row_step);
+        p.key(crate::Key::Up, now);
+        assert!(p.row_step);
+        p.point((1, 0), false, now);
+        assert!(!p.row_step);
+    }
+
+    #[test]
+    fn two_downs_before_one_frame_begin_beyond_the_visible_band() {
+        use crate::Key;
+        let now = Instant::now();
+        let mut p = Page::new(Rails { rows: vec![row(2,true),row(2,true),row(2,true)] }, now);
+        assert!(p.key(Key::Down, now).moves_focus());
+        assert!(p.key(Key::Down, now).moves_focus());
+        let y = |at| BAND + HEAD + p.top(p.row) - p.band.px(at);
+        assert!(y(now) >= 1080.0);
+        assert_eq!(y(now + std::time::Duration::from_millis(170)), BAND + HEAD);
+    }
+
     #[test]
     fn keys_move_the_focus_and_each_row_keeps_its_card() {
         let now = Instant::now();

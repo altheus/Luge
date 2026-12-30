@@ -58,6 +58,14 @@ pub struct Page {
 }
 
 fn knob_x(on: bool) -> f32 { if on { 34.0 } else { 4.0 } }
+// One spring sample drives both parts. Bound overshoot to the track's padding.
+fn switch(x: f32, focused: bool, a: f32) -> (f32, Ink) {
+    let x = x.clamp(knob_x(false), knob_x(true));
+    let t = (x - knob_x(false)) / (knob_x(true) - knob_x(false));
+    let off = if focused { [0.0, 0.0, 0.0, 0.26] } else { white(0.18 * a) };
+    let on = faint(GREEN, a);
+    (x.round(), std::array::from_fn(|i| off[i] * (1.0 - t) + on[i] * t))
+}
 fn stops(row: &Setting) -> bool { !row.dim && !matches!(row.kind, Kind::Static | Kind::Note) }
 impl Page {
     pub fn new(data: Settings) -> Page {
@@ -117,7 +125,7 @@ impl Page {
         for (id, m) in &mut self.focus { m.go(if *id == at { 1.0 } else { 0.0 }, 120, now) }
     }
     fn lift(&self, at: At, now: Instant) -> f32 {
-        self.focus.iter().find(|(id, _)| *id == at).map_or(0.0, |(_, m)| m.now(now))
+        self.focus.iter().find(|(id, _)| *id == at).map_or(0.0, |(_, m)| m.sample(now, self.at == at))
     }
     fn show(&mut self, section: usize, now: Instant) {
         if self.section == section { return }
@@ -125,11 +133,11 @@ impl Page {
         self.slide = Move::at(0.0);
         self.focus.retain(|(id, _)| matches!(id, At::Rail(_)));
         self.switches.clear();
-        // Reveal only the live pane. Repeated presses continue the current reveal.
-        if !self.shade.moving(now) {
-            self.shade = Move::at(0.36);
-            self.shade.go(0.0, 200, now);
-        }
+        // Give the new pane its own reveal, starting from the displayed shade.
+        // No previous section content is retained.
+        let shade = if self.shade.moving(now) { self.shade.now(now) } else { 0.36 };
+        self.shade = Move::at(shade);
+        self.shade.go(0.0, 200, now);
     }
     fn rail(&mut self, to: usize, now: Instant) -> Did {
         self.focus(At::Rail(to), now);
@@ -139,10 +147,19 @@ impl Page {
     fn stop(&self) -> usize { if self.section >= ICONS.len() { PLAYBACK + 1 } else { self.section + 1 } }
 }
 impl Screen for Page {
+    fn surface(&self) -> crate::perf::Surface { crate::perf::Surface::Settings }
     fn barred(&self) -> bool { false }
     fn key(&mut self, key: Key, now: Instant) -> Did {
         self.pointed &= key == Key::Ok;
         if let Some(top) = &mut self.top { return top.key(self.data.over.as_ref().unwrap(), key, now) }
+        // OK is a discrete action here. Compress the focused platter immediately
+        // and restore its lift without moving its label or pointer target.
+        if key == Key::Ok && matches!(self.at, At::Pane(_) | At::Rail(0 | OUT)) {
+            if let Some((_, lift)) = self.focus.iter_mut().find(|(id, _)| *id == self.at) {
+                *lift = Move::at(0.0);
+                lift.go(1.0, 120, now);
+            }
+        }
         match (self.at, key) {
             (_, Key::Back) if self.section >= ICONS.len() => self.lead("playback", now),
             (_, Key::Back) => Did::Nothing,
@@ -176,6 +193,23 @@ impl Screen for Page {
         || self.focus.iter().any(|(_, m)| m.moving(now))
         || self.switches.values().any(|m| m.moving(now))
         || self.top.as_ref().is_some_and(|t| t.slide.moving(now)) }
+    fn renew_front(&mut self, data: Data, now: Instant) -> Did {
+        let owner = self.surface();
+        if crate::perf::ticket() == 0 {
+            self.renew(data, now);
+            return Did::Nothing;
+        }
+        let row = self.row().map(|r| r.key.clone());
+        let over = self.data.over.as_ref().map(|o| title(o).to_owned());
+        let at = self.top.as_ref().map(|t| t.on);
+        self.renew(data, now);
+        if self.row().map(|r| &r.key) != row.as_ref()
+            || self.data.over.as_ref().map(title) != over.as_deref()
+            || self.top.as_ref().map(|t| t.on) != at {
+            crate::perf::target_replaced(owner);
+        }
+        Did::Nothing
+    }
     fn renew(&mut self, data: Data, now: Instant) {
         let Data::Settings(data) = data else { return };
         let was = self.row().map(|r| r.key.clone());
@@ -190,7 +224,7 @@ impl Screen for Page {
             for row in data.sections[section].groups.iter().flat_map(|g| &g.rows).filter(|r| r.kind == Kind::Toggle) {
                 let Some(old) = self.rows().find(|r| r.kind == Kind::Toggle && r.key == row.key) else { continue };
                 let mut knob = self.switches.get(&row.key).copied().unwrap_or_else(|| Move::at(knob_x(old.on)));
-                if knob.to != knob_x(row.on) { knob.go_spring(knob_x(row.on), 220, now) }
+                if knob.to != knob_x(row.on) { knob.go_spring(knob_x(row.on), 220, 0.82, now) }
                 if knob.moving(now) { active.insert(row.key.clone(), knob); }
             }
             self.switches = active;
@@ -209,12 +243,14 @@ impl Screen for Page {
         if ground.is_none_or(|p| p.shown < 1.0) { fill(0.0, 0.0, 1920.0, 1080.0, 0.0, DARK) }
         if let Some(p) = ground { picture(p, 0.0, 0.0, p.w, p.h, 0.0, p.shown) }
         self.draw_rail(ui, away);
+        if !away && matches!(self.at, At::Pane(_)) { expect_cue() }
         self.draw_pane(ui, away);
-        let shade = self.shade.now(ui.now);
+        let shade = self.shade.decorative(ui.now);
         if shade > 0.0 { fill(600.0, 0.0, 1320.0, if ui.notice { FOOT } else { 1080.0 }, 0.0, faint(DARK, shade)) }
         if let (Some(top), Some(over)) = (&mut self.top, &self.data.over) {
             fill(0.0, 0.0, 1920.0, 1080.0, 0.0, [0.0, 0.0, 0.0, 0.88]);
             no_spots();
+            foreground();
             top.draw(ui, over);
         }
     }
@@ -272,7 +308,7 @@ impl Page {
         put(&part.blurb, LEFT + 80.0, 97.0, face(22, 400), SOFT);
         // What has the focus stands out to the sides.
         clip(LEFT - 26.0, TOP, self.wide() + 52.0, FOOT - TOP);
-        let by = self.slide.px(ui.now);
+        let by = self.slide.sample(ui.now, matches!(self.at, At::Pane(_))).round();
         // During a slide the clip follows the motion. At rest leave only complete
         // lines, controls and their pointer targets between the two fixed bars.
         let visible = |y: f32, h: f32| by != self.slide.to || (y >= TOP && y + h <= FOOT);
@@ -290,7 +326,9 @@ impl Page {
                 Part::Row(n, row) => if y > TOP - ROOM && visible(y, ROOM) {
                     if stops(row) { spot(LEFT, y, self.wide(), ROOM, (ROW, n)) }
                     let lift = if away { 0.0 } else { self.lift(At::Pane(n), ui.now) };
-                    self.draw_row(ui, row, y, !away && self.at == At::Pane(n), lift)
+                    let focused = !away && self.at == At::Pane(n);
+                    if focused { cue(LEFT, y, self.wide(), ROOM, TOP, FOOT) }
+                    self.draw_row(ui, row, y, focused, lift)
                 },
             }
         }
@@ -315,8 +353,9 @@ impl Page {
         match row.kind {
             Kind::Toggle => {
                 end -= 64.0;
-                fill(end, y + 14.0, 64.0, 34.0, 17.0, if row.on { faint(GREEN, a) } else if on { [0.0, 0.0, 0.0, 0.26] } else { white(0.18 * a) });
-                let x = self.switches.get(&row.key).map_or(knob_x(row.on), |m| m.px(ui.now));
+                let sample = self.switches.get(&row.key).map_or(knob_x(row.on), |m| m.decorative(ui.now));
+                let (x, tint) = switch(sample, on, a);
+                fill(end, y + 14.0, 64.0, 34.0, 17.0, tint);
                 fill(end + x, y + 18.0, 26.0, 26.0, 13.0, white(a));
             }
             Kind::Pills => {
@@ -494,11 +533,13 @@ impl Top {
         put("Back to close", 1156.0, y + 41.0, face(22, 500), SOFT);
         fill(610.0, y + 125.0, 700.0, 1.0, 0.0, white(0.08));
         let from = y + 148.0;
+        expect_cue();
         clip(581.0, from - 18.0, 758.0, room + 36.0);
         for (n, ((top, (detail, h)), line)) in list.iter().zip(lines).enumerate() {
             let (y, on) = (from + top - self.slide.px(ui.now), n == self.on);
             if y > from + room + 20.0 || y + h < from - 20.0 { continue }
             if !self.slide.moving(ui.now) && (y < from || y + h > from + room) { continue }
+            if on { cue(610.0, y, 700.0, *h, from - 18.0, from + room + 18.0) }
             spot(610.0, y, 700.0, *h, (OVER, n));
             if on { platter(610.0, y, 700.0, *h, 4.0, 1.0, INK) } else { framed(610.0, y, 700.0, *h, 14.0, 1.0, 0.068, 0.045) }
             let ink = if on { DARK } else { INK };
@@ -674,8 +715,34 @@ mod tests {
         assert_eq!(p.lift(At::Rail(1), at(40)), lift);
         assert_eq!(p.shade.now(at(40)), shade);
         assert_eq!(p.lift(At::Rail(1), at(160)), 1.0);
-        assert!(p.moving(at(199)));
-        assert!(!p.moving(at(200)));
+        assert_eq!(p.section, 0);
+        assert!(p.shade.now(at(200)) > 0.0);
+        assert!(p.moving(at(239)));
+        assert!(!p.moving(at(240)));
+        assert_eq!(p.shade.now(at(240)), 0.0);
+    }
+
+    #[test]
+    fn press_restores_the_same_platter_without_delaying_the_action() {
+        let (mut p, t) = (Page::new(data()), Instant::now());
+        p.key(Key::Right, t);
+        let press = t + std::time::Duration::from_millis(150);
+        assert_eq!(p.lift(p.at, press), 1.0);
+        assert_eq!(p.key(Key::Ok, press), Did::Call(Action::one("settingsOk", "g1")));
+        assert_eq!(p.at, At::Pane(1));
+        assert_eq!(p.lift(p.at, press), 0.0);
+        assert_eq!(p.lift(p.at, press + std::time::Duration::from_millis(120)), 1.0);
+    }
+
+    #[test]
+    fn track_and_knob_share_progress_and_bound_overshoot() {
+        assert_eq!(switch(3.0, true, 1.0), (4.0, [0.0, 0.0, 0.0, 0.26]));
+        assert_eq!(switch(4.0, false, 0.45), (4.0, white(0.18 * 0.45)));
+        assert_eq!(switch(35.0, false, 0.45), (34.0, faint(GREEN, 0.45)));
+        let (x, ink) = switch(19.0, true, 1.0);
+        assert_eq!(x, 19.0);
+        assert_eq!(ink[1], GREEN[1] * 0.5);
+        assert_eq!(ink[3], 0.63);
     }
 
     #[test]
@@ -687,13 +754,15 @@ mod tests {
         rows.insert(0, row("new", Kind::Toggle));
         p.renew(Data::Settings(Box::new(next)), t);
         let mid = t + std::time::Duration::from_millis(55);
-        let x = p.switches["g3"].px(mid);
+        let (x, tint) = switch(p.switches["g3"].now(mid), true, 1.0);
         assert!(x > 4.0 && x < 34.0 && x.fract() == 0.0);
         assert!(!p.switches.contains_key("new"));
         p.renew(Data::Settings(Box::new(data())), mid);
-        assert_eq!(p.switches["g3"].px(mid), x);
-        assert_eq!(p.switches["g3"].px(mid + std::time::Duration::from_secs(2)), 4.0);
-        p.key(Key::Down, mid);
+        assert_eq!(switch(p.switches["g3"].now(mid), true, 1.0), (x, tint));
+        let settled = mid + std::time::Duration::from_secs(2);
+        assert_eq!(p.switches["g3"].now(settled), 4.0);
+        assert!(!p.moving(settled));
+        p.key(Key::Down, settled);
         assert!(p.switches.is_empty());
     }
 

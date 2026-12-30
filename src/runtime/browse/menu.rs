@@ -80,7 +80,7 @@ impl Browse {
             actions.push(Choice::Together);
         }
         let (this,p,item) = (self.clone(),p.clone(),item.clone());
-        self.ui.panel(json!({"title":item["Name"],"text":meta(&item,false),"lines":lines}), move |n| {
+        self.ui.panel(json!({"action_menu":true,"title":item["Name"],"text":meta(&item,false),"lines":lines}), move |n| {
             if !this.current(&p) { return }
             match actions.get(n) {
                 Some(Choice::Together) => crate::runtime::rooms::menu(&this.ui, item.clone(), json!({})),

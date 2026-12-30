@@ -21,6 +21,20 @@ enum Zone { Buttons, Seasons, Episodes, Cast, Trailers, Franchise, Similar, Deta
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Button { Play, Restart, List, Options, More }
 
+// Borrow identities for a single page refresh. Only the fact that a target
+// changed can reach the local timing session.
+#[derive(PartialEq)]
+enum Target<'a> {
+    Button(Button),
+    Season(&'a str),
+    Episode(&'a str),
+    Gap(&'a str, &'a str, &'a str),
+    Person(&'a str, &'a str),
+    Trailer(&'a str, &'a str),
+    Poster(Zone, &'a str, &'a (String, String)),
+    Details,
+}
+
 pub struct Page {
     pub data: Film,
     zone: Zone,
@@ -32,6 +46,7 @@ pub struct Page {
     at: [usize; 4],
     slides: [Move; 4],
     open: [Move; 5],
+    presses: [Move; 5],
     titles: [Title; 5],
     lifts: Lifts,
     scroll: Move,
@@ -62,7 +77,7 @@ const STEPS: [(f32, f32); 4] = [(200.0, 244.0), (464.0, 512.0), (176.0, 216.0), 
 
 impl Page {
     pub fn new(data: Film, now: Instant) -> Page {
-        let mut p = Page { data, season: 0, episode: 0, chosen: false, met: false, tabs: Move::at(0.0), tiles: Move::at(0.0), zone: Zone::Buttons, button: Button::Play, return_movie: None, at: [0; 4], slides: [Move::at(0.0); 4], open: [Move::at(0.0); 5], titles: [Title::at(false); 5], lifts: Lifts::default(), scroll: Move::at(0.0), pointed: false };
+        let mut p = Page { data, season: 0, episode: 0, chosen: false, met: false, tabs: Move::at(0.0), tiles: Move::at(0.0), zone: Zone::Buttons, button: Button::Play, return_movie: None, at: [0; 4], slides: [Move::at(0.0); 4], open: [Move::at(0.0); 5], presses: [Move::at(0.0); 5], titles: [Title::at(false); 5], lifts: Lifts::default(), scroll: Move::at(0.0), pointed: false };
         p.open[0] = Move::at(1.0);
         p.titles[0] = Title::at(true);
         p.settle(None, now);
@@ -117,8 +132,37 @@ impl Page {
         self.chosen = true;
         Did::Call(Action::one("seriesOn", self.on().map_or("", |e| e.id.as_str())))
     }
-    fn take(&mut self, data: Film, now: Instant) {
+    fn target<'a>(&self, data: &'a Film) -> Option<Target<'a>> {
+        let season = || data.series.as_ref()?.seasons.get(self.season);
+        Some(match self.zone {
+            Zone::Buttons => Target::Button(self.button),
+            Zone::Seasons => Target::Season(&season()?.label),
+            Zone::Episodes => {
+                let row = season()?;
+                let e = row.episodes.get(self.episode)?;
+                if e.id.is_empty() { Target::Gap(&row.label, &e.title, &e.meta) }
+                else { Target::Episode(&e.id) }
+            }
+            Zone::Cast => {
+                let person = data.cast.get(self.at[0])?;
+                Target::Person(&person.id, &person.name)
+            }
+            Zone::Trailers => {
+                let t = data.trailers.get(self.at[1])?;
+                Target::Trailer(&t.title, &t.length)
+            }
+            Zone::Similar | Zone::Franchise => {
+                let row = if self.zone == Zone::Similar { &data.similar } else { &data.franchise };
+                let card = row.as_ref()?.cards.get(self.at[self.row()?])?;
+                Target::Poster(self.zone, &card.id, &card.open)
+            }
+            Zone::Details => Target::Details,
+        })
+    }
+
+    fn take(&mut self, data: Film, now: Instant) -> bool {
         let previous = std::mem::replace(&mut self.data, data);
+        let before = self.target(&previous);
         let old_season = self.season;
         self.settle(Some(&previous), now);
         let old = previous.series.as_ref().and_then(|s| s.seasons.get(old_season));
@@ -134,7 +178,16 @@ impl Page {
         }
         self.restore_movie();
         for r in 0..ROWS.len() { self.at[r] = self.at[r].min(self.count(r).saturating_sub(1)) }
+        // A pending box set restores its movie on the next reply. Other
+        // vanished rows have no item to scroll to or accept a press.
+        let waiting = self.zone == Zone::Franchise && self.data.box_pending && self.data.franchise.is_none();
+        if !waiting && !self.zones().contains(&self.zone) {
+            self.zone = Zone::Buttons;
+            self.button = Button::Play;
+            self.pointed = false;
+        }
         self.follow(now);
+        previous.id == self.data.id && before.is_some() && before == self.target(&self.data)
     }
     fn restore_movie(&mut self) {
         if self.data.box_pending && self.data.franchise.is_none() { return }
@@ -241,7 +294,8 @@ impl Page {
         }
         // Play says which episode it starts while the focus is on one.
         let on = match self.zone { Zone::Buttons => Some(self.button), Zone::Episodes => Some(Button::Play), _ => None };
-        for (n, b) in [Button::Play, Button::Restart, Button::List, Button::Options, Button::More].into_iter().enumerate() {
+        for b in [Button::Play, Button::Restart, Button::List, Button::Options, Button::More] {
+            let n = b as usize;
             let expanded = on == Some(b);
             self.open[n].go_smooth(expanded as u8 as f32, 280, now);
             self.titles[n].go(expanded, now);
@@ -359,26 +413,32 @@ impl Page {
     }
 }
 impl Screen for Page {
+    fn surface(&self) -> crate::perf::Surface { if self.zone == Zone::Episodes { crate::perf::Surface::Episodes } else { crate::perf::Surface::Detail } }
     fn key(&mut self, key: Key, now: Instant) -> Did { self.step(key, now) }
     fn point(&mut self, at: Spot, press: bool, now: Instant) -> Did {
         let did = self.at_spot(at, press);
         self.lifts.focus((self.zone == Zone::Episodes).then_some(self.episode), now);
         did
     }
-    fn renew(&mut self, data: Data, now: Instant) { if let Data::Film(d) = data { self.take(*d, now) } }
+    fn renew(&mut self, data: Data, now: Instant) { if let Data::Film(d) = data { self.take(*d, now); } }
     fn renew_front(&mut self, data: Data, now: Instant) -> Did {
+        let owner = self.surface();
         let gap = self.chosen && self.on().is_none_or(|episode| episode.id.is_empty());
-        self.renew(data, now);
+        if let Data::Film(d) = data {
+            if !self.take(*d, now) { crate::perf::target_replaced(owner) }
+        }
         if gap && self.on().is_some_and(|episode| !episode.id.is_empty()) { self.told() }
         else { Did::Nothing }
     }
     fn barred(&self) -> bool { false }
     fn still(&self) -> Option<&str> { self.data.backdrop.as_deref().filter(|_| self.data.series.is_none()) }
-    fn moving(&self, now: Instant) -> bool { self.lifts.moving(now) || self.titles.iter().any(|t| t.moving(now)) || self.scroll.moving(now) || self.slides.iter().chain(&self.open).chain([&self.tabs, &self.tiles]).any(|m| m.moving(now)) }
+    fn moving(&self, now: Instant) -> bool { self.lifts.moving(now) || self.titles.iter().any(|t| t.moving(now)) || self.scroll.moving(now) || self.slides.iter().chain(&self.open).chain(&self.presses).chain([&self.tabs, &self.tiles]).any(|m| m.moving(now)) }
 
     fn draw(&mut self, ui: &mut Ui) {
         let now = ui.now;
+        if !ui.away && self.zone != Zone::Details { expect_cue() }
         self.lifts.focus((self.zone == Zone::Episodes && !ui.away).then_some(self.episode), now);
+        self.press(!ui.away && ui.pressed(), now);
         if reduced() {
             for title in &mut self.titles { title.snap() }
         }
@@ -405,35 +465,42 @@ impl Screen for Page {
 impl Page {
     fn seasons(&self, ui: &mut Ui, up: f32) {
         let Some(series) = &self.data.series else { return };
-        let from = LEFT - self.tabs.px(ui.now);
+        let from = LEFT - self.tabs.sample(ui.now, self.zone == Zone::Seasons).round();
         for (n, ((x, w), season)) in self.tab_places().into_iter().zip(&series.seasons).enumerate() {
             let (x, y, here) = (from + x, 618.0 - up, n == self.season);
             if !(-400.0..1920.0).contains(&x) { continue }
             spot(x, y, w, 52.0, (SEASON, n));
             let on = here && self.zone == Zone::Seasons && !ui.away;
-            if on { glow(x, y, w, 52.0, 26.0); fill(x - 2.0, y - 2.0, w + 4.0, 56.0, 28.0, white(0.88)) }
+            if on { cue(x, y, w, 52.0, 0.0, 1080.0); glow(x, y, w, 52.0, 26.0); fill(x - 2.0, y - 2.0, w + 4.0, 56.0, 28.0, white(0.88)) }
             fill(x, y, w, 52.0, 26.0, if on { TEXT } else if here { white(0.2) } else { PANEL });
             put(&season.label, x + 24.0, y + 12.0, face(24, if here { 600 } else { 500 }), if on { rgb(8, 9, 10) } else if here { white(1.0) } else { GREY });
         }
         let Some(season) = series.seasons.get(self.season) else { return };
-        let from = TILE.0 - self.tiles.px(ui.now);
+        let from = TILE.0 - self.tiles.sample(ui.now, self.zone == Zone::Episodes).round();
         for (n, e) in season.episodes.iter().enumerate() {
             let (x, y) = (from + n as f32 * TILE.1, 696.0 - up);
             if !(-352.0 - TILE.1..1920.0 + TILE.1).contains(&x) { continue }
             let here = n == self.episode;
             spot(x, y, 352.0, 270.0, (EPISODE, n));
             let on = here && self.zone == Zone::Episodes && !ui.away;
-            let b = self.lifts.bounds(n, x, y, ui.now);
-            if on { glow(b.0, b.1, b.2, b.3, 16.0); fill(b.0 - 3.0, b.1 - 3.0, b.2 + 6.0, b.3 + 6.0, 19.0, white(0.92)) }
+            let b = self.lifts.bounds(n, x, y, ui.now, on);
+            if on { cue(b.0, b.1, b.2, b.3, 0.0, 1080.0); glow(b.0, b.1, b.2, b.3, 16.0); fill(b.0 - 3.0, b.1 - 3.0, b.2 + 6.0, b.3 + 6.0, 19.0, white(0.92)) }
             ui.art(e.image.as_deref().unwrap_or(""), (352, 198), b, 16.0, rgb(26, 29, 39));
             // The others step back.
-            let light = if here { 1.0 } else { 0.78 };
+            let opacity = self.lifts.opacity(n, ui.now, on);
+            let light = opacity * if here { 1.0 } else { 0.78 };
             over(e.progress, e.watched, b.0, b.1, b.2, b.3);
             if !here { fill(b.0, b.1, b.2, b.3, 16.0, [7.0 / 255.0, 8.0 / 255.0, 9.0 / 255.0, 0.42]) }
             if !e.badge.is_empty() {
                 let w = wide(&e.badge, face(22, 600)).round() + 20.0;
                 fill(x + 10.0, y + 10.0, w, 34.0, 17.0, [0.0, 0.0, 0.0, 0.72]);
                 put(&e.badge, x + 20.0, y + 14.0, face(22, 600), TEXT);
+            }
+            // The rail sits on the solid page ground. Fade the composed still,
+            // badge and progress together without another texture or fetch.
+            if opacity < 1.0 {
+                let edge = if on { 3.0 } else { 0.0 };
+                fill(b.0 - edge, b.1 - edge, b.2 + 2.0 * edge, b.3 + 2.0 * edge, 16.0 + edge, faint(rgb(7, 8, 9), 1.0 - opacity));
             }
             put(&cut(&e.title, 352.0, face(22, 600)), x, y + 211.0, face(22, 600), white(light));
             put(&cut(&e.meta, 352.0, face(22, 400)), x, y + 240.0, face(22, 400), faint(GREY, light));
@@ -447,12 +514,19 @@ impl Page {
         let (parts, _, rest) = self.about();
         // The line of facts of a series is higher up.
         let line = if d.series.is_some() { 77.0 } else { 0.0 };
-        if d.series.is_some() {
-            if logo.is_empty() || ui.art.failed(logo, 500, 120, Fit::Whole) { put(&cut(&d.title, 1400.0, face(72, 900)), LEFT, 112.0 - up, face(72, 900), TEXT); }
-            else if let Some(p) = ui.art.detail_logo(logo, 500, 120, ui.now) { picture(p, LEFT, 195.0 - p.h - up, p.w, p.h, 0.0, p.shown) }
-        } else if logo.is_empty() || ui.art.failed(logo, 500, 156, Fit::Whole) {
-            put(&cut(&d.title, 1400.0, face(76, 900)), LEFT, 180.0 - up, face(76, 900), TEXT);
-        } else if let Some(p) = ui.art.detail_logo(logo, 500, 156, ui.now) { picture(p, LEFT, 272.0 - p.h - up, p.w, p.h, 0.0, p.shown) }
+        let (height, baseline, top, font) = if d.series.is_some() {
+            (120, 195.0, 112.0, face(72, 900))
+        } else {
+            (156, 272.0, 180.0, face(76, 900))
+        };
+        let art = if logo.is_empty() { None }
+            else if up >= baseline { ui.art.ready(logo, 500, height, Fit::Whole, ui.now) }
+            else { ui.art.detail_logo(logo, 500, height, ui.now) };
+        let fallback = 1.0 - art.map_or(0.0, |p| p.shown);
+        if fallback > 0.0 {
+            put(&cut(&d.title, 1400.0, font), LEFT, top - up, font, faint(TEXT, fallback));
+        }
+        if let Some(p) = art { picture(p, LEFT, baseline - p.h - up, p.w, p.h, 0.0, p.shown) }
         let mut x = LEFT;
         if !d.chip.is_empty() {
             let w = spaced_wide(&d.chip, face(22, 900), 1.0).round() + 1.0 + 16.0;
@@ -490,30 +564,44 @@ impl Page {
         }
         let (mut x, y) = (LEFT, p.buttons - up);
         for (at, (b, icon, label)) in self.buttons().into_iter().enumerate() {
-            let n = [Button::Play, Button::Restart, Button::List, Button::Options, Button::More].iter().position(|o| *o == b).unwrap();
-            let open = self.open[n].now(ui.now);
+            let n = b as usize;
+            // A preceding capsule still shifts the focused control while it
+            // contracts. Nothing to its right can move that destination.
+            let shifts = !ui.away && self.zone == Zone::Buttons && n <= self.button as usize;
+            let open = self.open[n].sample(ui.now, shifts);
             let main = b == Button::Play;
             // On a series Play says more, with more room on both sides.
             let room = if main && d.series.is_some() { 14.0 } else { 0.0 };
             let w = (50.0 + (wide(label, face(24, 600)) + 9.0 + 2.0 * room) * open).round();
             let on = !ui.away && self.zone == Zone::Buttons && self.button == b;
             spot(x, y, w, 50.0, (BUTTON, at));
+            let (left, top, width, height) = motion::capsule(x, y, w, main, self.presses[n].sample(ui.now, on));
+            let radius = (height * 0.5).floor();
             if on {
-                glow(x, y, w, 50.0, 25.0);
-                fill(x - 4.0, y - 4.0, w + 8.0, 58.0, 29.0, if main { TEXT } else { white(0.94) });
+                cue(left, top, width, height, 0.0, 1080.0);
+                glow(left, top, width, height, radius);
+                fill(left - 4.0, top - 4.0, width + 8.0, height + 8.0, radius + 4.0, if main { TEXT } else { white(0.94) });
             }
-            fill(x, y, w, 50.0, 25.0, if main { TEXT } else { PILL });
+            fill(left, top, width, height, radius, if main { TEXT } else { PILL });
             let ink = if main { rgb(8, 9, 10) } else { TEXT };
             ui.icon(icon, x + 15.0, y + 15.0, 20, 20, ink);
             let title = &self.titles[n];
-            if title.moving(ui.now) { ui.animate() }
+            if title.moving(ui.now) {
+                if on { ui.animate() } else { ui.animate_art() }
+            }
             let alpha = title.opacity(ui.now);
             let start = x + 44.0 + room;
-            if alpha > 0.0 && start < x + w {
+            if alpha > 0.0 && start < left + width {
                 // Keep the original label metrics while the capsule uncovers it.
-                if open < 1.0 { plx_gfx::gfx::clip_set(x, y, w, 50.0) }
+                let clip = open < 1.0 || width < w;
+                let previous = plx_gfx::gfx::rclip();
+                if clip {
+                    plx_gfx::gfx::rclip_set(Some(plx_gfx::gfx::RClip {
+                        x0: left, y0: top, x1: left + width, y1: top + height, radius,
+                    }));
+                }
                 put(label, start, y + 11.0, face(24, 600), faint(ink, alpha));
-                if open < 1.0 { plx_gfx::gfx::clip_clear() }
+                if clip { plx_gfx::gfx::rclip_set(previous) }
             }
             x += w + 18.0;
         }
@@ -522,13 +610,13 @@ impl Page {
     fn cast(&self, ui: &mut Ui, y: f32) {
         if self.data.cast.is_empty() || !(-420.0..1080.0).contains(&y) { return }
         put("Cast & Crew", LEFT, y - 2.0, face(36, 600), TEXT);
-        let from = LEFT - self.slides[0].px(ui.now);
+        let from = LEFT - self.slides[0].sample(ui.now, self.zone == Zone::Cast).round();
         for (n, who) in self.data.cast.iter().enumerate() {
             let x = from + n as f32 * 244.0;
             if !(-444.0..2164.0).contains(&x) { continue }
             spot(x, y + 69.0, 200.0, 280.0, (ROW, n));
             let on = !ui.away && self.zone == Zone::Cast && self.at[0] == n;
-            if on { glow(x, y + 69.0, 200.0, 200.0, 100.0); fill(x - 2.0, y + 67.0, 204.0, 204.0, 102.0, white(0.88)) }
+            if on { cue(x, y+69.0, 200.0, 200.0, 0.0, 1080.0); glow(x, y + 69.0, 200.0, 200.0, 100.0); fill(x - 2.0, y + 67.0, 204.0, 204.0, 102.0, white(0.88)) }
             // The web app shows the upper part of a portrait: its top is the circle's top.
             match ui.art.get(&who.photo, 200, 300, Fit::Cover, ui.now) {
                 Some(p) => { fill(x, y + 69.0, 200.0, 200.0, 100.0, PANEL); plx_gfx::gfx::draw_tex_uv(p.tex, [0.0, 0.0, 1.0, 2.0 / 3.0], x, y + 69.0, 200.0, 200.0, 100.0, white(p.shown).as_ptr()) }
@@ -544,12 +632,12 @@ impl Page {
     fn trailers(&self, ui: &mut Ui, y: f32) {
         if self.data.trailers.is_empty() || !(-420.0..1080.0).contains(&y) { return }
         put("Trailers & More", LEFT, y - 2.0, face(36, 600), TEXT);
-        let from = LEFT - self.slides[1].px(ui.now);
+        let from = LEFT - self.slides[1].sample(ui.now, self.zone == Zone::Trailers).round();
         for (n, t) in self.data.trailers.iter().enumerate() {
             let (x, top) = (from + n as f32 * 512.0, y + 55.0);
             if !(-976.0..2432.0).contains(&x) { continue }
             spot(x, top, 464.0, 310.0, (ROW + 1, n));
-            if !ui.away && self.zone == Zone::Trailers && self.at[1] == n { glow(x, top, 464.0, 261.0, 18.0); fill(x - 2.0, top - 2.0, 468.0, 265.0, 20.0, white(0.88)) }
+            if !ui.away && self.zone == Zone::Trailers && self.at[1] == n { cue(x, top, 464.0, 261.0, 0.0, 1080.0); glow(x, top, 464.0, 261.0, 18.0); fill(x - 2.0, top - 2.0, 468.0, 265.0, 20.0, white(0.88)) }
             ui.art(&t.image, (464, 261), (x, top, 464.0, 261.0), 18.0, PANEL);
             if !t.length.is_empty() {
                 let w = wide(&t.length, face(22, 400)).round() + 12.0;
@@ -563,12 +651,13 @@ impl Page {
     fn poster_row(&self, ui: &mut Ui, r: usize, y: f32) {
         let Some(row) = self.posters(r).filter(|_| (-500.0..1080.0).contains(&y)) else { return };
         put(&row.title, LEFT, y - 2.0, face(36, 600), TEXT);
-        let from = LEFT - self.slides[r].px(ui.now);
+        let from = LEFT - self.slides[r].sample(ui.now, self.zone == ROWS[r]).round();
         for (n, card) in row.cards.iter().enumerate() {
             let (x, top) = (from + n as f32 * 216.0, y + 81.0);
             if !(-392.0..2136.0).contains(&x) { continue }
             spot(x, top, 176.0, 330.0, (ROW + r as u8, n));
             let on = !ui.away && self.zone == ROWS[r] && self.at[r] == n;
+            if on { cue(x, top, 176.0, 264.0, 0.0, 1080.0) }
             crate::draw::card(ui, (ROW + r as u8, n), card, x, top, (176.0, 264.0), (6.0, 9.0), on);
         }
     }
@@ -701,6 +790,28 @@ mod focus_tests {
         data.resume = false;
         page.take(data, now);
         assert!(page.button == Button::Play);
+    }
+
+    #[test]
+    fn refresh_tracks_the_actual_episode_and_falls_back_when_a_cast_row_disappears() {
+        let now = Instant::now();
+        let mut page = Page::new(series(&[("One", &["e1","e2"], 0)], 0), now);
+        page.at_spot((EPISODE, 1), true);
+        assert!(page.take(series(&[("One", &["e2","e1"], 0)], 0), now));
+        assert_eq!(page.on().unwrap().id, "e2");
+        assert!(!page.take(series(&[("One", &["e3","e1"], 0)], 0), now));
+
+        let mut data = series(&[], 0);
+        data.series = None;
+        data.cast.push(crate::view::Person {
+            id: "p1".into(), name: "One".into(), role: "Actor".into(), photo: String::new(),
+        });
+        let mut page = Page::new(data.clone(), now);
+        page.zone = Zone::Cast;
+        page.pointed = true;
+        data.cast.clear();
+        assert!(!page.take(data, now));
+        assert!(page.zone == Zone::Buttons && page.button == Button::Play && !page.pointed);
     }
 
     #[test]

@@ -31,6 +31,13 @@ pub(crate) fn suggestion(media: &Value) -> Value {
     ]);
     result["overview"] = media["overview"].as_str().unwrap_or_default().into();
     result["availability"] = media["availability"].as_str().unwrap_or("missing").into();
+    if let Some(score) = media["vote_average"].as_f64().filter(|v| (0.0..=10.0).contains(v)) {
+        result["voteAverage"] = score.into();
+    }
+    if let Some(rating) = media["content_rating"].as_str().map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)) {
+        result["contentRating"] = rating.into();
+    }
     let action = &media["request"];
     if let Some(id) = action.get("request_id") { result["requestId"] = id.clone(); }
     result["requestedByViewer"] = action["requested_by_viewer"].clone();
@@ -221,5 +228,26 @@ impl Library {
         let path = query.path(&format!("/requests/follows/series/{tmdb}"));
         self.client.request(&self.who,Request::write(if on { "PUT" } else { "DELETE" },path,None).without_replay()).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod poster_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn request_suggestions_keep_only_valid_badge_metadata() {
+        let film = suggestion(&json!({"vote_average":7.8,"content_rating":" PG-13 "}));
+        assert_eq!(film["voteAverage"],7.8);
+        assert_eq!(film["contentRating"],"PG-13");
+        for bad in [json!({}),json!({"vote_average":"7.2","content_rating":13}),
+            json!({"vote_average":-1,"content_rating":"  "}),
+            json!({"vote_average":11,"content_rating":"PG\n13"}),
+            json!({"vote_average":null,"content_rating":"a".repeat(257)})] {
+            let item = suggestion(&bad);
+            assert!(item.get("voteAverage").is_none());
+            assert!(item.get("contentRating").is_none());
+            assert_eq!(item["requestable"],false);
+        }
     }
 }

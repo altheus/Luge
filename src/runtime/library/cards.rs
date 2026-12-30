@@ -139,6 +139,21 @@ pub(crate) fn catalog_card(row: &Value) -> Value {
             if total > 0 && have <= total { card["Availability"] = format!("{have}/{total}").into(); }
         }
     }
+    if matches!(kind.as_str(), "series" | "season") && state["played"] != true
+        && state["watched_count"].as_u64().unwrap_or(0) > 0 {
+        if let Some(n) = state["unplayed_count"].as_u64().filter(|n| *n > 0) {
+            card["RemainingEpisodes"] = n.into();
+        }
+    }
+    for (from, to) in [("studios", "BadgeStudio"), ("networks", "BadgeNetwork")] {
+        if let Some(name) = list(&row[from]).iter().find_map(nonempty) { card[to] = name.into(); }
+    }
+    for (from, to) in [("original_language", "BadgeLanguage"), ("show_status", "ShowStatus")] {
+        if let Some(value) = nonempty(&row[from]) { card[to] = value.into(); }
+    }
+    for (from, to) in [("rating_rt_critic", "RtCritic"), ("rating_rt_audience", "RtAudience")] {
+        if let Some(n) = row[from].as_f64().filter(|n| (0.0..=100.0).contains(n)) { card[to] = number(n); }
+    }
     let index = if kind == "season" { "season_number" } else { "episode_number" };
     for (from, to) in [
         (index, "IndexNumber"), ("episode_number_end", "IndexNumberEnd"), ("season_count", "SeasonCount"),

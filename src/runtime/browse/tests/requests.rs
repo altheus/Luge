@@ -126,6 +126,28 @@ fn choose_label(tv: &mut Tv, label: &str) {
 }
 
 #[test]
+fn request_badges_ignore_denied_or_retired_profile_reads() {
+    for stale in [false,true] {
+        let mut tv = Tv::new();
+        load(&mut tv,json!([]));
+        tv.last("rails");
+        let expected = format!("{HOME}/api/v2/settings/values/effective?keys=ui.card_overlays_enabled&keys=ui.card_overlays&keys=ui.custom_card_overlays");
+        let (id,_) = tv.work(|w| matches!(w,Work::Fetch {method,url,..}
+            if *method == "GET" && url == &expected));
+        assert!(tv.queue.is_empty());
+        if stale {
+            tv.switch();
+            tv.f.answer(id,200,json!({"items":[{"key":"ui.card_overlays_enabled","source":"profile","value":true}]}));
+        } else {
+            tv.f.answer(id,403,json!({}));
+        }
+        tv.drain();
+        assert!(tv.queue.is_empty());
+        assert!(tv.pages("rails").is_empty());
+    }
+}
+
+#[test]
 fn title_watchlist_confirms_each_side_effect_and_reconciles_before_library_reads() {
     let mut tv = Tv::new();
     let film = json!({"media_type":"movie","tmdb_id":8,"title":"Eight","in_watchlist":false,"availability":"missing"});

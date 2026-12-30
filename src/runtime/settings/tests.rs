@@ -470,3 +470,25 @@ fn language_exception_heading_keeps_the_source_language_first() {
     choose(&app, "German");
     assert_eq!(page(&app)["over"]["title"], "German titles");
 }
+
+#[test]
+fn badge_size_changes_only_one_field_of_the_profile() {
+    let (mut f,app,_) = ready();
+    let mut expected = json!({"version":2,"preset":"square","order":["resolution_hdr_audio"],
+        "items":{"resolution_hdr_audio":{"position":"top-left","enabled":true,"accentColor":"#336699"}},
+        "style":{"shape":"pill","background":"#00000000","fontWeight":"regular"}});
+    {
+        let mut s = app.state.borrow_mut();
+        s.contract.as_mut().unwrap()["revision"] = 39.into();
+        s.overlay_config = Some(json!({"enabled":true}));
+        s.values[api::OVERLAYS] = expected.clone();
+    }
+    app.editor().unwrap().draw();
+    ok(&app,"badge-size");
+    choose(&app,"75%");
+    let (id,body) = fetch(&mut f,"PUT","/settings/values/ui.card_overlays?scope=profile&");
+    expected["style"]["size"] = json!(0.75);
+    assert_eq!(body,json!({"value":expected}));
+    f.answer(id,204,Value::Null);
+    assert_eq!(app.state.borrow().values[api::OVERLAYS],expected);
+}

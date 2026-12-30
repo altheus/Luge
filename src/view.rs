@@ -34,6 +34,20 @@ pub struct Hero {
 pub struct PosterBadge {
     pub label: String,
     pub position: String,
+    #[serde(default)]
+    pub id: String,
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub style: serde_json::Value,
+    #[serde(rename = "accentColor")]
+    pub accent: Option<String>,
+    #[serde(rename = "showIcon")]
+    pub show_icon: Option<bool>,
+    pub image: Option<String>,
+    pub replacement: Option<String>,
+    pub second: Option<String>,
+    #[serde(default, rename = "imageOnly")]
+    pub image_only: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -41,6 +55,7 @@ pub struct PosterBadge {
 pub enum MediaBadges {
     Single(String),
     Positioned(Vec<PosterBadge>),
+    Status { remaining: u64, items: Vec<PosterBadge> },
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -275,6 +290,8 @@ pub struct Line {
 }
 #[derive(Deserialize, Clone, Debug)]
 pub struct List {
+    #[serde(default)]
+    pub action_menu: bool,
     pub revision: u64,
     pub reset: bool,
     pub eyebrow: String,
