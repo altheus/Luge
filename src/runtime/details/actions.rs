@@ -7,7 +7,7 @@ impl Details {
         let (kind, id) = self.ui.open();
         let wanted = match name {
             "options" | "watchlist" | "more" | "play" => "film",
-            "seriesOptions" | "seriesList" | "seriesMore" | "seriesOn" | "playEpisode" => "series",
+            "seriesOptions" | "seriesList" | "seriesMore" | "seriesOn" | "playEpisode" | "seasonRequest" => "series",
             "trailer" if kind == "series" => "series",
             "trailer" => "film",
             _ => return false,
@@ -20,6 +20,9 @@ impl Details {
         let flag = args.get(1).and_then(Value::as_bool);
         match name {
             "seriesOn" => page.series_on(arg),
+            "seasonRequest" => {
+                if let Some(id) = args.get(1).and_then(Value::as_str) { page.season_request(id); }
+            }
             "playEpisode" | "play" => page.play(arg, flag == Some(true)),
             "trailer" => {
                 if let Some(n) = args.get(1).and_then(Value::as_u64).and_then(|n| n.try_into().ok()) {

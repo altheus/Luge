@@ -225,7 +225,9 @@ impl Seasons<'_> {
         } else {
             (caption(&item, false), "Missing".into(), "Missing")
         };
-        json!({"id":"", "title":title, "meta":meta, "image":self.image(season, &item), "progress":0,
+        let request = (badge == "Missing" && !self.child && season_number(season) > 0)
+            .then(|| season["Id"].as_str()).flatten();
+        json!({"id":"", "request_season":request, "title":title, "meta":meta, "image":self.image(season, &item), "progress":0,
             "watched":false, "badge":badge, "parts":[], "overview":"", "left":null, "play":"", "resume":false})
     }
 

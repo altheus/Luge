@@ -44,10 +44,32 @@ impl Read {
             }
             Source::Section(data) => api.get_section_browse_page(data,cursor).await?,
             Source::BoxSet(library,id) => api.get_box_set(id,library).await?,
-            Source::Personal(favorites) => {
-                let items = if *favorites { titles::get_favorites(client,who).await? }
-                    else { titles::get_watchlist(client,who).await? };
-                json!({"items":items})
+            Source::Personal(true) => json!({"items":titles::get_favorites(client,who).await?}),
+            Source::Personal(false) => {
+                // The first titles read moves newly available entries onto the library list.
+                let mut status = Value::Null;
+                let mut missing = vec![];
+                let mut partial = false;
+                if !childs_app(who.fields()) {
+                    match api.get_requests_feature_status().await {
+                        Ok(data) => status = data,
+                        Err(Error::Changed) => return Err(Error::Changed),
+                        Err(e) => partial = !matches!(e.status(),Some(403 | 404 | 409)),
+                    }
+                    if status["watchlist_titles_supported"] == true && status["requests_enabled"] == true {
+                        match api.watchlist_titles().await {
+                            Ok(rows) => missing = rows,
+                            Err(Error::Changed) => return Err(Error::Changed),
+                            Err(e) => {
+                                partial = !matches!(e.status(),Some(403 | 409));
+                                status = Value::Null;
+                            }
+                        }
+                    }
+                }
+                if !self.accepts(app,p,handle) { return Err(Error::Changed) }
+                let items = titles::get_watchlist(client,who).await?;
+                json!({"items":items,"missing":missing,"status":status,"partial":partial})
             }
             Source::History => api.get_history_page(cursor).await?,
             Source::Person(id) => titles::get_person_filmography_page(client,who,id,&self.view,cursor).await?,
@@ -132,6 +154,11 @@ impl Browse {
                 Ok(reply) => {
                     let mut items = list(&reply.page["items"]).to_vec();
                     if matches!(read.source, Source::Requests) { items = this.request_items(&items); }
+                    if matches!(read.source, Source::Personal(false)) {
+                        this.state.borrow_mut().requests.status = reply.page["status"].clone();
+                        items.extend(this.request_items(list(&reply.page["missing"])));
+                        if reply.page["partial"] == true { this.ui.notice("Couldn’t load titles outside your library."); }
+                    }
                     let mut grid = handle.borrow_mut();
                     if let Source::Person(id) = &read.source {
                         if grid.counts.is_none() && read.cursor.is_none() {

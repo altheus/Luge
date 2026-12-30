@@ -290,7 +290,7 @@ impl Browse {
         // Membership or the viewer's saved order can change while Details is open.
         // Never reuse a previous collection cursor or a card cached under another source.
         let redraw = self.ui.returning() && self.ui.before() == self.ui.open();
-        if handle.borrow().here && (handle.borrow().scope.is_object() || handle.borrow().paged && !redraw
+        if handle.borrow().here && (matches!(handle.borrow().source,Source::Personal(false)) || handle.borrow().scope.is_object() || handle.borrow().paged && !redraw
             || matches!(handle.borrow().source, Source::Collections(_))) {
             self.anew(p,&handle);
             return Ok(())

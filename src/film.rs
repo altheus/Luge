@@ -351,6 +351,8 @@ impl Page {
         if self.data.series.is_none() { return Did::Call(Action::two("play", self.data.id.as_str(), again)) }
         match self.on() {
             Some(e) if !e.id.is_empty() => Did::Call(Action::two("playEpisode", e.id.as_str(), again)),
+            Some(e) if e.request_season.is_some() && self.zone == Zone::Episodes =>
+                Did::Call(Action::two("seasonRequest",self.data.id.as_str(),e.request_season.as_deref())),
             Some(_) => Did::Say("The server doesn't have this episode.".into()),
             None => Did::Nothing,
         }
@@ -729,6 +731,16 @@ mod focus_tests {
         assert_eq!(page.on().unwrap().id, "e2");
         page.take(series(&[("One", &["e1"], 0), ("Two", &["e3"], 0)], 0), now);
         assert_eq!(page.on().unwrap().id, "e1");
+    }
+
+    #[test]
+    fn missing_episode_ok_checks_the_bound_season_without_playing() {
+        let now = Instant::now();
+        let mut data = series(&[("Two",&["e1",""],0)],0);
+        data.series.as_mut().unwrap().seasons[0].episodes[1].request_season = Some("two/a".into());
+        let mut page = Page::new(data,now);
+        page.at_spot((EPISODE,1),true);
+        assert_eq!(page.key(Key::Ok,now),Did::Call(Action::two("seasonRequest","s","two/a")));
     }
 
     #[test]

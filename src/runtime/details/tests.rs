@@ -475,6 +475,8 @@ fn series_preserves_rail_order_spanning_episodes_and_shields_every_unwatched_sti
     assert_eq!(season["at"], 1);
     let rows = &season["episodes"];
     assert_eq!(rows[0]["title"], "4 missing episodes");
+    assert_eq!(rows[0]["request_season"],"two");
+    assert!(rows[2]["request_season"].is_null());
     assert_eq!(rows[0]["meta"], "E1–E4");
     assert_eq!(rows[1]["title"], "S02E05–E06 · Double");
     assert_eq!(rows[1]["meta"], "1h");
@@ -764,3 +766,71 @@ mod parity;
 mod search;
 mod processing;
 mod stored;
+
+#[test]
+fn gap_offers_only_the_scoped_season_body_and_never_plays() {
+    let (mut f,pages) = setup(false);
+    set_show_missing_episodes(&mut f.saved.store.borrow_mut(),true);
+    review::series(&mut f,&pages,false,true);
+    let title = pages.record("series","s").unwrap();
+    {
+        let mut title = title.borrow_mut();
+        let show = title.show.as_mut().unwrap();
+        show.seasons = vec![json!({"Id":"two/a","IndexNumber":2,"LibraryId":"4"}),json!({"Id":"three","IndexNumber":3})];
+        show.away.insert(2,vec![json!({"IndexNumber":1,"ParentIndexNumber":2,"AirDate":"2001-01-01"})]);
+    }
+    pages.action("seriesOn",&[json!("")]);
+    assert!(pages.action("seasonRequest",&[json!("s"),json!("two/a")]));
+    f.tasks.drain();
+    let (id,Work::Fetch {url,..}) = f.fetch() else { unreachable!() };
+    assert!(url.ends_with("/catalog/items/two%2Fa/request-state?library_id=4"),"{url}");
+    let body = json!({"catalog_season_id":"two/a","media_type":"series","tmdb_id":8,"tvdb_id":44,
+        "imdb_id":"tt456","title":"Eight","year":2024,"seasons":[2]});
+    f.answer(id,200,json!({"state":"requestable","season_number":2,"request":body}));
+    let panel = last_page(&pages,"panel");
+    assert_eq!(panel["lines"][0]["label"],"Request Season 2");
+    pages.ui.choose(pages.ui.current_panel(),0);
+    f.tasks.drain();
+    let (req,Work::Fetch {url,method,body:sent,..}) = f.fetch() else { unreachable!() };
+    assert!(url.ends_with("/requests") && method=="POST");
+    assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(),body);
+    f.answer(req,409,json!({}));
+    assert!(f.io.take().is_none());
+    for state in [json!({"state":"none","season_number":2}),
+        json!({"state":"requestable","season_number":2,"request":{"catalog_season_id":"two/a","media_type":"series","tmdb_id":8,"title":"Eight","seasons":[3]}}),
+        json!({"state":"requested","season_number":2,"requested_by_viewer":true})] {
+        pages.action("seasonRequest",&[json!("s"),json!("two/a")]);
+        f.tasks.drain();
+        let req = f.fetch().0;
+        f.answer(req,200,state);
+        assert_eq!(pages.ui.current_panel(),0);
+        assert!(f.io.take().is_none());
+    }
+    for following in [true,false] {
+        pages.action("seasonRequest",&[json!("s"),json!("two/a")]);
+        f.tasks.drain();
+        let req = f.fetch().0;
+        f.answer(req,200,json!({"state":"requested","season_number":2,"tmdb_id":8,
+            "requested_by_viewer":false,"following":following}));
+        let caps = f.fetch().0;
+        f.answer(caps,200,json!({"requests_enabled":true,"allowed":true,"state":"available","follow_supported":true}));
+        assert!(text(&last_page(&pages,"panel")["title"]).contains("Requested"));
+        pages.ui.choose(pages.ui.current_panel(),0);
+        f.tasks.drain();
+        let (req,Work::Fetch {url,method,..}) = f.fetch() else { unreachable!() };
+        assert!(url.ends_with("/requests/follows/series/8?catalog_season_id=two%2Fa"));
+        assert_eq!(method,if following { "DELETE" } else { "PUT" });
+        f.answer(req,204,Value::Null);
+    }
+    pages.action("seasonRequest",&[json!("s"),json!("two/a")]);
+    f.tasks.drain();
+    let late = f.fetch().0;
+    pages.ui.close();
+    f.answer(late,200,json!({"state":"requestable","season_number":2,"request":body}));
+    assert_eq!(pages.ui.current_panel(),0);
+    set_show_missing_episodes(&mut f.saved.store.borrow_mut(),false);
+    pages.action("seasonRequest",&[json!("s"),json!("two/a")]);
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
+    review::no_play(&pages);
+}

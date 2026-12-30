@@ -136,6 +136,8 @@ pub struct Season {
 }
 #[derive(Deserialize, Clone, Debug)]
 pub struct Episode {
+    #[serde(default)]
+    pub request_season: Option<String>,
     /// Empty for one the server doesn't have.
     pub id: String,
     pub title: String,

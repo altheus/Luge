@@ -13,6 +13,7 @@ pub(crate) mod playback;
 pub(crate) mod render;
 mod search;
 mod series;
+mod season_request;
 pub(crate) mod shuffle;
 mod stored;
 #[cfg(test)]

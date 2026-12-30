@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 #[derive(Default)]
 pub(super) struct Requests {
-    status: Value,
+    pub(super) status: Value,
     discover: Vec<Value>,
     mine: Vec<Value>,
     known: HashMap<String, Value>,
@@ -29,6 +29,18 @@ fn words(state: &Value, other: &Value) -> String {
     format!("{}{}", first.to_uppercase(), chars.as_str()).replace('_', " ")
 }
 
+fn progress(row: &Value) -> String {
+    list(&row["seasons"]).iter().filter_map(|season| {
+        let n = season.as_u64().filter(|n| *n > 0)?;
+        let counts = list(&row["seasonProgress"]).iter().find(|p| p["season_number"] == n)
+            .and_then(|p| Some((p["episodes_available"].as_u64()?,p["episodes_aired"].as_u64()?)));
+        Some(match counts {
+            Some((available,aired)) if aired > 0 => format!("S{n} · {available}/{aired}"),
+            _ => format!("S{n}"),
+        })
+    }).collect::<Vec<_>>().join(" · ")
+}
+
 fn caption(year: &Value, label: &str) -> String {
     let year = key(year);
     [year.as_str(),label].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
@@ -51,7 +63,9 @@ impl Requests {
     fn item(&mut self, data: &Value) -> Value {
         let id = id(data);
         self.known.insert(id.clone(), data.clone());
-        let label = if data["availability"] == "available" { "Available".to_string() }
+        let label = if data["watchlistStatus"] == "needs_review" { "Needs review".to_owned() }
+            else if data["watchlistStatus"] == "removed" { "Removed".to_owned() }
+            else if data["availability"] == "available" { "Available".to_string() }
             else if data["requestable"] == true { String::new() }
             else { words(&Value::Null, &data["reason"]) };
         let mut item = json!({"Id":id,"Name":data["title"],
@@ -66,7 +80,9 @@ impl Requests {
     }
 
     fn own(&mut self, row: &Value) -> Value {
-        let status = words(&row["state"], &row["status"]);
+        let mut status = words(&row["state"], &row["status"]);
+        let seasons = progress(row);
+        if !seasons.is_empty() { status = format!("{seasons} · {status}"); }
         let found = self.known.get(&id(row)).cloned().unwrap_or_else(|| {
             let reason = if text(&row["state"]).is_empty() { &row["status"] } else { &row["state"] };
             json!({"mediaType":row["mediaType"],"tmdbId":row["tmdbId"],"title":row["title"],"year":row["year"],
@@ -90,7 +106,7 @@ impl Requests {
 }
 
 #[derive(Clone, Copy)]
-enum Action { Go, Create, Follow, Cancel, Remove, Close }
+enum Action { Go, Create, Season(u64), Watchlist(bool), Follow, Cancel, Remove, Close }
 
 struct Dialog {
     page: Page,
@@ -193,10 +209,34 @@ impl Browse {
         if available && !key(&item["libraryContentId"]).is_empty() {
             add(json!({"label":"Go to title","more":true}), Action::Go);
         }
-        if item["requestable"] == true {
-            add(json!({"label":if dialog.busy.get() { "One moment…" } else { "Request" }}), Action::Create);
+        let ready = error.is_empty() && !dialog.busy.get() && id(&item) == dialog.id;
+        let series = item["mediaType"] == "series";
+        let in_library = available || item["availability"] == "partial" || !key(&item["libraryContentId"]).is_empty();
+        if item["requestable"] == true && may(&status) && ready {
+            if series && status["season_requests_supported"] == true
+                && (!in_library || status["missing_seasons_requestable"] == true) {
+                for season in list(&item["seasons"]) {
+                    let Some(n) = season["season_number"].as_u64().filter(|n| *n > 0) else { continue };
+                    if season["requested"] == false && matches!(text(&season["availability"]),"missing" | "partial") {
+                        add(json!({"label":format!("Request Season {n}")}),Action::Season(n));
+                    }
+                }
+            }
+            if !in_library || series && status["missing_seasons_requestable"] == true {
+                let label = if series && status["season_requests_supported"] == true { "Request all incomplete aired seasons" } else { "Request" };
+                add(json!({"label":label}),Action::Create);
+            }
+        } else if dialog.busy.get() && item["requestable"] == true {
+            add(json!({"label":"One moment…","heading":true}),Action::Close);
         }
-        if status["follow_supported"] == true && !available && !dialog.busy.get() {
+        if ready && !in_library && status["requests_enabled"] == true && status["watchlist_titles_supported"] == true
+            && item["tmdbId"].as_u64().unwrap_or(0) > 0 && matches!(text(&item["mediaType"]),"movie" | "series") {
+            if let Some(listed) = item["inWatchlist"].as_bool() {
+                add(json!({"label":if listed { "Remove from Watchlist" } else { "Add to Watchlist" }}),Action::Watchlist(!listed));
+            }
+        }
+        if may(&status) && status["follow_supported"] == true && item["requestedByViewer"] == false
+            && !key(&item["requestId"]).is_empty() && !dialog.busy.get() && id(&item) == dialog.id {
             add(json!({"label":"Notify me","on":item["following"]}), Action::Follow);
         }
         if own["outcome"] == "active" { add(json!({"label":"Cancel request","danger":true}), Action::Cancel); }
@@ -205,7 +245,11 @@ impl Browse {
         }
         add(json!({"label":"Close"}), Action::Close);
         let reason = if own["status"].is_null() { &item["reason"] } else { &own["status"] };
-        let mut message = if available { "Available in your library.".to_owned() } else { format!("{}.", words(&own["state"], reason)) };
+        let mut message = if available { "Available in your library.".to_owned() }
+            else if own["state"].is_null() && text(reason).is_empty() { "Not in your library.".to_owned() }
+            else { format!("{}.", words(&own["state"], reason)) };
+        let seasons = progress(&own);
+        if !seasons.is_empty() { message = format!("{seasons} · {message}"); }
         if !text(&item["overview"]).is_empty() { message.push(' '); message.push_str(text(&item["overview"])); }
         let eyebrow = [text(&item["mediaType"]),&key(&item["year"])].into_iter()
             .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ").to_uppercase();
@@ -221,6 +265,12 @@ impl Browse {
                     this.ui.page("go", "", json!([kind,item["libraryContentId"]]));
                 }
                 Action::Close => this.ui.close(),
+                Action::Watchlist(on) => this.confirm_watchlist(&d,&item,on),
+                Action::Season(n) if !d.busy.replace(true) => {
+                    let mut selected = item.clone();
+                    selected["selectedSeason"] = n.into();
+                    this.write_request(d.clone(),Action::Create,selected,own.clone());
+                }
                 Action::Remove => {
                     let (app,p,row) = (this.clone(),d.page.clone(),own.clone());
                     this.ui.ask("Remove this request?",text(&own["title"]),"Remove request",move || {
@@ -233,10 +283,43 @@ impl Browse {
         }, None)
     }
 
+    fn confirm_watchlist(&self, dialog: &Rc<Dialog>, item: &Value, on: bool) {
+        let (this,d,item) = (self.clone(),dialog.clone(),item.clone());
+        let (label,warning) = if on {
+            ("Add to Watchlist","Silo may also request this title or follow an existing request.")
+        } else {
+            ("Remove from Watchlist","This also removes the library entry and may withdraw an unsent Watchlist request.")
+        };
+        let message = format!("{} · {warning}",text(&item["title"]));
+        self.ui.ask(label,&message,label,move || {
+            if !this.current(&d.page) || d.busy.replace(true) { return }
+            let Ok(api) = this.ui.library(&d.page.who) else { return };
+            let (app,page,item) = (this.clone(),d.page.clone(),item.clone());
+            this.ui.spawn(async move {
+                if !app.current(&page) { return }
+                let result = api.change_watchlist_title(&item,on).await;
+                if !app.current(&page) { return }
+                let words = match result {
+                    Ok(()) if on => "Added to Watchlist.",
+                    Ok(()) => "Removed from Watchlist.",
+                    Err(Error::Changed) => return,
+                    Err(e) if matches!(e.status(),Some(403 | 409)) => {
+                        app.state.borrow_mut().requests.status["watchlist_titles_supported"] = false.into();
+                        "Watchlist titles are unavailable for this profile."
+                    }
+                    Err(_) => "Couldn’t confirm the change. Check your Watchlist.",
+                };
+                app.ui.notice(words);
+                if app.ui.at("grid","watchlist") { app.ui.again(); }
+            });
+        },"Cancel",!on);
+    }
+
     fn write_request(&self, d: Rc<Dialog>, action: Action, mut item: Value, own: Value) {
         let Ok(api) = self.ui.library(&d.page.who) else { return };
         let (this, revision) = (self.clone(),self.ui.current_panel());
         self.ui.spawn(async move {
+            if !this.current(&d.page) || this.ui.current_panel() != revision { return }
             let (result,failed) = match action {
                 Action::Create => (api.create_media_request(&item).await,"Couldn't submit this request."),
                 Action::Follow => (api.set_request_follow(&item, item["following"] != true).await.map(|_| Value::Null),
@@ -265,6 +348,8 @@ impl Browse {
                         requests.mine.retain(|one| one["id"] != row["id"]);
                         requests.mine.insert(0,row.clone());
                         item["requestable"] = false.into();
+                        item["requestedByViewer"] = true.into();
+                        if let Some(fields) = item.as_object_mut() { fields.remove("selectedSeason"); }
                         item["reason"] = if text(&row["state"]).is_empty() { row["status"].clone() } else { row["state"].clone() };
                         requests.known.insert(d.id.clone(),item);
                     }
@@ -285,7 +370,7 @@ impl Browse {
                     this.ui.notice(&format!("Request submitted for {}.",text(&row["title"])));
                 } else { this.request_list(&d,""); }
             }
-            if !matches!(action,Action::Follow) { let _ = this.draw_requests(&d.page); }
+            if !matches!(action,Action::Follow) && this.ui.at("rails","requests") { let _ = this.draw_requests(&d.page); }
         });
     }
 
