@@ -95,62 +95,93 @@ fn measure<R: Read>(open: impl FnOnce() -> std::io::Result<R>) -> Option<Point> 
 }
 
 impl Point {
-    fn rate_since(&self, earlier: &Self) -> Option<(f64, f64)> {
+    fn follows(&self, earlier: &Self) -> bool {
         let (a,b) = (&earlier.count, &self.count);
         if a.irq != b.irq || a.cpus.len() != b.cpus.len()
             || a.cpus.iter().zip(&b.cpus).any(|(&(id,x),&(next,y))| id != next || y < x) {
-            return None
+            return false
         }
-        let elapsed = self.at.checked_duration_since(earlier.at)?.as_secs_f64();
-        let uncertainty = (earlier.read + self.read).as_secs_f64() / 2.0;
-        let ticks = b.total.checked_sub(a.total)?;
-        if elapsed <= uncertainty || ticks == 0 { return None }
-        let rate = ticks as f64 / elapsed;
-        if !(1.0..=1000.0).contains(&rate) { return None }
-        // Allow a boundary count at either endpoint plus both read windows.
-        let error = (2.0 + rate * uncertainty) / (elapsed - uncertainty);
-        Some((rate, error))
+        let Some(gap) = self.at.checked_duration_since(earlier.at) else { return false };
+        if gap < PERIOD / 2 || gap > MAX_GAP { return false }
+        let Some(ticks) = b.total.checked_sub(a.total) else { return false };
+        (1.0..=1000.0).contains(&(ticks as f64 / gap.as_secs_f64()))
+    }
+}
+
+// Retain scalar checkpoints only. Every prefix and suffix must admit a
+// common rate. One noisy one-second delta cannot distinguish 119.88 from
+// 120, but a sustained change separates the two ranges over longer spans.
+#[derive(Clone, Copy)]
+struct Stamp {
+    at: Instant,
+    total: u64,
+    read: Duration,
+}
+
+impl From<&Point> for Stamp {
+    fn from(p: &Point) -> Self { Self { at: p.at, total: p.count.total, read: p.read } }
+}
+
+impl Stamp {
+    fn constrain(self, earlier: Self, low: &mut f64, high: &mut f64) -> bool {
+        let span = self.at.duration_since(earlier.at).as_secs_f64();
+        let delta = (self.total - earlier.total) as f64;
+        let margin = (self.read + earlier.read).as_secs_f64() / 2.0;
+        // A periodic count can straddle either boundary. The combined
+        // phase difference is less than one tick, plus the time to read.
+        *low = low.max((delta - 1.0) / (span + margin));
+        *high = high.min((delta + 1.0) / (span - margin));
+        *low <= *high + 1e-9
     }
 }
 
 #[derive(Default)]
 struct Series {
-    first: Option<Point>,
+    history: std::collections::VecDeque<Stamp>,
     last: Option<Point>,
-    next: Option<Point>,
     estimate: Option<(f64, f64)>,
-    observations: u32,
 }
 
 impl Series {
-    fn clear(&mut self) { *self = Self::default() }
+    fn clear(&mut self) {
+        self.history.clear();
+        self.last = None;
+        self.estimate = None;
+    }
+
+    fn consistent(&self, end: Stamp) -> bool {
+        let Some(&first) = self.history.front() else { return true };
+        let (mut low, mut high) = (0.0, f64::INFINITY);
+        self.history.iter().all(|&part| {
+            (part.at == first.at || part.constrain(first, &mut low, &mut high))
+                && end.constrain(part, &mut low, &mut high)
+        })
+    }
 
     fn observe(&mut self, value: Option<Point>, now: Instant) {
         let Some(p) = value.filter(|p| p.read <= MAX_READ &&
             now.checked_duration_since(p.at).is_some_and(|d| d < DEADLINE)) else {
             return self.clear()
         };
-        let continuing = self.last.as_ref().is_some_and(|prev| {
-            let Some(gap) = p.at.checked_duration_since(prev.at) else { return false };
-            if gap < PERIOD / 2 || gap > MAX_GAP { return false }
-            let Some((recent, tolerance)) = p.rate_since(prev) else { return false };
-            // Do not blend different timing modes into a fictitious rate.
-            let baseline = self.first.as_ref().and_then(|a| prev.rate_since(a));
-            baseline.is_none_or(|(hz,err)| (hz - recent).abs() <= err + tolerance)
-        });
-        if !continuing { self.clear(); }
-        let first = self.first.get_or_insert_with(|| p.clone());
-        let span = p.at.saturating_duration_since(first.at);
-        self.observations += 1;
-        if span >= MAX_SPAN / 2 && self.next.is_none() { self.next = Some(p.clone()); }
-        if span >= MIN_SPAN && self.observations >= 5 {
-            self.estimate = p.rate_since(first);
-            if span >= MAX_SPAN {
-                // Retain at least a minute of overlap at the boundary.
-                self.first = self.next.take();
-                self.observations = 5;
-            }
+        let next = Stamp::from(&p);
+        if self.last.as_ref().is_some_and(|prev| !p.follows(prev)) {
+            self.clear();
         }
+        // Minimum gap and expiry bound this to 241 small scalar checkpoints.
+        while self.history.front().is_some_and(|a| next.at.duration_since(a.at) > MAX_SPAN) {
+            self.history.pop_front();
+        }
+        if !self.consistent(next) { self.clear(); }
+        self.history.push_back(next);
+        self.estimate = self.history.front().and_then(|first| {
+            let span = next.at.duration_since(first.at);
+            if span < MIN_SPAN || self.history.len() < 5 { return None }
+            let elapsed = span.as_secs_f64();
+            let uncertainty = (next.read + first.read).as_secs_f64() / 2.0;
+            let rate = (next.total - first.total) as f64 / elapsed;
+            let error = (2.0 + rate * uncertainty) / (elapsed - uncertainty);
+            Some((rate, error))
+        });
         self.last = Some(p);
     }
 
@@ -404,6 +435,48 @@ mod tests {
         assert!(s.label(t+Duration::from_secs(7)).is_none());
     }
 
+
+    #[test]
+    fn video_signal_osd_a_small_sustained_change_is_not_a_precise_average() {
+        let start=Instant::now();
+        for (from,to) in [(120.0,120000.0/1001.0),(120000.0/1001.0,120.0)] {
+            for turn in [60u64, 87, 181] {
+                let mut s=Series::default();
+                let mut reset=false;
+                for i in 0..=turn+60 {
+                    let before=(i.min(turn) as f64*from).round() as u64;
+                    let after=(i.saturating_sub(turn) as f64*to).round() as u64;
+                    observe(&mut s,point(start,i*1000,before+after));
+                    if i>turn && s.estimate.is_none() { reset=true; }
+                    if let Some((hz,err))=s.estimate {
+                        assert!((hz-from).abs()<=err+1e-9 || (hz-to).abs()<=err+1e-9,
+                            "{from} to {to} at {turn}, i={i}, misleading {hz} +/- {err}");
+                    }
+                }
+                let (hz,err)=s.estimate.unwrap();
+                assert!(reset && (hz-to).abs()<=err && (hz-from).abs()>err);
+            }
+        }
+    }
+
+    #[test]
+    fn video_signal_osd_stable_fractional_rounding_and_jitter_do_not_cause_a_reset() {
+        let start=Instant::now();
+        for rate in [24000.0/1001.0,24.0,25.0,30000.0/1001.0,50.0,60000.0/1001.0,100.0,120000.0/1001.0,120.0] {
+            let mut s=Series::default();
+            for i in 0..=256u64 {
+                let ms=i*1017+(i*29)%17;
+                let mut p=point(start,ms,(rate*ms as f64/1000.0).round() as u64);
+                p.read=Duration::from_millis(i%3);
+                observe(&mut s,p);
+                if i>=4 {
+                    let (hz,error)=s.estimate.unwrap();
+                    assert!((rate-hz).abs()<=error);
+                }
+            }
+        }
+    }
+
     #[test]
     fn video_signal_osd_mode_switch_restarts_instead_of_averaging() {
         let t=Instant::now();
@@ -460,7 +533,7 @@ mod tests {
         let t=base+Duration::from_millis(6504);
         assert!(meter.label(t).is_none());
         assert!(meter.poll(t));
-        assert!(meter.series.first.is_none());
+        assert!(meter.series.history.is_empty());
     }
 
     #[test]
