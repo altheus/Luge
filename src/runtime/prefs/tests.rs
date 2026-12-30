@@ -126,7 +126,7 @@ fn explicit_null_is_a_put_and_only_a_settings_delete_accepts_404() {
 fn account_capabilities_and_profile_overlay_take_only_their_own_fields() {
     assert_eq!(account_role(&json!({"role":"owner","user":{"role":"user"}})), "owner");
     assert_eq!(account_role(&json!({"role":"","user":{"role":"guest"}})), "guest");
-    assert!(metadata_ai_available(&json!({"state":"available"})));
+    assert!(!metadata_ai_available(&json!({"state":"available"})));
     assert!(!metadata_ai_available(&json!({"state":"available","on_view":"off"})));
     let config = json!({"enabled":true});
     for source in ["profile", "profile_device", "default"] {

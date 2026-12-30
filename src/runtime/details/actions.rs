@@ -52,6 +52,7 @@ impl Title {
 }
 
 enum Action {
+    Translate,
     Shuffle(super::shuffle::Step),
     Together(String),
     Mark(String, bool),
@@ -273,11 +274,20 @@ impl Page {
                 actions.push(Action::Shuffle(step));
             }
         }
+        if let Some(tag) = &title.translation {
+            let language = crate::runtime::prefs::language::language_name(tag);
+            lines.push(json!({"label":format!("Translate description to {language}")}));
+            actions.push(Action::Translate);
+        }
         drop(title);
         let page = self.clone();
         self.ui().panel(json!({"title":name,"lines":lines}), move |i| {
             if !page.current() { return }
             match actions.get(i) {
+                Some(Action::Translate) => {
+                    page.ui().close();
+                    page.translate();
+                }
                 Some(Action::Shuffle(step)) => page.shuffle(step.clone()),
                 Some(Action::Together(id)) => if let Some((item, choices)) = page.target(id) {
                     let mix = page.title.borrow().room_mix();

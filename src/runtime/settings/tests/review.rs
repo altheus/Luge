@@ -7,7 +7,6 @@ fn discover(f: &mut Fixture, app: &Rc<Settings>) -> u64 {
 
 fn read_discovery(f: &mut Fixture) -> u64 {
     fetch(f, "GET", "/account/me");
-    fetch(f, "GET", api::METADATA_AI);
     let id = f.operation("profiles").0;
     fetch(f, "GET", api::CONTRACT);
     fetch(f, "GET", "/settings/values/effective?");

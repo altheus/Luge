@@ -6,6 +6,7 @@ mod connection;
 mod data;
 mod document;
 mod manifest;
+mod metadata;
 mod pending;
 mod performance;
 mod rows;
@@ -73,7 +74,6 @@ struct State {
     load_error: String,
     retrying: bool,
     role: String,
-    metadata: bool,
     badges: bool,
     adult: bool,
     #[cfg(feature = "player")]
@@ -125,6 +125,7 @@ impl std::ops::Deref for Editor {
 // command, never in the JSON sent to the renderer or the input queue.
 #[derive(Clone)]
 enum Action {
+    Exceptions(Option<String>),
     Picture,
     Close,
     #[cfg(feature = "player")]
@@ -298,6 +299,7 @@ impl Editor {
         if !self.visible() { return }
         use Action::*;
         match action {
+            Exceptions(source) => self.exceptions(source),
             Close => self.draw(),
             #[cfg(feature = "player")]
             Audio(choice) => self.audio_choice(choice),

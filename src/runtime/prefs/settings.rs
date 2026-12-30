@@ -19,7 +19,8 @@ pub(crate) fn account_role(reply: &Value) -> &str {
 }
 
 pub(crate) fn metadata_ai_available(info: &Value) -> bool {
-    info["state"] == "available" && info["on_view"] != "off"
+    info["state"] == "available" && info["allowed"] != false
+        && matches!(info["on_view"].as_str(), Some("button" | "auto"))
 }
 
 pub(crate) fn card_overlay_settings(rows: &Value, config: &Value) -> Value {

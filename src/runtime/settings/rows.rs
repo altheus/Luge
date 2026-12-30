@@ -68,7 +68,7 @@ impl Editor {
     pub(super) fn general(&self, s: &State) -> Vec<Group> {
         vec![
             Group::new("Startup", vec![Row::value("profile-launch", "Profile Selection", launch(&self.ui).1, Action::LaunchPicker)]),
-            Group::new("Languages", s.plain(META, "Metadata Language").filter(|_| s.metadata).into_iter().collect()),
+            Group::new("Languages", s.metadata_rows()),
             Group::new("Features", s.plain(BOOKS, "Audiobooks").into_iter().collect()),
         ]
     }

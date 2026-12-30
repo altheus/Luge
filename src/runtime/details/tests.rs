@@ -834,3 +834,43 @@ fn gap_offers_only_the_scoped_season_body_and_never_plays() {
     assert!(f.io.take().is_none());
     review::no_play(&pages);
 }
+
+#[test]
+fn translation_uses_detail_target_once_and_refreshes_only_the_same_visit() {
+    for mode in ["off", "button", "auto", "stale"] {
+        let (mut f, pages) = setup(false);
+        film_visit(&mut f, &pages, Some("7"));
+        let page = Page { owner: pages.clone(), kind:"film", id:"m".into(),
+            who:pages.ui.session().unwrap(), visit:pages.ui.visit(), title:pages.record("film","m").unwrap() };
+        page.offer_translation(&json!({"item":{"Id":"m"},"pendingTranslationLanguage":"de"}));
+        f.tasks.drain();
+        let (id, Work::Fetch { url, .. }) = f.fetch() else { unreachable!() };
+        assert!(url.ends_with("/capabilities/metadata-ai"));
+        f.answer(id, 200, json!({"state":"available","on_view":if mode=="stale" {"auto"} else {mode}}));
+        if mode == "off" {
+            assert!(page.title.borrow().translation.is_none() && f.io.take().is_none());
+            continue
+        }
+        if mode == "button" {
+            assert!(f.io.take().is_none());
+            page.more_with(&Value::Null);
+            pick(&pages, "Translate description to German", 0);
+            f.tasks.drain();
+        }
+        let (id, Work::Fetch { method, url, body, .. }) = f.fetch() else { unreachable!() };
+        assert_eq!(method, "POST");
+        assert!(url.ends_with("/catalog/items/m/translate-description"));
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"target_language":"de"}));
+        f.answer(id, 202, json!({"content_id":"m","target_language":"de","status":"pending"}));
+        let (timer, Work::Timer(_)) = f.io.take().unwrap() else { panic!() };
+        if mode == "stale" { begin(&pages, "grid", "other"); }
+        f.io.deliver(timer, Reply::Elapsed);
+        f.tasks.drain();
+        if mode == "stale" { assert!(f.io.take().is_none()); continue }
+        let (id, args) = f.operation("titleDetails");
+        assert_eq!(args["library"], "7");
+        reply(&mut f, id, json!({"item":{"type":"movie","content_id":"m","title":"Title","overview":"Inhalt"}}));
+        assert_eq!(last_page(&pages,"film")["overview"], "Inhalt");
+        assert!(f.io.take().is_none());
+    }
+}

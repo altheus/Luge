@@ -21,19 +21,13 @@ async fn pair<A, B>(a: impl Future<Output = Result<A>>, b: impl Future<Output = 
 
 impl Editor {
     pub(super) fn discover(&self) {
-        for path in [api::ACCOUNT, api::METADATA_AI] {
-            self.spawn(move |e| async move {
-                if !e.visible() { return }
-                let Ok(reply) = e.ui.client().get(&e.who, path).await else { return };
-                if !e.visible() { return }
-                if path == api::ACCOUNT {
-                    e.state.borrow_mut().role = api::account_role(&reply).to_owned();
-                } else {
-                    e.state.borrow_mut().metadata = api::metadata_ai_available(&reply);
-                }
-                e.draw();
-            });
-        }
+        self.spawn(move |e| async move {
+            if !e.visible() { return }
+            let Ok(reply) = e.ui.client().get(&e.who, api::ACCOUNT).await else { return };
+            if !e.visible() { return }
+            e.state.borrow_mut().role = api::account_role(&reply).to_owned();
+            e.draw();
+        });
         self.spawn(move |e| async move {
             let id = text(&e.who.fields()["profileId"]);
             if id.is_empty() || e.who.temporary() || !e.visible() { return }

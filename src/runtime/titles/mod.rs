@@ -99,6 +99,9 @@ pub(crate) async fn get_title_details(
     let mut reply = catalog(client, who, "titleDetails", args).await?;
     let item = title_card(&reply["item"], library)?;
     let mut details = json!({"item":item});
+    if let Some(tag) = reply["item"]["pending_translation_language"].as_str() {
+        details["pendingTranslationLanguage"] = tag.into();
+    }
     if let Some(extras) = reply.get_mut("extras") { details["extras"] = extras.take(); }
     Ok(details)
 }

@@ -146,7 +146,6 @@ fn same_sign_in_fields_cannot_carry_an_old_adult_check_to_a_new_login() {
     let (mut f, app, _) = setup(false);
     app.show();
     fetch(&mut f, "GET", "/account/me");
-    fetch(&mut f, "GET", api::METADATA_AI);
     let id = f.operation("profiles").0;
     let original = f.saved.edit(|reg, store| reg.selected_lifetime(store)).unwrap();
     let data = f.saved.active().unwrap();
@@ -172,7 +171,6 @@ fn discovery_projects_the_native_sections_only_after_required_reads() {
     assert!(rows(&first).any(|r| r["label"] == "Loading…"));
     assert!(!rows(&first).any(|r| r["key"] == "report-problem"));
     let (role, _) = fetch(&mut f, "GET", "/account/me");
-    let (metadata, _) = fetch(&mut f, "GET", api::METADATA_AI);
     let profiles = f.operation("profiles").0;
     let (schema, _) = fetch(&mut f, "GET", api::CONTRACT);
     let (values, _) = fetch(&mut f, "GET", "/settings/values/effective?keys=nav.show_audiobooks&keys=catalog.metadata_language");
@@ -180,7 +178,6 @@ fn discovery_projects_the_native_sections_only_after_required_reads() {
         {"key":"ui.theme_music_enabled","value":true,"source":"profile_device"},
         {"key":"ui.theme_music_loop","value":true,"source":"profile_device"},
         {"key":"player.hdr_enabled","value":false},{"key":LOOK,"value":{"fontSize":"medium"}}]}));
-    f.answer(metadata, 200, json!({"state":"available"}));
     f.reply(profiles, json!({"ok":[{"id":"one","isChild":false}]}));
     f.answer(role, 200, json!({"user":{"role":"Admin"}}));
     assert!(rows(&page(&app)).any(|r| r["label"] == "Loading…"));
@@ -394,4 +391,22 @@ fn poster_badges_refresh_with_profile_precedence_and_reject_retired_replies() {
     assert!(!Rc::ptr_eq(&cards, &next));
     assert!(next.borrow_mut().card(&json!({"Id":"m","Type":"Movie","Resolution":"4K"}), false, false)
         .unwrap().get("mediaBadge").is_none());
+}
+
+#[test]
+fn metadata_without_ai_saves_profile_language_and_preserves_other_exceptions() {
+    let (mut f, app, _) = ready();
+    assert_eq!(row(&page(&app), META)["label"], "Metadata Language");
+    ok(&app, META);
+    choose(&app, "French");
+    let (id, body) = fetch(&mut f, "PUT", "/settings/values/catalog.metadata_language?scope=profile&");
+    assert_eq!(body, json!({"value":"fr"}));
+    f.answer(id, 204, Value::Null);
+    app.state.borrow_mut().values[EXCEPTIONS] = json!({"it":"zh-Hant"});
+    app.editor().unwrap().draw();
+    ok(&app, EXCEPTIONS);
+    choose(&app, "German");
+    choose(&app, "Original Language");
+    let (_, body) = fetch(&mut f, "PUT", "/settings/values/catalog.metadata_language_overrides?scope=profile&");
+    assert_eq!(body, json!({"value":{"it":"zh-Hant","de":"x-silo-original"}}));
 }
