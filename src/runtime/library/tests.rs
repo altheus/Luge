@@ -453,7 +453,7 @@ fn request_continuations_are_opaque_and_never_return_partial_results() {
     let (api, mut server) = fixture();
     for repeat in [true, false] {
         let mut index = 0;
-        let result = server.drive(api.get_my_requests(), |_, path, _| {
+        let result = server.drive(api.get_my_requests(|| true), |_, path, _| {
             index += 1;
             assert_eq!(path, if index == 1 { "/requests/mine?limit=50" }
                 else { "/requests/mine?limit=50&cursor=a%2Bb%2F" });
@@ -471,7 +471,7 @@ fn request_continuations_are_opaque_and_never_return_partial_results() {
         }
     }
     let mut count = 0;
-    let result = server.drive(api.get_my_requests(), |_, _, _| {
+    let result = server.drive(api.get_my_requests(|| true), |_, _, _| {
         count += 1;
         (200, json!({"items":[], "page":{"has_more":true, "next_cursor":count.to_string()}}))
     });

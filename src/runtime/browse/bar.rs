@@ -12,6 +12,8 @@ pub(super) struct Bar {
     no_collections: HashSet<u64>,
     last: Vec<Value>,
     asks: bool,
+    request_epoch: u64,
+    request_denied: bool,
     offers: Offers,
 }
 
@@ -122,7 +124,34 @@ impl Browse {
     pub(super) fn request_grant(&self, p: &Page) -> Option<u64> {
         if !self.live(p) || childs_app(p.who.fields()) { return None }
         let state = self.state.borrow();
-        state.bar.asks.then_some(state.bar.turn)
+        state.bar.asks.then_some(state.bar.request_epoch)
+    }
+
+    pub(super) fn request_epoch(&self) -> u64 { self.state.borrow().bar.request_epoch }
+
+    pub(super) fn requests_denied(&self) -> bool { self.state.borrow().bar.request_denied }
+
+    // One authorization boundary for the menu, search, details and queued
+    // writes. A refusal must also invalidate an older pending menu probe,
+    // without interrupting unrelated profile or library reads.
+    pub(super) fn revoke_requests(&self, p: &Page, epoch: u64) {
+        if !self.live(p) || self.request_epoch() != epoch { return }
+        {
+            let mut state = self.state.borrow_mut();
+            state.bar.request_epoch += 1;
+            state.bar.asks = false;
+            state.bar.request_denied = true;
+            state.requests = requests::Requests::default();
+        }
+        self.clear_request_hits(true);
+        if self.ui.at("rails","requests") { self.ui.page("rails", "requests", json!({"rows":[]})); }
+        self.draw_bar(p);
+    }
+
+    pub(super) fn requests_allowed(&self, status: Value) {
+        let mut state = self.state.borrow_mut();
+        state.bar.request_denied = false;
+        state.requests.status = status;
     }
 
     pub(super) fn draw_bar(&self, p: &Page) {
@@ -167,17 +196,24 @@ impl Browse {
             let mut state = self.state.borrow_mut();
             state.bar.turn += 1;
             state.bar.asks = false;
+            state.bar.request_epoch += 1;
             state.bar.last.clear();
             state.bar.turn
         };
+        let epoch = self.request_epoch();
+        self.clear_request_hits(false);
         self.ui.set_profiles(&page.who, vec![]);
         self.draw_bar(&page);
         if !childs_app(page.who.fields()) {
             let (this,p) = (self.clone(), page.clone());
             self.ui.spawn(async move {
                 let Ok(api) = this.ui.library(&p.who) else { return };
-                let Ok(status) = api.get_requests_feature_status().await else { return };
-                if this.bar_current(&p, turn) && requests::may(&status) {
+                let reply = api.get_requests_feature_status().await;
+                if !this.bar_current(&p, turn) || this.request_epoch() != epoch { return }
+                if requests::denied(&reply) {
+                    this.revoke_requests(&p,epoch);
+                } else if let Ok(status) = reply {
+                    this.requests_allowed(status);
                     this.state.borrow_mut().bar.asks = true;
                     this.draw_bar(&p);
                 }

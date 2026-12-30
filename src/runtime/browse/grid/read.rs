@@ -50,17 +50,24 @@ impl Read {
                 let mut status = Value::Null;
                 let mut missing = vec![];
                 let mut partial = false;
+                let epoch = app.request_epoch();
+                let current = || self.accepts(app,p,handle) && app.request_epoch() == epoch;
                 if !childs_app(who.fields()) {
-                    match api.get_requests_feature_status().await {
-                        Ok(data) => status = data,
+                    let reply = api.get_requests_feature_status().await;
+                    if requests::denied(&reply) { app.revoke_requests(p,epoch); }
+                    match reply {
+                        Ok(data) if current() && requests::may(&data) => status = data,
+                        Ok(_) => {}
                         Err(Error::Changed) => return Err(Error::Changed),
                         Err(e) => partial = !matches!(e.status(),Some(403 | 404 | 409)),
                     }
-                    if status["watchlist_titles_supported"] == true && status["requests_enabled"] == true {
-                        match api.watchlist_titles().await {
+                    if status["watchlist_titles_supported"] == true {
+                        match api.watchlist_titles(current).await {
                             Ok(rows) => missing = rows,
+                            Err(Error::Changed) if self.accepts(app,p,handle) => status = Value::Null,
                             Err(Error::Changed) => return Err(Error::Changed),
                             Err(e) => {
+                                if e.status() == Some(403) { app.revoke_requests(p,epoch); }
                                 partial = !matches!(e.status(),Some(403 | 409));
                                 status = Value::Null;
                             }
@@ -69,14 +76,25 @@ impl Read {
                 }
                 if !self.accepts(app,p,handle) { return Err(Error::Changed) }
                 let items = titles::get_watchlist(client,who).await?;
+                // A later refusal retires the external titles only. Library
+                // membership still belongs to this watchlist visit.
+                if !current() {
+                    status = Value::Null;
+                    missing.clear();
+                }
                 json!({"items":items,"missing":missing,"status":status,"partial":partial})
             }
             Source::History => api.get_history_page(cursor).await?,
             Source::Person(id) => titles::get_person_filmography_page(client,who,id,&self.view,cursor).await?,
             Source::Requests | Source::Search if self.query.is_empty() => json!({"items":[]}),
             Source::Requests => {
-                if childs_app(who.fields()) { return Err(Error::Changed) }
-                let results = api.search_requests(&self.query).await?;
+                if childs_app(who.fields()) || app.requests_denied() { return Err(Error::Plain("Requests are unavailable for this profile.")) }
+                let epoch = app.request_epoch();
+                let reply = api.search_requests(&self.query).await;
+                if reply.as_ref().is_err_and(|e| e.status() == Some(403)) {
+                    app.revoke_requests(p,epoch);
+                }
+                let results = reply?;
                 json!({"items":results})
             }
             Source::Search => return self.search(app,p,handle,api).await,
@@ -111,6 +129,7 @@ impl Read {
             {
                 let mut grid = handle.borrow_mut();
                 grid.parts.grant = Some(grant);
+                grid.parts.waiting_requests = true;
                 grid.parts.pending += 1;
             }
             let (library,query,owner,page) = (api.clone(),self.query.clone(),app.clone(),p.clone());
@@ -145,6 +164,7 @@ impl Browse {
             if grid.look == "search" && mode == Mode::First { grid.pending_search = true; }
             if mode == Mode::First && grid.id == "search" {
                 grid.parts.grant = None;
+                grid.parts.waiting_requests = false;
                 grid.parts.requests.clear();
                 grid.parts.showing_requests = false;
                 grid.parts.ticket = None;
@@ -170,8 +190,10 @@ impl Browse {
                     let mut items = list(&reply.page["items"]).to_vec();
                     if matches!(read.source, Source::Requests) { items = this.request_items(&items); }
                     if matches!(read.source, Source::Personal(false)) {
-                        this.state.borrow_mut().requests.status = reply.page["status"].clone();
-                        items.extend(this.request_items(list(&reply.page["missing"])));
+                        if requests::may(&reply.page["status"]) {
+                            this.requests_allowed(reply.page["status"].clone());
+                            items.extend(this.request_items(list(&reply.page["missing"])));
+                        }
                         if reply.page["partial"] == true { this.ui.notice("Couldn’t load titles outside your library."); }
                     }
                     let mut grid = handle.borrow_mut();
@@ -251,15 +273,47 @@ impl Browse {
         });
     }
 
-    fn remember_hits(&self, p: &Page, handle: &Handle, ticket: u64, serial: u64) {
+    pub(in crate::runtime::browse) fn clear_request_hits(&self, denied: bool) {
+        let grids: Vec<_> = self.state.borrow().grids.values().cloned().collect();
+        for handle in grids {
+            let mut grid = handle.borrow_mut();
+            match grid.source {
+                Source::Search if grid.parts.grant.is_some() => {
+                    grid.parts.grant = None;
+                    if std::mem::take(&mut grid.parts.waiting_requests) { grid.parts.pending -= 1; }
+                    grid.parts.requests.clear();
+                    grid.parts.showing_requests = false;
+                    grid.parts.failed.retain(|name| *name != "Requests");
+                }
+                Source::Requests if denied => {
+                    grid.interrupt();
+                    grid.items.clear();
+                    grid.pending_search = false;
+                }
+                Source::Personal(false) if denied => {
+                    grid.items.retain(|item| !text(&item["Id"]).starts_with("request:"));
+                }
+                _ => continue,
+            }
+            drop(grid);
+            self.repaint_cached_grid(&handle);
+        }
+    }
+
+    fn eligible_hits(&self, p: &Page, handle: &Handle, ticket: u64, serial: u64) -> bool {
         let grid = handle.borrow();
-        if grid.parts.ticket != Some(ticket) || grid.items.is_empty() && grid.people.is_empty() && grid.parts.boxes.is_empty() && grid.parts.requests.is_empty()
-            || self.state.borrow().search.serial != serial { return }
-        let query = grid.query.trim().to_owned();
+        self.live(p) && self.state.borrow().search.serial == serial && grid.parts.ticket == Some(ticket)
+            && (!grid.items.is_empty() || !grid.people.is_empty() || !grid.parts.boxes.is_empty()
+                || !grid.parts.requests.is_empty() && grid.parts.grant.is_some() && grid.parts.grant == self.request_grant(p))
+    }
+
+    fn remember_hits(&self, p: &Page, handle: &Handle, ticket: u64, serial: u64) {
+        if !self.eligible_hits(p,handle,ticket,serial) { return }
+        let query = handle.borrow().query.trim().to_owned();
         let (this,p,handle) = (self.clone(),p.clone(),handle.clone());
         self.ui.spawn(async move {
             this.ui.delay(SEARCH_SETTLED_MS).await;
-            if !this.live(&p) || this.state.borrow().search.serial != serial || handle.borrow().parts.ticket != Some(ticket) { return }
+            if !this.eligible_hits(&p,&handle,ticket,serial) { return }
             let pause = this.state.borrow().search.pause.clone();
             let words = remember_search(&mut this.ui.saved().store.borrow_mut(),p.who.fields(),&query,pause.as_deref());
             handle.borrow_mut().words = words;
@@ -286,6 +340,14 @@ impl Browse {
         self.ui.spawn(async move {
             let result = read.await;
             if !this.live(&p) || handle.borrow().parts.ticket != Some(ticket) { return }
+            if part == "Requests" {
+                let Some(epoch) = handle.borrow().parts.grant else { return };
+                if result.as_ref().is_err_and(|e| e.status() == Some(403)) {
+                    this.revoke_requests(&p,epoch);
+                    return
+                }
+                handle.borrow_mut().parts.waiting_requests = false;
+            }
             let mut grid = handle.borrow_mut();
             let first_hit = !grid.busy && grid.here && grid.items.is_empty() && grid.people.is_empty() && grid.parts.boxes.is_empty() && grid.parts.requests.is_empty();
             grid.parts.pending -= 1;

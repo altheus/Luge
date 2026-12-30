@@ -16,6 +16,13 @@ pub(super) fn may(status: &Value) -> bool {
     status["requests_enabled"] == true && status["allowed"] == true && status["state"] == "available"
 }
 
+pub(super) fn denied(reply: &Result<Value>) -> bool {
+    match reply {
+        Ok(status) => !may(status),
+        Err(e) => matches!(e.status(),Some(403 | 404 | 409)),
+    }
+}
+
 const REFUSED: Error = Error::Plain("This profile can’t make requests here.");
 
 fn id(item: &Value) -> String {
@@ -85,6 +92,11 @@ fn caption(year: &Value, label: &str) -> String {
 }
 
 impl Requests {
+    #[cfg(test)]
+    pub(super) fn follows(&self, key: &str) -> bool {
+        self.known.get(key).is_some_and(|item| item["following"] == true)
+    }
+
     // Following changes only the notification flag. Preserve the rest of
     // each result, including fresher details from a concurrent list read.
     fn set_following(&mut self, key: &str, on: bool) {
@@ -160,11 +172,16 @@ enum Action { Go, Create, Season(u64), Watchlist(bool), Follow, Cancel, Remove, 
 
 struct Dialog {
     page: Page,
+    epoch: u64,
     id: String,
     busy: Cell<bool>,
 }
 
 impl Browse {
+    fn current_request(&self, d: &Dialog) -> bool {
+        self.current(&d.page) && self.request_epoch() == d.epoch && !self.requests_denied()
+    }
+
     fn draw_requests(&self, p: &Page) -> Result<()> {
         let cards = self.ui.cards(&p.who)?;
         cards.borrow_mut().begin_badge_page(p.visit);
@@ -201,24 +218,23 @@ impl Browse {
             state.requests.status = Value::Null;
             state.requests.follow_updates.clear();
         }
+        let epoch = self.request_epoch();
         let reply = api.get_requests_feature_status().await;
+        if denied(&reply) { self.revoke_requests(p,epoch); }
         if !self.current(p) { return Err(Error::Changed) }
-        let status = match reply {
-            Ok(status) if may(&status) => status,
-            other => {
-                self.state.borrow_mut().requests = Requests::default();
-                self.ui.page("rails", "requests", json!({"rows":[]}));
-                return Err(other.err().unwrap_or(REFUSED))
-            }
-        };
-        let revision = {
-            let mut state = self.state.borrow_mut();
-            state.requests.status = status;
-            state.requests.revision
-        };
+        if self.request_epoch() != epoch { return Err(reply.err().unwrap_or(REFUSED)) }
+        let status = reply.inspect_err(|_| {
+            self.ui.page("rails", "requests", json!({"rows":[]}));
+        })?;
+        self.requests_allowed(status);
+        let revision = self.state.borrow().requests.revision;
         if !self.state.borrow().requests.discover.is_empty() { self.draw_requests(p)?; }
-        let (discover,mine) = pair(api.get_requests_discover(),api.get_my_requests()).await?;
-        if !self.current(p) { return Err(Error::Changed) }
+        let reply = pair(api.get_requests_discover(),api.get_my_requests(|| {
+            self.current(p) && self.request_epoch() == epoch
+        })).await;
+        if reply.as_ref().is_err_and(|e| e.status() == Some(403)) { self.revoke_requests(p,epoch); }
+        if !self.current(p) || self.request_epoch() != epoch { return Err(Error::Changed) }
+        let (discover,mine) = reply?;
         {
             let mut state = self.state.borrow_mut();
             if state.requests.revision != revision { return Ok(()) }
@@ -237,31 +253,35 @@ impl Browse {
     }
 
     pub(super) fn request(&self, key: &str) {
-        if self.ui.at("rails","requests") && !may(&self.state.borrow().requests.status) { return }
+        if self.requests_denied() || self.ui.at("rails","requests") && !may(&self.state.borrow().requests.status) { return }
         let Ok(p) = self.page() else { return };
         if childs_app(p.who.fields()) { return }
         let Some(item) = self.state.borrow().requests.known.get(key).cloned() else { return };
         let Ok(api) = self.ui.library(&p.who) else { return };
         let search = self.ui.at("grid","search");
-        let grant = self.request_grant(&p);
-        if search && grant.is_none() { return }
-        let dialog = Rc::new(Dialog { page:p, id:key.into(), busy:Cell::new(true) });
+        if search && self.request_grant(&p).is_none() { return }
+        let dialog = Rc::new(Dialog { page:p, epoch:self.request_epoch(), id:key.into(), busy:Cell::new(true) });
         let revision = self.request_list(&dialog, "");
         let this = self.clone();
         self.ui.spawn(async move {
+            if !this.current_request(&dialog) || this.ui.current_panel() != revision { return }
             if search {
-                let status = api.get_requests_feature_status().await.unwrap_or_default();
+                let reply = api.get_requests_feature_status().await;
+                if denied(&reply) { this.revoke_requests(&dialog.page,dialog.epoch); }
                 if !this.current(&dialog.page) || this.ui.current_panel() != revision { return }
-                if this.request_grant(&dialog.page) != grant || !may(&status) {
+                if !this.current_request(&dialog) || reply.is_err() {
                     this.ui.close();
                     this.ui.notice("Requests are unavailable for this profile.");
                     return
                 }
-                this.state.borrow_mut().requests.status = status;
+                if let Ok(status) = reply { this.requests_allowed(status); }
             }
             let reply = api.get_request_detail(&item).await;
+            if reply.as_ref().is_err_and(|e| e.status() == Some(403)) {
+                this.revoke_requests(&dialog.page,dialog.epoch);
+            }
             if !this.current(&dialog.page) || this.ui.current_panel() != revision { return }
-            if search && this.request_grant(&dialog.page) != grant {
+            if !this.current_request(&dialog) {
                 this.ui.close();
                 return
             }
@@ -313,18 +333,18 @@ impl Browse {
         } else if dialog.busy.get() && item["requestable"] == true {
             add(json!({"label":"One moment…","heading":true}),Action::Close);
         }
-        if ready && !in_library && status["requests_enabled"] == true && status["watchlist_titles_supported"] == true
+        if ready && may(&status) && !in_library && status["watchlist_titles_supported"] == true
             && item["tmdbId"].as_u64().unwrap_or(0) > 0 && matches!(text(&item["mediaType"]),"movie" | "series") {
             if let Some(listed) = item["inWatchlist"].as_bool() {
                 add(json!({"label":if listed { "Remove from Watchlist" } else { "Add to Watchlist" }}),Action::Watchlist(!listed));
             }
         }
-        if may(&status) && status["follow_supported"] == true && item["requestedByViewer"] == false
-            && !key(&item["requestId"]).is_empty() && !dialog.busy.get() && id(&item) == dialog.id {
+        if ready && may(&status) && status["follow_supported"] == true && item["requestedByViewer"] == false
+            && !key(&item["requestId"]).is_empty() {
             add(json!({"label":"Notify me","on":item["following"]}), Action::Follow);
         }
-        if own["outcome"] == "active" { add(json!({"label":"Cancel request","danger":true}), Action::Cancel); }
-        if status["remove_failed_supported"] == true && own["removable"] == true {
+        if ready && may(&status) && own["outcome"] == "active" { add(json!({"label":"Cancel request","danger":true}), Action::Cancel); }
+        if ready && may(&status) && status["remove_failed_supported"] == true && own["removable"] == true {
             add(json!({"label":"Remove request","danger":true}), Action::Remove);
         }
         add(json!({"label":"Close"}), Action::Close);
@@ -340,11 +360,9 @@ impl Browse {
             .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ").to_uppercase();
         let input = json!({"eyebrow":eyebrow,"title":item["title"],"text":if error.is_empty() { &message } else { error },"lines":lines});
         let (this,d) = (self.clone(),dialog.clone());
-        let search = self.ui.at("grid","search");
-        let grant = self.request_grant(&d.page);
         self.ui.panel(input, move |n| {
             if !this.current(&d.page) { return }
-            if search && (grant.is_none() || this.request_grant(&d.page) != grant) {
+            if !this.current_request(&d) {
                 this.ui.close();
                 return
             }
@@ -363,9 +381,9 @@ impl Browse {
                     this.write_request(d.clone(),Action::Create,selected,own.clone());
                 }
                 Action::Remove => {
-                    let (app,p,row) = (this.clone(),d.page.clone(),own.clone());
+                    let (app,entry,row) = (this.clone(),d.clone(),own.clone());
                     this.ui.ask("Remove this request?",text(&own["title"]),"Remove request",move || {
-                        if app.current(&p) { app.remove_request(&p, &row); }
+                        if app.current_request(&entry) { app.remove_request(entry.clone(), &row); }
                     },"Keep request",true);
                 }
                 _ if !d.busy.replace(true) => this.write_request(d.clone(),action,item.clone(),own.clone()),
@@ -383,18 +401,24 @@ impl Browse {
         };
         let message = format!("{} · {warning}",text(&item["title"]));
         self.ui.ask(label,&message,label,move || {
-            if !this.current(&d.page) || d.busy.replace(true) { return }
+            if !this.current_request(&d) || d.busy.replace(true) { return }
             let Ok(api) = this.ui.library(&d.page.who) else { return };
-            let (app,page,item) = (this.clone(),d.page.clone(),item.clone());
+            let (app,entry,item) = (this.clone(),d.clone(),item.clone());
             this.ui.spawn(async move {
-                if !app.current(&page) { return }
+                if !app.current_request(&entry) { return }
                 let result = api.change_watchlist_title(&item,on).await;
-                if !app.current(&page) { return }
+                if result.as_ref().is_err_and(|e| e.status() == Some(403)) {
+                    let visible = app.current_request(&entry);
+                    app.revoke_requests(&entry.page,entry.epoch);
+                    if visible { app.ui.notice("Watchlist titles are unavailable for this profile."); }
+                    return
+                }
+                if !app.current_request(&entry) { return }
                 let words = match result {
                     Ok(()) if on => "Added to Watchlist.",
                     Ok(()) => "Removed from Watchlist.",
                     Err(Error::Changed) => return,
-                    Err(e) if matches!(e.status(),Some(403 | 409)) => {
+                    Err(e) if e.status() == Some(409) => {
                         app.state.borrow_mut().requests.status["watchlist_titles_supported"] = false.into();
                         "Watchlist titles are unavailable for this profile."
                     }
@@ -410,7 +434,7 @@ impl Browse {
         let Ok(api) = self.ui.library(&d.page.who) else { return };
         let (this, revision) = (self.clone(),self.ui.current_panel());
         self.ui.spawn(async move {
-            if !this.current(&d.page) || this.ui.current_panel() != revision { return }
+            if !this.current_request(&d) || this.ui.current_panel() != revision { return }
             let (result,failed) = match action {
                 Action::Create => (api.create_media_request(&item).await,"Couldn't submit this request."),
                 Action::Follow => (api.set_request_follow(&item, item["following"] != true).await.map(|_| Value::Null),
@@ -418,7 +442,16 @@ impl Browse {
                 Action::Cancel => (api.cancel_media_request(text(&own["id"])).await,"Couldn't cancel this request."),
                 _ => return,
             };
-            if !this.current(&d.page) { return }
+            if result.as_ref().is_err_and(|e| e.status() == Some(403)) {
+                let visible = this.current_request(&d) && this.ui.current_panel() == revision;
+                this.revoke_requests(&d.page,d.epoch);
+                if visible {
+                    this.ui.close();
+                    this.ui.notice("Requests are unavailable for this profile.");
+                }
+                return
+            }
+            if !this.current_request(&d) { return }
             d.busy.set(false);
             let visible = this.ui.current_panel() == revision;
             let row = match result {
@@ -465,29 +498,31 @@ impl Browse {
         });
     }
 
-    fn remove_request(&self, p: &Page, request: &Value) {
-        let Ok(api) = self.ui.library(&p.who) else { return };
-        let (this,p,id) = (self.clone(),p.clone(),key(&request["id"]));
+    fn remove_request(&self, entry: Rc<Dialog>, request: &Value) {
+        let Ok(api) = self.ui.library(&entry.page.who) else { return };
+        let (this,p,id) = (self.clone(),entry.page.clone(),key(&request["id"]));
         self.ui.spawn(async move {
+            if !this.current_request(&entry) { return }
             let result = async {
                 let result = api.remove_failed_request(&id).await?;
-                if !this.current(&p) { return Err(Error::Changed) }
+                if !this.current_request(&entry) { return Err(Error::Changed) }
                 if result == "removed" {
                     this.state.borrow_mut().requests.mine.retain(|row| row["id"] != id);
                     this.ui.notice("Request removed");
                 } else {
                     this.ui.notice("The request has changed. Refreshing your list.");
-                    let rows = api.get_my_requests().await?;
-                    if !this.current(&p) { return Err(Error::Changed) }
+                    let rows = api.get_my_requests(|| this.current_request(&entry)).await?;
+                    if !this.current_request(&entry) { return Err(Error::Changed) }
                     this.state.borrow_mut().requests.mine = list(&rows).to_vec();
                 }
                 this.state.borrow_mut().requests.revision += 1;
                 this.draw_requests(&p)
             }.await;
             if let Err(error) = result {
-                if error != Error::Changed && this.current(&p) {
+                if error != Error::Changed && this.current_request(&entry) {
                     this.ui.notice(&error.text("Couldn't remove the request."));
                 }
+                if error.status() == Some(403) { this.revoke_requests(&p,entry.epoch); }
             }
         });
     }

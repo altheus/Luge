@@ -118,11 +118,12 @@ impl Library {
         Ok(suggestion(&data))
     }
 
-    pub(crate) async fn get_my_requests(&self) -> Result<Value> {
+    pub(crate) async fn get_my_requests(&self, current: impl Fn() -> bool) -> Result<Value> {
         let mut items = vec![];
         let mut seen = HashSet::new();
         let mut cursor = None;
         while seen.len() < 100 {
+            if !current() { return Err(Error::Changed) }
             let mut params = Params::default();
             params.add("limit", 50);
             params.optional("cursor", cursor.as_deref());
@@ -181,11 +182,12 @@ impl Library {
 }
 
 impl Library {
-    pub(crate) async fn watchlist_titles(&self) -> Result<Vec<Value>> {
+    pub(crate) async fn watchlist_titles(&self, current: impl Fn() -> bool) -> Result<Vec<Value>> {
         let mut titles = vec![];
         let mut seen = HashSet::new();
         let mut cursor = None;
         while seen.len() < 100 {
+            if !current() { return Err(Error::Changed) }
             let mut query = Params::default();
             query.add("limit",50);
             query.optional("cursor",cursor.as_deref());

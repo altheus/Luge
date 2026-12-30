@@ -1152,3 +1152,79 @@ fn large_grid_repairs_a_competing_library_target_and_refreshes_watch_marks() {
     tv.answer("/catalog?",catalog_batch(2));
     assert_eq!(tv.last("grid")["cards"][12]["watched"],true);
 }
+
+fn search_with_requests(library: bool) -> Tv {
+    let mut tv = Tv::new();
+    tv.app.bar();
+    tv.answer("/requests/status",json!({"state":"available","allowed":true,"requests_enabled":true}));
+    tv.show("grid","search");
+    let people = search(&mut tv,"Same",true);
+    tv.f.reply(people,json!({"ok":[]}));
+    tv.answer("/catalog?",if library { movies() } else { json!({"items":[]}) });
+    tv.answer("/requests/search?q=Same",json!({"results":[{"media_type":"movie","tmdb_id":8,"title":"Same"}]}));
+    if library { tv.act("gridTab",&[json!("requests")]); }
+    assert_eq!(tv.last("grid")["cards"][0]["open"][1],"request:movie:8");
+    tv
+}
+
+#[test]
+fn revoked_request_search_repaints_and_only_keeps_independent_library_history() {
+    for case in ["status","forbidden","bar","page","detail"] {
+        for library in [false,true] {
+            let mut tv = search_with_requests(library);
+            let denied = json!({"requests_enabled":true,"allowed":false,"state":"available"});
+            match case {
+                "page" => tv.show("rails","requests"),
+                "bar" => tv.app.bar(),
+                _ => tv.act("request",&[json!("request:movie:8")]),
+            }
+            if case == "detail" {
+                tv.answer("/requests/status",json!({"state":"available","allowed":true,"requests_enabled":true}));
+                let id = tv.fetch("/requests/detail/");
+                tv.f.answer(id,403,json!({}));
+            } else if case == "forbidden" {
+                let id = tv.fetch("/requests/status");
+                tv.f.answer(id,403,json!({}));
+            } else {
+                tv.answer("/requests/status",denied);
+            }
+            tv.elapse(5000);
+            let history = recent_searches(&tv.f.saved.store.borrow(),&viewer());
+            assert_eq!(history.len(),usize::from(library),"history {case}");
+            if case == "page" { tv.show("grid","search"); }
+            let frame = tv.last("grid");
+            assert_eq!(list(&frame["cards"]).len(),if library { 2 } else { 0 },"repaint {case}");
+            assert!(!frame["tabs"].to_string().contains("Requests"),"{case}");
+            search(&mut tv,"Other",false);
+            tv.drain();
+            assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch {url,..} if url.contains("/requests/search"))),"{case}");
+        }
+    }
+}
+
+#[test]
+fn revoked_while_away_does_not_save_a_request_only_query_or_restore_old_results() {
+    let mut tv = search_with_requests(false);
+    tv.app.on_show("film");
+    tv.app.ui.begin_page("film","a");
+    tv.app.bar();
+    tv.answer("/requests/status",json!({"allowed":false}));
+    tv.elapse(5000);
+    assert!(recent_searches(&tv.f.saved.store.borrow(),&viewer()).is_empty());
+    tv.show("grid","search");
+    assert_eq!(tv.last("grid")["cards"],json!([]));
+}
+
+#[test]
+fn revoked_during_optional_lookup_cannot_authorize_the_next_search() {
+    let mut tv = search_with_requests(false);
+    let people = search(&mut tv,"Next",false);
+    tv.f.reply(people,json!({"ok":[]}));
+    tv.answer("/catalog?",movies());
+    let id = tv.fetch("/requests/search?q=Next");
+    tv.f.answer(id,403,json!({}));
+    assert_eq!(tv.last("grid")["cards"][0]["id"],"hd");
+    search(&mut tv,"Other",false);
+    tv.drain();
+    assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch {url,..} if url.contains("/requests/search"))));
+}

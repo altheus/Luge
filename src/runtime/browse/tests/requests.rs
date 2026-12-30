@@ -161,9 +161,17 @@ fn follow_from_cached_requests_keeps_both_fresh_lists_and_the_new_notification_c
     assert_eq!(rows["rows"][0]["cards"][1]["title"],"Mine");
     assert_eq!(rows["rows"][1]["title"],"Updated");
     assert_eq!(rows["rows"][1]["cards"][1]["title"],"Two");
+    // The local follow survives the overlapping refresh. A failed
+    // detail cannot authorize another write using that cached choice.
+    assert!(tv.app.state.borrow().requests.follows("request:movie:1"));
     tv.act("request",&[json!("request:movie:1")]);
     let detail = tv.fetch("/requests/detail/");
     tv.f.answer(detail,503,json!({}));
+    assert!(!tv.last("panel")["lines"].to_string().contains("Notify me"));
+    tv.back();
+    tv.act("request",&[json!("request:movie:1")]);
+    tv.answer("/requests/detail/",json!({"title":"One","media_type":"movie","tmdb_id":1,
+        "request":{"request_id":"other","requested_by_viewer":false,"following":true}}));
     let panel = tv.last("panel");
     assert_eq!(panel["lines"][0]["label"],"Notify me");
     assert_eq!(panel["lines"][0]["tick"],2);
@@ -407,5 +415,121 @@ fn request_captions_distinguish_download_from_library_arrival() {
         load(&mut tv,json!([{"id":"r","media_type":"movie","tmdb_id":2,
             "title":"Two","state":state,"status":status,"outcome":outcome}]));
         assert_eq!(tv.last("rails")["rows"][0]["cards"][1]["meta"],label);
+    }
+}
+
+#[test]
+fn revoked_during_watchlist_or_remove_confirmation_prevents_writes() {
+    for action in ["Add to Watchlist","Remove from Watchlist","Remove request"] {
+        for grant in ["pending","denied","new","dispatch"] {
+            let mut tv = Tv::new();
+            load(&mut tv,json!([{"id":"r","media_type":"movie","tmdb_id":1,"title":"One","outcome":"failed"}]));
+            tv.app.bar();
+            tv.answer("/requests/status",enabled());
+            tv.show("grid","search");
+            tv.act("request",&[json!("request:movie:1")]);
+            let mut status = enabled();
+            status["remove_failed_supported"] = true.into();
+            tv.answer("/requests/status",status);
+            tv.answer("/requests/detail/",json!({"media_type":"movie","tmdb_id":1,"title":"One",
+                "availability":"missing","in_watchlist":action == "Remove from Watchlist"}));
+            choose_label(&mut tv,action);
+            let confirmation = tv.app.ui.current_panel();
+            assert_ne!(confirmation,0);
+            if grant == "dispatch" { tv.app.ui.choose(confirmation,1); }
+            tv.app.bar();
+            match grant {
+                "denied" => tv.answer("/requests/status",json!({"allowed":false})),
+                "new" => tv.answer("/requests/status",enabled()),
+                _ => {}
+            }
+            if grant != "dispatch" { tv.app.ui.choose(confirmation,1); }
+            tv.drain();
+            assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch {method,..} if *method != "GET")),"{action} {grant}");
+        }
+    }
+}
+
+#[test]
+fn revoked_or_unconfirmed_detail_cannot_offer_cached_side_effects() {
+    for code in [403,503] {
+        let mut tv = Tv::new();
+        load(&mut tv,json!([{"id":"r","media_type":"movie","tmdb_id":1,"title":"One","outcome":"failed"}]));
+        tv.act("request",&[json!("request:movie:1")]);
+        let panel = tv.last("panel");
+        assert!(!panel["lines"].to_string().contains("Remove request"));
+        tv.answer("/requests/detail/",json!({"media_type":"movie","tmdb_id":1,"title":"One",
+            "request":{"requested_by_viewer":false,"request_id":"other","following":false}}));
+        assert!(tv.last("panel")["lines"].to_string().contains("Notify me"));
+        tv.back();
+        tv.act("request",&[json!("request:movie:1")]);
+        let detail = tv.fetch("/requests/detail/");
+        tv.f.answer(detail,code,json!({}));
+        for panel in tv.pages("panel") {
+            let lines = panel["lines"].to_string();
+            assert!(!lines.contains("Notify me") && !lines.contains("Remove request"));
+        }
+    }
+}
+
+#[test]
+fn watchlist_denial_retires_access_without_losing_library_membership() {
+    for case in ["status","forbidden","during","after","outage"] {
+        let mut tv = Tv::new();
+        tv.app.bar();
+        tv.answer("/requests/status",enabled());
+        let viewer = tv.app.page().unwrap();
+        assert!(tv.app.request_grant(&viewer).is_some());
+        tv.show("grid","watchlist");
+        let mut status = enabled();
+        if case == "status" { status["allowed"] = false.into(); }
+        tv.answer("/requests/status",status);
+        let film = json!({"media_type":"movie","tmdb_id":8,"title":"Outside","availability":"missing"});
+        if case != "status" {
+            let read = tv.fetch("/watchlist/titles?");
+            if case == "during" {
+                tv.app.bar();
+                tv.answer("/requests/status",json!({"allowed":false}));
+            }
+            if case == "forbidden" || case == "outage" {
+                tv.f.answer(read,if case=="forbidden" {403} else {503},json!({}));
+            } else {
+                tv.f.answer(read,200,json!({"items":[film],"page":{"has_more":case=="during","next_cursor":"again"}}));
+            }
+            if case == "after" {
+                tv.app.bar();
+                tv.answer("/requests/status",json!({"allowed":false}));
+                tv.app.bar();
+                tv.answer("/requests/status",enabled());
+            }
+        }
+        tv.drain();
+        assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch {url,..} if url.contains("/watchlist/titles?"))),"{case}");
+        tv.reply("personalPage",json!({"items":[{"content_id":"real","type":"movie","title":"Here"}]}));
+        let page = tv.last("grid");
+        assert_eq!(list(&page["cards"]).len(),1,"{case}");
+        assert_eq!(page["cards"][0]["id"],"real","{case}");
+        assert_eq!(tv.app.request_grant(&viewer).is_some(),matches!(case,"after" | "outage"),"{case}");
+    }
+}
+
+#[test]
+fn request_write_refusal_invalidates_visible_actions_but_outages_do_not() {
+    for code in [403,503] {
+        let mut tv = Tv::new();
+        tv.app.bar();
+        tv.answer("/requests/status",enabled());
+        load(&mut tv,json!([]));
+        tv.act("request",&[json!("request:movie:1")]);
+        tv.answer("/requests/detail/",json!({"title":"One","media_type":"movie","tmdb_id":1,"request":{"requestable":true}}));
+        tv.choose(0);
+        let write = tv.work(|w| matches!(w,Work::Fetch {method:"POST",url,..} if url.ends_with("/requests"))).0;
+        tv.f.answer(write,code,json!({}));
+        let page = tv.app.page().unwrap();
+        assert_eq!(tv.app.request_grant(&page).is_none(),code==403);
+        if code == 403 {
+            assert_eq!(tv.app.ui.current_panel(),0);
+            assert_eq!(tv.last("rails")["rows"],json!([]));
+        }
     }
 }

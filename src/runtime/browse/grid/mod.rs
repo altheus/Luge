@@ -33,6 +33,7 @@ struct SearchParts {
     boxes: Vec<Value>,
     requests: Vec<Value>,
     grant: Option<u64>,
+    waiting_requests: bool,
     showing_requests: bool,
     pending: usize,
     failed: Vec<&'static str>,
