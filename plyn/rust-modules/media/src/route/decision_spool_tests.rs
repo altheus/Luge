@@ -102,6 +102,36 @@ fn dts_hd_goes_to_the_receiver_whole() {
     assert_eq!(receiver_plan(&play(&with("dts", "ma"))), hbr_dts());
 }
 
+#[test]
+fn dts_hd_ma_aliases_keep_the_same_feed_carrier_without_a_profile() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    for codec in ["dtsma", "DTS_HD_MA", "dts-hd-ma"] {
+        let film = with(codec, "");
+        assert_eq!(receiver_plan(&play(&film)), hbr_dts(), "{codec}");
+    }
+}
+
+#[test]
+fn dts_hd_ma_aliases_respect_the_receiver_and_decoded_fallback() {
+    let _serial = plx_base::testlock::serial();
+    for (output, node, receiver) in [("tv_speaker", READY, true),
+        ("external_arc", EarcRouteStatus::NodeInvalid("missing".into()), true), ("external_arc", READY, false)] {
+        let _room = Room::new(output, node);
+        // A connected eARC device can advertise TrueHD without accepting DTS-HD.
+        let mut k = SoundKeeper { offer: || ReceiverOffer::DtsCoreAndHbr, read: if receiver { both } else { || Link { dts_hd: 0, ..both() } }, ..SoundKeeper::default() };
+        k.follow(Passthrough::Auto);
+        settle(&mut k);
+        for codec in ["dtsma", "DTS_HD_MA", "dts-hd-ma"] {
+            let mut film = with(codec, "");
+            film.audio.truncate(1);
+            let ps = play_on(&k, Caps::assumed(), &film);
+            assert_eq!(receiver_plan(&ps), ReceiverAudioPlan::Standard, "{output} {codec}");
+            assert_eq!(stream_pcm(&ps), Some(Ok(PcmFormat::STEREO_48K)), "{output} {codec}");
+        }
+    }
+}
+
 /// The example with this sound in the TrueHD's place.
 fn with(codec: &str, profile: &str) -> Order {
     let mut order = order();

@@ -1385,7 +1385,7 @@ impl Drop for CapsGuard {
 pub fn has_dts_extension(codec: &str, profile: &str) -> bool {
     match codec.to_ascii_lowercase().as_str() {
         "dtshd" | "dts-hd" | "dts_hd" | "dtsma" | "dts-ma" | "dts_ma" | "dca-ma" | "dca_ma"
-        | "dts:x" | "dtsx" => true,
+        | "dts_hd_ma" | "dts-hd-ma" | "dts:x" | "dtsx" => true,
         "dts" | "dca" => profile.to_ascii_lowercase()
             .split(|c: char| c.is_whitespace() || matches!(c, '+' | '-' | '/'))
             .any(|tok| matches!(tok, "ma" | "hra" | "dts:x" | "dtsx" | "x" | "hd")),
@@ -1402,7 +1402,7 @@ pub fn audio_codec_id(codec: &str) -> Cow<'_, str> {
         return Cow::Owned(audio_codec_id(&codec.to_ascii_lowercase()).into_owned());
     }
     match codec {
-        "dca" | "dca-ma" | "dca_ma" | "dtshd" | "dts-hd" | "dts_hd" | "dtsma" | "dts-ma" | "dts_ma" | "dts:x" | "dtsx" => Cow::Borrowed("dts"),
+        "dca" | "dca-ma" | "dca_ma" | "dtshd" | "dts-hd" | "dts_hd" | "dtsma" | "dts-ma" | "dts_ma" | "dts_hd_ma" | "dts-hd-ma" | "dts:x" | "dtsx" => Cow::Borrowed("dts"),
         "ec-3" => Cow::Borrowed("eac3"),
         // Every LPCM flavour the bundled FFmpeg decodes is one codec to the planner: PMS names the
         // media's `pcm` and the stream's `pcm_s16le`, `pcm_s24le`, … The flavour is the demuxer's
@@ -2013,7 +2013,7 @@ mod tests {
         caps.dts_restored = true;
         let normal = caps.clone().for_spool(&Hardware::default());
         let guarded = caps.for_spool(&Hardware { lm21u: true, ..Hardware::default() });
-        for codec in ["dts", "dca", "dtsma"] {
+        for codec in ["dts", "dca", "dtsma", "DTS_HD_MA", "dts-hd-ma"] {
             assert!(normal.native_audio_track(codec, 6, 48_000, true));
             assert!(!guarded.native_audio_track(codec, 6, 48_000, true));
             assert!(guarded.app_decodes_lossy_track(codec, 6, 48_000, true));
