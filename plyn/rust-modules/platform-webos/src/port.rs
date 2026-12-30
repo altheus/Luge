@@ -110,7 +110,6 @@ static SERVICES: plx_os::tv::Services = plx_os::tv::Services {
         poll_watch: plx_os::tv::SoundHooks::NONE.poll_watch,
         hbr_carrier_available: kadp_feed_available,
         receiver_info: crate::webos::receiver_info,
-        lossless: crate::webos::lossless,
     },
 };
 

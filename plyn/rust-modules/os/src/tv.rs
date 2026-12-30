@@ -9,7 +9,6 @@ pub mod packet_probe;
 pub mod secure;
 pub mod sound;
 pub mod receiver;
-pub mod lossless;
 pub mod toast;
 pub mod updater;
 
@@ -115,8 +114,6 @@ pub struct SoundHooks {
     pub hbr_carrier_available: fn() -> bool,
     /// Settings and the active receiver's advertised formats. Worker thread only.
     pub receiver_info: fn() -> receiver::Link,
-    /// Only sealed, owner-requested actions. Absent outside a native install.
-    pub lossless: fn(&lossless::Request) -> Result<String, lossless::Problem>,
 }
 
 fn nothing() {}
@@ -167,7 +164,6 @@ impl SoundHooks {
         poll_watch: || sound::WatchStatus::Disconnected,
         hbr_carrier_available: || false,
         receiver_info: receiver::Link::default,
-        lossless: |_| Err(lossless::Problem::Unsupported),
     };
 }
 
@@ -244,7 +240,6 @@ mod tests {
                 poll_watch,
                 hbr_carrier_available,
                 receiver_info,
-                lossless: _,
             },
         } = Services::HOST_TEST;
 

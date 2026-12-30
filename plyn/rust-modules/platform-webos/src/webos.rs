@@ -50,33 +50,6 @@ pub mod sound_watch;
 pub mod updater;
 pub mod caps;
 
-pub fn lossless(req: &plx_os::tv::lossless::Request) -> Result<String, plx_os::tv::lossless::Problem> {
-    use plx_os::tv::lossless::Problem;
-    #[cfg(all(not(test), not(feature = "hosted-entry"), target_arch = "arm", target_os = "linux"))]
-    {
-        use std::time::Duration;
-        let bus = ls2::register().map_err(|_| Problem::Unavailable)?;
-        match req.command() {
-            None if req.checks_root() => bus.call("luna://org.webosbrew.hbchannel.service/checkRoot",
-                "{}", Duration::from_secs(2)).map_err(|_| Problem::Unavailable),
-            None => bus.call("luna://com.webos.service.tv.systemproperty/getSystemInfo",
-                r#"{"keys":["modelName","firmwareVersion","sdkVersion"]}"#, Duration::from_secs(2))
-                .map_err(|_| Problem::Unsupported),
-            Some(command) => {
-                let payload = serde_json::json!({ "command": command }).to_string();
-                let timeout = if req.status_only() { Duration::from_millis(650) } else { Duration::from_secs(20) };
-                bus.call("luna://org.webosbrew.hbchannel.service/exec", &payload, timeout)
-                    .map_err(|error| match error {
-                        ls2::Fail::Timeout => Problem::Unconfirmed,
-                        ls2::Fail::Setup { .. } => Problem::Unavailable,
-                    })
-            }
-        }
-    }
-    #[cfg(any(test, feature = "hosted-entry", not(target_arch = "arm"), not(target_os = "linux")))]
-    { let _ = req; Err(Problem::Unsupported) }
-}
-
 pub fn receiver_info() -> plx_os::tv::receiver::Link {
     #[cfg(not(test))]
     if let Ok(bus) = ls2::register() {

@@ -1151,9 +1151,13 @@ impl Spool {
                 self.later.push(command);
             }
             Command::Pause => self.hold(app, true),
-            Command::Resume => self.hold(app, false),
+            Command::Resume => {
+                self.sound.recheck_active();
+                self.hold(app, false);
+            }
             Command::Seek { to_ms } => {
                 if matches!(self.phase, Phase::Playing) {
+                    self.sound.recheck_active();
                     let end = self.order.as_ref().and_then(|o| o.duration_ms).unwrap_or(u64::MAX);
                     let to_ns = to_ms.min(end).min(i64::MAX as u64 / 1_000_000) as i64 * 1_000_000;
                     playback::request_seek(&mut app.player.session, &mut app.adapters.player, to_ns);

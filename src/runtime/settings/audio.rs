@@ -1,40 +1,44 @@
 use super::{Action, Editor, Row, Sheet, State};
-use crate::runtime::lossless::{self as audio, Consent};
-use plx_os::tv::{lossless::Action as Operation, receiver};
+use crate::runtime::lossless as audio;
+use plx_os::tv::{receiver, updater};
+use serde_json::json;
+use std::{rc::Rc, sync::mpsc::{sync_channel, TryRecvError}};
+
+#[cfg(test)]
+thread_local! { pub(super) static OPEN_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
+const LISTING: &str = "https://repo.webosbrew.org/apps/io.github.josippapez.dtsenabler/";
 
 #[derive(Clone, Copy)]
-pub(super) enum Choice { Open, Enable, Later, Repair, Remove, ConfirmRemove, Refresh, Cancel }
+pub(super) enum Choice { Guide, OpenHomebrew, Refresh }
+
+impl super::Settings {
+    pub(crate) fn cancel_homebrew(self: &Rc<Self>) {
+        if self.state.borrow().opening_homebrew.upgrade().is_none() { return }
+        self.sheet_revision.set(self.sheet_revision.get() + 1);
+        {
+            let mut s = self.state.borrow_mut();
+            s.opening_homebrew = Default::default();
+            s.over = None;
+        }
+        if let Some(editor) = self.editor() { editor.draw(); }
+    }
+}
 
 impl Editor {
     #[cfg(feature = "tv")]
     pub(super) fn follow_receiver(&self) {
-        receiver::refresh();
-        self.state.borrow_mut().audio_setup = None;
-        self.spawn(|e| async move {
-            use crate::runtime::picture;
-            let mut display = picture::display();
-            let mut last = audio::status();
-            let mut busy = e.ui.lossless().busy();
+        use crate::runtime::picture;
+        // The worker can finish between the initial draw and the first tick.
+        let mut last = (audio::status(), picture::display());
+        self.spawn(move |e| async move {
+            if e.visible() && e.state.borrow().over.is_none() { e.draw(); }
             while e.visible() {
                 e.ui.delay(650).await;
                 if !e.visible() { break }
-                let next = audio::status();
-                let running = e.ui.lossless().busy();
-                let panel = picture::display();
-                let check = !running && !next.checking && !next.device && next.link.ready()
-                    && audio::mode(&e.ui) != "off" && e.state.borrow().primary
-                    && e.ui.lossless().primary(&e.ui,&e.who) && e.state.borrow().audio_setup.is_none()
-                    && e.ui.lossless().state(&e.ui) != Consent::Cleanup;
-                if check {
-                    let result = audio::prerequisites(&e.ui, || e.visible()
-                        && e.ui.lossless().primary(&e.ui,&e.who)).await;
-                    if !e.visible() { break }
-                    if e.ui.lossless().primary(&e.ui,&e.who) { e.state.borrow_mut().audio_setup = Some(result); }
-                }
-                if check || (next, running, panel) != (last, busy, display) {
-                    display = panel;
+                let next = (audio::status(), picture::display());
+                if next != last {
                     last = next;
-                    busy = running;
                     if e.state.borrow().over.is_none() { e.draw(); }
                 }
             }
@@ -42,104 +46,113 @@ impl Editor {
     }
 
     pub(super) fn audio_rows(&self, s: &State, rows: &mut Vec<Row>) {
-        let ui = &self.ui;
-        let mode = audio::mode(ui);
-        let status = audio::status();
-        rows.push(Row::value("receiver-output", "Audio output", &audio::output(status, mode),
+        rows.push(Row::value("receiver-output", "Audio output", &audio::output(audio::status(), audio::mode(&self.ui)),
             Action::Audio(Choice::Refresh)));
-        if !s.primary || !ui.lossless().primary(ui, &self.who) { return }
-        let controller = ui.lossless();
-        if controller.removing() {
-            rows.push(Row::fixed("Lossless audio", "Removing access…"));
-            return
-        } else if controller.busy() {
-            rows.push(Row::value("lossless-access", "Setting up audio…", "Cancel", Action::Audio(Choice::Cancel)));
-            return
+        if s.primary && self.ui.lossless().primary(&self.ui, &self.who) {
+            rows.push(Row::value("dts-enabler", "DTS Enabler", "Homebrew Channel", Action::Audio(Choice::Guide)));
         }
-        let state = controller.state(ui);
-        if state != Consent::Cleanup {
-            if status.device {
-                rows.push(Row::fixed("Lossless audio", if state == Consent::Approved { "Access verified" } else { "Existing provider" }));
-            } else if mode == "off" || status.checking || !status.link.ready() {
-                rows.push(Row::fixed("Lossless audio", if mode == "off" { "Off" } else if status.checking {
-                    "Checking…"
-                } else { "Needs compatible eARC" }));
-            } else if s.audio_setup != Some(Ok(())) {
-                let label = match s.audio_setup {
-                    None => "Checking support…",
-                    Some(Err(plx_os::tv::lossless::Problem::Unsupported)) => "TV not verified",
-                    _ => "Needs rooted Homebrew Channel",
-                };
-                rows.push(Row::value("lossless-check", "Lossless audio", label, Action::Audio(Choice::Refresh)));
-            } else {
-                let (label, choose) = match state {
-                    Consent::Approved => ("Check access", Choice::Repair),
-                    _ => ("Set up", Choice::Open),
-                };
-                rows.push(Row::value("lossless-access", "Lossless audio", label, Action::Audio(choose)));
-            }
-        }
-        // A reinstall can remove local state before the provider receipt.
-        rows.push(Row::value("lossless-remove", "Remove Luge audio access",
-            if state == Consent::Cleanup { "Cleanup pending" } else { "" },
-            Action::Audio(Choice::Remove)).with("danger", true));
     }
 
     pub(super) fn audio_choice(&self, choice: Choice) {
         if matches!(choice, Choice::Refresh) {
-            let result = self.state.borrow_mut().audio_setup.take();
-            let why = result.and_then(Result::err).map(audio::words)
-                .unwrap_or_else(|| audio::reason(audio::status(), audio::mode(&self.ui)));
-            self.ui.notice(why);
-            receiver::refresh();
+            let mode = audio::mode(&self.ui);
+            if mode != "off" { receiver::refresh(); }
+            let request = receiver::request();
+            let revision = self.sheet_revision.get();
+            let status = audio::status();
+            self.ui.notice(audio::reason(status, mode));
             self.draw();
-            return
-        }
-        let ui = &self.ui;
-        if !self.visible() || !self.state.borrow().primary || !ui.lossless().primary(ui, &self.who) {
-            self.draw();
-            return
-        }
-        let controller = ui.lossless();
-        if matches!(choice, Choice::Open | Choice::Enable | Choice::Repair)
-            && self.state.borrow().audio_setup != Some(Ok(())) {
-            self.draw();
-            return
-        }
-        let operation = match choice {
-            Choice::Refresh => return,
-            Choice::Open => {
-                self.over(Sheet::new(audio::sheet(), vec![Action::Audio(Choice::Later), Action::Audio(Choice::Enable)]));
-                return
+            if status.checking && mode != "off" {
+                self.spawn(move |e| async move {
+                    for _ in 0..40 {
+                        e.ui.delay(100).await;
+                        if !e.visible() || revision != e.sheet_revision.get()
+                            || request != receiver::request() || mode != audio::mode(&e.ui) { return }
+                        let fresh = audio::status();
+                        if !fresh.checking {
+                            e.ui.notice(audio::reason(fresh, mode));
+                            e.draw();
+                            return
+                        }
+                    }
+                });
             }
-            Choice::Later => { controller.postpone(ui); self.draw(); return }
-            Choice::Remove => {
-                self.ask("Remove Luge audio access?",
-                    "Homebrew Channel will use root access to remove only Luge’s setup and stop automatic repair. Other apps keep their settings. A shared driver stays loaded until restart.",
-                    "Remove", Action::Audio(Choice::ConfirmRemove));
-                return
-            }
-            Choice::Cancel => { controller.cancel(); self.draw(); return }
-            Choice::Enable => Operation::Enable,
-            Choice::Repair => Operation::Repair,
-            Choice::ConfirmRemove => Operation::Remove,
-        };
-        let Some(request) = controller.request(ui, &self.who, operation) else {
+            return
+        }
+        if !self.visible() || !self.state.borrow().primary || !self.ui.lossless().primary(&self.ui, &self.who)
+            || self.state.borrow().opening_homebrew.upgrade().is_some() {
             self.draw();
             return
-        };
-        // A setup check is evidence for one offer. Never reuse that
-        // positive result after an operation has newer platform evidence.
-        self.state.borrow_mut().audio_setup = None;
-        self.draw();
+        }
+        if matches!(choice, Choice::Guide) {
+            self.over(Sheet::new(json!({"kind":"ask","title":"Open Homebrew Channel?",
+                "text":"On a supported rooted TV, choose DTS Enabler in Homebrew Channel. Install it there, then open DTS Enabler to turn it on. Luge checks audio when you return.",
+                "buttons":[{"label":"Cancel","danger":false},{"label":"Open Homebrew","danger":false}]}),
+                vec![Action::Close, Action::Audio(Choice::OpenHomebrew)]));
+            return
+        }
+
+        // A dropped profile check also releases the slot. Keep Back available
+        // until the external launcher takes over.
+        self.over(Sheet::new(json!({"kind":"ask","title":"Opening Homebrew Channel",
+            "text":"Checking the primary profile…","buttons":[{"label":"Cancel","danger":false}]}),
+            vec![Action::Close]));
+        let pending = Rc::new(());
+        self.state.borrow_mut().opening_homebrew = Rc::downgrade(&pending);
+        let revision = self.settings.sheet_revision.get();
         self.spawn(move |e| async move {
-            let current = || e.visible() && e.state.borrow().primary;
-            let message = e.ui.lossless().run(&e.ui, &e.who, request, &current).await;
-            if e.visible() {
-                e.state.borrow_mut().audio_setup = None;
-                e.ui.notice(message);
+            let _pending = pending;
+            let same_sheet = || e.visible() && revision == e.settings.sheet_revision.get();
+            let current = || same_sheet() && e.state.borrow().primary;
+            let controller = e.ui.lossless();
+            let allowed = controller.confirm_owner(&e.ui, &e.who, &current).await;
+            if !same_sheet() { return }
+            if !allowed || !current() || !controller.primary(&e.ui, &e.who) {
+                e.state.borrow_mut().over = None;
                 e.draw();
+                if current() { e.ui.notice("Couldn’t confirm the primary profile. Open Homebrew Channel from LG Home."); }
+                return
+            }
+            // Once dispatched the platform owns the launch. Dismissal or
+            // leaving the app retires only this sheet and its fallback.
+            e.over(Sheet::new(json!({"kind":"ask","title":"Opening Homebrew Channel",
+                "text":"Choose DTS Enabler in Homebrew Channel.",
+                "buttons":[{"label":"Dismiss","danger":false}]}), vec![Action::Close]));
+            let sent = e.settings.sheet_revision.get();
+            let opened = e.launch_homebrew().await;
+            if !e.visible() || sent != e.settings.sheet_revision.get() { return }
+            if opened || !e.state.borrow().primary || !controller.primary(&e.ui, &e.who) {
+                e.state.borrow_mut().over = None;
+                e.draw();
+            } else {
+                e.enabler_listing();
             }
         });
+    }
+
+    // Only the platform's fixed Homebrew Channel launch. No package URLs,
+    // app identifiers or instructions from a server enter the platform call.
+    async fn launch_homebrew(&self) -> bool {
+        #[cfg(test)]
+        OPEN_CALLS.with(|count| count.set(count.get()+1));
+        let (tx, rx) = sync_channel(1);
+        if !plx_base::task::spawn_small("open-homebrew", move || {
+            let _ = tx.send(matches!(updater::open(), updater::Opened::Launched));
+        }) { return false }
+        for _ in 0..40 {
+            match rx.try_recv() {
+                Ok(opened) => return opened,
+                Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => self.ui.delay(100).await,
+            }
+        }
+        false
+    }
+
+    fn enabler_listing(&self) {
+        self.over(Sheet::new(json!({"kind":"code","title":"Find DTS Enabler",
+            "text":"Scan for the Homebrew listing, or open Homebrew Channel from LG Home and choose DTS Enabler.",
+            "note":"After installation, turn it on in DTS Enabler.","address":LISTING,"wide":true,
+            "qr":self.ui.qr(LISTING),"buttons":[{"label":"Done","danger":false}],"at":0}), vec![Action::Close]));
     }
 }

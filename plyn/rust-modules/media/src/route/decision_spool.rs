@@ -40,11 +40,12 @@ struct Sound {
     link: Link,
     // Keep late device results tied to this output watch. Dropping the watch
     // or changing the preference discards any outstanding answer.
-    pending_hbr: Option<Receiver<bool>>,
+    pending_hbr: Option<Receiver<(bool, Link)>>,
     // Scoped to this watch. Replacing the receiver retires the worker's
     // answer even if it arrives after the new output has become active.
     sample: Option<(Instant, Receiver<Link>)>,
     sample_due: Option<Instant>,
+    sample_request: u32,
     /// Optical core passthrough is not a substitute for forced HBR.
     forced: bool,
     /// The watch on the television's sound output. It ends with this answer, not with a film.
@@ -65,26 +66,33 @@ impl Sound {
     /// profile's setting doesn't count. Keep refusals distinct from a service still starting.
     fn ask(offer: ReceiverOffer, token: u64, setting: Passthrough, read: fn() -> Link) -> Result<Sound, sound::WatchStart> {
         let forced = matches!(setting, Passthrough::Dts | Passthrough::DtsTrueHd);
-        // Force can override automatic model detection, never the active
-        // output, the device and hook checks, or the Load worker's lease.
-        let offer = if forced { ReceiverOffer::DtsCoreAndHbr } else { offer };
+        // An external provider can make a newer route available on an
+        // older stack. A preference or a model alone never proves access.
+        let request = receiver::request();
+        let ready = route_ready();
         let pref = if setting == Passthrough::Dts { ReceiverAudio::HbrDts } else { ReceiverAudio::Hbr };
         let mut asked = Sound { pref, offer, forced, ..Sound::default() };
-        if !offer.supports_dts_core() {
-            return Ok(asked);
-        }
         asked.watch = Some(Watch(token));
         let output = match sound::start_watch(token) {
             sound::WatchStart::Active(output) => output,
             other => return Err(other),
         };
-        asked.link = read();
-        if sound::arc_output(&output) != matches!(asked.link.output, Output::Arc | Output::Earc) {
-            asked.link = Link::default();
-        }
-        asked.hbr_ready = offer.supports_hbr() && route_ready();
-        asked.hear(output);
+        asked.sample_request = request;
+        asked.apply_probe(output, ready, read());
         Ok(asked)
+    }
+
+    fn apply_probe(&mut self, output: String, ready: bool, link: Link) {
+        // An eARC provider must not change the legacy optical path.
+        let arc = sound::arc_output(&output);
+        if self.forced || (ready && arc) {
+            self.offer = ReceiverOffer::DtsCoreAndHbr;
+        }
+        self.link = if arc == matches!(link.output, Output::Arc | Output::Earc) {
+            link
+        } else { Link::default() };
+        self.hbr_ready = ready && self.offer.supports_hbr();
+        self.hear(output);
     }
 
     /// The sound goes to `output` now.
@@ -114,8 +122,7 @@ impl Sound {
     /// The film's own copy, for as long as it plays.
     fn receiver(&self, plan: &Plan) -> crate::route::receiver::ReceiverState {
         use crate::route::receiver::{plan as receiver_plan, PlanInput, ReceiverState};
-        if self.admission == plx_os::devcaps::ReceiverAdmission::NONE || plan.url.is_empty()
-            || self.offer.supports_hbr() && receiver::held() {
+        if self.admission == plx_os::devcaps::ReceiverAdmission::NONE || plan.url.is_empty() {
             return ReceiverState::Off;
         }
         let (codec, channels, sample_rate, dts_extension) = plan.audio.as_ref()
@@ -142,7 +149,7 @@ impl Sound {
 static NEWS: Mutex<Vec<sound::WatchStatus>> = Mutex::new(Vec::new());
 
 fn route_ready() -> bool {
-    !receiver::held() && sound::probe_earc_route_logged() && sound::earc_route_writable() && sound::kadp_feed_available()
+    sound::earc_route_writable() && sound::kadp_feed_available()
 }
 
 fn news() -> std::sync::MutexGuard<'static, Vec<sound::WatchStatus>> {
@@ -172,7 +179,8 @@ pub struct SoundKeeper {
     offer: fn() -> ReceiverOffer,
     read: fn() -> Link,
     changed: bool,
-    published: Option<receiver::Status>,
+    request: u32,
+    published: Option<(receiver::Status, u32)>,
     retry: Option<(Instant, u8)>,
     reconnect_available: bool,
 }
@@ -180,7 +188,7 @@ pub struct SoundKeeper {
 impl Default for SoundKeeper {
     fn default() -> SoundKeeper {
         SoundKeeper { setting: None, sound: Sound::default(), asked: None, offer: sound::current_offer,
-            read: receiver::read, changed: false, published: None, retry: None, reconnect_available: false }
+            read: receiver::read, changed: false, request: 0, published: None, retry: None, reconnect_available: false }
     }
 }
 
@@ -189,14 +197,13 @@ impl SoundKeeper {
     // Finish it without initiating any probes during playback.
     fn accept_hbr_probe(&mut self) {
         let Some(rx) = &self.sound.pending_hbr else { return };
-        let ready = match rx.try_recv() {
+        let result = match rx.try_recv() {
             Err(TryRecvError::Empty) => return,
-            result => result.unwrap_or(false),
+            result => result,
         };
         self.sound.pending_hbr = None;
-        if ready {
-            self.sound.hbr_ready = true;
-            self.sound.hear(self.sound.output.clone());
+        if let Ok((ready, link)) = result {
+            self.sound.apply_probe(self.sound.output.clone(), ready, link);
         }
     }
 
@@ -208,7 +215,8 @@ impl SoundKeeper {
         if self.asked.is_some() { return; }
         self.accept_hbr_probe();
         if self.sound.pending_hbr.is_some() { return; }
-        if self.sound.hbr_ready || left == 0 || (self.sound.watch.is_some() && !self.sound.offer.supports_hbr()) {
+        if left == 0 || (self.sound.watch.is_some() && (!sound::arc_output(&self.sound.output)
+            || (self.sound.hbr_ready && self.sound.link.ready()))) {
             self.retry = None;
             return;
         }
@@ -219,8 +227,9 @@ impl SoundKeeper {
             return;
         }
         let (tell, answer) = sync_channel(1);
+        let read = self.read;
         if plx_base::task::spawn_small("spool-hbr", move || {
-            let _ = tell.send(route_ready());
+            let _ = tell.send((route_ready(), read()));
         }) {
             self.sound.pending_hbr = Some(answer);
         }
@@ -229,9 +238,13 @@ impl SoundKeeper {
     /// Follow the viewer's setting while the menus are in front.
     pub fn follow(&mut self, setting: Passthrough) {
         if self.setting.replace(setting) == Some(setting) {
-            self.changed |= receiver::take_refresh();
-            if self.changed && self.asked.is_none() {
+            let request = receiver::request();
+            if (self.changed || request != self.request) && self.asked.is_none() {
                 self.changed = false;
+                if setting != Passthrough::Off {
+                    self.retry = Some((Instant::now() + Duration::from_secs(1), 4));
+                }
+                self.request = request;
                 self.refresh();
             }
             if self.retry.is_some() { self.retry_startup(Instant::now()); }
@@ -239,7 +252,7 @@ impl SoundKeeper {
         }
         crate::player::log(&format!("spool: passthrough {setting:?}"));
         self.changed = false;
-        receiver::take_refresh();
+        self.request = receiver::request();
         self.asked = None;
         self.retry = None;
         self.reconnect_available = setting != Passthrough::Off;
@@ -283,14 +296,24 @@ impl SoundKeeper {
         }
     }
 
+    /// Recheck after a seek or resume. An in-flight negative still counts.
+    /// A positive sample started before this event cannot defer the next one.
+    pub fn recheck_active(&mut self) {
+        self.sound.sample_due = None;
+    }
+
     /// Settings changes and receiver replacements need not change LG's
     /// output name. During HBR admission sample the link off the frame
     /// thread. Never open a second device or acquire a lease here.
     pub fn monitor(&mut self, now: Instant) {
         if !self.sound.admission.hbr || self.sound.watch.is_none() { return }
-        let valid = if receiver::held() {
-            false
-        } else if let Some((deadline, rx)) = &self.sound.sample {
+        let request = receiver::request();
+        if self.sound.sample_request != request {
+            self.sound.sample_request = request;
+            self.changed = true;
+            self.recheck_active();
+        }
+        let valid = if let Some((deadline, rx)) = &self.sound.sample {
             match rx.try_recv() {
                 Err(TryRecvError::Empty) if now < *deadline => return,
                 Ok(link) => link.ready() && link == self.sound.link,
@@ -300,16 +323,20 @@ impl SoundKeeper {
             if self.sound.sample_due.is_some_and(|due| now < due) { return }
             let (send, rx) = sync_channel(1);
             let read = self.read;
-            if plx_base::task::spawn_small("spool-link", move || { let _ = send.send(read()); }) {
+            if plx_base::task::spawn_small("spool-link", move || {
+                let fresh = read();
+                let _ = send.send(if sound::earc_route_still_active() { fresh } else { Link::default() });
+            }) {
+                self.sound.sample_due = Some(now + Duration::from_secs(2));
                 self.sound.sample = Some((now + Duration::from_millis(750), rx));
                 return
             }
             false
         };
         self.sound.sample = None;
-        if valid {
-            self.sound.sample_due = Some(now + Duration::from_secs(2));
-        } else {
+        if !valid {
+            self.sound.hbr_ready = false;
+            self.sound.pending_hbr = None;
             self.sound.link = Link::default();
             self.sound.hear(self.sound.output.clone());
             self.changed = true;
@@ -330,9 +357,9 @@ impl SoundKeeper {
         self.poll();
         let status = receiver::Status { link: self.sound.link, device: self.sound.hbr_ready,
             checking: self.asked.is_some() || self.sound.pending_hbr.is_some() };
-        if self.published != Some(status) {
-            self.published = Some(status);
-            receiver::publish(status);
+        if self.published != Some((status, self.request)) {
+            self.published = Some((status, self.request));
+            receiver::publish(status, self.request);
         }
     }
 
@@ -346,7 +373,6 @@ impl SoundKeeper {
             self.asked = None;
             heard = match answer {
                 Ok(Ok(sound)) => {
-                    if !sound.offer.supports_hbr() { self.retry = None; }
                     self.sound = sound;
                     WatchStatus::Active(self.sound.output.clone())
                 }
@@ -373,6 +399,9 @@ impl SoundKeeper {
                     if self.sound.output != *output {
                         self.sound.link = Link::default();
                         self.sound.sample = None;
+                        self.sound.sample_due = None;
+                        self.sound.hbr_ready = false;
+                        self.sound.pending_hbr = None;
                         self.changed = true;
                     }
                     self.sound.hear(output.clone());
@@ -390,9 +419,6 @@ impl SoundKeeper {
 
     /// What an order is planned with: `caps`, and the receiver.
     pub fn caps(&self, caps: &plx_os::devcaps::Caps) -> plx_os::devcaps::Caps {
-        if receiver::held() && self.sound.offer.supports_hbr() {
-            return caps.clone().without_receiver_admission()
-        }
         let mut next = caps.clone().with_receiver_admission(self.sound.admission);
         next.receiver_link = self.sound.offer.supports_hbr().then_some(self.sound.link);
         next
@@ -434,7 +460,7 @@ impl SoundKeeper {
         if (self.asked.is_some() || self.sound.pending_hbr.is_some()) && elapsed_ms < 500 {
             return AudioStart::Probing;
         }
-        if force && (receiver::held() || self.asked.is_some() || !self.sound.admission.hbr || !self.sound.link.supports(&track.codec, track.channels)) {
+        if force && (self.asked.is_some() || !self.sound.admission.hbr || !self.sound.link.supports(&track.codec, track.channels)) {
             return AudioStart::Unavailable
         }
         if self.forces(&track.codec, track.has_dts_extension()).is_some()

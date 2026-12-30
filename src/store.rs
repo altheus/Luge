@@ -306,26 +306,6 @@ impl Store {
         self.commit(next)
     }
 
-    pub(crate) fn save_audio_approval(&mut self, key: &str, value: &str) -> Save {
-        self.audio_approval_with(key, value, File::sync_all)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_audio_sync(&mut self, key: &str, value: &str) -> Save {
-        self.audio_approval_with(key, value, |_| Err(io::ErrorKind::Other.into()))
-    }
-
-    fn audio_approval_with(&mut self, key: &str, value: &str, sync: impl FnOnce(&File) -> io::Result<()>) -> Save {
-        let mut next = self.all.clone();
-        next.insert(key.into(), value.into());
-        let Ok(payload) = self.payload(&next) else { return Save::Rejected };
-        let result = self.persist_with(&payload, sync);
-        // Reflect the file a subsequent launch can read. The controller
-        // separately blocks use until a durable decision has been recorded.
-        if result != Save::Rejected { self.all = next; }
-        result
-    }
-
     fn payload(&self, values: &BTreeMap<String, String>) -> serde_json::Result<String> {
         use std::borrow::Cow;
         let disk: BTreeMap<_, _> = values.iter().map(|(key, value)| {
@@ -406,21 +386,19 @@ fn write(to: &PathBuf, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn audio_consent_distinguishes_a_visible_rename_from_a_rejected_withdrawal() {
-        let dir = std::env::temp_dir().join(format!("luge-consent-{}", std::process::id()));
+    fn rc2_enabler_ordinary_saves_leave_earlier_audio_configuration_untouched() {
+        let dir = std::env::temp_dir().join(format!("luge-audio-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("spool.json");
         let mut store = Store { places: vec![file.clone()], ..Store::default() };
         let key = "luge-lossless-consent-v1";
-        assert_eq!(store.save_audio_approval(key, "cleanup"), Save::Durable);
-        assert_eq!(store.audio_approval_with(key, "approved", |_| Err(io::ErrorKind::Other.into())),
-            Save::VisibleUnconfirmed);
-        assert_eq!(store.get(key).as_deref(), Some("approved"));
-        let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap()).unwrap();
-        assert_eq!(read()[key], "approved");
-        assert_eq!(store.save_audio_approval(key, "cleanup"), Save::Rejected);
-        assert_eq!(store.get(key).as_deref(), Some("approved"));
-        assert_eq!(read()[key], "approved");
+        for prior in ["cleanup", "approved", "later"] {
+            store.set(key.into(), prior.into());
+            assert!(store.save_approvals("other".into(), "ok".into()));
+            let saved = serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(saved[key], prior);
+            assert_eq!(saved["other"], "ok");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -92,7 +92,7 @@ pub struct Status {
 /// while an HDMI link is still negotiating eARC.
 pub fn inspect() -> Status {
     inspect_with(read, || std::thread::sleep(std::time::Duration::from_millis(120)),
-        || !held() && super::sound::earc_route_writable())
+        || super::sound::earc_route_writable() && super::sound::kadp_feed_available())
 }
 
 fn inspect_with(read_link: impl Fn() -> Link, settle: impl Fn(), access: impl Fn() -> bool) -> Status {
@@ -104,24 +104,22 @@ fn inspect_with(read_link: impl Fn() -> Link, settle: impl Fn(), access: impl Fn
     Status { link, device: link.ready() && access(), checking: false }
 }
 
-static CURRENT: Mutex<Option<Status>> = Mutex::new(None);
-// A half-completed setup or withdrawal can leave a node visible. It is
-// evidence for the verifier only, never permission to start a new carrier.
-static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub fn held() -> bool { HELD.load(std::sync::atomic::Ordering::Acquire) }
-pub fn hold_access(hold: bool) {
-    if HELD.swap(hold, std::sync::atomic::Ordering::AcqRel) != hold { refresh() }
-}
-static REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub fn refresh() { REFRESH.store(true, std::sync::atomic::Ordering::Release); }
-pub fn take_refresh() -> bool { REFRESH.swap(false, std::sync::atomic::Ordering::AcqRel) }
-pub fn publish(status: Status) {
-    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(status);
+// Only a sample started after the most recent request can answer Settings.
+// Keep the playback lease separate from a pending menu refresh.
+static CURRENT: Mutex<(Option<Status>, u32)> = Mutex::new((None, 0));
+static REQUEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn refresh() { REQUEST.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
+pub fn request() -> u32 { REQUEST.load(std::sync::atomic::Ordering::Acquire) }
+pub fn publish(status: Status, request: u32) {
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = (Some(status), request);
 }
 pub fn current() -> Status {
-    let mut status = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
-    status.device &= !held();
-    status
+    CURRENT.lock().unwrap_or_else(|e| e.into_inner()).0.unwrap_or_default()
+}
+pub fn menu_status() -> Status {
+    let (value, sample) = *CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    if sample != request() { return Status { checking: true, ..Status::default() } }
+    value.unwrap_or_default()
 }
 
 fn matches_load(before: Status, fresh: Link, after: Status) -> bool {
@@ -131,11 +129,11 @@ fn matches_load(before: Status, fresh: Link, after: Status) -> bool {
 /// Every native Load, including a return to 1x or an audio switch, must
 /// still match the active connection. Only called on the Load worker.
 pub(super) fn verified_for_load() -> bool {
-    let before = *CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    let before = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).0;
     // Other players which never publish Spool evidence retain their own
     // watch contract. Spool publishes even when no receiver was found.
-    let Some(before) = before else { return !held() };
-    if held() || !before.device || !before.link.ready() || before.checking { return false }
+    let Some(before) = before else { return true };
+    if !before.device || !before.link.ready() || before.checking { return false }
     matches_load(before, read(), current())
 }
 

@@ -28,9 +28,7 @@ impl Editor {
                 lossless::reason(lossless::status(), lossless::mode(&self.ui))
             }
             #[cfg(feature = "player")]
-            "lossless-access" => "Optional setup for supported rooted TVs. It won’t change LG sound settings.",
-            #[cfg(feature = "player")]
-            "lossless-remove" => "Turn off automatic repair and remove only the files and access Luge created.",
+            "dts-enabler" => "Find DTS Enabler in Homebrew Channel on a supported rooted TV. Turn it on separately in DTS Enabler.",
             "force-audio-passthrough" => match local::local_force_audio_passthrough(&self.ui.saved().store.borrow()) {
                 "off" => "Decode DTS and TrueHD on the TV or in the player.",
                 "dts" => "Require a compatible receiver for DTS. If it’s unavailable, choose decoded audio or go back.",

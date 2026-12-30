@@ -32,33 +32,61 @@ fn picture_details_are_read_only_and_close_without_changing_the_profile() {
 
 #[cfg(feature = "player")]
 #[test]
-fn a_failed_setup_requires_another_support_check_before_offering_again() {
-    use super::super::audio::Choice as Audio;
+fn rc2_enabler_homebrew_requires_a_current_confirmation_and_has_a_listing_fallback() {
+    // The test port cannot open apps. No Settings choice issues an install.
     let (mut f, app, _) = ready();
     let session = app.ui.session().unwrap();
     let primary = json!({"id":"one","isChild":false,"hasPin":true,"isPrimary":true});
-    app.ui.lossless().observe(&app.ui,&session,&[primary]);
+    app.ui.lossless().observe(&app.ui,&session,std::slice::from_ref(&primary));
     app.state.borrow_mut().primary = true;
-    app.state.borrow_mut().audio_setup = Some(Ok(()));
-    let e = app.editor().unwrap();
-    e.audio_choice(Audio::Enable);
-    assert!(app.ui.lossless().busy());
-    assert_eq!(app.state.borrow().audio_setup,None);
+    app.editor().unwrap().draw();
+    let _ = page(&app);
+    ok(&app,"dts-enabler");
+    pick(&app,0);
+    f.tasks.drain();
+    assert!(f.io.take().is_none() && app.state.borrow().over.is_none());
+    ok(&app,"dts-enabler");
+    pick(&app,1);
     f.tasks.drain();
     let request = f.operation("profiles").0;
-    // Even an earlier status read that arrived during the check is stale.
-    app.state.borrow_mut().audio_setup = Some(Ok(()));
+    assert!(app.state.borrow().opening_homebrew.upgrade().is_some());
+    pick(&app,1);
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
     f.reply(request,json!({"error":{"status":503}}));
-    assert!(!app.ui.lossless().busy());
-    assert_eq!(app.state.borrow().audio_setup,None);
-    e.audio_choice(Audio::Open);
+    assert!(app.state.borrow().opening_homebrew.upgrade().is_none());
     assert!(app.state.borrow().over.is_none());
     assert!(f.io.take().is_none());
+    ok(&app,"dts-enabler");
+    pick(&app,1);
+    f.tasks.drain();
+    let request = f.operation("profiles").0;
+    let initial_calls = audio::OPEN_CALLS.with(Cell::get);
+    f.reply(request,json!({"ok":[primary]}));
+    assert_eq!(audio::OPEN_CALLS.with(Cell::get),initial_calls+1);
+    for _ in 0..40 {
+        let Some((id, work)) = f.io.take() else { break };
+        assert!(matches!(work, Work::Timer(_)));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        f.io.deliver(id, Reply::Elapsed);
+        f.tasks.drain();
+    }
+    let doc = page(&app);
+    let fallback = &doc["over"];
+    assert_eq!(fallback["kind"],"code");
+    assert_eq!(fallback["address"],"https://repo.webosbrew.org/apps/io.github.josippapez.dtsenabler/");
+    assert!(!list(&fallback["qr"]).is_empty());
+    assert_eq!(fallback["buttons"].as_array().unwrap().len(),1);
+    pick(&app,0);
+    assert!(app.state.borrow().over.is_none());
+    assert!(f.io.take().is_none());
+    assert!(f.saved.store.borrow().get("luge-lossless-consent-v1").is_none());
 }
 
+#[cfg(feature = "player")]
 #[test]
-fn only_the_current_primary_adult_can_manage_access_and_back_does_nothing() {
-    use crate::runtime::lossless::{owner,Consent};
+fn rc2_enabler_only_the_current_primary_adult_can_open_homebrew_and_back_does_nothing() {
+    use crate::runtime::lossless::owner;
     let (mut f, app, _) = ready();
     let session = app.ui.session().unwrap();
     let primary = json!({"id":"one","isChild":false,"hasPin":true,"isPrimary":true});
@@ -78,38 +106,33 @@ fn only_the_current_primary_adult_can_manage_access_and_back_does_nothing() {
     let (_,kid,_) = setup(true);
     assert!(!owner(&kid.ui.session().unwrap(),std::slice::from_ref(&primary)));
     let _ = page(&app);
-    ok(&app,"lossless-remove");
+    ok(&app,"dts-enabler");
     assert!(app.state.borrow().over.is_none());
     app.state.borrow_mut().primary = true;
     app.ui.lossless().observe(&app.ui,&session,std::slice::from_ref(&primary));
     assert!(app.ui.lossless().primary(&app.ui,&session));
     let e = app.editor().unwrap();
     e.draw();
-    ok(&app,"lossless-remove");
+    ok(&app,"dts-enabler");
     let doc = page(&app);
     assert_eq!(doc["over"]["kind"],"ask");
-    assert!(text(&doc["over"]["text"]).contains("root access"));
+    assert!(text(&doc["over"]["text"]).contains("supported rooted TV"));
+    assert!(text(&doc["over"]["text"]).contains("turn it on"));
     app.action("settingsClose",&[]);
     assert!(app.state.borrow().over.is_none());
-    for support in [None, Some(Err(plx_os::tv::lossless::Problem::NoRoot)),
-        Some(Err(plx_os::tv::lossless::Problem::Unsupported))] {
-        app.state.borrow_mut().audio_setup = support;
-        e.audio_choice(super::super::audio::Choice::Open);
-        assert!(app.state.borrow().over.is_none());
-    }
-    app.state.borrow_mut().audio_setup = Some(Ok(()));
-    e.audio_choice(super::super::audio::Choice::Open);
+    assert!(f.io.take().is_none());
+    ok(&app,"dts-enabler");
     let doc = page(&app);
-    assert_eq!(doc["over"]["buttons"][0]["label"],"Maybe later");
-    assert_eq!(doc["over"]["buttons"][1]["label"],"Enable lossless audio");
+    assert_eq!(doc["over"]["buttons"][0]["label"],"Cancel");
+    assert_eq!(doc["over"]["buttons"][1]["label"],"Open Homebrew");
     let mut demoted = primary.clone();
     demoted["isPrimary"] = false.into();
     app.ui.set_profiles(&session,vec![demoted.clone()]);
     assert!(!app.ui.lossless().primary(&app.ui,&session));
     pick(&app,1);
     f.tasks.drain();
-    assert!(f.io.take().is_none() && !app.ui.lossless().busy());
-    assert_eq!(app.ui.lossless().state(&app.ui), Consent::Ask);
+    assert!(f.io.take().is_none());
+    assert!(app.state.borrow().opening_homebrew.upgrade().is_none());
     app.ui.set_profiles(&session,vec![primary.clone()]);
     assert!(app.ui.lossless().primary(&app.ui,&session));
     app.ui.lossless().observe(&app.ui,&session,&[demoted]);
@@ -355,4 +378,103 @@ fn inherited_quality_reaches_playback_from_the_effective_reply() {
     f.answer(read, 200, json!({"items":[{"key":QUALITY,"value":"1080p","source":"profile"}]}));
     assert_eq!(row(&page(&app), QUALITY)["value"], "1080p");
     assert_eq!(app.ui.resolution(), 1080);
+}
+
+#[cfg(feature = "player")]
+#[test]
+fn rc2_enabler_lists_only_formats_the_player_can_send() {
+    use crate::runtime::lossless::output;
+    use plx_os::tv::receiver::{Link,Output,Status};
+    let mut state = Status { link: Link {
+        output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8,
+    }, ..Status::default() };
+    assert!(!output(state,"auto").contains("DTS-HD"));
+    assert!(!output(state,"auto").contains("TrueHD"));
+    state.device = true;
+    assert!(output(state,"auto").contains("TrueHD"));
+    assert!(output(state,"auto").contains("DTS-HD"));
+    assert!(!output(state,"dts").contains("TrueHD"));
+    state.link.dts_hd = 0;
+    assert!(!output(state,"dts").contains("DTS-HD"));
+    assert!(!output(state,"auto").contains("DTS-HD"));
+    assert!(output(state,"auto").contains("TrueHD"));
+    assert!(crate::runtime::lossless::reason(state,"dts_truehd").contains("TrueHD only"));
+    let dts = Status { link: Link { true_hd: 0, dts_hd: 8, ..state.link }, ..state };
+    assert!(crate::runtime::lossless::reason(dts,"dts_truehd").contains("DTS-HD only"));
+    state.link.pass_through = false;
+    assert!(!output(state,"auto").contains("TrueHD"));
+}
+
+#[cfg(feature = "player")]
+#[test]
+fn rc2_enabler_delayed_owner_reply_is_cancelled_by_back_or_background() {
+    for cancel in ["back","cancel","hide","same-id","different-viewer"] {
+        delayed_owner_reply(cancel);
+    }
+}
+
+#[cfg(feature = "player")]
+fn delayed_owner_reply(cancel: &str) {
+    let (mut f, app, _) = ready();
+    let session = app.ui.session().unwrap();
+    let primary = json!({"id":"one","isChild":false,"hasPin":true,"isPrimary":true});
+    app.ui.lossless().observe(&app.ui,&session,std::slice::from_ref(&primary));
+    app.state.borrow_mut().primary = true;
+    app.editor().unwrap().draw();
+    ok(&app,"dts-enabler");
+    pick(&app,1);
+    f.tasks.drain();
+    let request = f.operation("profiles").0;
+    let pending = page(&app);
+    let initial_calls = audio::OPEN_CALLS.with(Cell::get);
+    assert_eq!(pending["over"]["buttons"][0]["label"],"Cancel");
+    match cancel {
+        "hide" => { app.cancel_homebrew(); app.editor().unwrap().draw(); }
+        "cancel" => pick(&app,0),
+        "same-id" | "different-viewer" => {
+            let mut data = f.saved.active().unwrap();
+            if cancel == "different-viewer" { data["profileId"] = "two".into() }
+            f.saved.edit(|reg,store| reg.save_session(store,&data,true,true,200)).unwrap();
+            app.on_show("settings");
+        }
+        _ => { app.action("settingsClose",&[]); }
+    }
+    assert!(app.state.borrow().over.is_none());
+    f.reply(request,json!({"ok":[primary]}));
+    assert!(app.state.borrow().over.is_none());
+    assert!(app.state.borrow().opening_homebrew.upgrade().is_none());
+    assert_eq!(audio::OPEN_CALLS.with(Cell::get),initial_calls);
+    assert!(f.io.take().is_none(), "must not dispatch a launcher or show a fallback");
+}
+
+#[cfg(feature = "player")]
+#[test]
+fn rc2_enabler_refresh_does_not_repeat_a_stale_receiver_claim() {
+    use plx_os::tv::receiver::{self, Link, Output, Status};
+    let (mut f, app, _) = ready();
+    let before = Status { link: Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8 },
+        device: true, checking: false };
+    let previous = receiver::request();
+    receiver::publish(before,previous);
+    app.editor().unwrap().draw();
+    assert!(text(&row(&page(&app),"receiver-output")["value"]).contains("TrueHD"));
+    ok(&app,"receiver-output");
+    f.tasks.drain();
+    assert!(matches!(app.ui.take(),Some(Effect::Notice(s)) if s.contains("Checking")));
+    assert_eq!(row(&page(&app),"receiver-output")["value"],"Checking…");
+    receiver::publish(before,previous);
+    assert!(receiver::menu_status().checking);
+    let after = Status { link: Link { true_hd: 0, dts_hd: 0, ..before.link }, device: false, checking: false };
+    receiver::publish(after,receiver::request());
+    let (id, work) = f.io.take().unwrap();
+    assert!(matches!(work,Work::Timer(_)));
+    f.io.deliver(id, Reply::Elapsed);
+    f.tasks.drain();
+    assert!(matches!(app.ui.take(),Some(Effect::Notice(s)) if s.contains("hasn’t confirmed")));
+    assert!(!text(&row(&page(&app),"receiver-output")["value"]).contains("TrueHD"));
+    receiver::publish(before,receiver::request());
+    app.show();
+    let first = page(&app);
+    assert_eq!(row(&first,"receiver-output")["value"],"Checking…");
+    receiver::publish(Status::default(),receiver::request());
 }

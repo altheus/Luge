@@ -2,7 +2,7 @@ use super::*;
 
 #[cfg(feature = "player")]
 #[test]
-fn setup_reuses_one_mix_read_and_back_or_a_wrong_profile_cannot_start_repair() {
+fn rc2_enabler_play_opens_immediately_and_resolves_one_mix_without_driver_prompts() {
     for case in ["ac3","truehd","refuse","back"] {
         let (mut f, play, host, who) = setup();
         let owner = json!({"id":"one","isChild":false,"isPrimary":true,"hasPin":true});
@@ -16,23 +16,22 @@ fn setup_reuses_one_mix_read_and_back_or_a_wrong_profile_cannot_start_repair() {
             {"index":4,"language":"en","codec":"truehd","channels":8}]);
         play.start_ready(who,movie(),json!(0),json!({}),detail);
         let requests = queued(&mut f);
-        assert!(play.ui.panel_is("Checking audio"));
-        assert!(host.all("open").is_empty());
+        assert!(!play.ui.panel_is("Checking audio"));
+        assert_eq!(host.all("open").len(), 1);
         let ids:Vec<_> = requests.iter().filter_map(|(id, work)| match work {
             Work::Fetch { method,url,.. } if *method=="GET" && url.ends_with("/audio-prefs/m") => Some(*id),
             _ => None,
         }).collect();
         assert_eq!(ids.len(),1);
-        if case=="back" { play.ui.close(); }
+        if case=="back" { play.event(&json!({"is":"over","n":1,"how":"stopped"})); }
         let profile = if case=="refuse" { "other" } else { "one" };
         let (index, codec) = if case=="ac3" { (0,"ac3") } else { (1,"truehd") };
         f.answer(ids[0],200,json!({"series_id":"m","profile_id":profile,"audio_track_index":index,
             "track_signature":{"language":"en","codec":codec}}));
         assert!(!queued(&mut f).iter().any(|(_, work)| matches!(work,
             Work::Fetch { url,.. } if url.ends_with("/audio-prefs/m"))));
-        assert!(!play.ui.lossless().busy());
         assert!(play.ui.saved().store.borrow().get("luge-lossless-consent-v1").is_none());
-        if case=="back" { assert!(host.all("open").is_empty()); continue }
+        if case=="back" { assert!(host.all("watch").is_empty()); continue }
         let sent = host.last("watch");
         if case=="refuse" { assert_eq!(sent["audioUnavailable"],true); }
         else { assert_eq!(sent["savedAudio"],if case=="ac3" {8} else {4}); }

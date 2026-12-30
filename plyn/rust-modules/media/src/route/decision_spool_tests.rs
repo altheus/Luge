@@ -246,7 +246,7 @@ fn a_menu_probe_can_finish_after_play_while_the_menu_is_hidden() {
     k.sound.pending_hbr = Some(rx);
     let movie = with("dts", "ma");
     assert_eq!(k.audio_start(&movie, 0), AudioStart::Probing);
-    tx.send(true).unwrap();
+    tx.send((true, both())).unwrap();
     k.frame();
     assert_eq!(k.audio_start(&movie, 100), AudioStart::Ready);
 }
@@ -585,7 +585,7 @@ fn auto_stops_retrying_and_discards_late_results_after_off() {
     let (tx, rx) = sync_channel(1);
     keeper.sound.pending_hbr = Some(rx);
     keeper.follow(Passthrough::Off);
-    assert!(tx.send(true).is_err());
+    assert!(tx.send((true, both())).is_err());
     assert!(keeper.retry.is_none());
     assert!(!keeper.sound.hbr_ready);
     keeper.follow(Passthrough::Auto);
@@ -770,4 +770,315 @@ fn unavailable_or_incorrect_routes_never_enable_forced_hbr() {
         assert_eq!(k.audio_start(&order(), 0), AudioStart::Unavailable);
         assert_eq!(k.sound.admission, plx_os::devcaps::ReceiverAdmission::NONE);
     }
+}
+
+#[test]
+fn rc2_enabler_live_access_outweighs_the_default_tier() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    for offer in [ReceiverOffer::None, ReceiverOffer::DtsCore, ReceiverOffer::DtsCoreAndHbr] {
+        let mut k = SoundKeeper { read: both, ..SoundKeeper::default() };
+        k.offer = match offer {
+            ReceiverOffer::None => || ReceiverOffer::None,
+            ReceiverOffer::DtsCore => || ReceiverOffer::DtsCore,
+            ReceiverOffer::DtsCoreAndHbr => || ReceiverOffer::DtsCoreAndHbr,
+        };
+        k.follow(Passthrough::Auto);
+        settle(&mut k);
+        assert!(k.sound.admission.hbr, "verified route on {offer:?}");
+        assert_eq!(receiver_plan(&play_on(&k, Caps::assumed(), &order())), hbr("external_arc"));
+        assert_eq!(receiver_plan(&play_on(&k, Caps::assumed(), &with("dts", "ma"))), hbr_dts());
+        k.follow(Passthrough::Off);
+        assert_eq!(k.sound.admission, plx_os::devcaps::ReceiverAdmission::NONE);
+    }
+}
+
+#[test]
+fn rc2_enabler_unchanged_hdmi_cannot_hide_a_disabled_driver() {
+    let _serial = plx_base::testlock::serial();
+    let mut room = Room::new("external_arc", READY);
+    let mut k = keeper(Passthrough::Auto);
+    let ps = play_on(&k, Caps::assumed(), &order());
+    assert!(receiver_hbr_admitted(&ps));
+    drop(room._node);
+    room._node = EarcRouteSpyGuard::install(EarcRouteStatus::WrongParams {
+        param: "enabled", expected: "1", actual: "0".into(),
+    });
+    k.monitor(Instant::now());
+    for _ in 0..500 {
+        if k.sound.sample.is_none() { break }
+        std::thread::sleep(Duration::from_millis(1));
+        k.monitor(Instant::now());
+    }
+    assert!(k.sound.sample.is_none());
+    assert!(!k.sound.admission.hbr);
+    assert!(!k.sound.hbr_ready);
+    assert_eq!(receiver_news(), sound::WatchStatus::Disconnected);
+}
+
+#[test]
+fn rc2_enabler_uncertain_or_inaccessible_providers_stay_off() {
+    let _serial = plx_base::testlock::serial();
+    for state in [EarcRouteStatus::NodeInvalid("not accessible".into()),
+        EarcRouteStatus::Ready { params_verified: false },
+        EarcRouteStatus::WrongParams { param: "es_ch", expected: "8", actual: "2".into() }] {
+        let _room = Room::new("external_arc", state);
+        for setting in [Passthrough::Auto, Passthrough::Dts, Passthrough::DtsTrueHd] {
+            let k = keeper(setting);
+            assert!(!k.sound.admission.hbr);
+            assert_eq!(k.audio_start(&with("aac", ""), 0), AudioStart::Ready);
+            if setting == Passthrough::DtsTrueHd {
+                assert_eq!(k.audio_start(&order(), 0), AudioStart::Unavailable);
+            }
+        }
+    }
+    let mut room = Room::new("external_arc", READY);
+    drop(room._seam);
+    room._seam = KadpSeamSpyGuard::install(false);
+    assert!(!keeper(Passthrough::Auto).sound.admission.hbr);
+}
+
+#[test]
+fn rc2_enabler_legacy_optical_is_independent_of_an_hdmi_driver() {
+    let _serial = plx_base::testlock::serial();
+    for state in [READY, EarcRouteStatus::NodeInvalid("not installed".into())] {
+        let _room = Room::new("external_optical", state);
+        let mut k = SoundKeeper { offer: || ReceiverOffer::DtsCore, read: || Link {
+            output: Output::Optical, ..Link::default()
+        }, ..SoundKeeper::default() };
+        k.follow(Passthrough::Auto);
+        settle(&mut k);
+        assert!(k.sound.admission.dts_core);
+        assert!(!k.sound.admission.hbr);
+        k.follow(Passthrough::Dts);
+        settle(&mut k);
+        assert!(!k.sound.admission.dts_core);
+        assert_eq!(k.audio_start(&with("dts", "ma"), 0), AudioStart::Unavailable);
+    }
+}
+
+#[test]
+fn rc2_enabler_rechecks_on_return_and_play_but_never_upgrades_a_live_film() {
+    let _serial = plx_base::testlock::serial();
+    let mut room = Room::new("external_arc", EarcRouteStatus::Ready { params_verified: false });
+    let mut k = SoundKeeper { offer: || ReceiverOffer::None, read: both, ..SoundKeeper::default() };
+    k.follow(Passthrough::Auto);
+    settle(&mut k);
+    assert!(!k.sound.admission.hbr);
+    assert_eq!(k.audio_start(&order(), 501), AudioStart::Ready);
+    drop(room._node);
+    room._node = EarcRouteSpyGuard::install(READY);
+    k.monitor(Instant::now());
+    assert!(!k.sound.admission.hbr);
+    receiver::refresh();
+    k.follow(Passthrough::Auto);
+    settle(&mut k);
+    assert_eq!(receiver_plan(&play_on(&k, Caps::assumed(), &order())), hbr("external_arc"));
+    drop(room._seam);
+    room._seam = KadpSeamSpyGuard::install(false);
+    k.prepare(&order());
+    settle(&mut k);
+    assert!(!k.sound.admission.hbr);
+    assert_eq!(k.audio_start(&order(), 501), AudioStart::Ready);
+    assert_eq!(receiver_plan(&play_on(&k, Caps::assumed(), &order())), ReceiverAudioPlan::Standard);
+}
+
+#[test]
+fn rc2_enabler_resume_seek_or_foreground_revalidates_unchanged_hdmi_immediately() {
+    let _serial = plx_base::testlock::serial();
+    for returning in [false, true] {
+        let mut room = Room::new("external_arc", READY);
+        let mut k = keeper(Passthrough::DtsTrueHd);
+        let _ps = play_on(&k, Caps::assumed(), &order());
+        let now = Instant::now();
+        k.sound.sample_due = Some(now + Duration::from_secs(2));
+        let (old, pending) = sync_channel(1);
+        k.sound.sample = Some((now + Duration::from_millis(750), pending));
+        if returning { receiver::refresh() } else { k.recheck_active() }
+        drop(room._seam);
+        room._seam = KadpSeamSpyGuard::install(false);
+        old.send(both()).unwrap();
+        k.monitor(now);
+        assert!(k.sound.admission.hbr && k.sound.sample_due.is_none());
+        k.monitor(now);
+        assert!(k.sound.sample.is_some());
+        for _ in 0..500 {
+            if k.sound.sample.is_none() { break }
+            std::thread::sleep(Duration::from_millis(1));
+            k.monitor(now);
+        }
+        assert!(k.sound.sample.is_none() && !k.sound.admission.hbr);
+        assert_eq!(receiver_news(), sound::WatchStatus::Disconnected);
+        assert_eq!(k.audio_start(&order(), 0), AudioStart::Unavailable);
+        drop(room._seam);
+        room._seam = KadpSeamSpyGuard::install(true);
+        k.monitor(now + Duration::from_secs(3));
+        assert!(!k.sound.admission.hbr);
+        k.prepare(&order());
+        settle(&mut k);
+        assert!(k.sound.admission.hbr);
+    }
+}
+
+#[test]
+fn rc2_enabler_delayed_provider_and_link_promote_auto_without_another_watch() {
+    let _serial = plx_base::testlock::serial();
+    for offer in [ReceiverOffer::None, ReceiverOffer::DtsCore, ReceiverOffer::DtsCoreAndHbr] {
+        let mut room = Room::new("external_arc", EarcRouteStatus::NodeInvalid("late".into()));
+        let mut k = SoundKeeper { read: || Link { output: Output::Arc, ..Link::default() }, ..Default::default() };
+        k.offer = match offer {
+            ReceiverOffer::None => || ReceiverOffer::None,
+            ReceiverOffer::DtsCore => || ReceiverOffer::DtsCore,
+            ReceiverOffer::DtsCoreAndHbr => || ReceiverOffer::DtsCoreAndHbr,
+        };
+        k.follow(Passthrough::Auto);
+        settle(&mut k);
+        assert!(!k.sound.admission.hbr && !k.sound.admission.truehd);
+        assert_eq!(k.sound.admission.dts_core, offer == ReceiverOffer::DtsCore, "legacy ARC remains available");
+        assert_eq!(receiver::current().link.output, Output::Arc);
+        drop(room._node);
+        room._node = EarcRouteSpyGuard::install(READY);
+        k.read = both;
+        let due = k.retry.unwrap().0;
+        for _ in 0..500 {
+            k.retry_startup(due);
+            k.frame();
+            if k.retry.is_none() { break }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(k.retry.is_none());
+        assert_eq!(room.watch.counts().0,1);
+        assert_eq!(receiver::current().link,both());
+        assert!(k.sound.admission.hbr && k.sound.admission.truehd);
+        assert_eq!(receiver_plan(&play_on(&k,Caps::assumed(),&order())),hbr("external_arc"));
+    }
+}
+
+#[test]
+fn rc2_enabler_denied_device_preserves_known_output_and_bounds_retries() {
+    let _serial = plx_base::testlock::serial();
+    for (name, output) in [("external_arc", Output::Earc), ("tv_speaker",Output::Speakers)] {
+        let room = Room::new(name, EarcRouteStatus::NodeInvalid("denied".into()));
+        let mut k = SoundKeeper { offer: || ReceiverOffer::None, read: both, ..Default::default() };
+        if output == Output::Speakers { k.read = || Link { output: Output::Speakers, ..Link::default() } }
+        k.follow(Passthrough::Auto);
+        settle(&mut k);
+        for _ in 0..5 {
+            assert_eq!(receiver::current().link.output,output);
+            assert!(!receiver::current().device);
+            assert_eq!(k.sound.admission,plx_os::devcaps::ReceiverAdmission::NONE);
+            let Some((due,_)) = k.retry else { break };
+            k.retry_startup(due);
+            for _ in 0..500 {
+                k.frame();
+                if k.sound.pending_hbr.is_none() { break }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(room.watch.counts().0,1);
+        assert!(k.retry.is_none() && k.sound.pending_hbr.is_none());
+    }
+}
+
+#[test]
+fn rc2_enabler_refresh_waits_for_a_new_sample_even_when_the_old_query_was_pending() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut k = keeper(Passthrough::Auto);
+    let (tell, answer) = sync_channel(1);
+    let old = std::mem::take(&mut k.sound);
+    k.asked = Some(answer);
+    receiver::refresh();
+    k.follow(Passthrough::Auto);
+    tell.send(Ok(old)).unwrap();
+    k.frame();
+    assert!(receiver::menu_status().checking);
+    k.read = || Link { true_hd: 0, ..both() };
+    k.follow(Passthrough::Auto);
+    settle(&mut k);
+    assert!(!receiver::menu_status().checking);
+    assert_eq!(receiver::menu_status().link, Link { true_hd: 0, ..both() });
+    assert!(k.sound.admission.hbr && !k.sound.admission.truehd);
+}
+
+#[test]
+fn rc2_enabler_does_not_stop_while_earc_negotiates_after_driver_start() {
+    let _serial = plx_base::testlock::serial();
+    let room = Room::new("external_arc", READY);
+    let mut k = SoundKeeper { offer: || ReceiverOffer::None, read: || Link {
+        output: Output::Arc, ..Link::default()
+    }, ..Default::default() };
+    k.follow(Passthrough::Auto);
+    settle(&mut k);
+    assert!(!k.sound.admission.hbr && k.sound.hbr_ready);
+    k.read = both;
+    let due = k.retry.unwrap().0;
+    for _ in 0..500 {
+        k.retry_startup(due);
+        k.frame();
+        if k.retry.is_none() { break }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(k.retry.is_none() && k.sound.admission.hbr);
+    assert_eq!(room.watch.counts().0,1);
+}
+
+#[test]
+fn rc2_enabler_speakers_to_hdmi_restarts_one_bounded_probe_window() {
+    let _serial = plx_base::testlock::serial();
+    for ready in [true,false] {
+        let mut room = Room::new("tv_speaker", EarcRouteStatus::NodeInvalid("not ready".into()));
+        let mut k = SoundKeeper { offer: || ReceiverOffer::None, read: || Link {
+            output: Output::Speakers, ..Link::default()
+        }, ..Default::default() };
+        k.follow(Passthrough::Auto);
+        settle(&mut k);
+        k.follow(Passthrough::Auto);
+        assert!(k.retry.is_none());
+        room.watch.set_poll(PollMock::Active("external_arc"));
+        k.frame();
+        drop(room.watch);
+        room.watch = WatchSpyGuard::install(StartMock::Active("external_arc"),PollMock::Unchanged);
+        k.read = || Link { output: Output::Arc, ..Link::default() };
+        k.follow(Passthrough::Auto);
+        settle(&mut k);
+        assert!(!k.sound.admission.hbr);
+        assert_eq!(k.retry.unwrap().1,4);
+        if ready {
+            drop(room._node);
+            room._node = EarcRouteSpyGuard::install(READY);
+        }
+        k.read = both;
+        for _ in 0..5 {
+            let Some((due,_)) = k.retry else { break };
+            k.retry_startup(due);
+            for _ in 0..500 {
+                k.frame();
+                if k.sound.pending_hbr.is_none() { break }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(k.retry.is_none() && k.sound.pending_hbr.is_none());
+        assert_eq!(room.watch.counts().0,1);
+        assert_eq!(k.sound.admission.hbr,ready);
+        assert_eq!(k.sound.admission.truehd,ready);
+        assert_eq!(receiver::menu_status().link,both());
+    }
+}
+
+#[test]
+fn rc2_enabler_legacy_arc_with_active_hbr_driver_never_wraps_core_as_pcm() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut k = SoundKeeper { offer: || ReceiverOffer::DtsCore, read: || Link {
+        output: Output::Arc, ..Link::default()
+    }, ..Default::default() };
+    k.follow(Passthrough::Auto);
+    settle(&mut k);
+    let mut core = with("dts","");
+    core.audio.truncate(1);
+    core.audio[0].channels = 6;
+    assert_eq!(core.audio[0].sample_rate,48_000);
+    assert_eq!(k.sound.admission,plx_os::devcaps::ReceiverAdmission::NONE);
+    assert_eq!(receiver_plan(&play_on(&k,Caps::assumed(),&core)),ReceiverAudioPlan::Standard);
 }

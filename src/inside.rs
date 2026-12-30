@@ -67,7 +67,10 @@ impl Pages for Inside {
     fn wheel(&mut self, down: bool) { self.dirty |= self.app.wheel(down, Instant::now()) }
     fn keyboard(&self) -> bool { voice::keyboard() }
     fn foreground(&mut self, visible: bool) {
-        if self.visible != visible { crate::perf::visible(visible && !self.hidden) }
+        if self.visible != visible {
+            crate::perf::visible(visible && !self.hidden);
+            if visible { plx_os::tv::receiver::refresh() }
+        }
         self.visible = visible;
     }
     fn reader_stopped(&mut self, final_close: bool) { self.app.core.reader_stopped(final_close); }

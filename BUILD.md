@@ -45,4 +45,4 @@ Choose `text-on` or `text-off` and `midnight`, `silo` or `black` (near-black). E
 
 The script writes `out/io.github.altheus.luge_0.1.7_arm.ipk` and prints its SHA-256. See [LUGE-NOTICES.md](LUGE-NOTICES.md) for attribution and [plyn/THIRD-PARTY-NOTICES.md](plyn/THIRD-PARTY-NOTICES.md) for dependency licences.
 
-The optional lossless audio module and its loader are separate downloads. Building or installing this IPK does not fetch them or change audio access. The pins are in [provider.rs](plyn/rust-modules/os/src/tv/lossless/provider.rs).
+The optional [DTS Enabler app](https://repo.webosbrew.org/apps/io.github.josippapez.dtsenabler/) manages its own audio driver. Building and installing Luge leaves audio access unchanged. The bundled [FEL parsers](FEL-NOTICE.md) are independent of audio passthrough.

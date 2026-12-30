@@ -81,7 +81,7 @@ struct State {
     #[cfg(feature = "player")]
     primary: bool,
     #[cfg(feature = "player")]
-    audio_setup: Option<std::result::Result<(), plx_os::tv::lossless::Problem>>,
+    opening_homebrew: Weak<()>,
     look: Value,
     look_here: bool,
     brightness: Option<Value>,
@@ -224,7 +224,7 @@ impl Settings {
             let mut s = self.state.borrow_mut();
             s.adult = false;
             #[cfg(feature = "player")]
-            { s.primary = false; }
+            { s.primary = false; s.opening_homebrew = Weak::new(); }
             s.over = None;
             s.runs.clear();
         }
@@ -254,6 +254,9 @@ impl Settings {
         self.visit.set(self.ui.visit());
         let Some(editor) = self.editor() else { return };
         self.state.borrow_mut().retrying = false;
+        // A previous visit may have seen a different receiver on the same input.
+        #[cfg(feature = "player")]
+        plx_os::tv::receiver::refresh();
         if let Some(account) = pending { editor.sign_out(account); } else { editor.draw(); }
         editor.discover();
         editor.load();
@@ -281,6 +284,8 @@ impl Settings {
         };
         if let Some(action) = action {
             self.state.borrow_mut().over = None;
+            #[cfg(feature = "player")]
+            { self.state.borrow_mut().opening_homebrew = Weak::new(); }
             self.sheet_revision.set(self.sheet_revision.get() + 1);
             editor.run(action);
         } else if name == "phoneAccessChanged" { editor.draw(); }

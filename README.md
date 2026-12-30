@@ -34,7 +34,7 @@ I built Luge to play my 4K Blu-ray remuxes straight from [Silo](https://siloserv
 
 Pick an edition, choose the file and select your soundtrack and subtitles. Luge asks Silo for the original bytes of that file. On direct play, Silo doesn’t re-encode the picture, convert the soundtrack or burn subtitles into the video.
 
-Play a 4K MKV with Dolby TrueHD Atmos and Blu-ray PGS subtitles. With the [lossless audio setup](#do-i-need-dts-enabler) on an LG C1, Luge sends the soundtrack over eARC to your receiver and draws the subtitles on the TV.
+For example, play a 4K MKV with Dolby TrueHD Atmos and Blu-ray PGS subtitles. With [compatible eARC audio](#do-i-need-dts-enabler), Luge can send the soundtrack to your receiver while it draws the subtitles on the TV.
 
 Luge picks the best original that fits your settings. You decide whether to convert a file for a single play. Direct play delivers the original audio track to the TV.
 
@@ -76,15 +76,11 @@ Luge requests H.264 and HEVC video in MKV, MP4, MOV and M4V files. Audio options
 
 You'll need an LG webOS TV and access to a Silo server.
 
-### LG C1
-
-Luge runs without root. Sending DTS-HD or Dolby TrueHD to a receiver over eARC also needs a compatible audio driver and permission for Luge to use it.
-
 ### Do I need DTS Enabler?
 
-**No separate DTS installer is required for the experimental lossless audio setup.** Luge checks for compatible audio access first. If DTS Restore Plus is already running with DTS-HD and Full-rate enabled, Luge can reuse it and request access for this app. If the driver is absent, Luge can download and load a [verified version of the Native Jelly audio driver](LUGE-NOTICES.md#optional-lossless-audio). Luge leaves other providers and your LG sound settings alone.
+You can watch with Luge without root or DTS Enabler. For DTS-HD or Dolby TrueHD passthrough over eARC, Luge needs an active audio driver it can access and a receiver that supports the selected soundtrack.
 
-Automatic setup is limited to already rooted LG C1 TVs with firmware **03.53.45**, webOS 6, kernel **4.4.84** and [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel) with root access. It requires a working eARC connection and a receiver that reports support for the format. The driver runs with kernel privileges and may affect the TV until restart. Choose **Maybe later** to keep ordinary playback. RC2 setup still needs testing on a physical TV.
+If you already use [DTS Restore Plus (DTS Enabler)](https://repo.webosbrew.org/apps/io.github.josippapez.dtsenabler/), keep your setup. Use DTS Enabler to install, activate, update, repair or remove its driver. Luge checks the active audio path and leaves your TV settings alone.
 
 ### Enabling advanced playback
 
@@ -92,7 +88,7 @@ Open **Settings → Playback → Advanced** in Luge. **Picture output** explains
 
 Leave **Force Audio Passthrough** on **Auto** to check the current receiver, format, channel count and app access at Play. **Audio output** shows what Luge detected. **Off** uses the TV or player to decode sound. **DTS** requires passthrough for DTS tracks. **DTS + TrueHD** requires it for both formats.
 
-On the C1, Luge also needs access to the eARC device inside its own app sandbox. Forcing a format cannot grant access. If passthrough is unavailable, choose **Play with decoded audio** for this play or **Back** to return. Decoding can produce stereo. Your saved setting stays the same.
+Forcing a format cannot grant eARC access. If a required format is unavailable, choose **Play with decoded audio** for this play or **Back** to return. Decoding can produce stereo. Your saved setting stays the same.
 
 ### Dolby Vision Profile 7 FEL
 
@@ -104,12 +100,12 @@ Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOT
 
 **Without root** — Follow the [webOS Dev Manager guide](https://github.com/webosbrew/dev-manager-desktop) to connect your TV in Developer Mode. Download the .ipk from [GitHub Releases](https://github.com/altheus/Luge/releases), verify its SHA-256 checksum and install it.
 
-**For lossless passthrough on a supported C1**, connect your receiver to the eARC port. Select HDMI ARC on the TV, enable eARC and set **Digital Sound Output** to **Pass Through**.
+**For lossless passthrough on a supported rooted TV**
 
-1. As the primary adult viewer, open a film with a compatible soundtrack. Choose **Enable lossless audio** on the TV or open **Settings → Playback → Advanced → Lossless audio**. This permits Homebrew Channel to set up, check and automatically repair access for Luge. A download needs an internet connection.
-2. Luge checks that the public app (`io.github.altheus.luge`) can open the audio device. Access for another app doesn’t carry over. If webOS hides the driver settings, an approved local Play uses Homebrew Channel to check them again before passthrough. If Luge can’t confirm the settings, it avoids that audio route. Your receiver’s display can confirm which format arrived.
-3. After a restart or reinstall, Luge checks access again. It can repair access at the next eligible Play while both records of your permission remain. If the app lost its approval, it asks again before setup.
-4. To withdraw permission, choose **Remove Luge audio access** in Advanced. This removes Luge’s own grant and cached setup files. A shared driver stays loaded until the next TV restart. If cleanup is pending, try Remove again with Homebrew Channel available.
+1. Connect the receiver to your TV’s eARC port. Select **HDMI ARC**, enable **eARC** and set **Digital Sound Output** to **Pass Through**.
+2. If you need DTS Enabler, the primary adult viewer can open **Settings → Playback → Advanced → DTS Enabler** in Luge. Choose **Open Homebrew** and select **DTS Enabler** in Homebrew Channel. You can also find it in the [Homebrew catalogue](https://repo.webosbrew.org/apps/io.github.josippapez.dtsenabler/).
+3. After installation, open DTS Enabler to activate it. Check **DTS-HD** and **Full-rate** where offered. Luge needs its own access to the eARC device. Access for another app doesn’t carry over.
+4. Return to Luge and check **Audio output** in Advanced. Press **OK** to check again. Leave passthrough on **Auto** for compatible playback if a format is unavailable. Your receiver’s display can confirm which format arrived.
 
 ### Privacy and security
 

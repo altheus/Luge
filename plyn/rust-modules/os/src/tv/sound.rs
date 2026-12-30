@@ -181,7 +181,7 @@ fn uevent_names_earc_route(text: &str) -> bool {
 /// Checks `{sys_root}/dev/char/{major}:{minor}/uevent` first (mounted in `jail_native_devmode.conf`),
 /// falling back to `{sys_root}/devices/virtual/misc/earc_route/{dev,uevent}` when `/sys/dev` is not
 /// mounted (`jail_native.conf`). A sandbox that hides the parameters only
-/// establishes identity. It needs a new, consented check before a lease.
+/// establishes identity. Never lease a route whose settings the app cannot see.
 pub fn validate_earc_route_sysfs(sys_root: &std::path::Path, major: u32, minor: u32) -> EarcRouteStatus {
     let dev_id = format!("{major}:{minor}");
     let dev_char_uevent = sys_root.join("dev").join("char").join(&dev_id).join("uevent");
@@ -282,10 +282,10 @@ pub fn probe_earc_route_logged() -> bool {
         EarcRouteStatus::Ready { params_verified: false } => {
             if !LOGGED_SANDBOX_ES_PARAMS.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 plx_base::eventlog::log(
-                    "receiver passthrough: driver settings hidden, current provider confirmation required",
+                    "receiver passthrough: driver settings hidden from Luge, passthrough unavailable",
                 );
             }
-            super::lossless::can_check()
+            false
         }
         EarcRouteStatus::NodeInvalid(why) => {
             plx_base::eventlog::log(&format!(
@@ -309,13 +309,22 @@ pub fn earc_route_writable() -> bool {
     if let Some(mock) = earc_test_support::try_probe() {
         return mock.is_ready();
     }
-    access_with_confirmation(super::lossless::can_check())
+    open_route().is_ok_and(|(_, local)| local)
 }
 
-/// Only a positive setup response or an approved local playback scope
-/// can supply the missing evidence. Neither replaces the app's own open.
-pub(super) fn access_with_confirmation(confirmed: bool) -> bool {
-    open_route().is_ok_and(|(_, local)| local || confirmed)
+/// Revalidate a live carrier without opening a second device or writing to it.
+/// This is a withdrawal signal only. Each new lease checks its own opened fd.
+pub fn earc_route_still_active() -> bool {
+    if !kadp_feed_available() || !probe_earc_route().is_ready() { return false }
+    #[cfg(any(test, feature = "test-support"))]
+    if earc_test_support::try_probe().is_some() { return true }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the string is a static, nul-terminated Linux device path.
+        unsafe { libc::access(c"/dev/earc_route".as_ptr(), libc::W_OK) == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 /// Only playback can take the lease. Dropping this file releases it.
@@ -323,17 +332,17 @@ pub fn hbr_lease() -> std::io::Result<std::fs::File> {
     use std::io::Write;
     if !super::receiver::verified_for_load() { return Err(std::io::ErrorKind::PermissionDenied.into()) }
     let (mut file, local) = open_route()?;
-    if !local && !super::lossless::check_now() {
+    if !local {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
-    if super::receiver::held() { return Err(std::io::ErrorKind::PermissionDenied.into()) }
     file.write_all(b"2")?;
     Ok(file)
 }
 
 fn open_route() -> std::io::Result<(std::fs::File, bool)> {
     match probe_earc_route() {
-        EarcRouteStatus::Ready { .. } => {}
+        EarcRouteStatus::Ready { params_verified: true } => {}
+        EarcRouteStatus::Ready { params_verified: false } => return Err(std::io::ErrorKind::PermissionDenied.into()),
         EarcRouteStatus::NodeInvalid(why) => {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, why));
         }

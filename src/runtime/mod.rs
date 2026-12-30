@@ -22,8 +22,6 @@ mod play;
 mod picture;
 #[cfg(feature = "player")]
 mod lossless;
-#[cfg(feature = "player")]
-pub(crate) use lossless::restore_audio_permission;
 mod settings;
 mod layout;
 

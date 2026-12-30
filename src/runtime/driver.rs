@@ -104,7 +104,11 @@ impl Driver {
         }
     }
 
-    pub fn background(&self) { self.ui.cancel_room(); }
+    pub fn background(&self) {
+        self.ui.cancel_room();
+        #[cfg(feature = "player")]
+        self.owners.settings.cancel_homebrew();
+    }
 
     pub fn wire(&self, message: &Value) { self.owners.phone.wire(message); }
 
