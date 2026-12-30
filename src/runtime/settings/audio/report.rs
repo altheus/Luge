@@ -291,7 +291,7 @@ impl Sampling {
 }
 
 fn sheet(status: Status, mode: &str, observed: Option<Report>) -> Sheet {
-    let list = parts(&plxnative_modules::spool_audio_caps(),plx_os::devcaps::declared_audio(),
+    let list = parts(&plxnative_modules::host::spool_audio_caps(),plx_os::devcaps::declared_audio(),
         status,mode,observed,plx_os::tv::device::device().lm21u);
     Sheet::new(json!({"kind":"read","title":format!("Audio output · {}",preference(mode)),
         "parts":list,"buttons":[]}), vec![])

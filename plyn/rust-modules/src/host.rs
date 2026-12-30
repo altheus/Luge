@@ -94,6 +94,13 @@ pub fn boot_ffmpeg_at(dir: &std::path::Path) -> bool {
     crate::app::adapters::backends::boot_ffmpeg_at(dir)
 }
 
+/// Match the policy for original Spool tracks without starting a player or
+/// granting a receiver route. Includes any applicable decoder refusals.
+pub fn spool_audio_caps() -> plx_os::devcaps::Caps {
+    let learned = plx_plex::plex::session::applied_audio_refusals();
+    (*plx_os::devcaps::start_caps(&learned)).clone().with_app_lossy_as_last_resort()
+}
+
 /// Compose the Feed backend (or, in a build without `play-feed`, the installed display sink) into `adapter`.
 pub fn compose_feed(adapter: &mut plx_media::player::adapter::PlayerAdapter) {
     crate::app::adapters::backends::compose_feed(adapter);
@@ -406,7 +413,7 @@ mod surface_pin_tests {
          (Target shape 8's interface bullet and the W7 entry), then add it to HOST_ITEMS with the `cfg` its item carries.";
 
     /// Every name `host.rs` makes `pub` are exactly HOST_ITEMS, each under exactly its `cfg`. The first groups are the interface of a platform's own types and entry; the Feed helpers stay until W11b moves Feed composition behind `PacketSink`.
-    const HOST_ITEMS: [(&str, &str); 56] = [
+    const HOST_ITEMS: [(&str, &str); 57] = [
         // What a platform builds, implements and reports input through, and the entry that boots it.
         ("Platform", ""),
         ("Shell", ""),
@@ -439,6 +446,9 @@ mod surface_pin_tests {
         ("set_pages", ""),
         ("Passthrough", ""),
         ("Recovery", ""),
+        // Read-only Spool capability snapshot. Retire this with the hosted
+        // Pages audio report or when its complete policy lives in plx_os.
+        ("spool_audio_caps", ""),
         ("set_store_privacy_provider", ""),
         // The hosted contract's exit half: a hosted platform's callbacks, its stop and its watchdog go through these. They
         // are the application's own types and stay (they do not retire); the C ABI that drives them is the platform's.

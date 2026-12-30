@@ -75,11 +75,3 @@ pub fn sim_events_log() -> std::path::PathBuf {
 
 #[cfg(feature = "sim")]
 pub use app::synthetic_home_initial;
-
-
-/// Match the policy for original Spool tracks without starting a player or
-/// granting a receiver route. Includes any applicable decoder refusals.
-pub fn spool_audio_caps() -> plx_os::devcaps::Caps {
-    let learned = plx_plex::plex::session::applied_audio_refusals();
-    (*plx_os::devcaps::start_caps(&learned)).clone().with_app_lossy_as_last_resort()
-}
