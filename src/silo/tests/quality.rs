@@ -475,3 +475,112 @@ fn quality_follow_no_hevc_decoder_leaves_both_original_lists_and_dv_profiles_cle
     assert_eq!(playback["deliveries"]["original_http"]["video_codecs"], json!(["h264"]));
     assert_eq!(playback["output"]["display"]["hdr_types"]["dolby_vision_profiles"], json!([]));
 }
+
+#[test]
+fn quality_review_legacy_auto_survives_conversion_consent_on_both_buttons() {
+    for start in [0, 55] {
+        let mut f = file(8, "1080p");
+        f["hdr"] = true.into();
+        f["effective_audio_track_index"] = 1.into();
+        let t = review_watch(f.clone(),json!({"start":start,"video":{"detected":true,"hdr":false}}),Value::Null);
+        let offer = t.over();
+        assert_eq!(offer["offerConversion"],"8");
+        assert_eq!(offer["sound"],1);
+        assert!(offer["conversionMix"].is_array());
+        let again = json!({"start":start, "convert":true, "choices":{"fileId":"8","pinsVersion":true,
+            "audioIndex":offer["sound"]}, "conversionMix":offer["conversionMix"]});
+        let mut next = review_watch(f,again,Value::Null);
+        let req = next.asked("/start");
+        assert_eq!(req["body"]["audio_track_index"],1);
+        let mut plan = plan("s2",8,"/playback/transcode/s2/master.m3u8?st=fixture");
+        plan["playback_plan"]["delivery"]="server_transcode_hls".into();
+        plan["playback_plan"]["effective_recipe"]=json!({"video_codec":"h264","audio_codec":"aac","dynamic_range":"sdr","height":1080});
+        plan["playback_plan"]["selected_tracks"]["audio"]["index"]=0.into();
+        next.answer(&req,200,plan);
+        assert_eq!(next.over()["is"],"over");
+        assert_eq!(next.orders(),0);
+        assert_eq!(next.asked("/playback/s2")["method"],"DELETE");
+    }
+}
+
+#[test]
+fn quality_review_no_eligible_main_does_not_authorise_a_described_or_commentary_mix() {
+    for role in ["is_audio_description","commentary"] {
+        let mut f = file(8,"1080p");
+        f["audio_tracks"] = json!([
+            {"index":9,"codec":"flac","language":"en","channels":6,"sample_rate":48000},
+            {"index":2,"codec":"ac3","language":"en","channels":2,(role):true}]);
+        f["effective_audio_track_index"] = 9.into();
+        let mut t = review_watch(f.clone(),json!({"video":{"detected":true}}),Value::Null);
+        if !t.quiet("/start") {
+            let req = t.asked("/start");
+            let mut answer = plan("s2",8,"/movie");
+            answer["playback_plan"]["selected_tracks"]["audio"]["index"]=2.into();
+            t.answer(&req,200,answer);
+        }
+        assert!(t.pages.iter().any(|e| e["is"]=="over"));
+        assert_eq!(t.orders(),0);
+        let mut explicit = review_watch(f,json!({"choices":{"audioIndex":2,"fileId":"8","pinsVersion":true}}),Value::Null);
+        assert_eq!(explicit.asked("/start")["body"]["audio_track_index"],2);
+    }
+}
+
+#[test]
+fn quality_review_compare_versions_using_addressable_main_tracks_only() {
+    let open=json!({"video":{"detected":true,"hdr":true,"hdr10":true,"dolbyVision":true}});
+    for other in [json!(9),json!(-1),json!(1.125)] {
+        let mut w=versions();
+        let f=&mut w["versions"][2];
+        f["audio_tracks"]=json!([
+            {"index":other,"language":"en","codec":"eac3","channels":6},
+            {"index":9,"language":"en","codec":"ac3","channels":2,"title":"commentary"}]);
+        f["effective_audio_track_index"]=9.into();
+        let choice=crate::silo::automatic_version(&open,&w,&mut json!({})).unwrap();
+        assert_eq!(id(&choice["file_id"]),"7");
+    }
+}
+
+#[test]
+fn quality_mixed_server_language_keeps_only_valid_siblings_for_the_receiver() {
+    // No declared language or default. Respect the server's chosen German
+    // main, but its only same-language sibling is an audio description.
+    let mut f=file(8,"1080p");
+    f["audio_tracks"]=json!([
+        {"index":0,"language":"en","codec":"eac3","channels":2},
+        {"index":1,"language":"de","codec":"truehd","channels":8},
+        {"index":2,"language":"de","codec":"ac3","channels":2,"is_audio_description":true}]);
+    for echo in [1,2] {
+        let mut t=review_watch(f.clone(),json!({}),Value::Null);
+        let req=t.asked("/start");
+        let mut reply=plan("s2",8,"/movie");
+        reply["playback_plan"]["selected_tracks"]["audio"]["index"]=echo.into();
+        t.answer(&req,200,reply);
+        if echo==2 {
+            assert_eq!(t.over()["is"],"over");
+            assert_eq!(t.asked("/playback/s2")["method"],"DELETE");
+            continue
+        }
+        t.dress(1);
+        t.extras(1,json!({}));
+        assert_eq!(t.order().selected_audio.as_deref(),Some("a1"));
+        assert_eq!(t.order().auto_audio,["a1"]);
+    }
+}
+
+#[test]
+fn quality_mixed_conversion_never_invents_a_local_decoder_or_authorises_a_role() {
+    let mut f=file(8,"1080p");
+    f["audio_tracks"]=json!([
+        {"index":9,"codec":"flac","language":"en","channels":6,"sample_rate":48000},
+        {"index":2,"codec":"ac3","language":"en","channels":2,"is_audio_description":true}]);
+    f["effective_audio_track_index"]=9.into();
+    let t=review_watch(f.clone(),json!({}),Value::Null);
+    assert!(t.quiet("/start"));
+    assert_eq!(t.over()["offerConversion"],"8");
+    assert_eq!(t.over()["sound"],9);
+    assert!(t.over()["conversionMix"].is_array());
+    f["audio_tracks"][0]["is_commentary"]=true.into();
+    let t=review_watch(f,json!({}),Value::Null);
+    assert!(t.quiet("/start"));
+    assert!(t.over()["offerConversion"].is_null());
+}

@@ -625,7 +625,10 @@ impl Play {
         } else {
             self.move_to(((from - back).max(0.0) * 1000.0).round() as u64, now);
         }
-        if !self.converting() && order::needs_another(&self.open, &self.file) { return self.offer(desk, now) }
+        if !self.converting() && (order::needs_another(&self.open, &self.file)
+            || self.auto_mix() && !pick::main_available(&self.file)) {
+            return self.offer(desk, now)
+        }
         self.begin(Ask::Start, Then::First, now);
     }
 
@@ -928,7 +931,7 @@ impl Play {
         let changed = !effective.is_empty() && effective != asked;
         // An original carries every stream. A stale plan's default must
         // never replace the local selection on the new player order.
-        let wanted = if changed {
+        let mut wanted = if changed {
             selected.and_then(|f| pick::same_sound(&self.file, f, self.sound))
         } else if self.sound.is_none() && self.auto_mix()
             && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First)) {
@@ -944,9 +947,11 @@ impl Play {
             let audio = list(&playing["audio_tracks"]);
             if !audio.is_empty() {
                 let echo = &plan["selected_tracks"]["audio"]["index"];
-                if !echo.is_null() && echo.as_i64().and_then(|at| pick::audio_row(playing, at)).is_none()
-                    || echo.is_null() && pick::audio_row(playing, super::index(&audio[0],0)).is_none() {
-                    return self.reject_file(desk, now, &plan)
+                let at = if echo.is_null() { Some(super::index(&audio[0],0)) } else { echo.as_i64() };
+                let confirmed = at.and_then(|id| pick::confirmed_sounds(playing, id).first().copied());
+                if confirmed.is_none() { return self.reject_file(desk, now, &plan) }
+                if audio.len() > 1 && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First)) {
+                    wanted = confirmed;
                 }
             }
         }
@@ -1183,9 +1188,11 @@ impl Play {
         order.local_p81 = self.local_p81(desk, &target.active.plan);
         order.keep_audio = self.explicit_audio && order.selected_audio.is_some() && !self.converting();
         if order.delivery == spool_handoff::Delivery::File && self.auto_mix() {
-            let ranked = pick::auto_sounds(&self.file);
-            if ranked.first().is_some_and(|&n| Some(n) == self.sound) {
-                order.auto_audio = ranked.into_iter().map(order::sound_id).collect();
+            if let Some(at) = self.sound {
+                let ranked = pick::confirmed_sounds(&self.file, at);
+                if ranked.first() == Some(&at) {
+                    order.auto_audio = ranked.into_iter().map(order::sound_id).collect();
+                }
             }
         }
         order.local_audio = self.open["localAudio"].as_str().is_some_and(|file| {
@@ -1734,10 +1741,16 @@ impl Play {
             "offerConversion":id(&self.file["file_id"])});
         // Only this confirmed file may carry a resolved choice through the
         // consent prompt. Validate its identity again on the next Watch.
-        if self.explicit_audio || self.auto_mix() && self.sound.is_some() {
-            let identity = p7::mix(&self.file, self.sound);
+        let sound = if self.auto_mix() && self.sound.is_none() {
+            let Ok(resolved) = pick::consent_mix(&self.file) else {
+                return self.leave(desk,now,Some(super::phone::NO_MIX))
+            };
+            resolved
+        } else { self.sound };
+        if self.explicit_audio || self.auto_mix() && sound.is_some() {
+            let identity = p7::mix(&self.file, sound);
             if identity.is_null() { return self.leave(desk,now,Some(super::phone::NO_MIX)) }
-            offer["sound"] = self.sound.into();
+            offer["sound"] = sound.into();
             offer["conversionMix"] = identity;
         }
         self.finish(desk, now, Player::Stops);

@@ -361,33 +361,17 @@ pub(super) fn candidate_codec(track: &Value) -> bool {
     { known(track) }
 }
 
-// Do not discard an original just because an older Watch supplied no
-// sound information. When it does, a commentary or a different language
-// cannot make an otherwise unplayable version win.
-pub(super) fn main_available(file: &Value) -> bool {
-    let tracks = list(&file["audio_tracks"]);
-    if !tracks.iter().any(known) { return true }
-    let lang = &file["effective_audio_language"];
-    let anchor = file["effective_audio_track_index"].as_i64().and_then(|i| audio_row(file,i))
-        .map(|(_,t)| t).or_else(|| tracks.iter().find(|t| yes(&t["default"])));
-    let wanted = if language(lang).is_some() { lang } else { &anchor.unwrap_or(&Value::Null)["language"] };
-    let base = language(wanted);
-    let region = variant(wanted);
-    tracks.iter().take(spool_handoff::TRACK_LIMIT as usize).any(|t| {
-        if !main_mix(t) || !candidate_codec(t) || base.is_some() && spoken(t) != base { return false }
-        let tag = variant(&t["language"]);
-        region.is_empty() || tag.is_empty() || tag == region
-    })
-}
+/// None means Watch supplied no inventory. An empty set means it did
+/// supply one, but no addressable main mix qualifies. When no language
+/// was requested the server can choose among the eligible tracks.
+struct MainAudio { ids: Vec<i64>, choose: bool }
 
-/// Rank only the main programme in the language selected for this copy.
-/// Keep file IDs, track indices and container ordinals distinct. A saved
-/// signature or a manual pick has already bypassed this path.
-pub(super) fn auto_sounds(file: &Value) -> Vec<i64> {
+fn main_audio(file: &Value, original: bool, confirmed: Option<i64>) -> Option<MainAudio> {
     let tracks = list(&file["audio_tracks"]);
-    if tracks.len() < 2 { return vec![] }
-    let effective = num(&file["effective_audio_track_index"])
-        .filter(|n| n.fract() == 0.0).and_then(|n| audio_row(file, n as i64)).map(|(i, _)| i);
+    if tracks.is_empty() { return None }
+    let effective = confirmed.or_else(|| num(&file["effective_audio_track_index"])
+        .filter(|n| n.fract() == 0.0).map(|n| n as i64))
+        .and_then(|n| audio_row(file, n)).map(|(i, _)| i);
     let default = tracks.iter().position(|t| yes(&t["default"]));
     let anchor = effective.or(default).unwrap_or(0);
     let lang = &file["effective_audio_language"];
@@ -395,10 +379,12 @@ pub(super) fn auto_sounds(file: &Value) -> Vec<i64> {
     let base = language(wanted);
     // A wholly untagged inventory has no language boundary to cross. A
     // mixed inventory without an anchor must keep the server's choice.
-    if base.is_none() && tracks.iter().any(|t| spoken(t).is_some()) { return vec![] }
+    let declared = effective.is_some() || default.is_some() || language(lang).is_some();
+    let mixed = base.is_none() && tracks.iter().any(|t| spoken(t).is_some());
+    let known_codecs = tracks.iter().any(known);
     let region = variant(wanted);
     let mut ranked = Vec::new();
-    let mut matches = 0;
+    let mut one_language = true;
     let limit = spool_handoff::TRACK_LIMIT as usize;
     // Keep at most one entry per addressable stream. A duplicate anywhere
     // in the inventory makes its server ID ambiguous, even after the limit.
@@ -412,25 +398,57 @@ pub(super) fn auto_sounds(file: &Value) -> Vec<i64> {
         }
     }
     for (n, track) in tracks.iter().take(limit).enumerate() {
-        if spoken(track) != base { continue }
-        matches += 1;
-        if !candidate_codec(track) || !main_mix(track) { continue }
+        let matches_base = spoken(track) == base;
+        one_language &= matches_base;
+        if !track.is_object() || !main_mix(track) || original && known_codecs && !candidate_codec(track) { continue }
         let at = super::index(track,n);
         if rows.get(&at) != Some(&Some(n)) || !(0..=9_007_199_254_740_991).contains(&at)
             || !track["index"].is_null() && track["index"].as_f64() != Some(at as f64) { continue }
         let tag = variant(&track["language"]);
-        if !region.is_empty() && !tag.is_empty() && tag != region { continue }
+        let comparable = matches_base && (region.is_empty() || tag.is_empty() || tag == region);
+        if declared && !mixed && !comparable { continue }
         let kbps = rate(&track["bitrate"]).unwrap_or(0.0);
         let priority = (!region.is_empty() && tag != region, std::cmp::Reverse(kbps.to_bits()),
             !yes(&track["default"]), Some(n) != effective);
-        ranked.push((priority,at));
+        ranked.push((priority,at,comparable));
     }
-    // No declared language, track or default and only one row for that
-    // language means there was never an instruction to choose it.
-    if matches == 1 && effective.is_none() && default.is_none() && base.is_some()
-        && language(lang).is_none() { return vec![] }
-    ranked.sort_by_key(|&(priority,_)| priority);
-    ranked.into_iter().map(|(_,at)| at).collect()
+    let choose = !mixed && (declared || one_language);
+    ranked.sort_by_key(|&(priority,_,_)| priority);
+    let ids = ranked.into_iter().filter_map(|(_,at,comparable)| {
+        (!choose || comparable).then_some(at)
+    }).collect();
+    Some(MainAudio { ids, choose })
+}
+
+pub(super) fn main_available(file: &Value) -> bool {
+    main_audio(file, true, None).is_none_or(|a| !a.ids.is_empty())
+}
+
+/// Without a language hint, the server can supply one from a validated
+/// original. Do not rank across languages or send excluded siblings to the
+/// receiver. An untagged selection in a mixed file has no safe siblings.
+pub(super) fn confirmed_sounds(file: &Value, at: i64) -> Vec<i64> {
+    let Some(rows) = main_audio(file, true, Some(at)) else { return vec![] };
+    if !rows.ids.contains(&at) { return vec![] }
+    if rows.choose { rows.ids } else { vec![at] }
+}
+
+pub(super) fn auto_sounds(file: &Value) -> Vec<i64> {
+    if list(&file["audio_tracks"]).len() < 2 { return vec![] }
+    main_audio(file, true, None).filter(|a| a.choose).map_or_else(Vec::new,|a| a.ids)
+}
+
+/// A conversion embeds one track. If the original is incompatible, the
+/// server may convert the same main mix, but never guess an excluded role.
+pub(super) fn consent_mix(file: &Value) -> Result<Option<i64>, ()> {
+    let Some(mut rows) = main_audio(file, true, None) else { return Ok(None) };
+    if rows.ids.is_empty() {
+        rows = main_audio(file, false, None).ok_or(())?;
+    }
+    if rows.ids.is_empty() { return Err(()) }
+    if rows.choose || rows.ids.len() == 1 { return Ok(Some(rows.ids[0])) }
+    if rows.ids.len() != list(&file["audio_tracks"]).len() { return Err(()) }
+    Ok(None)
 }
 
 // Older replies sometimes only name the effective ordinal. Preserve
