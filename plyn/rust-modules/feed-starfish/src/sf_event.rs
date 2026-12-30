@@ -53,28 +53,29 @@ fn between(h: &[u8], prefix: &[u8], term: u8) -> Option<Vec<u8>> {
     Some(rest[..end].to_vec())
 }
 
-fn source_fps_milli(h: &[u8]) -> Option<i64> {
-    let prefix = b"\"frameRate\":";
-    let start = h.windows(prefix.len()).position(|w| w == prefix)? + prefix.len();
-    let rest = &h[start..];
-    let first = rest.iter().position(|b| !b.is_ascii_whitespace())?;
-    let number = &rest[first..];
-    let end = number
-        .iter()
-        .position(|b| !b.is_ascii_digit() && !matches!(*b, b'.' | b'-' | b'+'))
-        .unwrap_or(number.len());
-    let value = std::str::from_utf8(&number[..end])
-        .ok()?
-        .parse::<f64>()
-        .ok()?;
-    let milli = value * 1_000.0;
-    (value.is_finite() && value > 0.0 && milli <= i64::MAX as f64).then(|| milli.round() as i64)
+// Read the video object once. Audio tracks may have their own frameRate,
+// and prefix parsing loses exponents and admits incomplete numeric values.
+fn source_video(bytes: &[u8]) -> Option<serde_json::Value> {
+    let mut root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    Some(root.get_mut("video")?.take())
 }
 
-/// The picture's display aspect as a reduced `(numerator, denominator)`.
+fn video_rate(field: &serde_json::Value) -> Option<i64> {
+    let milli = (field.as_f64()? * 1000.0).round();
+    (1.0..=1_000_000.0).contains(&milli).then_some(milli as i64)
+}
+
+#[cfg(test)]
+fn source_fps_milli(bytes: &[u8]) -> Option<i64> {
+    video_rate(source_video(bytes)?.get("frameRate")?)
+}
+
+/// The picture's display aspect as a reduced (numerator, denominator).
 pub fn source_aspect(bytes: &[u8]) -> Option<(u32, u32)> {
-    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let video = root.get("video")?;
+    video_aspect(&source_video(bytes)?)
+}
+
+fn video_aspect(video: &serde_json::Value) -> Option<(u32, u32)> {
     let positive = |v: &serde_json::Value| v.as_u64().filter(|&n| n > 0 && n <= 65_536);
     let w = positive(video.get("width")?)?;
     let h = positive(video.get("height")?)?;
@@ -278,12 +279,12 @@ pub fn sf_on_event_into(
     }
     let b = unsafe { CStr::from_ptr(s) }.to_bytes();
 
-    let fps_milli = source_fps_milli(b);
-    let aspect = if find(b, b"\"video\"") {
-        source_aspect(b)
-    } else {
-        None
-    };
+    let video = if find(b, b"\"video\"") { source_video(b) } else { None };
+    // Omission is normal for aspect-only updates. An explicit invalid
+    // report, including zero, invalidates the previous decoder reading.
+    let fps_milli = video.as_ref().and_then(|v| v.get("frameRate"))
+        .map(|field| video_rate(field).unwrap_or(0));
+    let aspect = video.as_ref().and_then(video_aspect);
     if fps_milli.is_some() || aspect.is_some() {
         shared
             .sink_mailbox
@@ -349,6 +350,41 @@ pub fn sf_on_event_into(
 mod tests {
     use super::*;
     use plx_play_feed::shared::{SPEED_AUDIO_BAD, SPEED_AUDIO_OK, SPEED_AUDIO_UNKNOWN};
+
+    #[test]
+    fn video_signal_decoder_follows_the_video_object_in_actual_callbacks() {
+        let shared = Shared::new();
+        let ep = SinkEpoch(101);
+        let q = &shared.sink_mailbox;
+        q.arm_epoch(ep);
+        q.declare_video(ep, None, None);
+        q.reset_video(ep, true);
+        let facts = |data: &str| {
+            let input = std::ffi::CString::new(data).unwrap();
+            sf_on_event_into(&shared, ep.0, 0, 0, input.as_ptr(), EventScope::Live);
+            q.video_signal().unwrap().unwrap()
+        };
+        let first = facts(r#"{"audio":{"frameRate":50},"video":{"frameRate":24}}"#);
+        assert_eq!(first.decoder_milli, Some(24000));
+        let next = facts(r#"{"audio":{"frameRate":50},"video":{"frameRate":25}}"#);
+        assert_ne!(first.revision, next.revision);
+        assert_eq!(next.decoder_milli, Some(25000));
+        let exp = facts(r#"{"video":{"frameRate":2.4e1}}"#);
+        assert_eq!(exp.decoder_milli, Some(24000));
+        assert_eq!(facts(r#"{"audio":{"frameRate":50}}"#).decoder_milli, Some(24000));
+        assert_eq!(facts(r#"{"video":{"frameRate":0}}"#).decoder_milli, None);
+    }
+
+    #[test]
+    fn video_signal_malformed_fields_do_not_produce_partial_numbers() {
+        for s in [r#"{"video":{"frameRate":2.4e1}}"#, r#"{"video":{"frameRate" : 24.0}}"#] {
+            assert_eq!(source_fps_milli(s.as_bytes()), Some(24000));
+        }
+        for s in [r#"{"other":{"frameRate":30}}"#,r#"{"video":{"frameRate":"24"}}"#,
+            r#"{"video":{"frameRate":25fps}}"#,r#"{"video":{"frameRate":24}}garbage"#] {
+            assert_eq!(source_fps_milli(s.as_bytes()), None);
+        }
+    }
 
     #[test]
     fn source_info_reports_the_stream_fps_not_the_position_tick_rate() {

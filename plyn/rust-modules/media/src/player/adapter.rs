@@ -1353,7 +1353,7 @@ impl PlayerAdapter {
     }
 
     /// Non-blocking sample of the active video load. No feed means no sample.
-    pub fn video_signal(&self) -> Option<plx_playback_contract::feed::VideoSignal> {
+    pub fn video_signal(&self) -> plx_playback_contract::feed::VideoObservation {
         self.physical.feed_video_signal()
     }
 

@@ -8,7 +8,7 @@ use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
-use plx_playback_contract::feed::VideoSignal;
+use plx_playback_contract::feed::{SignalBusy, VideoObservation, VideoSignal};
 
 static AUDIO_REBUILD_PRESENTED: OnceLock<fn()> = OnceLock::new();
 
@@ -158,8 +158,12 @@ impl SinkMailbox {
         self.post_bind_displayed_seen.store(false, Ordering::Release);
     }
 
-    pub fn video_signal(&self) -> Option<VideoSignal> {
-        self.inner.try_lock().ok()?.video
+    pub fn video_signal(&self) -> VideoObservation {
+        match self.inner.try_lock() {
+            Ok(inner) => Ok(inner.video),
+            Err(std::sync::TryLockError::WouldBlock) => Err(SignalBusy),
+            Err(std::sync::TryLockError::Poisoned(_)) => Ok(None),
+        }
     }
 
     pub fn declare_video(&self, epoch: SinkEpoch, declared: Option<(u32,u32)>, limit: Option<u32>) {
@@ -506,6 +510,25 @@ mod video_signal_tests {
     use super::*;
 
     #[test]
+    fn video_signal_mailbox_contention_is_distinct_from_no_session() {
+        let q = SinkMailbox::new();
+        let missing = q.video_signal();
+        let ep = SinkEpoch(53);
+        q.arm_epoch(ep);
+        q.declare_video(ep, None, None);
+        let live = q.video_signal();
+        let lock = q.inner.lock().unwrap();
+        let busy = q.video_signal();
+        drop(lock);
+        assert_eq!(busy, Err(SignalBusy));
+        assert_ne!(busy, missing);
+        assert_ne!(busy, live);
+        assert_eq!(q.video_signal(), live);
+        q.disarm();
+        assert_eq!(q.video_signal(), missing);
+    }
+
+    #[test]
     fn video_signal_changes_in_decoder_rate_restart_the_measurement() {
         let q = SinkMailbox::new();
         let ep = SinkEpoch(14);
@@ -515,26 +538,26 @@ mod video_signal_tests {
         let facts = |fps_milli| SinkEvent::SourceFacts { aspect: None, fps_milli };
         q.post(ep, facts(Some(23976)));
         q.post(ep, SinkEvent::Presented { displayed: 24 });
-        let live = q.video_signal().unwrap();
+        let live = q.video_signal().unwrap().unwrap();
         q.post(ep, facts(None));
         q.post(ep, facts(Some(23976)));
         q.post(SinkEpoch(13), facts(Some(25000)));
-        assert_eq!(q.video_signal(), Some(live));
+        assert_eq!(q.video_signal(), Ok(Some(live)));
         q.post(ep, facts(Some(24000)));
-        let changed = q.video_signal().unwrap();
+        let changed = q.video_signal().unwrap().unwrap();
         assert_ne!(changed.revision, live.revision);
         assert!(changed.bound && changed.shown == 0 && changed.last.is_none());
         assert_eq!(changed.decoder_milli, Some(24000));
         q.post(ep, SinkEvent::SeekDone);
-        assert_eq!(q.video_signal().unwrap().decoder_milli, Some(24000));
+        assert_eq!(q.video_signal().unwrap().unwrap().decoder_milli, Some(24000));
         let next = SinkEpoch(15);
         q.arm_epoch(next);
         q.declare_video(next, None, None);
         q.post(ep, facts(Some(30000)));
-        assert_eq!(q.video_signal().unwrap().decoder_milli, None);
+        assert_eq!(q.video_signal().unwrap().unwrap().decoder_milli, None);
         q.post(next, facts(Some(25000)));
         q.post(next, facts(Some(-1)));
-        assert_eq!(q.video_signal().unwrap().decoder_milli, None);
+        assert_eq!(q.video_signal().unwrap().unwrap().decoder_milli, None);
     }
 
     #[test]
@@ -542,45 +565,45 @@ mod video_signal_tests {
         let q = SinkMailbox::new();
         let ep = SinkEpoch(12);
         q.arm_epoch(ep);
-        assert!(q.video_signal().is_none());
+        assert!(q.video_signal().unwrap().is_none());
         q.declare_video(ep,Some((24000,1001)),Some(60));
         q.post(ep,SinkEvent::Presented { displayed: 14 });
         q.post(ep,SinkEvent::Dropped { n: 8 });
         assert!(!q.post(SinkEpoch(11),SinkEvent::Presented { displayed: 100 }));
-        assert!(!q.video_signal().unwrap().bound);
+        assert!(!q.video_signal().unwrap().unwrap().bound);
         q.mark_bind_fence();
-        let initial = q.video_signal().unwrap();
+        let initial = q.video_signal().unwrap().unwrap();
         assert_eq!((initial.shown,initial.drop_events,initial.last),(0,0,None));
         for n in [22,24,0,-1] {
             q.post(ep,SinkEvent::Presented { displayed:n });
         }
-        let frames = q.video_signal().unwrap();
+        let frames = q.video_signal().unwrap().unwrap();
         assert_eq!((frames.shown,frames.batches),(46,2));
         assert!(frames.last.is_some() && frames.bound);
         assert!(frames.last_drop.is_none());
         q.post(ep,SinkEvent::Dropped { n: 0 });
         q.post(ep,SinkEvent::Dropped { n: 3 });
         q.post(ep,SinkEvent::Dropped { n: -1 });
-        let live = q.video_signal().unwrap();
+        let live = q.video_signal().unwrap().unwrap();
         assert!(live.last_drop.is_some());
         assert_eq!((live.drops,live.drop_events),(3,2));
         q.reset_video(SinkEpoch(11),false);
-        assert_eq!(q.video_signal(),Some(live));
+        assert_eq!(q.video_signal(),Ok(Some(live)));
         q.post(ep,SinkEvent::SeekDone);
-        let reset = q.video_signal().unwrap();
+        let reset = q.video_signal().unwrap().unwrap();
         assert!(reset.bound && reset.revision!=live.revision);
         assert_eq!((reset.shown,reset.drops,reset.last,reset.last_drop),(0,0,None,None));
         assert_eq!((reset.declared,reset.limit),(Some((24000,1001)),Some(60)));
         q.post(ep,SinkEvent::Presented { displayed: 25 });
         q.reset_video(ep,false);
-        assert_eq!(q.video_signal().unwrap().shown,0);
+        assert_eq!(q.video_signal().unwrap().unwrap().shown,0);
         q.arm_epoch(SinkEpoch(13));
         q.declare_video(ep,Some((24,1)),Some(30));
-        assert!(q.video_signal().is_none());
+        assert!(q.video_signal().unwrap().is_none());
         q.declare_video(SinkEpoch(13),None,None);
         q.reset_video(SinkEpoch(13),true);
-        assert!(q.video_signal().unwrap().bound);
+        assert!(q.video_signal().unwrap().unwrap().bound);
         q.disarm();
-        assert!(q.video_signal().is_none());
+        assert!(q.video_signal().unwrap().is_none());
     }
 }

@@ -47,6 +47,12 @@
 use std::sync::atomic::{AtomicI32, AtomicU32};
 use std::time::Duration;
 
+/// A single missed, non-blocking read does not end a playback session.
+/// Ok(None) is a confirmed absence of an active feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignalBusy;
+pub type VideoObservation = Result<Option<VideoSignal>, SignalBusy>;
+
 /// One Load's actual Starfish declaration and post-bind callback totals.
 /// Never infer panel refresh from these decoder observations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1102,7 +1108,7 @@ pub trait PhysicalSet: DriverSet<Context = MainThread> {
     fn feed_acb_ok(&self) -> bool { false }
 
     /// Current decoder observations, if this backend can report them.
-    fn feed_video_signal(&self) -> Option<VideoSignal> { None }
+    fn feed_video_signal(&self) -> VideoObservation { Ok(None) }
 
     /// Playback speed capability advertised by the installed feed backend's sink traits.
     fn feed_rate_support(&self) -> crate::packet_sink::RateSupport {

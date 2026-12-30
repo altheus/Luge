@@ -74,15 +74,16 @@ pub fn signal_info() -> Option<plx_os::tv::signal::Picture> {
     if plx_base::flavor::SPOOL_ONLY {
         use std::time::{Duration, Instant};
         let until = Instant::now() + Duration::from_millis(1200);
-        let bus = ls2::register().ok()?;
-        return plx_os::tv::signal::sample(plx_base::paths::app_id(), |uri, body| {
-            let remaining = until.saturating_duration_since(Instant::now());
-            if remaining < Duration::from_millis(5) {
-                return serde_json::Value::Null;
-            }
-            bus.call(uri, body, remaining.min(Duration::from_millis(180))).ok()
-                .filter(|s| s.len() <= 65536 && Instant::now() <= until)
-                .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        return ls2::with_signal(|call| {
+            plx_os::tv::signal::sample(plx_base::paths::app_id(), |uri, body| {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining < Duration::from_millis(5) {
+                    return serde_json::Value::Null;
+                }
+                call(uri, body, remaining.min(Duration::from_millis(180)))
+                    .filter(|s| s.len() <= 65536 && Instant::now() <= until)
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+            })
         });
     }
     None
@@ -1057,7 +1058,6 @@ pub mod ls2 {
             match self { Self::Setup {stage, code, ..} => (*stage, *code) }
         }
 
-        #[cfg(feature = "uri-transport")]
         fn release_confirmed(&self) -> bool {
             !matches!(self, Self::Setup { stage: "attach-unregister" | "register-unregister", .. })
         }
@@ -1194,6 +1194,10 @@ pub mod ls2 {
         /// `Err` never means "the method said no" — a refusal comes back as the platform's own JSON
         /// in the `Ok`, for the caller to grade.
         pub fn call(&self, uri: &str, payload: &str, budget: Duration) -> Result<String, Fail> {
+            self.call_tracked(uri, payload, budget, &mut false)
+        }
+
+        fn call_tracked(&self, uri: &str, payload: &str, budget: Duration, retained: &mut bool) -> Result<String, Fail> {
             let _block = plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("LS2 round trip") });
             let setup = |stage| Fail::Setup {
                 stage,
@@ -1238,17 +1242,16 @@ pub mod ls2 {
                 std::thread::sleep(Duration::from_millis(2));
             }
             let mut owned = true;
-            if unsafe { (*slot).is_none() } && token != 0 {
+            if unsafe { (*slot).is_none() } {
                 reset(&mut error);
                 // A successful cancel removes the callback; a REFUSED one leaves it registered,
                 // and then the slot has to stay valid for as long as this handle might dispatch
                 // into it — which is the registration's lifetime, so it is leaked (Codex review,
                 // 2026-09-04: dropping it regardless was a use-after-free on a retained handle).
-                if !unsafe { LSCallCancel(self.handle, token, &mut error) } {
-                    plx_base::eventlog::log(&format!(
-                        "ls2: cancel refused after a timeout — leaking the reply slot ({})",
-                        error_text(&error)
-                    ));
+                if token == 0 || !unsafe { LSCallCancel(self.handle, token, &mut error) } {
+                    // Neither a missing token nor a refused cancel proves the callback is gone.
+                    *retained = true;
+                    plx_base::eventlog::log("ls2: timeout cleanup unconfirmed, retaining the reply slot");
                     owned = false;
                 }
             }
@@ -1259,6 +1262,38 @@ pub mod ls2 {
             let reply = unsafe { Box::from_raw(slot) };
             reply.ok_or(Fail::Timeout)
         }
+    }
+
+    /// A failed teardown must not leave one more handle or callback behind on
+    /// every refresh. Keep this gate closed until the hub confirms cleanup,
+    /// even if the viewer dismisses the panel or moves to a different film.
+    /// It applies only to optional signal reads. Playback has its own clients.
+    pub(super) fn with_signal<T>(
+        read: impl FnOnce(&mut dyn FnMut(&str, &str, Duration) -> Option<String>) -> Option<T>,
+    ) -> Option<T> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static AVAILABLE: AtomicBool = AtomicBool::new(true);
+        if !AVAILABLE.swap(false, Ordering::AcqRel) { return None }
+        let mut bus = match register() {
+            Ok(bus) => bus,
+            Err(error) => {
+                AVAILABLE.store(error.release_confirmed(), Ordering::Release);
+                return None;
+            }
+        };
+        let mut retained = false;
+        let reply = read(&mut |uri, body, wait| {
+            if retained { return None }
+            bus.call_tracked(uri, body, wait, &mut retained).ok()
+        });
+        if !bus.unregister() {
+            // The context still belongs to the hub. Do not retry during Drop.
+            std::mem::forget(bus);
+            return None;
+        }
+        if retained { return None }
+        AVAILABLE.store(true, Ordering::Release);
+        reply
     }
 
     /// Register, call, wait up to [`BUDGET`], unregister — the main-thread shape.

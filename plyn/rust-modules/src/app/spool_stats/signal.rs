@@ -5,7 +5,7 @@ use super::{About, Diag, PlaybackSession, PlayerAdapter, Row};
 use plx_media::player;
 use plx_media::spool::{SignalDelivery, SignalRate};
 use plx_os::tv::signal::Picture;
-use plx_playback_contract::feed::VideoSignal;
+use plx_playback_contract::feed::{VideoObservation, VideoSignal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -106,6 +106,7 @@ impl Drop for ReadingGuard {
 pub(super) struct Panel {
     window: Window,
     feed: Option<Key>,
+    busy: bool,
     speed: Option<i32>,
     pending: Option<(Key, Instant, Receiver<Option<Picture>>)>,
     sample: Option<(Key, Instant, Picture)>,
@@ -114,22 +115,39 @@ pub(super) struct Panel {
 }
 
 impl Panel {
-    pub(super) fn clear(&mut self) { *self = Self::default(); }
+    pub(super) fn clear(&mut self) {
+        // A reset invalidates all values, not the limit on new bus calls.
+        *self = Self { polled: self.polled, ..Self::default() };
+    }
     pub(super) fn dirty(&self) -> bool { self.dirty }
 
     pub(super) fn frame(&mut self, ps: &PlaybackSession, pa: &PlayerAdapter, wait: bool) -> Option<VideoSignal> {
-        let v = pa.video_signal();
         let speed = player::effective_playback_rate(ps);
-        let active = v.filter(|v| !wait && v.bound && player::seek_pending(ps).is_none());
-        let next = active.map(key);
+        let wait = wait || player::seek_pending(ps).is_some();
+        let value = self.observe(pa.video_signal(), speed, wait);
+        if let Some(k) = self.feed.filter(|_| !self.busy) {
+            self.poll(k, Instant::now());
+        }
+        value
+    }
+
+    fn observe(&mut self, snapshot: VideoObservation, speed: Option<i32>, wait: bool) -> Option<VideoSignal> {
+        let busy = snapshot.is_err() && !wait && self.speed == speed;
+        if self.busy != busy {
+            self.busy = busy;
+            self.dirty = true;
+        }
+        // A concurrent callback supplies no sample. Hide live readings until
+        // the next successful snapshot proves the epoch is still current.
+        // Leave the timed window, receiver and last poll intact meanwhile.
+        if busy { return None }
+        let v = snapshot.ok().flatten();
+        let next = v.filter(|v| !wait && v.bound).map(key);
         if self.feed != next || self.speed != speed {
             self.clear();
             self.dirty = true;
             self.feed = next;
             self.speed = speed;
-        }
-        if let Some(k) = next {
-            self.poll(k, Instant::now());
         }
         v
     }
@@ -224,5 +242,44 @@ impl Panel {
             picture,
             vec![("Panel refresh", UNKNOWN.into())],
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plx_playback_contract::feed::SignalBusy;
+
+    #[test]
+    fn video_signal_contention_keeps_the_window_but_cannot_extend_a_stale_sample() {
+        let start = Instant::now();
+        let mut panel = Panel::default();
+        let mut f = VideoSignal { epoch: 1, revision: 3, bound: true, ..VideoSignal::default() };
+        let report = Picture { width: 1920, height: 1080, ..Picture::default() };
+        for s in 0..=4 {
+            let at = start + Duration::from_secs(s);
+            f.last = Some(at);
+            f.shown = 3 + s * 24;
+            f.batches = 1 + s * 5;
+            let sample = panel.observe(Ok(Some(f)), Some(1000), false).unwrap();
+            let reading = panel.window.observe(sample, at);
+            if s == 0 {
+                panel.polled = Some(start);
+                panel.accept(key(f), start, Some(report), key(f), start);
+            }
+            if s == 4 { assert_eq!(reading.unwrap().frames, 96) }
+            assert!(panel.observe(Err(SignalBusy), Some(1000), false).is_none());
+            assert_eq!(panel.polled, Some(start));
+            assert_eq!(panel.picture(key(f), at).is_some(), s < 4);
+        }
+        f.revision += 1;
+        panel.observe(Ok(Some(f)), Some(1000), false);
+        assert!(panel.window.0.is_empty() && panel.sample.is_none());
+        assert_eq!(panel.polled, Some(start));
+        panel.observe(Err(SignalBusy), Some(1000), true);
+        assert!(panel.feed.is_none());
+        panel.observe(Ok(Some(f)), Some(1000), false);
+        panel.observe(Ok(None), Some(1000), false);
+        assert!(panel.feed.is_none());
     }
 }
