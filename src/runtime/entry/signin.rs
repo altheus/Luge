@@ -46,6 +46,7 @@ impl Login {
 
 impl Entry {
     pub(super) fn begin(&self, notice: &str) {
+        if self.awaiting_storage() { return }
         use profile::Destination::*;
         let result = self.ui.saved().edit(|registry, store| {
             registry.migrate_sign_ins(store)?;
@@ -249,6 +250,7 @@ impl Entry {
     }
 
     pub(super) fn signed_in(&self, login: &Login, grant: &Value) -> Result<()> {
+        if self.awaiting_storage() { return Err(Error::Changed) }
         if !matches!(grant.get("temporary"), None | Some(Value::Null) | Some(Value::Bool(false))) {
             return Err(Error::Changed);
         }
@@ -296,7 +298,11 @@ impl Entry {
             self.ui.notice("This TV no longer requires a PIN to leave a child profile.");
         }
         self.forget_people();
-        self.approve_destination();
+        if self.ui.saved().store.borrow().protected() && !login.approved {
+            self.state.borrow_mut().approval = None;
+        } else { self.approve_destination(); }
+        // The core confirms any retained local PIN before continuing.
+        if self.awaiting_storage() { return Ok(()) }
         self.enter(false);
         Ok(())
     }

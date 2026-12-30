@@ -7,6 +7,9 @@ use std::fs::File;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
+#[cfg(any(test, feature = "tv"))]
+pub(crate) mod cxgx;
+
 /// A successful rename followed by a failed directory sync is already
 /// visible to a new process. It cannot safely be treated as a rejected edit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -15,6 +18,10 @@ pub(crate) enum Save { Durable, VisibleUnconfirmed, Rejected }
 #[derive(Default)]
 pub struct Store {
     all: BTreeMap<String, String>,
+    #[cfg(any(test, feature = "tv"))]
+    vault: Option<cxgx::Vault>,
+    #[cfg(any(test, feature = "tv"))]
+    pub(crate) opening: Option<cxgx::Opening>,
     /// Try the permitted locations until the first read or successful save.
     /// From then on keep one authority for sign-in and phone revocations.
     places: Vec<PathBuf>,
@@ -152,6 +159,27 @@ impl PrivateDir {
 }
 
 impl Store {
+    pub(crate) fn protected(&self) -> bool {
+        #[cfg(any(test, feature = "tv"))]
+        { return self.vault.is_some() }
+        #[cfg(not(any(test, feature = "tv")))]
+        false
+    }
+
+    pub(crate) fn provisional(&self) -> bool {
+        #[cfg(any(test, feature = "tv"))]
+        { return self.vault.as_ref().is_some_and(cxgx::Vault::provisional) }
+        #[cfg(not(any(test, feature = "tv")))]
+        false
+    }
+
+    pub(crate) fn fenced(&self) -> bool {
+        #[cfg(any(test, feature = "tv"))]
+        { return self.vault.as_ref().is_some_and(|v| v.failed) }
+        #[cfg(not(any(test, feature = "tv")))]
+        false
+    }
+
     // Metuant (Luge #1) found that on Developer Mode TVs only the temp
     // subdirectory may be writable. Keep both historical locations first.
     #[cfg(any(test, feature = "tv"))]
@@ -274,6 +302,15 @@ impl Store {
     // The page still supplies only the allowlisted edits below. Native
     // removal can retire profile data on a detached, observer-free copy.
     pub(crate) fn commit_account_with(&mut self, json: &str, prepare: impl FnOnce(&mut Store) -> bool) -> bool {
+        self.account_edits(json, prepare, false)
+    }
+
+    // Only the verified Silo sign-in path may create a missing document.
+    pub(crate) fn first_login(&mut self, json: &str) -> bool {
+        self.provisional() && self.account_edits(json, |_| true, true)
+    }
+
+    fn account_edits(&mut self, json: &str, prepare: impl FnOnce(&mut Store) -> bool, fresh: bool) -> bool {
         let Ok(changes) = serde_json::from_str::<Vec<(String, Option<String>)>>(json) else { return false };
         if changes.is_empty() { return false }
         let mut next = self.all.clone();
@@ -288,6 +325,26 @@ impl Store {
         }
         let mut candidate = Store { all: next, ..Store::default() };
         if !prepare(&mut candidate) { return false }
+        #[cfg(any(test, feature = "tv"))]
+        if self.provisional() {
+            if fresh {
+                let vault = self.vault.as_mut().unwrap();
+                if vault.first_login(&mut candidate.all).is_err() { vault.failed = true; return false }
+                let Ok(text) = self.payload(&candidate.all) else { return false };
+                if self.vault.as_mut().unwrap().save(&text, true) != Save::Durable { return false }
+                self.changed = false;
+            } else {
+                // Before sign-in only the server picker can stage account
+                // changes. No credentials or lock edits can enter this path.
+                let Some(rows) = candidate.all.get(REGISTRY)
+                    .and_then(|v| serde_json::from_str::<Vec<serde_json::Value>>(v).ok()) else { return false };
+                if !rows.iter().all(|row| row["accounts"].as_array().is_some_and(Vec::is_empty))
+                    || candidate.all.keys().any(|k| k.starts_with("silo-webos-child-")) { return false }
+            }
+            self.all = candidate.all;
+            return true
+        }
+        if fresh { return false }
         self.commit(candidate.all)
     }
 
@@ -354,6 +411,12 @@ impl Store {
     }
 
     fn persist_with(&mut self, text: &str, sync: impl FnOnce(&File) -> io::Result<()>) -> Save {
+        #[cfg(any(test, feature = "tv"))]
+        if let Some(vault) = &mut self.vault {
+            let result = vault.save(text, false);
+            if result == Save::Durable { self.changed = false; }
+            return result;
+        }
         for place in &self.places {
             let legacy_parent;
             let parent = if let Some(dir) = self.private.as_ref().filter(|d| d.file() == *place) {
@@ -383,10 +446,10 @@ impl Store {
 
     /// Keep failed writes dirty so the next save can retry without a new edit.
     pub fn save(&mut self) {
-        if !self.changed || self.places.is_empty() { return }
+        if !self.changed || self.provisional() || (self.places.is_empty() && !self.protected()) || self.fenced() { return }
         let Ok(text) = self.payload(&self.all) else { return };
         if self.persist(&text) { return }
-        if !self.reported_failure {
+        if !self.fenced() && !self.reported_failure {
             crate::say("store: failed to save changes, will retry");
             self.reported_failure = true;
         }

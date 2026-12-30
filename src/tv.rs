@@ -9,8 +9,10 @@ pub extern "C" fn spool_pages() {
     said();
     // An update replaces the program's folder, so what it keeps lives outside. The file beside the program is the start of it.
     let id = plx_base::paths::app_id();
-    let mut store = crate::store::Store::open_tv(std::path::Path::new("/media"), id);
-    if store.is_empty() { store.fill(&seed) }
+    let reply = plx_platform_webos::system_model_and_sdk();
+    // The core can open its store before main.c calls plex_run.
+    plx_platform_webos::prepare_storage();
+    let store = crate::store::Store::for_tv(std::path::Path::new("/media"), id, reply.as_deref(), &seed);
     crate::inside::begin(store)
 }
 

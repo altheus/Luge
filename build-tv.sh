@@ -3,7 +3,7 @@ set -eo pipefail
 mkdir -p /st /out
 cp -R /source /Luge
 cd /Luge/plyn
-export PAGES=/Luge FEAT=tv CARGO_BUILD_JOBS=4
+export PAGES=/Luge FEAT=tv CARGO_BUILD_JOBS=4 LUGE_STORAGE_ONLY=1
 how="FLAVOR=spool RELEASE=1 PLAYBACK_BACKENDS=feed"
 if [ -d /vendor ]; then
   ln -s /vendor vendor
@@ -16,6 +16,12 @@ fi
   export TV_CC=/st/cc CC_$T=/st/cc AR_$T=$B-ar
   how="FLAVOR=spool RELEASE=1 PLAYBACK_BACKENDS=feed RUST_LIB=$L"
   rm -f pkg/plxnative
+  # Build the installer-registered helper from this same source and install manifest.
+  cp rust-modules/Cargo.lock /tmp/luge-storage.lock
+  make $how pkg/plxnative-storage
+  cmp /tmp/luge-storage.lock rust-modules/Cargo.lock
+  mkdir -p /out/pkg
+  $B-strip --strip-unneeded -o /out/pkg/plxnative-storage pkg/plxnative-storage
   make $how --eval="spool-pages: ; cd \"$PAGES\" && \$(RUST_ENV) PLX_RELEASE=1 cargo +\$(RUST_TOOLCHAIN) rustc --locked --release --target \$(RUST_TARGET) --lib --crate-type staticlib --target-dir /st --no-default-features --features $FEAT" spool-pages || exit
   ls -l $L; make $how -o vendor/nanosvg/.staged -o vendor/sentry-native-prefix/.built -o $L -o pkg/libass-plx.so.0 -o pkg/.ffabi-ok -o vendor/ffmpeg-prefix/include/libavformat/avformat.h pkg/plxnative || exit
 
@@ -23,5 +29,5 @@ $B-strip --strip-unneeded -o /out/luge.small pkg/plxnative
 bash ci/check-elf.sh pkg/plxnative feed
 cp -L vendor/libass-prefix/lib/libass-plx.so.0 pkg/libavformat-plx.so.63 pkg/libavutil-plx.so.61 pkg/libavcodec-plx.so.63 /out/
 $B-strip --strip-unneeded /out/libass-plx.so.0
-sha256sum /out/luge.small
+sha256sum /out/luge.small /out/pkg/plxnative-storage
 date -u

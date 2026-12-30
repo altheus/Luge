@@ -137,7 +137,20 @@ impl Entry {
         }
     }
 
+    // A previous callback or a repeated begin can run while the core is
+    // switching to the PIN screen. Neither may start a new viewer session.
+    fn awaiting_storage(&self) -> bool {
+        #[cfg(any(test, feature = "tv"))]
+        {
+            let store = self.ui.saved().store.borrow();
+            store.fenced() || store.pin_required()
+        }
+        #[cfg(not(any(test, feature = "tv")))]
+        false
+    }
+
     pub(crate) fn allows_phone_rebind(&self) -> bool {
+        if self.awaiting_storage() { return false }
         let s = self.state.borrow();
         s.viewer == self.ui.viewer() && s.front["kind"] == "none"
     }
@@ -290,6 +303,7 @@ impl Entry {
     }
 
     pub(crate) fn action(&self, name: &str, args: &[Value]) -> bool {
+        if self.awaiting_storage() { return true }
         let arg = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default();
         match name {
             "startAction" => {

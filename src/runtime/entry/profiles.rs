@@ -4,6 +4,10 @@ use crate::runtime::catalog::browse;
 /// Call after checking the visit or request ticket. Every profile list
 /// can restrict a viewer. Only legacy auto-login can learn adult status.
 pub(crate) fn observe_profiles(ui: &Ui, who: &Session, login: &Weak<()>, rows: &[Value]) -> Option<Session> {
+    observe(ui, who, login, rows, true)
+}
+
+fn observe(ui: &Ui, who: &Session, login: &Weak<()>, rows: &[Value], rebind: bool) -> Option<Session> {
     let expected = ui.client().snapshot(who).ok()?;
     let result = ui.saved().edit(|registry, store| {
         if !registry.selected_lifetime(store).is_some_and(|active| active.ptr_eq(login)) {
@@ -36,7 +40,7 @@ pub(crate) fn observe_profiles(ui: &Ui, who: &Session, login: &Weak<()>, rows: &
                 if ui.panel_is("Playback Options") { ui.close(); }
                 ui.complete_resolution(&restricted);
             }
-            ui.phones_for();
+            if rebind { ui.phones_for(); }
             Some(restricted)
         }
         Err(_) => None,
@@ -105,6 +109,7 @@ impl Entry {
     }
 
     pub(super) fn choose(&self, error: &str) {
+        if self.awaiting_storage() { return }
         self.state.borrow_mut().managing = Default::default();
         self.load_profiles(error, None);
     }
@@ -153,7 +158,18 @@ impl Entry {
                     "This account has a temporary password. Choose a new one in Silo on the web, then try again."),
                 Err(e) => return app.profile_failure(&e.text("Couldn't load the profiles.")),
             };
-            let Some(live) = observe_profiles(&app.ui, &who, &account, &people) else { return };
+            let protected = app.ui.saved().store.borrow().protected();
+            if protected {
+                let mut ids = std::collections::BTreeSet::new();
+                if people.iter().any(|row| {
+                    let id = text(row, "id");
+                    id.trim().is_empty() || id.chars().any(char::is_control) || !ids.insert(id)
+                        || !row["isChild"].is_boolean() || !row["hasPin"].is_boolean()
+                }) {
+                    return app.profile_failure("Couldn’t confirm the profile settings. Try again.");
+                }
+            }
+            let Some(live) = observe(&app.ui, &who, &account, &people, !protected) else { return };
             if people.is_empty() {
                 return app.profile_failure("If you have no profiles, add one in Silo on the web, then try again.");
             }
@@ -274,10 +290,15 @@ impl Entry {
         let result = self.ui.saved().edit(|r, s| r.select_profile(s, &expected, profile, proof, self.ui.now()));
         if result.is_err() { return self.choose(RETRY); }
         self.forget_people();
-        self.enter(false);
+        self.enter_selected(false);
     }
 
     pub(super) fn enter(&self, launch: bool) {
+        if self.ui.saved().store.borrow().protected() { return self.choose(""); }
+        self.enter_selected(launch);
+    }
+
+    fn enter_selected(&self, launch: bool) {
         let Ok(who) = self.ui.session() else { return self.choose("") };
         if text(who.fields(), "profileId").is_empty() { return self.choose(""); }
         let stored = self.ui.saved().edit(|reg, store| {

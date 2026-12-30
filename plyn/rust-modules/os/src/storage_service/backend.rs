@@ -130,6 +130,10 @@ impl<R: Rpc> Backend<R> {
         }
     }
     pub fn setup(&mut self) -> Result<(), ErrorCode> {
+        if self.flavor == Flavor::Spool &&
+            (self.service != "io.github.altheus.luge.storage" || self.flavor.object_id() != "plxstate.spool") {
+            return Err(ErrorCode::Authentication);
+        }
         // The registered service is both the DB8 caller and the private kind owner. This exact
         // identity passed the packaged helper probe on webOS 4; changing owner to the parent app
         // is rejected when the helper later repeats putKind for the existing kind.
@@ -200,6 +204,9 @@ impl<R: Rpc> Backend<R> {
             serde_json::to_vec(&object).map_err(|_| ErrorCode::Corrupt)?
         };
         let state = CanonicalState::decode(&bytes, self.flavor).map_err(|_| ErrorCode::Corrupt)?;
+        if self.flavor == Flavor::Spool {
+            let _ = luge_class(&state)?;
+        }
         Ok(Some((rev, state)))
     }
     pub fn dispatch(&mut self, request: Request) -> Response {
@@ -239,6 +246,16 @@ impl<R: Rpc> Backend<R> {
         }
     }
     fn try_dispatch(&mut self, request: Request) -> Result<Response, ErrorCode> {
+        if self.flavor == Flavor::Spool {
+            // The one Luge document owns all account and phone changes.
+            // No migration, separate public payload or record deletion.
+            match &request {
+                Request::Load {} | Request::Reconcile { .. } => (),
+                Request::Commit { mutation: WireMutation::ReplaceAuth { public, .. }, .. }
+                    if *public == serde_json::to_value(state::PublicPayload::default()).map_err(|_| ErrorCode::Invalid)? => (),
+                _ => return Err(ErrorCode::Invalid),
+            }
+        }
         if let Request::Commit { digest, .. } = &request {
             let bytes = request_digest_bytes(&request)
                 .map_err(|error| stage_error("request_digest", error))?;
@@ -565,6 +582,18 @@ impl<R: Rpc> Backend<R> {
             }
             _ => return receipt(CommitStatus::Conflict, None, None),
         };
+        if self.flavor == Flavor::Spool {
+            let WireMutation::ReplaceAuth { protection, .. } = &mutation else { return Err(ErrorCode::Invalid) };
+            // Only initial sign-in can fall back. The current record fixes
+            // the policy for rotation, PIN edits and retirement.
+            let previous = if revision.is_some() { Some(luge_class(&state)?) } else { None };
+            if !matches!((previous, protection),
+                (None, ProtectionRequest::KeymanagerWithAclFallback) |
+                (Some(ProtectionClass::Keymanager), ProtectionRequest::KeymanagerRequired) |
+                (Some(ProtectionClass::Db8AclOnly), ProtectionRequest::Db8AclOnlyExplicit)) {
+                return Err(ErrorCode::Invalid);
+            }
+        }
         let plaintext = fresh_plaintext(&mutation).map(str::to_owned);
         let fallback_reason = match &mutation {
             WireMutation::AdvanceMigration {
@@ -1240,6 +1269,42 @@ fn acl_envelope(
         envelope["fallback_context"] = json!(context);
     }
     envelope.to_string()
+}
+// Only encrypted replacements can have a pending stage. Check it before
+// reconciliation so an older class can never approve a different one.
+fn luge_class(state: &CanonicalState) -> Result<ProtectionClass, ErrorCode> {
+    let bad = ErrorCode::Corrupt;
+    if state.status != state::Status::Active || state.public != state::PublicPayload::default() {
+        return Err(bad);
+    }
+    let text = state.auth_envelope.as_deref().ok_or(bad)?;
+    let fields: Value = serde_json::from_str(text).map_err(|_| bad)?;
+    if fields["context"] != serde_json::to_value(state.auth_context()).map_err(|_| bad)? {
+        return Err(bad);
+    }
+    let proof = protection_outcome(state).ok_or(bad)?;
+    match proof.class {
+        ProtectionClass::Keymanager => {
+            let sealed: keymanager::Envelope = serde_json::from_str(text).map_err(|_| bad)?;
+            if sealed.key_name != state.auth_generation.key_name() { return Err(bad) }
+            if let Some(pending) = &state.pending_auth {
+                let Mutation::ReplaceAuth { auth_envelope, public, .. } = &pending.operation.mutation
+                    else { return Err(bad) };
+                let replacement: keymanager::Envelope = serde_json::from_str(auth_envelope).map_err(|_| bad)?;
+                if replacement.format != sealed.format || *public != state::PublicPayload::default() { return Err(bad) }
+            }
+        }
+        ProtectionClass::Db8AclOnly => {
+            let length = fields.as_object().ok_or(bad)?.len();
+            let valid = match (proof.fallback, proof.fallback_context) {
+                (Some(_), Some(info)) => length == 5 && info.reason == FallbackReason::FreshLogin,
+                (None, None) => length == 3,
+                _ => false,
+            };
+            if !valid || !fields["plaintext"].is_string() || state.pending_auth.is_some() { return Err(bad) }
+        }
+    }
+    Ok(proof.class)
 }
 fn protection_outcome(state: &CanonicalState) -> Option<ProtectionOutcome> {
     let envelope: Value = serde_json::from_str(state.auth_envelope.as_ref()?).ok()?;

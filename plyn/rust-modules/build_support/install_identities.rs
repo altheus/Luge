@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 pub fn emit(path: &Path) {
     println!("cargo:rerun-if-changed={}", path.display());
     println!("cargo:rerun-if-env-changed=PLX_EXTRA_INSTALL_IDENTITIES");
+    println!("cargo:rerun-if-env-changed=LUGE_STORAGE_ONLY");
+    let luge_only = std::env::var_os("LUGE_STORAGE_ONLY").is_some();
     let mut identities: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(path).expect("install identities")).unwrap();
     if let Some(extra) = std::env::var_os("PLX_EXTRA_INSTALL_IDENTITIES").filter(|v| !v.is_empty()) {
@@ -61,9 +63,17 @@ pub fn emit(path: &Path) {
             "duplicate DB8 object_id {object:?} for flavor {name}"
         );
         variants.push_str(&format!("{variant},\n"));
-        apps.push_str(&format!("{app:?} => Some(Self::{variant}),\n"));
+        // Retain every enum variant for compatibility with the shared
+        // schema, but accept only this package in the installed TV pair.
+        if !luge_only || name == "spool" {
+            if luge_only {
+                assert_eq!((app, object), ("io.github.altheus.luge", "plxstate.spool"));
+            }
+            apps.push_str(&format!("{app:?} => Some(Self::{variant}),\n"));
+        }
         objects.push_str(&format!("Self::{variant} => {object:?},\n"));
     }
+    assert!(!apps.is_empty(), "missing install identity");
     let generated = format!(
         "#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
          #[serde(rename_all = \"snake_case\")]

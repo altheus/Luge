@@ -258,7 +258,11 @@ impl Entry {
         self.ui.saved().edit(|r,s| r.remove_account(s, server, Some(user))).map_err(|_| Error::Plain(RETRY))?;
         self.discard_stale_removal();
         let (ui, grant) = (self.ui.clone(), gone.clone());
-        self.ui.spawn(async move { let _ = ui.client().logout(&grant, true).await; });
+        self.ui.spawn(async move {
+            if ui.client().logout(&grant, true).await.is_err() && ui.saved().store.borrow().protected() {
+                ui.notice("Signed out here. Revoke this TV’s session in Silo to finish signing out.");
+            }
+        });
         self.clear_unused_pin();
         self.ui.saved().removed(server, user)
     }

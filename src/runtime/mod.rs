@@ -30,6 +30,8 @@ mod driver;
 mod host;
 
 pub(crate) use account::child::{PinReply, PinWork};
+#[cfg(any(test, feature = "tv"))]
+pub(crate) use account::child as cxgx_child;
 pub(crate) use driver::Driver;
 pub(crate) use host::Native;
 pub(crate) use transport::{Reply, Work};

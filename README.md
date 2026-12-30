@@ -100,6 +100,14 @@ Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOT
 
 ### Recommended setup
 
+**LG OLED CX and GX on webOS 5** · Use [0.1.6 RC1](https://github.com/altheus/Luge/releases/tag/v0.1.6-rc.1) if Luge forgets your Silo sign-in after a restart. For other models, use [0.1.5 RC1](https://github.com/altheus/Luge/releases/tag/v0.1.5-rc.1).
+
+Install the update over Luge. Before signing in again, revoke this TV’s old sessions in Silo. The update leaves the old files in place and skips their credentials. Avoid reinstalling an older version, which could read those files again. Set up your server and preferences again and approve your phone when prompted.
+
+If Luge finds your previous children’s PIN in private storage, enter it after signing in. Otherwise, set a new PIN before children use the TV. Silo’s profile restrictions still apply.
+
+Luge asks webOS to encrypt a new sign-in. If the TV’s key manager is unavailable, the TV stores the sign-in and PIN verifier unencrypted in its database. webOS limits access to Luge’s storage service. Anyone with privileged access to the database could read your session. On a shared TV you don’t trust, choose **Close Luge** before signing in.
+
 **Without root** — Follow the [webOS Dev Manager guide](https://github.com/webosbrew/dev-manager-desktop) to connect your TV in Developer Mode. Download the .ipk from [GitHub Releases](https://github.com/altheus/Luge/releases), verify its SHA-256 checksum and install it.
 
 **For lossless passthrough on a supported C1**, connect your receiver to the eARC port. Select HDMI ARC on the TV, enable eARC and set **Digital Sound Output** to **Pass Through**.

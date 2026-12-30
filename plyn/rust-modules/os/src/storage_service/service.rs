@@ -92,7 +92,7 @@ pub fn run() -> Result<(), ErrorCode> {
                 }
                 if db8 { wire::failure::clear(); }
                 let (reply, is_toast) = match wire::read_frame::<Request>(&mut stream) {
-                    Ok(Request::CreateToast { message }) => (backend.create_toast(message), true),
+                    Ok(Request::CreateToast { message }) if flavor != Flavor::Spool => (backend.create_toast(message), true),
                     Ok(request) if db8 => (backend.dispatch(request), false),
                     Ok(_) => (
                         Response::Error {

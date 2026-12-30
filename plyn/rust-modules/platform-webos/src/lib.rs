@@ -36,6 +36,30 @@ mod port;
 mod system;
 mod webos;
 
+/// Luge can start loading its private store before the player's main loop.
+#[cfg(all(feature = "spool-only", target_os = "linux"))]
+pub fn prepare_storage() {
+    let _ = plx_os::storage::client::install_activator(webos::activate_storage_helper);
+}
+
+/// Read the two identity fields in one LG reply. Registration itself may
+/// stall on the hub, so bound the entire operation off the startup thread.
+#[cfg(not(test))]
+pub fn system_model_and_sdk() -> Option<String> {
+    use std::time::Duration;
+    static LOOKUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().name("tv-model".into()).spawn(move || {
+        // A retry must not accumulate registrations if the hub is stuck.
+        let Ok(_one) = LOOKUP.try_lock() else { return };
+        let reply = webos::ls2::register().ok().and_then(|bus| bus.call(
+            "luna://com.webos.service.tv.systemproperty/getSystemInfo",
+            r#"{"keys":["modelName","sdkVersion"]}"#, Duration::from_secs(2)).ok());
+        let _ = tx.send(reply);
+    }).ok()?;
+    rx.recv_timeout(Duration::from_millis(2200)).ok().flatten()
+}
+
 #[cfg(feature = "hosted-entry")]
 pub use port::run_with_extension;
 

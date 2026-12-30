@@ -66,7 +66,8 @@ def build(out, legacy, modern, work, *, icon_style=artwork.DEFAULT_STYLE,
         requiredPermissions=["database.operation","securitykey.operation"],visible=True,
         noSplashOnLaunch=False,spinnerOnLaunch=False)
     (app/"appinfo.json").write_text(json.dumps(info,indent=2))
-    (package/"packageinfo.json").write_text(json.dumps(dict(app=APP_ID,services=[],
+    service = mkipk.stage_storage_service(out, tree, info)
+    (package/"packageinfo.json").write_text(json.dumps(dict(app=APP_ID,services=[service.name],
         requiredPermissions=info["requiredPermissions"],id=APP_ID,loc_name="Luge",
         package_format_version=2,vendor="altheus",version=version)))
     control = f"""Package: {APP_ID}
@@ -83,6 +84,9 @@ webOS-Package-Format-Version: 2
     c,d = work/"control.tar.gz",work/"data.tar.gz"
     mkipk.write_targz(c,empty,"",extra={"control":control.encode()})
     mkipk.write_targz(d,tree,"")
+    errors = mkipk.storage_archive_errors(d.read_bytes(), APP_ID)
+    if errors:
+        raise ValueError(", ".join(errors))
     result = out/f"{APP_ID}_{version}_arm.ipk"
     mkipk.write_ar(result,[("debian-binary",b"2.0\n"),(c.name,c.read_bytes()),(d.name,d.read_bytes())])
     print(hashlib.sha256(result.read_bytes()).hexdigest(),result.name)
