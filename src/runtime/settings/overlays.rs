@@ -14,7 +14,12 @@ impl State {
         if doc.is_null() {
             if !config["enabled"].is_boolean() { return None }
             doc = config["defaults"].clone();
-            if doc.is_null() { doc = json!({"version":2,"preset":"classic","order":[],"items":{}}); }
+            if doc.is_null() {
+                // Older contracts cannot save the combined A/V item. Keep
+                // the legacy editor schema on those servers.
+                doc = if self.badge_revision() >= 26 { api::tv_badge_defaults() }
+                    else { json!({"version":2,"preset":"classic","order":[],"items":{}}) };
+            }
         }
         (doc["version"] == 2 && doc["items"].is_object() && doc["order"].is_array()
             && doc["preset"].is_string()).then_some(doc)

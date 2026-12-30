@@ -43,6 +43,34 @@ mod tests {
     }
 
     #[test]
+    fn long_audio_and_one_rating_clear_the_count_and_progress_strip() {
+        let mut layout = Layout::new(176.,264.,8.);
+        layout.used.push((128.,8.,40.,20.));
+        let room = layout.first_line_room(0);
+        let lines = lines_for("1080p HDR10+ TrueHD Atmos",Some("TrueHD Atmos"),true,
+            |s| s.len() as f32 * 7. <= room).unwrap();
+        assert_eq!(lines,["1080p HDR10+","TrueHD Atmos",""]);
+        let (_,top,_) = layout.place(0,98.,31.).unwrap();
+        let (_,channels,_) = layout.place(0,30.,16.).unwrap();
+        let (right,rating,_) = layout.place(2,60.,16.).unwrap();
+        assert!(top+31. < channels && channels+16. < rating);
+        assert_eq!(right+60.,168.);
+        assert!(rating+16. <= 252.);
+    }
+
+    #[test]
+    fn overflow_never_shrinks_below_the_preset_minimum() {
+        for (preset,min) in [("minimal",12),("square",12),("classic",14),("vibrant",14),
+            ("pill",14),("plate",16),("band",17)] {
+            for size in [0.75,1.0,2.0] {
+                let paint = PaintSpec::new(preset,&json!({"size":size}),None);
+                assert_eq!(paint.minimum,min);
+                assert!(text::fit::px(paint.font) >= min);
+            }
+        }
+    }
+
+    #[test]
     fn square_respects_explicit_text_while_minimal_uses_accent() {
         let c = rgb(250,50,10);
         let style = json!({"textColor":"#FFFFFF","shape":"pill","background":"#00000000"});
@@ -103,14 +131,15 @@ fn luminance(c: Ink) -> f32 {
 }
 
 struct PaintSpec {
-    font: i32, weight: i32, height: f32, pad: f32, radius: f32,
+    font: i32, minimum: i32, weight: i32, height: f32, pad: f32, radius: f32,
     bg: Ink, fg: Ink, border: Ink, stroke: f32,
     upper: bool, shadow: bool, icons: bool, band: bool,
 }
 
 impl PaintSpec {
     fn new(preset: &str, style: &Value, accent: Option<Ink>) -> Self {
-        let scale = style["size"].as_f64().unwrap_or(1.0).clamp(0.75,2.0) as f32;
+        const MIN_SCALE: f32 = 0.75;
+        let scale = (style["size"].as_f64().unwrap_or(1.0) as f32).clamp(MIN_SCALE,2.0);
         // Native 1080p design sizes. A 75% Square label is 12 px. The
         // caption minimum does not apply to overlays. Rasterise once per
         // integer size and keep it stable throughout the focus lift.
@@ -160,7 +189,8 @@ impl PaintSpec {
             Some("pill") => height/2., Some("rounded") => 6., Some("square") => 2.,
             _ => (round * scale).round().min(height/2.),
         };
-        Self { font:face(px as i32,weight), weight, height, pad, radius, bg, fg, border, stroke,
+        let minimum = (base * MIN_SCALE).round() as i32;
+        Self { font:face(px as i32,weight), minimum, weight, height, pad, radius, bg, fg, border, stroke,
             shadow:style["shadow"].as_bool().unwrap_or(bg[3] < 0.5),
             upper:style["uppercase"].as_bool().unwrap_or(!preset.is_empty()),
             icons:matches!(preset,"vibrant"|"pill"|"plate"), band:preset=="band" }
@@ -295,7 +325,7 @@ fn render(ui: &mut Ui, layout: &mut Layout, x: f32, y: f32, label: &str, item: O
     let first_room = layout.first_line_room(slot);
     // Keep the requested face whenever possible. Try a smaller whole-pixel face
     // only for a complete mark that would otherwise be cut or cover another.
-    let floor = 12.min(requested);
+    let floor = paint.minimum;
     let mut placed = None;
     'sizes: for px in [requested,(requested*3/4).max(floor),floor] {
         let font = face(px,paint.weight);

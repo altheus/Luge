@@ -59,7 +59,9 @@ impl Ui {
                     let row = &rows[key];
                     (row["source"] == "profile" && row["value"].is_object()).then(|| row["value"].clone())
                 };
-                state.document = profile(settings::OVERLAYS).unwrap_or_else(|| config["defaults"].clone());
+                state.document = profile(settings::OVERLAYS)
+                    .or_else(|| config["defaults"].is_object().then(|| config["defaults"].clone()))
+                    .unwrap_or_else(settings::tv_badge_defaults);
                 state.custom = profile(settings::CUSTOM).unwrap_or_default();
                 state.definitions = config["custom_overlays"].clone();
                 // Only use references listed by the signed-in server. Never follow

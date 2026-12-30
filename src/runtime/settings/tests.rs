@@ -345,7 +345,10 @@ fn poster_badges_wait_for_one_read_then_repaint_current_home_once() {
     let painted = frames();
     assert_eq!(painted.len(), 1);
     assert_eq!(painted[0][0]["title"], "Latest");
-    assert_eq!(painted[0][1]["mediaBadge"], "4K");
+    let mark = &painted[0][1]["mediaBadge"][0];
+    assert_eq!(mark["label"], "4K");
+    assert_eq!(mark["preset"], "square");
+    assert_eq!(mark["style"]["size"], 0.75);
     assert!(f.io.take().is_none());
 }
 
@@ -491,4 +494,71 @@ fn badge_size_changes_only_one_field_of_the_profile() {
     assert_eq!(body,json!({"value":expected}));
     f.answer(id,204,Value::Null);
     assert_eq!(app.state.borrow().values[api::OVERLAYS],expected);
+}
+
+#[test]
+fn tv_badge_defaults_are_read_only_and_shared_with_the_editor() {
+    let (mut f,app,_) = ready();
+    let who = app.ui.session().unwrap();
+    let config = json!({"enabled":true});
+    {
+        let mut s = app.state.borrow_mut();
+        s.contract.as_mut().unwrap()["revision"] = 39.into();
+        s.overlay_config = Some(config.clone());
+        s.values[api::OVERLAYS] = Value::Null;
+    }
+    app.editor().unwrap().draw();
+    let doc = page(&app);
+    assert_eq!(row(&doc,"badge-preset")["value"],"Square");
+    assert_eq!(row(&doc,"badge-size")["value"],"75%");
+    assert_eq!(row(&doc,"badge-weight")["value"],"Regular");
+    assert!(app.state.borrow().values[api::OVERLAYS].is_null());
+
+    app.ui.read_card_badges(&who,true,|_| {});
+    let prefs = fetch(&mut f,"GET","/settings/values/effective?keys=ui.card_overlays_enabled").0;
+    f.answer(prefs,200,json!({"items":[]}));
+    let read = fetch(&mut f,"GET",api::OVERLAY_CONFIG).0;
+    f.answer(read,200,config);
+    let cards = app.ui.cards(&who).unwrap();
+    let title = "The Further Misadventures of Cliff Booth — Extended Edition";
+    let mut item = json!({"Id":"m","Name":title,"Type":"Movie","Resolution":"2160p",
+        "OverlaySummary":{"hdr":"DV","audio":"Atmos","audio_channels":"7.1","release_type":"REMUX"},
+        "RtCritic":94,"RtAudience":87,"ImdbRating":7.1,"TmdbRating":7.6,"RuntimeMinutes":155});
+    let card = cards.borrow_mut().card(&item,false,false).unwrap();
+    assert_eq!(card["title"],title);
+    let marks = card["mediaBadge"].as_array().unwrap();
+    assert_eq!(marks.len(),3);
+    for (mark,(label,position)) in marks.iter().zip([
+        ("4K DV Atmos","top-left"),("7.1","top-left"),("RT 94%","bottom-right")
+    ]) {
+        assert_eq!(mark["label"],label);
+        assert_eq!(mark["position"],position);
+        assert_eq!(mark["style"]["size"],0.75);
+        assert_eq!(mark["style"]["background"],"#00000000");
+        assert_eq!(mark["style"]["fontWeight"],"regular");
+        assert_eq!(mark["style"]["uppercase"],false);
+        assert_eq!(mark["style"]["shadow"],true);
+    }
+    item["RtCritic"] = Value::Null;
+    let card = cards.borrow_mut().card(&item,false,false).unwrap();
+    assert_eq!(card["mediaBadge"].as_array().unwrap().len(),2);
+    // A viewer can remove the score where it covers printed poster text.
+    let mut layout = json!({"version":2,"preset":"minimal","order":["resolution","rating_rt"],
+        "items":{"rating_rt":{"enabled":false},"audio":{"enabled":false},"hdr":{"enabled":false},
+            "release_type":{"enabled":false}}});
+    item["RtCritic"] = json!(94);
+    for show in [false,true] {
+        layout["items"]["rating_rt"]["enabled"] = json!(show);
+        app.ui.read_card_badges(&who,true,|_| {});
+        let prefs = fetch(&mut f,"GET","/settings/values/effective?keys=ui.card_overlays_enabled").0;
+        f.answer(prefs,200,json!({"items":[{"key":api::OVERLAYS,"source":"profile","value":layout}]}));
+        let read = fetch(&mut f,"GET",api::OVERLAY_CONFIG).0;
+        f.answer(read,200,json!({"enabled":true}));
+        let card = cards.borrow_mut().card(&item,false,false).unwrap();
+        let marks = card["mediaBadge"].as_array().unwrap();
+        assert_eq!(marks[0]["preset"],"minimal");
+        assert_eq!(marks.len(),if show { 2 } else { 1 });
+        assert_eq!(card["title"],title);
+    }
+    assert!(f.io.take().is_none());
 }

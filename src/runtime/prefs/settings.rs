@@ -248,6 +248,35 @@ pub(crate) const TECHNICAL: &[(&str, &str, u64)] = &[
     ("request_status", "Request status", 15), ("availability", "Availability", 29),
 ];
 
+/// Local poster layout, used only when neither profile nor server supplies one.
+/// The list controls visibility, order and placement. Remove the rating row
+/// for artwork-only lower corners, or change its ID to another rating source.
+pub(crate) fn tv_badge_defaults() -> Value {
+    const LAYOUT: &[(&str, &str)] = &[
+        ("resolution_hdr_audio", "top-left"),
+        ("audio_channels", "top-left"),
+        ("rating_rt", "bottom-right"),
+    ];
+    let mut doc = json!({
+        "version":2, "preset":"square",
+        "style":{"size":0.75,"shape":"pill","fontWeight":"regular","uppercase":false,
+            "background":"#00000000","borderWidth":0,"textColor":"#FFFFFF","shadow":true},
+        "order":LAYOUT.iter().map(|&(id,_)| id).collect::<Vec<_>>(),
+        "items":{}
+    });
+    // The Silo reader implicitly enables some missing keys. Make those
+    // switches explicit so changing LAYOUT cannot resurrect an old badge.
+    for &(id,_,_) in TECHNICAL {
+        if badge_on(&Value::Null,id) {
+            doc["items"][id] = json!({"enabled":false,"position":badge_position(id)});
+        }
+    }
+    for &(id,position) in LAYOUT {
+        doc["items"][id] = json!({"enabled":true,"position":position});
+    }
+    doc
+}
+
 pub(crate) fn badge_position(id: &str) -> &'static str {
     match id {
         "container" | "release_type" | "edition" | "year" | "runtime" | "original_language" => "bottom-left",
