@@ -2,19 +2,18 @@
 //! receiver choice and range declaration must all describe that same copy.
 use super::{id, json, list, num, order, p7, pick, text, yes, Parts, Value};
 
-fn grade(open: &Value, file: &Value) -> u8 {
-    if order::needs_another(open, file) { return 0 }
+fn playable(open: &Value, file: &Value) -> bool {
+    if order::needs_another(open, file) { return false }
     let track = &file["video_tracks"][0];
-    let dv = num(&track["dv_profile"]).unwrap_or(0.0);
-    if dv == 7.0 && (!p7::plausible(file) || !p7::kept() || p7::failed()) { return 0 }
-    if dv > 0.0 && open["video"]["dolbyVision"] == true {
-        if dv == 7.0 && track["dv_el_present"] == true && track["dv_enhancement_layer"] == "FEL" {
-            return 4
-        }
-        return 3
+    let codec = if text(&track["codec"]).is_empty() { &file["codec_video"] } else { &track["codec"] };
+    match text(codec).to_ascii_lowercase().as_str() {
+        "h264" | "hevc" => {}
+        "av1" if open["video"]["av1"] == true => {}
+        "vp9" if open["video"]["vp9"] == true => {}
+        "" if list(&file["audio_tracks"]).is_empty() => {}
+        _ => return false,
     }
-    if dv == 8.0 && track["dv_bl_compat_id"] == 2 { return 1 }
-    if yes(&file["hdr"]) || dv > 0.0 { 2 } else { 1 }
+    num(&track["dv_profile"]) != Some(7.0) || p7::plausible(file) && p7::kept() && !p7::failed()
 }
 
 // Retain the selected mix and captions exactly or decline the switch.
@@ -47,29 +46,16 @@ pub(crate) fn version<'a>(open: &Value, watch: &'a Value, choices: &mut Value) -
     }
     let Some(mut cut) = pick::editions(watch).into_iter()
         .find(|cut| cut.files.iter().any(|f| id(&f["file_id"]) == key)) else { return Some(first) };
-    let original = grade(open, first);
-    // Keep an explicit server ordering between playable versions. Only
-    // prefer a higher range within a tie of the same cut and resolution.
-    if original > 0 && (cut.ordered || !choices["fileId"].is_null()) { return Some(first) }
+    if playable(open, first) { return Some(first) }
     cut.files.retain(|file| {
-        if id(&file["file_id"]) == key { return original > 0 }
-        !id(&file["file_id"]).is_empty() && Parts::of(watch, file).is_none()
-            && !(text(&file["codec_video"]).is_empty() && !list(&file["audio_tracks"]).is_empty())
-            && grade(open, file) > 0 && remap(first, file, choices).is_some()
+        let name = id(&file["file_id"]);
+        !name.is_empty() && name != key && Parts::of(watch, file).is_none()
+            && playable(open, file) && remap(first, file, choices).is_some()
     });
-    let Some(mut best) = cut.auto(cap) else {
+    let Some(best) = cut.auto(cap) else {
         // Leave the original for the existing conversion or P7 prompt.
         return Some(first)
     };
-    if !cut.ordered {
-        let lines = pick::lines(&best["resolution"]);
-        for &other in &cut.files {
-            if pick::lines(&other["resolution"]) == lines && grade(open, other) > grade(open, best) {
-                best = other;
-            }
-        }
-    }
-    if id(&best["file_id"]) == key { return Some(first) }
     *choices = remap(first, best, choices)?;
     Some(best)
 }
@@ -123,7 +109,10 @@ mod tests {
         let watch = film();
         let selected = |open, mut choices| version(&open, &watch, &mut choices).unwrap()["file_id"].clone();
         let mut dv = panel(true, true);
-        assert_eq!(selected(dv.clone(), json!({})), 4);
+        assert_eq!(selected(dv.clone(), json!({})), 1, "equal unknown rates keep presentation order");
+        let mut higher = watch.clone();
+        higher["versions"][3]["bitrate"] = 62000.into();
+        assert_eq!(version(&dv, &higher, &mut json!({})).unwrap()["file_id"], 4);
         assert_eq!(selected(panel(true, false), json!({})), 2);
         assert_eq!(selected(panel(false, false), json!({})), 3);
         assert_eq!(selected(panel(false, false), json!({"fileId":1,"pinsVersion":true})), 1);

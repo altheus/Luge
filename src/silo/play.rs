@@ -471,6 +471,12 @@ impl Play {
     }
     fn move_to(&mut self, at: u64, now: u64) { (self.at_ms, self.heard) = (at, now) }
 
+    fn auto_mix(&self) -> bool {
+        !self.explicit_audio && !self.converting() && !self.in_room()
+            && !self.open["remote"].is_object() && self.open.get("localAudio").is_none()
+            && self.open.get("localP81").is_none() && Parts::of(&self.watch, &self.file).is_none()
+    }
+
     fn pinned(&self) -> bool { yes(&self.open["choices"]["pinsVersion"]) }
 
     pub fn seek(&mut self, desk: &mut Desk, now: u64, to_ms: u64) -> Result<(), &'static str> {
@@ -587,6 +593,10 @@ impl Play {
             }
             self.sound = at;
             self.explicit_audio = true;
+        } else if self.auto_mix() {
+            // Original files retain their complete inventory. Ask for the
+            // chosen index even if a legacy plan echoes a different default.
+            self.sound = pick::auto_sounds(&self.file).first().copied();
         }
         // A retry can already have a negotiated identity. Rebind it to the
         // refreshed inventory in dressed, never to the old Watch number.
@@ -1145,6 +1155,12 @@ impl Play {
         });
         order.local_p81 = self.local_p81(desk, &target.active.plan);
         order.keep_audio = self.explicit_audio && order.selected_audio.is_some() && !self.converting();
+        if order.delivery == spool_handoff::Delivery::File && self.auto_mix() {
+            let ranked = pick::auto_sounds(&self.file);
+            if ranked.first().is_some_and(|&n| Some(n) == self.sound) {
+                order.auto_audio = ranked.into_iter().map(order::sound_id).collect();
+            }
+        }
         order.local_audio = self.open["localAudio"].as_str().is_some_and(|file| {
             !file.is_empty() && file == id(&self.file["file_id"]) && file == id(&target.active.plan["effective_media_file_id"])
         });

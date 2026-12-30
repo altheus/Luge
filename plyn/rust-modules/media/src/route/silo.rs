@@ -9,7 +9,7 @@ use spool_handoff::{Delivery, MarkerKind as Kind, Order, SubtitleSource};
 
 /// Tracks an order doesn't mention still count when the file's are numbered. Past this many it is
 /// a mistake.
-const TRACKS: u32 = 512;
+const TRACKS: u32 = spool_handoff::TRACK_LIMIT;
 const SUBTITLES_FROM: i64 = 10_001;
 /// A credits marker this close to the end runs to the end.
 const END_SLACK_MS: u64 = 2_000;
@@ -292,15 +292,39 @@ const PREVIOUS_ITEM: i64 = 1;
 const THIS_ITEM: i64 = 2;
 const NEXT_ITEM: i64 = 3;
 
+fn native_mix(s: &Stream, caps: &Caps) -> bool {
+    caps.receiver_takes(&s.codec, s.channels, s.sampling_rate, s.has_dts_extension())
+        || caps.native_audio_track(&s.codec, s.channels, s.sampling_rate, true)
+}
+
+fn decoded_mix(s: &Stream, caps: &Caps) -> bool {
+    audio_direct_plays_track_with(caps, DirectPlayMode::Forced, &s.codec, s.channels, s.sampling_rate, false)
+}
+
+// Luge has resolved the language, role and priority against this exact
+// original. Only the player knows which of its tracks can play intact
+// on the current route. Preserve the existing last-resort PCM policy.
+fn auto_mix(order: &Order, tracks: &[Stream], wanted: usize, caps: &Caps) -> Option<usize> {
+    if order.delivery != Delivery::File || order.auto_audio.first() != order.selected_audio.as_ref()
+        || order.auto_audio.len() > order.audio.len()
+        || order.auto_audio.len() > TRACKS as usize { return None }
+    let mut decoded = None;
+    for (n, name) in order.auto_audio.iter().enumerate() {
+        let row = order.audio.iter().position(|a| a.id == *name)?;
+        let at = tracks.iter().position(|s| s.id == audio_id(row))?;
+        if n == 0 && at != wanted { return None }
+        if native_mix(&tracks[at], caps) { return Some(at) }
+        if decoded.is_none() && decoded_mix(&tracks[at], caps) { decoded = Some(at); }
+    }
+    decoded
+}
+
 /// The track that plays when `wanted` is asked for: that one if a receiver takes it whole or the
 /// television has a decoder for it, else one like it (the same language, and a commentary only for a
 /// commentary) that does, else that one mixed down to stereo in here.
 pub(super) fn playable(tracks: &[Stream], wanted: usize, caps: &Caps) -> Option<usize> {
-    let whole = |s: &Stream| {
-        caps.receiver_takes(&s.codec, s.channels, s.sampling_rate, s.has_dts_extension())
-            || caps.native_audio_track(&s.codec, s.channels, s.sampling_rate, true)
-    };
-    let decoded = |s: &Stream| audio_direct_plays_track_with(caps, DirectPlayMode::Forced, &s.codec, s.channels, s.sampling_rate, false);
+    let whole = |s: &Stream| native_mix(s, caps);
+    let decoded = |s: &Stream| decoded_mix(s, caps);
     let one_that = |plays: &dyn Fn(&Stream) -> bool| plays(&tracks[wanted]).then_some(wanted).or_else(|| dp_sibling(tracks, wanted, plays));
     one_that(&whole).or_else(|| one_that(&decoded))
 }
@@ -402,6 +426,8 @@ pub fn plan(order: &Order, tv: &Television) -> Plan {
         } else {
             playable(std::slice::from_ref(s), 0, tv.caps).map(|_| w)
         }
+    } else if !order.auto_audio.is_empty() {
+        wanted.and_then(|w| auto_mix(order, &item.audio, w, tv.caps))
     } else {
         wanted.and_then(|w| playable(&item.audio, w, tv.caps))
     };

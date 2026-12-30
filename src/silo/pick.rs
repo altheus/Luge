@@ -20,17 +20,14 @@ pub struct Edition<'a> {
     pub files: Vec<&'a Value>,
     /// The ids of its files in every part.
     pub all: Vec<String>,
-    /// The server's order counts (`playback_variants`).
+    /// The server supplied presentation order (`playback_variants`).
     pub ordered: bool,
 }
 impl<'a> Edition<'a> {
-    /// The best file within `cap`, else the nearest above it. One of unknown resolution only when all are.
+    /// Prefer the highest playable resolution and then the highest rate
+    /// within this cut. The server's order breaks exact ties.
     pub fn auto(&self, cap: u32) -> Option<&'a Value> {
-        let mut files = self.files.clone();
-        if !self.ordered { files.sort_by(|a, b| rank(b).partial_cmp(&rank(a)).unwrap_or(std::cmp::Ordering::Equal)) }
-        let known: Vec<_> = files.iter().copied().filter(|f| lines(&f["resolution"]) > 0).collect();
-        // `min_by_key` keeps the first of equals: the server's order again.
-        known.iter().copied().find(|f| lines(&f["resolution"]) <= cap).or_else(|| known.into_iter().min_by_key(|f| lines(&f["resolution"]))).or(files.first().copied())
+        self.files.iter().copied().min_by_key(|file| rank(file, cap))
     }
     /// 0 for a standard cut, 1 for a theatrical one, 2 for any other.
     fn special(&self) -> u8 {
@@ -41,7 +38,46 @@ impl<'a> Edition<'a> {
         if names.iter().any(|n| *n == "default" || n.split(' ').next() == Some("standard") || n.ends_with(" standard")) { 0 } else if names.iter().any(|n| n.contains("theatrical")) { 1 } else { 2 }
     }
 }
-fn rank(file: &Value) -> (u32, bool, f64) { (lines(&file["resolution"]), yes(&file["hdr"]), num(&file["file_size"]).unwrap_or(0.0)) }
+/// Watch reports video lines for most copies. Cropped movies can lack the
+/// label, so use the frame dimensions before treating a copy as unknown.
+pub(super) fn resolution(file: &Value) -> u32 {
+    let stated = lines(&file["resolution"]);
+    if stated > 0 { return stated }
+    let track = &file["video_tracks"][0];
+    let dimension = |field: &str| num(&track[field])
+        .filter(|n| (1.0..=65535.0).contains(n) && n.fract() == 0.0).unwrap_or(0.0) as u32;
+    let width = dimension("width");
+    let height = dimension("height");
+    height.max(match width {
+        7680.. => 4320, 3840.. => 2160, 2560.. => 1440, 1920.. => 1080,
+        1280.. => 720, _ => 0,
+    })
+}
+
+fn rate(value: &Value) -> Option<f64> {
+    num(value).filter(|n| *n > 0.0 && *n <= u32::MAX as f64)
+}
+
+/// Silo stores scanner rates in kbps. Compare before formatting Mbps.
+/// A large file is not necessarily a higher rate than a shorter one.
+pub(crate) fn file_rate(file: &Value) -> Option<f64> {
+    rate(&file["bitrate"]).or_else(|| rate(&file["video_tracks"][0]["bitrate"])).or_else(|| {
+        let bytes = num(&file["file_size"]).filter(|n| *n > 0.0)?;
+        let seconds = num(&file["duration_seconds"]).filter(|n| *n > 0.0)?;
+        let kbps = bytes * 0.008 / seconds;
+        (kbps > 0.0 && kbps <= 10_000_000.0).then_some(kbps)
+    })
+}
+
+// Lower is better. Preserve the server's encounter order on exact ties.
+fn rank(file: &Value, cap: u32) -> (u8, u32, std::cmp::Reverse<u64>) {
+    let h = resolution(file);
+    let (class, distance) = if h == 0 { (2, 0) }
+        else if h <= cap { (0, cap - h) } else { (1, h - cap) };
+    // Only positive finite IEEE-754 values remain, so their bits sort
+    // identically to the numbers without rounding close rates.
+    (class, distance, std::cmp::Reverse(file_rate(file).unwrap_or(0.0).to_bits()))
+}
 
 fn label(raw: &str, key: &str) -> String {
     if !raw.is_empty() { return raw.into() }
@@ -133,10 +169,7 @@ pub fn version<'a>(watch: &'a Value, choices: &Value, cap: u32) -> Option<&'a Va
 fn opening<'a, 'b>(cuts: &'b [Edition<'a>], cap: u32) -> Option<&'b Edition<'a>> {
     let plainest = cuts.iter().map(Edition::special).min()?;
     cuts.iter().filter(|e| e.special() == plainest).min_by_key(|e| {
-        let file = e.auto(cap);
-        let (high, hdr) = file.map_or((0, false), |f| (lines(&f["resolution"]) as i64, yes(&f["hdr"])));
-        let fit = if high == 0 { 2 } else if high <= cap as i64 { 0 } else { 1 };
-        (fit, if fit == 1 { high } else { -high }, !hdr)
+        e.auto(cap).map(|file| rank(file, cap))
     })
 }
 
@@ -294,6 +327,86 @@ pub(super) fn audio_row(file: &Value, at: i64) -> Option<(usize, &Value)> {
 fn comments(t: &Value) -> bool {
     commentary(&t["title"]) || commentary(&t["embedded_title"])
         || yes(&t["commentary"]) || yes(&t["is_commentary"])
+}
+
+fn main_mix(track: &Value) -> bool {
+    !comments(track)
+        && !["audio_description", "is_audio_description", "descriptive", "is_descriptive",
+            "hearing_impaired", "is_hearing_impaired", "visual_impaired", "visually_impaired", "unplayable"]
+            .iter().any(|key| yes(&track[*key]))
+        && !["title", "embedded_title", "label"].iter().any(|key| {
+            let name = low(&track[*key]);
+            commentary(&track[*key]) || name.contains("descripti") || name.contains("described audio")
+                || name.contains("described video")
+                || words(&name).any(|s| s == "ad")
+        })
+}
+
+// Do not put an unavailable decoder first in a start request. The actual
+// room and the current channel limits are checked later by the player.
+fn candidate_codec(track: &Value) -> bool {
+    #[cfg(any(feature = "player", test))]
+    {
+        use plx_os::devcaps::{audio_codec_id, APP_DECODED, DP_AUDIO_CODECS};
+        let codec = audio_codec_id(text(&track["codec"]));
+        DP_AUDIO_CODECS.split(',').any(|name| name == codec)
+            || APP_DECODED.iter().any(|entry| entry.id == codec)
+    }
+    #[cfg(not(any(feature = "player", test)))]
+    { known(track) }
+}
+
+/// Rank only the main programme in the language selected for this copy.
+/// Keep file IDs, track indices and container ordinals distinct. A saved
+/// signature or a manual pick has already bypassed this path.
+pub(super) fn auto_sounds(file: &Value) -> Vec<i64> {
+    let tracks = list(&file["audio_tracks"]);
+    if tracks.len() < 2 { return vec![] }
+    let effective = num(&file["effective_audio_track_index"])
+        .filter(|n| n.fract() == 0.0).and_then(|n| audio_row(file, n as i64)).map(|(i, _)| i);
+    let default = tracks.iter().position(|t| yes(&t["default"]));
+    let anchor = effective.or(default).unwrap_or(0);
+    let lang = &file["effective_audio_language"];
+    let wanted = if language(lang).is_some() { lang } else { &tracks[anchor]["language"] };
+    let base = language(wanted);
+    // A wholly untagged inventory has no language boundary to cross. A
+    // mixed inventory without an anchor must keep the server's choice.
+    if base.is_none() && tracks.iter().any(|t| spoken(t).is_some()) { return vec![] }
+    let region = variant(wanted);
+    let mut ranked = Vec::new();
+    let mut matches = 0;
+    let limit = spool_handoff::TRACK_LIMIT as usize;
+    // Keep at most one entry per addressable stream. A duplicate anywhere
+    // in the inventory makes its server ID ambiguous, even after the limit.
+    let mut rows = std::collections::HashMap::new();
+    for (n, track) in tracks.iter().enumerate() {
+        let at = super::index(track,n);
+        if n < limit {
+            rows.entry(at).and_modify(|row| *row = None).or_insert(Some(n));
+        } else if let Some(row) = rows.get_mut(&at) {
+            *row = None;
+        }
+    }
+    for (n, track) in tracks.iter().take(limit).enumerate() {
+        if spoken(track) != base { continue }
+        matches += 1;
+        if !candidate_codec(track) || !main_mix(track) { continue }
+        let at = super::index(track,n);
+        if rows.get(&at) != Some(&Some(n)) || !(0..=9_007_199_254_740_991).contains(&at)
+            || !track["index"].is_null() && track["index"].as_f64() != Some(at as f64) { continue }
+        let tag = variant(&track["language"]);
+        if !region.is_empty() && !tag.is_empty() && tag != region { continue }
+        let kbps = rate(&track["bitrate"]).unwrap_or(0.0);
+        let priority = (!region.is_empty() && tag != region, std::cmp::Reverse(kbps.to_bits()),
+            !yes(&track["default"]), Some(n) != effective);
+        ranked.push((priority,at));
+    }
+    // A lone unambiguous choice needs no override on legacy servers.
+    if matches == 1 && ranked.first().is_some_and(|&(_,at)| rows[&at] == Some(anchor)) {
+        return vec![]
+    }
+    ranked.sort_by_key(|&(priority,_)| priority);
+    ranked.into_iter().map(|(_,at)| at).collect()
 }
 
 fn known(t: &Value) -> bool { !matches!(low(&t["codec"]).as_str(), "" | "unknown") }

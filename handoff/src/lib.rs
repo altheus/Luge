@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// Number of container ordinals the player can address per track type.
+pub const TRACK_LIMIT: u32 = 512;
+
 pub const VERSION: u32 = 1;
 pub const PORT: u16 = 47653;
 
@@ -168,6 +171,11 @@ pub struct Order {
     /// move to a similar track to improve receiver compatibility.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_audio: bool,
+    /// Main soundtrack IDs in viewer preference and bitrate order for an
+    /// automatic original. Empty preserves the older compatible-mix policy.
+    /// This list never renumbers the streams in the physical file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_audio: Vec<String>,
     pub video: Video,
     pub audio: Vec<Audio>,
     /// [`Audio::id`]. None: the file's default.

@@ -35,7 +35,13 @@ fn detected(saved: VideoSettings, display: Display) -> Value {
 
 pub(super) fn selection(saved: VideoSettings) -> Value {
     #[cfg(feature = "tv")]
-    { detected(saved, display()) }
+    {
+        let mut video = detected(saved, display());
+        let caps = plx_os::devcaps::caps();
+        video["av1"] = caps.av1.into();
+        video["vp9"] = caps.vp9.into();
+        video
+    }
     // A simulator has no panel. Keep its explicit, fixture-defined routes.
     #[cfg(not(feature = "tv"))]
     { json!({"hdr":saved.hdr,"dolbyVision":saved.dolby_vision}) }

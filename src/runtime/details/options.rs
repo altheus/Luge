@@ -103,8 +103,8 @@ fn menu(page: &Page, watch: &Value, now: &Value, cap: u32, series: bool, state: 
         menu.section("VERSION");
         menu.add("Auto", "Choose for this TV", now["fileId"].is_null(), unpin, None);
         for file in files {
-            let rate = file["bitrate"].as_f64().filter(|&n| n != 0.0)
-                .map(|n| format!("{:.1} Mbps", (n / 100_000.0).round() / 10.0)).unwrap_or_default();
+            let rate = crate::silo::file_rate(file)
+                .map(|kbps| format!("{:.1} Mbps", kbps / 1_000.0)).unwrap_or_default();
             let mut next = tracks::change_version(now, Some(&file["file_id"]));
             next["pinsVersion"] = true.into();
             menu.add(&labels::version_short_label(file), &rate, file["file_id"] == now["fileId"], next, None);

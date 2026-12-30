@@ -1112,3 +1112,83 @@ fn rc2_enabler_legacy_arc_with_active_hbr_driver_never_wraps_core_as_pcm() {
     assert_eq!(k.sound.admission,plx_os::devcaps::ReceiverAdmission::NONE);
     assert_eq!(receiver_plan(&play_on(&k,Caps::assumed(),&core)),ReceiverAudioPlan::Standard);
 }
+
+fn ranked_movie() -> Order {
+    let mut movie = order();
+    let mut dts = with("dts","DTS-HD MA").audio.remove(0);
+    dts.id = "a18".into();
+    dts.ordinal = 2;
+    dts.atmos = false;
+    dts.channels = 6;
+    dts.bitrate_kbps = 3772;
+    let mut dolby = movie.audio[1].clone();
+    dolby.id = "a9".into();
+    dolby.ordinal = 3;
+    dolby.codec = "eac3".into();
+    dolby.sample_rate = 48_000;
+    dolby.bitrate_kbps = 1024;
+    movie.audio[0].bitrate_kbps = 4107;
+    movie.audio[1].bitrate_kbps = 192;
+    movie.audio.extend([dts,dolby]);
+    movie.auto_audio = ["a1","a18","a9","a2"].map(String::from).to_vec();
+    movie
+}
+
+#[test]
+fn quality_auto_preserves_demux_ordinal_and_tracks_either_receiver_format() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    for start in [0,83_000] {
+        let mut movie = ranked_movie();
+        movie.start_ms = start;
+        let ps = play(&movie);
+        assert_eq!(receiver_plan(&ps), hbr("external_arc"));
+        assert_eq!(silo::audio_name(&movie, cur_audio_sid(&ps)).as_deref(), Some("a1"));
+        assert_eq!(stream_pcm(&ps), None);
+        movie.audio[2].bitrate_kbps = 4700;
+        movie.auto_audio.swap(0,1);
+        movie.selected_audio = Some("a18".into());
+        let keeper = keeper(Passthrough::Auto);
+        let caps = keeper.caps(&Caps::assumed().with_app_lossy_as_last_resort());
+        let tv = silo::Television { caps:&caps, dolby_vision: plx_os::devcaps::dv::DvCapability::Supported,
+            dolby_vision_mode:Default::default() };
+        let plan = silo::plan(&movie,&tv);
+        assert_eq!(plan.feed_audio_ordinal,Some(2));
+        let ps = play_on(&keeper,Caps::assumed(),&movie);
+        assert_eq!(receiver_plan(&ps),hbr_dts());
+        assert_eq!(silo::audio_name(&movie,cur_audio_sid(&ps)).as_deref(),Some("a18"));
+        assert_eq!(stream_pcm(&ps),None);
+    }
+}
+
+#[test]
+fn quality_auto_uses_best_compatible_sibling_without_hbr_and_respects_explicit_picks() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("tv_speaker", READY);
+    let mut movie = ranked_movie();
+    let ps = play(&movie);
+    assert_eq!(receiver_plan(&ps), ReceiverAudioPlan::Standard);
+    assert_eq!(silo::audio_name(&movie, cur_audio_sid(&ps)).as_deref(), Some("a9"));
+    assert_eq!(stream_acodec(&ps), "eac3");
+    movie.keep_audio = true;
+    movie.selected_audio = Some("a2".into());
+    let ps = play(&movie);
+    assert_eq!(silo::audio_name(&movie,cur_audio_sid(&ps)).as_deref(),Some("a2"));
+    movie.selected_audio = Some("a1".into());
+    let ps = play(&movie);
+    assert_eq!(silo::audio_name(&movie,cur_audio_sid(&ps)).as_deref(),Some("a1"));
+    assert_eq!(stream_pcm(&ps), Some(Ok(PcmFormat::STEREO_48K)));
+}
+
+#[test]
+fn quality_auto_excluded_roles_and_languages_cannot_be_substituted_on_fallback() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("tv_speaker", READY);
+    let mut movie=ranked_movie();
+    movie.audio[1].language = "fr".into();
+    movie.audio[3].title = "Audio Description".into();
+    movie.auto_audio.truncate(1);
+    let ps=play(&movie);
+    assert_eq!(silo::audio_name(&movie,cur_audio_sid(&ps)).as_deref(),Some("a1"));
+    assert_eq!(stream_pcm(&ps),Some(Ok(PcmFormat::STEREO_48K)));
+}
