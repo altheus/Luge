@@ -2276,6 +2276,34 @@ unsafe fn glyph_band(s: &CStr, sz: c_int, bold: c_int) -> (c_int, c_int, c_int) 
     (h, ink_t, ink_b)
 }
 
+// Inter UI coverage only. Keep the original bounds, advances and kerning.
+// Evaluate B once at compile time. Keep even the faintest nonzero sample.
+const UI_EDGE: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 1;
+    while i < 256 {
+        let x = i as f64 / 255.0;
+        let y = x + 0.68 * x * (1.0 - x) * (2.0 * x - 0.8);
+        let value = (255.0 * y + 0.5) as u8;
+        // Preserve the half-coverage contour, including the gap in bold “vi”.
+        table[i] = if value == 0 {
+            1
+        } else if i < 128 && value >= 128 {
+            127
+        } else {
+            value
+        };
+        i += 1;
+    }
+    table
+};
+
+fn strengthen_ui_edges(row: &mut [u8]) {
+    for pixel in row.chunks_exact_mut(4) {
+        pixel[3] = UI_EDGE[pixel[3] as usize];
+    }
+}
+
 /// [`text_tex`]'s miss: render, upload and store one string.
 unsafe fn text_tex_miss(
     s_bytes: &[u8],
@@ -2321,6 +2349,14 @@ unsafe fn text_tex_miss(
     // The copy runs only when the stride is actually padded, so the device path is unchanged.
     let stride = (*surf).pitch as isize;
     let tight = sw as isize * 4;
+    // Process only new, uncomposed Inter UI textures. The same surface is
+    // consumed by either upload path below. Never touch SDL row padding.
+    if fit::is(sz) && (12..=40).contains(&fit::px(sz)) && tight > 0 && stride >= tight {
+        for y in 0..sh as isize {
+            let start = (pixels as *mut u8).offset(y * stride);
+            strengthen_ui_edges(std::slice::from_raw_parts_mut(start, tight as usize));
+        }
+    }
     let tex = if stride == tight {
         crate::gfx::upload_rgba(0, sw, sh, pixels as *const u8)
     } else {

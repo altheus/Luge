@@ -431,11 +431,17 @@ pub struct Ui {
     /// A temporary notice occupies the bottom of the screen.
     pub notice: bool,
     pub art: Pictures,
+    posters: crate::pictures::LaunchPosters,
     lifts: Lifts,
     icons: HashMap<(Icon, i32, i32), u32>,
 }
 impl Ui {
-    pub fn new() -> Ui { Ui { now: Instant::now(), away: false, notice: false, art: Pictures::start(), lifts: Lifts::default(), icons: HashMap::new() } }
+    pub fn new() -> Ui { Ui { now: Instant::now(), away: false, notice: false, art: Pictures::start(), posters: Default::default(), lifts: Lifts::default(), icons: HashMap::new() } }
+    pub(crate) fn launch_frame(&mut self, home: bool) { self.posters.begin(home); }
+    pub(crate) fn launch_ready(&self) -> bool {
+        self.posters.prioritise(&self.art);
+        self.posters.ready()
+    }
     pub fn icon(&mut self, icon: Icon, x: f32, y: f32, w: i32, h: i32, ink: Ink) {
         let tex = *self.icons.entry((icon, w, h)).or_insert_with(|| svg::rasterize(&icon.svg(), w, h).map_or(0, |px| gfx::upload_rgba(0, w, h, px.as_ptr())));
         gfx::draw_tex(tex, x.round(), y.round(), w as f32, h as f32, 0.0, ink.as_ptr());
@@ -444,6 +450,7 @@ impl Ui {
     pub fn art(&mut self, url: &str, size: (u32, u32), grown: (f32, f32, f32, f32), r: f32, ground: Ink) {
         let (x, y, w, h) = grown;
         let got = self.art.get(url, size.0, size.1, Fit::Cover, self.now);
+        self.posters.observe(&self.art, url, size, grown, got);
         if got.is_none_or(|p| p.shown < 1.0) { fill(x, y, w, h, r, ground) }
         if let Some(p) = got { picture(p, x, y, w, h, r, p.shown) }
     }

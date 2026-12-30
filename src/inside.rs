@@ -38,6 +38,8 @@ struct Inside {
     availability: Option<(bool, bool)>,
     began: Instant,
     home_drawn: bool,
+    first_visit: bool,
+    launching: bool,
     /// When Play was pressed.
     asked: Arc<Mutex<Option<Instant>>>,
 }
@@ -75,11 +77,19 @@ impl Pages for Inside {
     }
     fn reader_stopped(&mut self, final_close: bool) { self.app.core.reader_stopped(final_close); }
     fn measuring(&self) -> bool { crate::perf::enabled() }
-    fn launch_ready(&self) -> bool { self.front && self.app.launch_ready() }
+    fn launch_accepts_input(&self) -> bool { self.app.launch_ready() }
+    fn launch_first_visit(&self) -> bool { self.first_visit }
+    fn launch_ready(&self) -> bool {
+        self.front && self.app.launch_ready() && self.ui.as_ref().is_some_and(|ui| {
+            !self.app.home_visible() || ui.launch_ready()
+        })
+    }
     fn launch_presented(&mut self) {
+        self.launching = true;
         say(&format!("launch submitted after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3));
     }
     fn launch_marker(&mut self, phase: &'static str, frames: u32, stalls: u32, worst_ms: u32) {
+        if matches!(phase, "cancel" | "reveal") { self.launching = false; }
         say(&format!("launch {phase} after {} ms frames={frames} stalls={stalls} gap={worst_ms}", self.began.elapsed().as_millis()));
     }
     fn suspended(&mut self, hidden: bool) {
@@ -121,6 +131,7 @@ impl Pages for Inside {
         let ui = self.ui.get_or_insert_with(|| { say(&format!("first drawing after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3)); Ui::new() });
         ui.now = now;
         ui.art.begin(now);
+        ui.launch_frame(self.launching && self.app.home_visible());
         self.dirty = false;
         self.app.draw(ui);
         if self.visible && self.front && self.app.mark_home(&mut self.home_drawn) {
@@ -163,6 +174,7 @@ impl Pages for Inside {
 
 /// Luge's code started, and its pages handed to the player. Call it before the player starts.
 pub fn begin(store: Store) {
+    let first_visit = store.first_visit;
     let began = Instant::now();
     let (tx, messages) = channel();
     let (orders, commands) = channel();
@@ -171,7 +183,7 @@ pub fn begin(store: Store) {
     let core = Core::start(store, tx, orders);
     core.begin();
     set_pages(Box::new(Inside { app: App::new(core), ui: None, messages, commands: Some(commands), dirty: true, minute: 0, front: true, visible: false, hidden: false, availability: None,
-        began, home_drawn: false, asked: Arc::default() }));
+        began, home_drawn: false, first_visit, launching: false, asked: Arc::default() }));
 }
 
 #[cfg(feature = "sim")]

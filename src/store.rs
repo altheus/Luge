@@ -19,6 +19,9 @@ pub struct Store {
     /// From then on keep one authority for sign-in and phone revocations.
     places: Vec<PathBuf>,
     private: Option<PrivateDir>,
+    /// An absent store at this launch, never persisted. An unreadable or
+    /// conflicting store does not establish that this is the first visit.
+    pub(crate) first_visit: bool,
     changed: bool,
     reported_failure: bool,
     observer: Option<fn(&str, Option<&str>)>,
@@ -198,12 +201,13 @@ impl Store {
                 Err(_) => return Self::unavailable(),
             }
         }
+        let first_visit = found.is_none() && !damaged;
         let all = match found {
             Some((path, all)) => { places = vec![path]; all }
             None if damaged => return Self::unavailable(),
             None => BTreeMap::new(),
         };
-        let mut store = Store { all, places, private, ..Self::default() };
+        let mut store = Store { all, places, private, first_visit, ..Self::default() };
         store.upgrade_preferences();
         store
     }
@@ -216,8 +220,11 @@ impl Store {
     /// The first of `places` with a file that can be read. Nothing there: empty.
     pub fn open(mut places: Vec<PathBuf>) -> Store {
         let found = places.iter().enumerate().find_map(|(n, p)| Some((n, serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?)));
+        let first_visit = found.is_none() && !places.is_empty() && places.iter().all(|p| {
+            matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        });
         let all = found.map(|(n, all)| { let first = places.remove(n); places = vec![first]; all }).unwrap_or_default();
-        let mut store = Store { all, places, ..Self::default() };
+        let mut store = Store { all, places, first_visit, ..Self::default() };
         store.upgrade_preferences();
         store
     }
@@ -400,6 +407,26 @@ mod tests {
             assert_eq!(saved["other"], "ok");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn launch_brand_requires_an_absent_store() {
+        let media = std::env::temp_dir().join(format!("luge-first-{}", std::process::id()));
+        std::fs::create_dir_all(media.join("developer/temp")).unwrap();
+        std::fs::create_dir(media.join("internal")).unwrap();
+        let file = media.join("developer/test-spool.json");
+        let open = || Store::open_tv(&media, "test");
+        assert!(open().first_visit);
+        assert!(Store::open(vec![file.clone()]).first_visit);
+        for text in ["{}", "damaged"] {
+            std::fs::write(&file, text).unwrap();
+            assert!(!open().first_visit);
+            assert!(!Store::open(vec![file.clone()]).first_visit);
+        }
+        std::fs::write(&file, "{}").unwrap();
+        std::fs::write(media.join("internal/.test-spool.json"), "{}").unwrap();
+        assert!(!open().first_visit);
+        std::fs::remove_dir_all(media).unwrap();
     }
 
     #[test]

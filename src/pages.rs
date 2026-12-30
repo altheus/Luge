@@ -190,10 +190,12 @@ impl App {
     /// The intermediate sign-in wait and an empty Home request are still loading.
     #[cfg(any(feature = "player", test))]
     pub fn launch_ready(&self) -> bool {
+        // On startup the account chooser owns input above an empty Wait page.
+        if self.panel.is_some() { return true }
         if let Some(page) = &self.start {
             return page.data.kind != start::Kind::Wait || !page.data.error.is_empty()
         }
-        self.panel.is_some() || self.notice.is_some() || !self.waiting()
+        self.notice.is_some() || !self.waiting()
     }
     pub fn mark_home(&self, reported: &mut bool) -> bool {
         if *reported || !self.home_visible() { return false }
@@ -334,6 +336,9 @@ impl App {
         if voice::no_keyboard() && matches!(key, Key::Ok | Key::Back) { return true }
         if voice::busy() { voice::stop(); return true }
         if let Some(page) = self.start.as_mut().filter(|_| self.panel.is_none()) {
+            // A wait can become a profile or PIN prompt while OK is held.
+            // Only a new press may act on the next step.
+            if key == Key::Ok { self.spent = true; }
             match page.key(key) {
                 start::Did::Nothing => return false,
                 start::Did::Moved => {}
@@ -549,6 +554,9 @@ impl App {
         draw::no_spots();
         if let Some(s) = &mut self.start {
             s.draw(ui);
+        } else if self.stack.is_empty() && self.panel.is_none() && self.notice.is_none() {
+            // The core can still be preparing its first message after a skip.
+            draw::centred("Loading…", 960.0, 524.0, draw::face(27, 400), draw::faint(draw::TEXT, 0.7));
         } else {
             ui.away = self.up || self.panel.is_some();
             let barred = self.barred();
@@ -602,6 +610,37 @@ mod tests {
         assert!(app.key(Key::Ok, now));
         assert!(app.spent(Key::Ok));
         app
+    }
+
+    #[test]
+    fn held_ok_cannot_answer_a_later_sign_in_step() {
+        let now = Instant::now();
+        for kind in [Kind::Profiles, Kind::Code, Kind::Pin, Kind::Type, Kind::Server, Kind::Ask, Kind::None] {
+            let mut app = App::new(Core::fixture());
+            app.take(Message::Start(Step { kind: Kind::Wait, ..Default::default() }), now);
+            app.key(Key::Ok, now);
+            assert!(app.spent(Key::Ok));
+            app.take(Message::Start(Step { kind, ..Default::default() }), now);
+            assert!(app.spent(Key::Ok));
+            assert!(!app.spent(Key::Back));
+            app.release(now);
+            assert!(!app.spent(Key::Ok));
+        }
+    }
+
+    #[test]
+    fn startup_account_panel_takes_precedence_over_the_initial_wait() {
+        let now = Instant::now();
+        let mut app = App::new(Core::fixture());
+        app.take(Message::Start(Step { kind: Kind::Wait, ..Default::default() }), now);
+        assert!(!app.launch_ready());
+        let list = json!({"revision":1,"reset":true,"eyebrow":"","title":"Change account","text":"","at":0,
+            "lines":[{"label":"Test","heading":false,"value":"","more":false,"tick":0,
+                "round":false,"danger":false,"under":""}]});
+        app.take(Message::read("panel", String::new(), &list.to_string()).unwrap(), now);
+        assert!(app.launch_ready());
+        app.take(Message::Panel(None), now);
+        assert!(!app.launch_ready());
     }
 
     #[test]

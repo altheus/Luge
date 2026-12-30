@@ -95,6 +95,51 @@ fn stage(run: u64, phase: perf::Phase, start: Option<Instant>) {
     if let Some(start) = start { perf::stage(run, phase, Instant::now() - start) }
 }
 
+/// Only artwork that a visible Home card asked to paint in this frame.
+/// A missing URL, a failed fetch, an avatar or an offscreen prefetch cannot
+/// delay the first usable page. The window owner also enforces a deadline.
+#[derive(Default)]
+pub(crate) struct LaunchPosters {
+    left: u8,
+    waiting: Vec<Key>,
+    revealing: bool,
+}
+
+impl LaunchPosters {
+    pub fn begin(&mut self, home: bool) {
+        self.left = if home { 10 } else { 0 };
+        self.waiting.clear();
+        self.revealing = false;
+    }
+
+    pub fn observe(&mut self, art: &Pictures, url: &str, size: (u32, u32),
+                   (x, y, w, h): (f32, f32, f32, f32), got: Option<Picture>) {
+        if self.left == 0 || url.is_empty() || x >= 1920. || y >= 1080. || x + w <= 0. || y + h <= 0. {
+            return;
+        }
+        self.left -= 1;
+        if let Some(pic) = got {
+            self.revealing |= pic.shown < 1.;
+        } else {
+            let key = Key::Remote(url.to_owned(), size.0, size.1, Fit::Cover);
+            if matches!(art.all.get(&key).map(|e| &e.state), Some(State::Asked { .. })) {
+                self.waiting.push(key);
+            }
+        }
+    }
+
+    pub fn ready(&self) -> bool { !self.revealing && self.waiting.is_empty() }
+
+    // Workers take the last entry. Move visible covers above cache warming,
+    // preserving the usual newest-first policy for everything else.
+    pub fn prioritise(&self, art: &Pictures) {
+        if self.waiting.is_empty() { return; }
+        let mut queue = art.wishes.0.lock().unwrap();
+        queue.sort_by_key(|wish| self.waiting.iter().position(|k| k == &wish.key)
+            .map_or(0, |i| self.waiting.len() - i));
+    }
+}
+
 pub struct Pictures {
     all: HashMap<Key, Entry>,
     /// Newest wish first: what is on the screen now goes before what was passed.
@@ -391,6 +436,53 @@ mod tests {
         let state = State::Ready { tex: 9, w, h, since: now, reveal: Reveal::Immediate, ambient: None };
         art.all.insert(Key::Remote("logo".into(), 880, 162, Fit::Whole), Entry { state, used: 1 });
         art
+    }
+
+    #[test]
+    fn launch_posters_prioritise_the_first_visible_row_and_reset_on_navigation() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 300, 90);
+        let mut row = LaunchPosters::default();
+        let rect = (88., 550., 176., 264.);
+        let size = (176, 264);
+        row.begin(true);
+        for (url, x) in [("card", 88.), ("outside", 1920.), ("empty", -176.), ("second", 304.)] {
+            let got = art.get(url, size.0, size.1, Fit::Cover, now);
+            row.observe(&art, url, size, (x, rect.1, rect.2, rect.3), got);
+        }
+        art.ready("prefetch", 176, 264, Fit::Cover, now);
+        assert_eq!(row.waiting.len(), 2);
+        row.prioritise(&art);
+        let mut queue = art.wishes.0.lock().unwrap();
+        for url in ["card", "second", "prefetch"] {
+            assert!(queue.pop().unwrap().key == Key::Remote(url.to_owned(), 176, 264, Fit::Cover));
+        }
+        drop(queue);
+        assert!(!row.ready());
+        row.begin(false);
+        row.observe(&art, "card", size, rect, None);
+        assert!(row.ready());
+    }
+
+    #[test]
+    fn launch_posters_ignore_fallbacks_but_await_the_last_visible_upload() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 300, 90);
+        let mut row = LaunchPosters::default();
+        let rect = (88., 550., 176., 264.);
+        let size = (176, 264);
+        let broken = Key::Remote("broken".to_owned(), 176, 264, Fit::Cover);
+        art.all.insert(broken, Entry { state: State::Failed, used: 0 });
+        row.begin(true);
+        row.observe(&art, "", size, rect, None);
+        row.observe(&art, "broken", size, rect, None);
+        assert!(row.ready());
+        let pic = Picture { tex: 1, w: 176., h: 264., shown: 0.3 };
+        row.observe(&art, "card", size, rect, Some(pic));
+        assert!(!row.ready());
+        row.begin(true);
+        row.observe(&art, "card", size, rect, Some(Picture { shown: 1., ..pic }));
+        assert!(row.ready());
     }
 
     #[test]

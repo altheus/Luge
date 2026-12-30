@@ -739,7 +739,7 @@ pub(crate) unsafe fn construct(
     }
     let mut progress = || {
         if let Some(owner) = host.as_mut() {
-            owner.progress(platform, surface.as_ref(), false);
+            owner.progress(platform, surface.as_ref());
         }
     };
     progress();
@@ -1562,10 +1562,7 @@ pub(crate) unsafe fn construct(
     // a controlled run defers it to the first player frame).
     progress();
     let hud = super::run::boot_hud(&mut bridge, controlled);
-    // Fast boots may have finished before the compositor lead-in ended.
-    if let Some(owner) = host.as_mut() {
-        owner.progress(platform, surface.as_ref(), true);
-    }
+    progress();
     // End the bootstrap capability before moving its physical owners into App.
     drop(bridge);
     let extension = super::take_pending_extension();

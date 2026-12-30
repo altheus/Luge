@@ -96,7 +96,12 @@ pub trait Pages: Send {
     fn tick(&mut self, front: bool) -> bool;
     fn draw(&mut self);
     /// After drawing, is the host ready to replace the launch artwork?
+    /// The local loading view has no target. Do not pass an unseen press
+    /// through to a later page, even if the animation was never created.
+    fn launch_accepts_input(&self) -> bool { true }
     fn launch_ready(&self) -> bool { true }
+    /// Checked before package defaults are seeded, without a new stored identifier.
+    fn launch_first_visit(&self) -> bool { false }
     /// The first launch frame has been submitted to the window.
     fn launch_presented(&mut self) {}
     /// Only phase timing and aggregate frame counts. No viewer data.
@@ -125,9 +130,14 @@ pub fn set_pages(pages: Box<dyn Pages>) {
 /// loop's own bookkeeping as well.
 pub(super) fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool {
     let Some(spool) = app.spool.as_mut() else { return false };
+    use plx_ui::consts::Key;
+    let key = plx_ui::consts::classify(sym, wcode);
+    if key == Key::Ok && spool.launch_input.ok(state, spool.launch.is_some()) {
+        if let Some(launch) = spool.launch.as_mut() { launch.skip(); }
+        damage(app);
+        return true;
+    }
     if !spool.pages_in_front() {
-        use plx_ui::consts::Key;
-        let key = plx_ui::consts::classify(sym, wcode);
         if spool.recovery.covers() {
             // Back leaves in one press even if the hidden transport was up.
             match key {
@@ -145,20 +155,9 @@ pub(super) fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool 
         }
         return false;
     }
-    use plx_ui::consts::Key;
-    let key = plx_ui::consts::classify(sym, wcode);
-    if key == Key::Ok && spool.skipped_ok {
-        spool.skipped_ok = state & 0x100 != 0;
-        if state & 0x1ff != 1 { return true; }
-    }
-    if state & 0xff == 1 && key != Key::PointerHidden && spool.launch.take().is_some() {
-        // Navigation and Back reach their normal owners. A blind OK
-        // dismisses the animation without selecting an unseen item.
-        spool.skipped_ok = key == Key::Ok;
-        if spool.skipped_ok {
-            damage(app);
-            return true;
-        }
+    // Navigation and Back reach their usual owners during the faster fade.
+    if let Some(launch) = spool.launch.as_mut().filter(|_| state & 0xff == 1 && key != Key::PointerHidden) {
+        launch.skip();
     }
     let Some(edge) = page_edge(&mut spool.held, sym, state) else { return false };
     if sym == plx_ui::consts::SDLK_BACKSPACE {
@@ -185,16 +184,19 @@ fn page_edge(held: &mut Option<u32>, sym: u32, state: u32) -> Option<Edge> {
 
 /// The pointer is the pages'. They say themselves when they have to be drawn again.
 pub(super) fn page_point(app: &mut App, x: f32, y: f32, edge: PointerEdge) -> bool {
+    if let Some(spool) = app.spool.as_mut() {
+        if spool.launch_input.pointer(edge, spool.launch.is_some()) {
+            if let Some(launch) = spool.launch.as_mut() { launch.skip(); }
+            damage(app);
+            return true;
+        }
+    }
     if let Some(spool) = app.spool.as_mut().filter(|s| s.recovery.current.is_some() || s.recovery.covers()) {
         app.ptr.note_cursor_motion(app.platform.shell);
         if edge != PointerEdge::Move {
             let hit = spool.pages.as_ref().is_some_and(|p| p.retry_hit(x, y));
             if spool.recovery.pointer(hit, edge == PointerEdge::Down) { spool.retry_recovery(); }
         }
-        return true;
-    }
-    if edge == PointerEdge::Down && app.spool.as_mut().and_then(|s| s.launch.take()).is_some() {
-        damage(app);
         return true;
     }
     let Some(pages) = app.spool.as_mut().filter(|spool| spool.pages_in_front()).and_then(|spool| spool.pages.as_mut()) else { return false };
@@ -207,7 +209,7 @@ pub(super) fn page_point(app: &mut App, x: f32, y: f32, edge: PointerEdge) -> bo
 }
 
 pub(super) fn page_wheel(app: &mut App, dy: i32) -> bool {
-    launch::cancel(app);
+    if let Some(launch) = app.spool.as_mut().and_then(|s| s.launch.as_mut()) { launch.skip(); }
     if app.spool.as_ref().is_some_and(|s| s.recovery.covers()) { return true }
     let Some(pages) = app.spool.as_mut().filter(|spool| spool.pages_in_front()).and_then(|spool| spool.pages.as_mut()) else { return false };
     app.last_input = super::clock::now();
@@ -229,16 +231,13 @@ pub(super) fn page_text(app: &mut App, text: &str) -> bool {
 
 /// Draws the pages, when they have the screen.
 pub(super) fn draw_pages(spool: &mut Option<Spool>) -> bool {
-    if spool.as_ref().is_some_and(|s| s.pages_in_front() && s.launch.as_ref().is_some_and(launch::Launch::covers_pages)) {
-        return true;
+    let Some(spool) = spool.as_mut().filter(|s| s.pages_in_front()) else { return false };
+    let Some(pages) = spool.pages.as_mut() else { return false };
+    pages.draw();
+    if spool.launch_input.before_page && spool.boot_events.is_empty() && pages.launch_accepts_input() {
+        spool.launch_input.before_page = false;
     }
-    match spool.as_mut().filter(|spool| spool.pages_in_front()).and_then(|spool| spool.pages.as_mut()) {
-        Some(pages) => {
-            pages.draw();
-            true
-        }
-        None => false,
-    }
+    true
 }
 
 /// A local press while an embedded player belongs to a shared session.
@@ -600,7 +599,7 @@ struct Sentence {
 pub(crate) struct Spool {
     launch: Option<launch::Launch>,
     pub(super) boot_events: Vec<[u8; 128]>,
-    skipped_ok: bool,
+    launch_input: launch::Input,
     /// `None`: nobody to talk to.
     peer: Option<Box<dyn Peer>>,
     server: Option<Server>,
@@ -674,7 +673,7 @@ impl Start {
         let mut spool = Spool {
             launch: None,
             boot_events: Vec::new(),
-            skipped_ok: false,
+            launch_input: launch::Input::default(),
             peer: None,
             server: None,
             pages: None,
@@ -696,6 +695,7 @@ impl Start {
         };
         let refusal = match self {
             Start::Pages(mut pages) => {
+                spool.launch_input = launch::Input::embedded();
                 spool.peer = Some(pages.peer());
                 spool.pages = Some(pages);
                 spool.phase = Phase::Pages;
