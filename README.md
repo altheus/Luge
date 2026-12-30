@@ -58,8 +58,8 @@ Luge controls how the file opens, which tracks reach the decoder and receiver, a
 
 RC2 adds automatic picture and sound selection to Silo’s core movie and series features on webOS.
 
-- **Sign in and switch viewers.** Scan a QR code, enter a sign-in code or use your username and password. Switch between saved accounts and servers, choose a household profile and use profile PINs and child restrictions.
-- **Make Home your own.** Choose which rows appear on Home and in each library and rearrange them. Poster badges follow your Silo profile settings.
+- **Sign in and switch viewers.** Scan a QR code, enter a sign-in code or enter your username or email and password. Switch between saved accounts and servers, choose a household profile and use profile PINs and child restrictions.
+- **Make Home your own.** Choose which rows appear on Home and in each library and rearrange them. Change poster badges in **Poster Badges**. If your profile and server leave the layout open, Luge starts with 75% Custom Square badges.
 - **Browse movies and series.** Search across your library, sort and filter titles, manage collections, browse seasons and episodes, and check the release calendar.
 - **Find something to watch.** Browse For You, open Favorites and Watchlist, or use Pick Something for Us. Request missing titles and follow requests where your server allows it.
 - **Keep your place.** Resume from Continue Watching, review your history, mark titles watched or unwatched and sync progress with Silo.
@@ -96,7 +96,23 @@ Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOT
 
 **No root, separate DTS Enabler installation or additional FEL switch is required for this feature.**
 
+### Checking video and motion
+
+During playback, open **More → Signal Information**. Compare the original frame rate with the stream and the rate sent to LG. When available, the panel also shows decoder readings, displayed frames, drops and the TV’s current motion settings. **Unknown** means there’s no current reading. Displayed frame counts don’t establish how often the screen refreshes. Open the same menu to hide the panel.
+
 ### Recommended setup
+
+**Upgrading an LG OLED CX or GX on webOS 5**
+
+Install the same Luge package as on other TVs. Install it over the existing app to keep a valid sign-in and PIN from 0.1.6.
+
+If you’re coming from 0.1.5 or earlier, revoke this TV’s old sessions in Silo before signing in again. Set up your server and preferences again and approve your phone when prompted. Luge leaves the old files in place and skips their credentials. Avoid downgrading, as older versions could read those files.
+
+If Luge asks for your previous children’s PIN, enter it after signing in. Otherwise, set a new PIN before children use the TV. Silo’s profile restrictions still apply.
+
+Luge asks webOS to encrypt a new sign-in. If the TV’s key manager is unavailable, the TV stores the sign-in and PIN verifier unencrypted in its database. webOS limits access to Luge’s storage service. Anyone with privileged access to the database could read your session. On a shared TV you don’t trust, choose **Close Luge** before signing in.
+
+**Installing Luge**
 
 **Without root** — Follow the [webOS Dev Manager guide](https://github.com/webosbrew/dev-manager-desktop) to connect your TV in Developer Mode. Download the .ipk from [GitHub Releases](https://github.com/altheus/Luge/releases), verify its SHA-256 checksum and install it.
 

@@ -2,6 +2,8 @@
 
 Use Docker on an ARM64 machine, Python 3 and the matching source for v0.1.7-rc.2. The webOS package version is 0.1.7. The app ID is `io.github.altheus.luge`. Luge stores its settings separately from Plyn.
 
+The same IPK covers all supported models. It includes the native storage service `io.github.altheus.luge.storage` for LG OLED CX and GX TVs running webOS 5. The build compiles `plxnative-storage` alongside the player and checks the service descriptor during packaging. Other models keep their existing storage path.
+
 Run these commands from the extracted source directory. The first build downloads the compiler and dependencies.
 
 ```sh

@@ -4,11 +4,12 @@ Luge modifies Plyn revision f7a4da94bad123ea01294d8629acbd1917632e88 (27 Decembe
 It isn't made or supported by Plyn's authors. It has another name, icon and opening picture, plays what the Luge app
 asks for, and leaves out Plyn's screens, accounts and reports. `THIRD-PARTY-NOTICES.md` and `LICENSING.md` are Plyn's own.
 They also name parts that this package doesn't hold: the crash reporter, libswscale, the Asian font (unless
-`appfont-cjk.ttf` is here), the sample pictures, the storage helper and the Tizen package.
+`appfont-cjk.ttf` is here), the sample pictures and the Tizen package.
 
 | Part | Where | Licence |
 | --- | --- | --- |
 | Plyn, as changed for Luge | `plxnative` | GPL-3.0-or-later, `licenses/LICENSE` |
+| Plyn native storage service | `plxnative-storage` | GPL-3.0-or-later, `licenses/LICENSE` |
 | Reading ahead over several connections | in `plxnative` | GPL-3.0-or-later |
 | The agreement with the Luge app | in `plxnative` | GPL-3.0-or-later |
 | Dolby Vision Profile 7 FEL parser (`dovifelparse`) from DTS Restore Plus, with two sandbox path changes for GStreamer 1.16 | `libgstdovifel.so` | LGPL-2.1-or-later, `licenses/LGPL-2.1.txt` |
