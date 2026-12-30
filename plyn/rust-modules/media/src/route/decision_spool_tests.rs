@@ -1221,6 +1221,20 @@ fn report_core_and_force_match_the_gate_before_planning_with_or_without_a_siblin
         assert_eq!(k.audio_start(&order,500),AudioStart::Ready);
         let ps=play_on(&k,Caps::assumed(),&order);
         assert!(matches!(receiver_plan(&ps),ReceiverAudioPlan::DtsCore{..}));
+        drop(ps);
+        if count == 1 {
+            for profile in ["DTS-HD MA","DTS-HD HRA","DTS:X"] {
+                for rate in [48_000,96_000] {
+                    order.audio[0].profile=profile.into();
+                    order.audio[0].sample_rate=rate;
+                    let audio=silo::ordered_sound(&order).unwrap();
+                    assert!(audio.has_dts_extension(),"{profile}");
+                    let ps=play_on(&k,Caps::assumed(),&order);
+                    assert_eq!(matches!(receiver_plan(&ps),ReceiverAudioPlan::DtsCore{..}),rate==48_000,"{profile} {rate}");
+                    if rate==96_000 { assert_eq!(stream_pcm(&ps),Some(Ok(PcmFormat::STEREO_48K))); }
+                }
+            }
+        }
         k.follow(Passthrough::Off);
         k.frame();
         assert!(!receiver::menu_status().dts_core);

@@ -102,14 +102,20 @@ fn parts(caps: &Caps, table: Formats, now: Status, mode: &str, report: Option<Re
     let hd = Carrier::new(status,mode,true,guarded);
     let mat = Carrier::new(status,mode,false,guarded);
     let dts_native = !guarded && caps.native_audio_track("dts",6,48_000,true);
+    let stereo = caps.app_decodes_lossy_track("dts",6,48_000,true);
     let core = if dts_native && matches!(table.get(Codec::Dts),Some(1..=5)) { "TV lists fewer than 6 ch · full width unconfirmed" }
         else if dts_native { "TV decode up to 5.1" }
-        else if caps.app_decodes_lossy_track("dts",6,48_000,true) { "Decode to stereo" }
+        else if stereo { "Decode to stereo" }
         else { "Requires another track" };
-    let extensions = if dts_native { "Use DTS core" } else { core };
+    let pass_core = mode == "auto" && !guarded && !status.checking && status.dts_core;
+    let extensions = if pass_core {
+        if dts_native { "Only a valid 48 kHz core can pass · otherwise TV core decode" }
+        else if stereo { "Only a valid 48 kHz core can pass · otherwise stereo" }
+        else { "Only a valid 48 kHz core can pass · otherwise change tracks" }
+    } else if dts_native { "Use DTS core" } else { core };
     let core = if matches!(mode,"dts" | "dts_truehd") {
         format!("Ask before decoding\nAfter consent · {core}")
-    } else if mode == "auto" && !guarded && !status.checking && status.dts_core {
+    } else if pass_core {
         format!("Pass through at 48 kHz · Fallback · {core}")
     } else if mode == "auto" && !guarded && !status.checking && matches!(status.link.output,Output::Optical|Output::Arc|Output::Unknown) {
         format!("Passthrough unconfirmed · {core}")
@@ -489,6 +495,17 @@ mod tests {
         let s=Status {link:Link{output:Output::Optical,..Link::default()},dts_core:true,..Status::default()};
         let body=details(s,"auto",None);
         assert!(body.contains("DTS core · Pass through at 48 kHz"),"{body}");
+        for name in ["DTS-HD MA","DTS-HD HR"] {
+            let prefix=format!("{name} · ");
+            let line=body.lines().find(|line| line.starts_with(&prefix)).unwrap();
+            assert!(line.contains("Only a valid 48 kHz core can pass"),"{body}");
+            assert!(line.contains("otherwise stereo"),"{body}");
+            for mode in ["off","dts","dts_truehd"] {
+                let inactive=details(s,mode,None);
+                assert!(!inactive.contains("48 kHz core can pass"));
+                if mode!="off" { assert!(inactive.contains(&format!("{prefix}Ask before decoding"))); }
+            }
+        }
         assert!(body.contains("Fallback · Decode to stereo"),"{body}");
         assert!(!body.contains("DTS-HD MA · Pass through"));
         assert!(!body.contains("DTS:X · Carrier eligible"));
