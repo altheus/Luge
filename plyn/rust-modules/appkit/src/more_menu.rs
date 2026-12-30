@@ -297,9 +297,10 @@ impl FormId for Action {
         RowKey(match self {
             Action::None => 0,
             Action::ToggleStats => 1,
-            Action::Signal => 3,
             Action::SendDiagnostics => 2,
+            // MoreRow reserves 3 and 4 for the Quality and Speed pages.
             Action::OpenWatchParty => 5,
+            Action::Signal => 6,
             // 30..=45: the folded commands, one key each (the ones a package can never fold are listed so a
             // new command cannot compile without claiming one)
             Action::Hud(command) => match command {
@@ -1390,7 +1391,7 @@ mod tests {
         plx_media::speed_audio::force_speed_decoder_for_test(true); // a host test loads no FFmpeg
         let mut keys: Vec<u32> = plx_media::player::PLAY_RATES.iter().map(|r| Action::SetSpeed(*r).key().0).collect();
         keys.extend([MoreRow::OpenQuality.key().0, MoreRow::OpenSpeed.key().0]);
-        keys.extend([Action::None, Action::Signal, Action::ToggleStats, Action::SendDiagnostics].iter().map(|a| a.key().0));
+        keys.extend([Action::None, Action::Signal, Action::ToggleStats, Action::SendDiagnostics, Action::OpenWatchParty].iter().map(|a| a.key().0));
         keys.extend(plx_media::route::QUALITY_LADDER.iter().map(|q| Action::SetQuality(*q).key().0));
         let mut sorted = keys.clone();
         sorted.sort_unstable();
@@ -2452,7 +2453,7 @@ mod folded_tests {
     #[test]
     fn every_action_has_its_own_key() {
         use plx_media::route::QUALITY_LADDER;
-        let mut all: Vec<Action> = vec![Action::None, Action::Signal, Action::ToggleStats, Action::SendDiagnostics];
+        let mut all: Vec<Action> = vec![Action::None, Action::Signal, Action::ToggleStats, Action::SendDiagnostics, Action::OpenWatchParty];
         all.extend(QUALITY_LADDER.iter().map(|q| Action::SetQuality(*q)));
         all.extend(plx_media::player::PLAY_RATES.iter().map(|r| Action::SetSpeed(*r)));
         all.extend([
@@ -2545,12 +2546,39 @@ mod folded_tests {
 #[cfg(test)]
 mod video_signal_tests {
     use super::*;
+
+    #[test]
+    fn video_signal_and_quality_resolve_to_their_own_rows_during_the_same_playback() {
+        use plx_media::route::{PlaybackSession, Quality};
+        use plx_ui::form::FormTable;
+
+        let mut table = FormTable::with_class(plx_ui::table_screen::BAND_BASE, Class::Action);
+        let rows = [Action::SetQuality(Quality::Auto), NATIVE_PLAYER, Action::Signal, Action::ToggleStats];
+        let menu = web_root_form(
+            &PlaybackSession::default(),
+            &rows,
+            false,
+            Quality::Auto,
+            plx_media::player::RATE_NORMAL,
+            &plx_media::player::PLAY_RATES,
+            &[],
+        );
+        table.set_or_open(menu, None);
+        for row in [MoreRow::OpenQuality, MoreRow::OpenSpeed, MoreRow::Act(Action::Signal), MoreRow::Act(Action::ToggleStats)] {
+            let at = table.index_of_key(row.key()).expect("player row must be reachable");
+            assert_eq!(table.binding_at(at).unwrap().id, row);
+        }
+    }
+
     #[test]
     fn video_signal_has_its_own_player_action_and_accessible_name() {
         let signal = Action::Signal;
-        assert_ne!(signal.key().0,Action::ToggleStats.key().0);
-        assert_ne!(signal.key().0,Action::SendDiagnostics.key().0);
-        assert_eq!(label(signal).as_ref(),"Signal Information");
-        assert_eq!(rows_for(true).contains(&signal),plx_media::spool::on());
+        assert_ne!(signal.key(), MoreRow::OpenQuality.key());
+        assert_ne!(signal.key(), MoreRow::OpenSpeed.key());
+        assert_ne!(signal.key(), Action::OpenWatchParty.key());
+        assert_ne!(signal.key(), Action::ToggleStats.key());
+        assert_ne!(signal.key(), Action::SendDiagnostics.key());
+        assert_eq!(label(signal).as_ref(), "Signal Information");
+        assert_eq!(rows_for(true).contains(&signal), plx_media::spool::on());
     }
 }
