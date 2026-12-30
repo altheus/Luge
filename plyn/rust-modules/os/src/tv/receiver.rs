@@ -24,6 +24,10 @@ pub struct Link {
 
 impl Link {
     pub fn from_replies(settings: &Value, arc: &Value) -> Self {
+        Self::for_tv(settings, arc, super::device::device())
+    }
+
+    fn for_tv(settings: &Value, arc: &Value, tv: &super::device::Hardware) -> Self {
         if settings["returnValue"] != true { return Self::default() }
         let settings = &settings["settings"];
         let mut link = Self {
@@ -47,7 +51,9 @@ impl Link {
             for row in rows {
                 let Some(n @ 6..=8) = row["maxChannelNumber"].as_u64() else { continue };
                 let channels = match row["audioCodingType"].as_str() {
-                    Some("DTS-HD" | "DTSHD" | "DTS-HD MA") => &mut link.dts_hd,
+                    // A receiver can advertise DTS-HD even when the TV cannot
+                    // safely carry DTS. Apply this before Auto or Force sees it.
+                    Some("DTS-HD" | "DTSHD" | "DTS-HD MA") if !tv.lm21u => &mut link.dts_hd,
                     Some("TrueHD") => &mut link.true_hd,
                     _ => continue,
                 };
@@ -167,6 +173,27 @@ mod tests {
         }
         assert!(inspect_with(|| ready, || panic!("already ready"), || true).device);
         assert!(!inspect_with(|| Link::default(), || panic!("not HDMI"), || panic!("no access check")).device);
+    }
+
+    #[test]
+    fn lm21u_rejects_all_dts_carriers_without_losing_truehd() {
+        use crate::tv::device::Hardware;
+        let affected = Hardware { lm21u: true, ..Hardware::default() };
+        let settings = json!({"returnValue":true,"settings":{"soundOutput":"external_arc","soundOutputDigital":"passThrough"}});
+        for codec in ["DTS", "DTS-HD", "DTSHD", "DTS-HD MA"] {
+            let mut arc = json!({"returnValue":true,"arcActivation":"eARC","advancedEarcCapability":[
+                {"audioCodingType":codec,"maxChannelNumber":8}]});
+            let first = Link::for_tv(&settings, &arc, &Hardware::default());
+            assert_eq!(first.supports("dts", 8), codec != "DTS");
+            assert!(!first.supports("truehd", 6));
+            assert!(!Link::for_tv(&settings, &arc, &affected).ready());
+            arc["advancedEarcCapability"].as_array_mut().unwrap()
+                .push(json!({"audioCodingType":"TrueHD","maxChannelNumber":6}));
+            let mixed = Link::for_tv(&settings, &arc, &affected);
+            assert!(!mixed.supports("dts", 6));
+            assert!(mixed.supports("truehd", 6));
+            assert!(!mixed.supports("truehd", 8));
+        }
     }
 
     #[test]

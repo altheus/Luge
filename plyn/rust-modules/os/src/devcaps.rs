@@ -1005,11 +1005,20 @@ impl Caps {
         !(forced && app_decode_mixes_down(channels)) || self.app_lossy == AppLossy::All
     }
 
-    /// A Spool play's: the app may decode every lossy row, surround mixed down too, but only what the
-    /// set has no decoder for. No server converts there, so the choice is this or no sound at all.
-    pub fn with_app_lossy_as_last_resort(mut self) -> Caps {
+    /// A Spool play can decode a missing codec in the app, including a surround downmix.
+    pub fn with_app_lossy_as_last_resort(self) -> Caps {
+        self.for_spool(crate::tv::device::device())
+    }
+
+    fn for_spool(mut self, tv: &crate::tv::device::Hardware) -> Caps {
         self.app_lossy = AppLossy::All;
-        self
+        // A restored TV decoder can send the DTS core straight to the receiver.
+        // On LM21U even a one-play decoded retry must avoid that decoder.
+        if tv.lm21u {
+            self.with_app_lossy_for("dts")
+        } else {
+            self
+        }
     }
 
     /// The debug form ([`AppLossy::All`], every lossy row in force): even a codec the set decodes
@@ -1994,6 +2003,23 @@ pub fn measured() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lm21u_decodes_dts_in_the_app_even_with_a_restored_dts_row() {
+        use crate::tv::device::Hardware;
+        let mut caps = Caps::assumed();
+        caps.audio.push_str(",dts");
+        caps.audio_channels.insert("dts".into(), 6);
+        caps.dts_restored = true;
+        let normal = caps.clone().for_spool(&Hardware::default());
+        let guarded = caps.for_spool(&Hardware { lm21u: true, ..Hardware::default() });
+        for codec in ["dts", "dca", "dtsma"] {
+            assert!(normal.native_audio_track(codec, 6, 48_000, true));
+            assert!(!guarded.native_audio_track(codec, 6, 48_000, true));
+            assert!(guarded.app_decodes_lossy_track(codec, 6, 48_000, true));
+        }
+        assert!(guarded.native_audio_track("ac3", 6, 48_000, true));
+    }
 
     fn stack_on(files: &[&str]) -> AudioStack {
         audio_stack_from(|path| files.contains(&path))

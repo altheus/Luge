@@ -4478,6 +4478,7 @@ mod tests {
             model: "43LM6300PVB".into(),
             board: "m3r".into(),
             hw_revision: String::new(),
+            ..Default::default()
         };
         let line = support_line_of(&i, &hw, FailureKind::TvPipeline);
         assert_eq!(

@@ -229,6 +229,7 @@ fn parse_hw(s: &str) -> Hardware {
         model: first(&["modelName", "model_name", "device_name"]),
         board: first(&["boardType", "board_type", "platform_code", "chip_name"]),
         hw_revision: first(&["hardware_revision", "hardwareRevision", "hardware_version"]),
+        ..Hardware::default()
     }
 }
 
@@ -333,15 +334,41 @@ fn soc_from_machine_name(machine_name: &str) -> String {
     }
 }
 
+// DTS Enabler #130 reports noise on the W21U family. NYX can name a
+// generic board even when its hardware ID identifies the chip. Limit
+// model-based matching to the two products in that report.
+fn lm21u(text: Option<&str>, machine: &str) -> bool {
+    fn chip(value: &str) -> bool {
+        let name = value.trim().to_ascii_uppercase();
+        let family = name.split(['.', '-']).next().unwrap_or_default();
+        matches!(family, "LM21U" | "W21U" | "HE_DTV_W21U") || family.starts_with("HE_DTV_W21U_")
+    }
+    if chip(machine) {
+        return true;
+    }
+    let Some(tv) = text.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) else {
+        return false;
+    };
+    let chip_keys = ["hardware_id", "hardwareId", "board_type", "boardType", "platform_code", "chip_name"];
+    let model_keys = ["product_id", "productId", "modelName", "model_name", "device_name"];
+    chip_keys.iter().filter_map(|k| tv[*k].as_str()).any(chip)
+        || model_keys.iter().filter_map(|k| tv[*k].as_str()).any(|model| {
+            let name = model.trim().to_ascii_uppercase();
+            matches!(name.split('.').next(), Some("OLED55B16LA" | "86QNED919PA"))
+        })
+}
+
 /// PURE: [`parse_hw`] plus what the read said, with the SoC taken from the machine name when
 /// `device_info.json` gave none. The status describes the FILE, so a set whose soc was recovered
 /// from the machine name still reads `no_keys`.
 fn hardware_from(text: Option<&str>, machine_name: &str) -> (Hardware, NyxFile) {
+    let lm21u = lm21u(text, machine_name);
     let Some(text) = text else {
-        let hw = Hardware { board: soc_from_machine_name(machine_name), ..Hardware::default() };
+        let hw = Hardware { board: soc_from_machine_name(machine_name), lm21u, ..Hardware::default() };
         return (hw, NyxFile::Unreadable);
     };
     let mut hw = parse_hw(text);
+    hw.lm21u = lm21u;
     let answered = !hw.model.is_empty() || !hw.board.is_empty() || !hw.hw_revision.is_empty();
     if hw.board.is_empty() {
         hw.board = soc_from_machine_name(machine_name);
@@ -1402,6 +1429,38 @@ mod tests {
         ] {
             assert_eq!(field(bad, "webos_release"), None, "input {bad:?}");
         }
+    }
+
+    #[test]
+    fn lm21u_is_identified_without_exposing_the_hardware_id() {
+        let w21u = r#"{"board_type":"other","hardware_id":"HE_DTV_W21U_AFADATAA"}"#;
+        let hw = hardware_from(Some(w21u), "").0;
+        assert!(hw.lm21u);
+        assert_eq!(hw.set_line(), "other");
+        for data in [
+            r#"{"boardType":"LM21U"}"#,
+            r#"{"hardwareId":"HE_DTV_W21U_OTHER"}"#,
+            r#"{"product_id":"OLED55B16LA"}"#,
+            r#"{"modelName":"86QNED919PA"}"#,
+            r#"{"model_name":"oled55b16la.aeu"}"#,
+            r#"{"boardType":"other","chip_name":"lm21u"}"#,
+        ] {
+            assert!(hardware_from(Some(data), "").0.lm21u, "{data}");
+        }
+        assert!(hardware_from(None, "lm21u.grampians").0.lm21u);
+        assert!(hardware_from(Some(r#"{"boardType":"other"}"#), "LM21U-rev2").0.lm21u);
+        for data in [
+            r#"{"modelName":"OLED65C14LB","hardware_id":"HE_DTV_W21O_AFADATAA"}"#,
+            r#"{"hardware_id":"HE_DTV_W21UX_AFADATAA"}"#,
+            r#"{"product_id":"86QNED91TUA"}"#,
+            r#"{"modelName":"OLED55B16LAX"}"#,
+            r#"{"hardware_id":null,"modelName":42}"#,
+            r#"{"comment":"HE_DTV_W21U_AFADATAA"}"#,
+            "{}",
+        ] {
+            assert!(!hardware_from(Some(data), "o20n").0.lm21u, "{data}");
+        }
+        assert!(!hardware_from(None, "lm21ultra").0.lm21u);
     }
 
     /// Both spellings of the hardware keys resolve, because we have one television to check

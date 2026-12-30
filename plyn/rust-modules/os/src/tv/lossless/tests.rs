@@ -35,6 +35,12 @@ fn offering_setup_requires_a_supported_tv_and_positive_read_only_root_status() {
     let tv = json!({"returnValue":true,"modelName":"OLED65C14LB","sdkVersion":"6.5.3",
         "firmwareVersion":"03.53.45"}).to_string();
     assert_eq!(prerequisites("4.4.83", |_| panic!("no call")), Err(Problem::Unsupported));
+    for model in ["OLED55B16LA", "86QNED919PA"] {
+        assert_eq!(prerequisites("4.4.84", |req| {
+            assert!(req.command().is_none() && !req.checks_root());
+            Ok(tv.replace("OLED65C14LB", model))
+        }), Err(Problem::Unsupported));
+    }
     assert_eq!(prerequisites("4.4.84", |req| {
         assert!(req.command().is_none() && !req.checks_root());
         Ok("{}".into())
