@@ -32,7 +32,18 @@ fn directed(extras: &Value) -> String {
 impl Page {
     pub(super) fn draw(&self) {
         if !self.current() { return }
+        let fractions = self.title.borrow().show.as_ref().is_some_and(|show|
+            show.seasons.iter().any(|s| s["Availability"].is_string()));
+        if fractions {
+            if let Ok(cards) = self.ui().cards(&self.who) { cards.borrow_mut().want_season_badges(self.visit); }
+        }
         if let Ok(data) = self.payload() { self.ui().page(self.kind, &self.id, data); }
+        if fractions {
+            let page = self.clone();
+            self.ui().read_card_badges(&self.who, false, move |enabled| {
+                if enabled && page.current() { page.draw(); }
+            });
+        }
     }
 
     fn payload(&self) -> Result<Value> {
@@ -202,7 +213,11 @@ impl Seasons<'_> {
             if entry["type"] == "episode" { self.episode(season, &entry["episode"]) }
             else { self.gap(season, entry) }
         }).collect();
-        json!({"label":season_name(season), "at":at, "episodes":episodes})
+        let mut label = season_name(season);
+        if let Some(fraction) = self.cards.season_fraction(season) {
+            label.push_str(&format!(" · {fraction}"));
+        }
+        json!({"label":label, "at":at, "episodes":episodes})
     }
 
     fn image(&self, season: &Value, visible: &Value) -> String {

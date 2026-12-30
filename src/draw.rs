@@ -379,21 +379,53 @@ pub fn card(ui: &mut Ui, slot: Spot, card: &crate::view::Card, x: f32, top: f32,
         put(&cut(&card.title, w, face(27, 600)), x, top + h + 21.0, face(27, 600), white(if on { 1.0 } else { 0.78 }));
         return;
     }
-    if let Some(label) = card.media_badge.as_deref() {
-        let font = face(22, 700);
-        let width = wide(label, font).ceil() + 16.0;
-        // Reserve the watched corner even during focus growth. Never shrink text.
-        if !label.is_empty() && width + 52.0 <= w && h >= 56.0 {
-            let (left, top) = (ax.round() + 8.0, ay.round() + 8.0);
-            fill(left, top, width, 32.0, 6.0, faint(rgb(8, 9, 10), 0.90));
-            put(label, left + 8.0, top + 3.0, font, TEXT);
-        }
+    if let Some(badges) = &card.media_badge {
+        poster_badges(badges, ax.round(), ay.round(), aw, ah, card.watched);
     }
     over(card.progress, card.watched, ax, ay, aw, ah);
     if card.meta.is_empty() { put(&cut(&card.title, w, face(22, 600)), x, top + h + 22.0, face(22, 600), TEXT); return }
     put(&cut(&card.title, w, face(27, 600)), x, top + h + 21.0, face(27, 600), white(if on { 1.0 } else { 0.78 }));
     put(&cut(&card.meta, w, face(24, 400)), x, top + h + 55.0, face(24, 400), white(0.7));
 }
+// Lay out in rank order. Keep the watched corner and progress bar clear
+// even when opposite edges or centred rails compete for a narrow poster.
+fn poster_badges(badges: &crate::view::MediaBadges, x: f32, y: f32, w: f32, h: f32, watched: bool) {
+    use crate::view::MediaBadges;
+    if w < 62.0 || h < 56.0 { return }
+    let font = face(22, 700);
+    let mut counts = [0; 5];
+    let mut used = Vec::new();
+    if watched { used.push((w - 36.0, 8.0, 28.0)); }
+    let mut draw = |label: &str, position: &str| {
+        let slot = match position {
+            "bottom-left" => 1, "bottom-right" => 2, "left-edge" => 3, "right-edge" => 4, _ => 0,
+        };
+        let row = counts[slot];
+        if row >= if slot >= 3 { 4 } else { 3 } { return }
+        let top = match slot {
+            0 => 8.0 + row as f32 * 36.0,
+            1 | 2 => h - 44.0 - row as f32 * 36.0,
+            _ => (h / 2.0).round() - 16.0 + [0.0, -36.0, 36.0, -72.0][row],
+        };
+        if top < 8.0 || top + 44.0 > h { return }
+        let available = if watched && top < 40.0 { w - 64.0 } else { w - 32.0 };
+        if available < 26.0 { return }
+        let label = cut(label, available, font);
+        let width = wide(&label, font).ceil() + 16.0;
+        let left = if matches!(slot, 2 | 4) { w - width - 8.0 } else { 8.0 };
+        if label.is_empty() || used.iter().any(|&(a, b, span): &(f32, f32, f32)|
+            (top - b).abs() < 36.0 && left < a + span + 4.0 && a < left + width + 4.0) { return }
+        used.push((left, top, width));
+        counts[slot] += 1;
+        fill(x + left, y + top, width, 32.0, 6.0, faint(rgb(8, 9, 10), 0.90));
+        put(&label, x + left + 8.0, y + top + 3.0, font, TEXT);
+    };
+    match badges {
+        MediaBadges::Single(label) => draw(label, "top-left"),
+        MediaBadges::Positioned(items) => for item in items { draw(&item.label, &item.position); },
+    }
+}
+
 /// What lies on a card's art: the line of what is seen, or the mark that all is.
 pub fn over(progress: f32, watched: bool, x: f32, y: f32, w: f32, h: f32) {
     if progress > 0.0 && !watched {

@@ -9,6 +9,8 @@ pub(crate) const CONTRACT: &str = "/settings/contract";
 pub(crate) const ACCOUNT: &str = "/account/me";
 pub(crate) const METADATA_AI: &str = "/capabilities/metadata-ai";
 pub(crate) const OVERLAY_CONFIG: &str = "/settings/overlay-config";
+pub(crate) const OVERLAYS: &str = "ui.card_overlays";
+pub(crate) const CUSTOM: &str = "ui.custom_card_overlays";
 pub(crate) const OVERLAY_KEY: &str = "ui.card_overlays_enabled";
 const DEVICE_STYLE: &str = "/settings/device/subtitle-appearance";
 const PROFILE_STYLE: &str = "playback.subtitle_appearance";
@@ -229,4 +231,22 @@ pub(crate) fn sleep_choice_label(choice: Option<&Value>) -> String {
         Some(v) if v.as_f64().is_some_and(|n| n != 0.0) => format!("{v} min"),
         _ => "Off".into(),
     }
+}
+
+pub(crate) const TECHNICAL: &[(&str, &str, u64)] = &[
+    ("resolution", "Resolution", 1), ("hdr", "HDR", 1), ("audio", "Audio format", 1),
+    ("availability", "Availability", 29), ("resolution_hdr", "Resolution and HDR", 1),
+    ("resolution_hdr_audio", "Resolution, HDR and audio", 26),
+    ("audio_channels", "Audio channels", 1), ("video_codec", "Video codec", 1),
+    ("container", "Container", 1), ("aspect_ratio", "Aspect ratio", 1),
+    ("release_type", "Release type", 1), ("edition", "Edition", 1),
+    ("multi_audio", "Multiple languages", 1), ("multi_sub", "Subtitles", 1),
+];
+
+pub(crate) fn badge_item<'a>(doc: &'a Value, id: &str) -> &'a Value {
+    if doc["items"].is_object() { &doc["items"][id] } else { &doc[id] }
+}
+
+pub(crate) fn badge_on(doc: &Value, id: &str) -> bool {
+    badge_item(doc, id)["enabled"].as_bool().unwrap_or(matches!(id, "resolution" | "hdr" | "audio"))
 }

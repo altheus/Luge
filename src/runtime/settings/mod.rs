@@ -7,6 +7,7 @@ mod data;
 mod document;
 mod manifest;
 mod metadata;
+mod overlays;
 mod pending;
 mod performance;
 mod rows;
@@ -74,7 +75,7 @@ struct State {
     load_error: String,
     retrying: bool,
     role: String,
-    badges: bool,
+    overlay_config: Option<Value>,
     adult: bool,
     #[cfg(feature = "player")]
     primary: bool,
@@ -93,7 +94,7 @@ struct State {
 
 impl State {
     fn fresh() -> Self {
-        Self { values: json!({}), badges: true, look: style::default_appearance(), ..Self::default() }
+        Self { values: json!({}), look: style::default_appearance(), ..Self::default() }
     }
 
     fn bump(&mut self, key: &str) -> u64 {
@@ -125,6 +126,7 @@ impl std::ops::Deref for Editor {
 // command, never in the JSON sent to the renderer or the input queue.
 #[derive(Clone)]
 enum Action {
+    BadgeOptions(&'static str),
     Exceptions(Option<String>),
     Picture,
     Close,
@@ -299,6 +301,7 @@ impl Editor {
         if !self.visible() { return }
         use Action::*;
         match action {
+            BadgeOptions(key) => self.badge_options(key),
             Exceptions(source) => self.exceptions(source),
             Close => self.draw(),
             #[cfg(feature = "player")]

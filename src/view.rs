@@ -31,6 +31,19 @@ pub struct Hero {
     pub left: Option<Left>,
 }
 #[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct PosterBadge {
+    pub label: String,
+    pub position: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum MediaBadges {
+    Single(String),
+    Positioned(Vec<PosterBadge>),
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Card {
     pub id: String,
     pub open: Open,
@@ -39,7 +52,7 @@ pub struct Card {
     #[serde(default)]
     pub image: Option<String>,
     #[serde(default, rename = "mediaBadge")]
-    pub media_badge: Option<String>,
+    pub media_badge: Option<MediaBadges>,
     pub progress: f32,
     pub watched: bool,
     pub hero: Option<Hero>,

@@ -11,6 +11,9 @@ pub(super) struct Badges {
     pub(super) enabled: bool,
     pub(super) wanted: bool,
     requested: bool,
+    pub(super) document: Value,
+    pub(super) custom: Value,
+    pub(super) definitions: Value,
 }
 
 impl Cards {
@@ -42,24 +45,50 @@ impl Ui {
                 && ui.cards(&who).is_ok_and(|active| Rc::ptr_eq(&active, &cards))
                 && cards.borrow().badges.revision == revision;
             if !current() { return }
-            let enabled = async {
-                let rows = ui.effective(&who, &[settings::OVERLAY_KEY]).await.ok()?;
-                if !current() { return None }
-                let row = &rows[settings::OVERLAY_KEY];
-                // A profile boolean is authoritative even when config is unavailable.
-                // The helper's missing-config default is unsafe for an unknown reply.
-                let config = if row["source"] == "profile" && row["value"].is_boolean() {
-                    Value::Null
-                } else {
-                    let config = ui.client().get(&who, settings::OVERLAY_CONFIG).await.ok()?;
-                    config["enabled"].as_bool()?;
-                    config
-                };
-                settings::card_overlay_settings(&rows, &config)["enabled"].as_bool()
-            }.await.unwrap_or(false);
+            let prefs = ui.badge_preferences(&who, &current, false).await;
             if !current() { return }
-            cards.borrow_mut().badges.enabled = enabled;
+            let enabled = if let Some((rows, config)) = prefs {
+                let mut cards = cards.borrow_mut();
+                let state = &mut cards.badges;
+                let profile = |key: &str| {
+                    let row = &rows[key];
+                    (row["source"] == "profile" && row["value"].is_object()).then(|| row["value"].clone())
+                };
+                state.document = profile(settings::OVERLAYS).unwrap_or_else(|| config["defaults"].clone());
+                state.custom = profile(settings::CUSTOM).unwrap_or_default();
+                state.definitions = config["custom_overlays"].clone();
+                state.enabled = settings::card_overlay_settings(&rows, &config)["enabled"] == true;
+                state.enabled
+            } else { false };
             done(enabled);
         });
+    }
+}
+
+impl Ui {
+    pub(crate) async fn badge_preferences(&self, who: &Session, current: &dyn Fn() -> bool,
+        editing: bool) -> Option<(Value, Value)> {
+        use settings::{OVERLAY_KEY, OVERLAYS, CUSTOM};
+        let keys = [OVERLAY_KEY, OVERLAYS, CUSTOM];
+        let mut count = keys.len();
+        let rows = loop {
+            if !current() { return None }
+            match self.effective(who, &keys[..count]).await {
+                Ok(rows) => break rows,
+                Err(err) if count > 1 && matches!(err.status(), Some(400 | 404 | 422)) => count -= 1,
+                Err(_) => return None,
+            }
+        };
+        if !current() { return None }
+        let row = &rows[OVERLAY_KEY];
+        let explicit = (row["source"] == "profile").then(|| row["value"].as_bool()).flatten();
+        if !editing && explicit == Some(false) { return Some((rows, Value::Null)) }
+        let mut config = self.client().get(who, settings::OVERLAY_CONFIG).await.unwrap_or_default();
+        // Silo wraps the administrator document as JSON text, unlike profile values.
+        if let Some(raw) = config["defaults"].as_str() {
+            if let Ok(doc) = serde_json::from_str::<Value>(raw) { config["defaults"] = doc; }
+        }
+        if explicit.is_none() && !config["enabled"].is_boolean() { return None }
+        Some((rows, config))
     }
 }

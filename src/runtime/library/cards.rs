@@ -115,6 +115,8 @@ pub(crate) fn catalog_card(row: &Value) -> Value {
         "Genres":list(&row["genres"]).iter().filter_map(Value::as_str).collect::<Vec<_>>(),
         "NotInterested":state["not_interested"].as_bool(),
         "Resolution":row["overlay_summary"]["resolution"].as_str(),
+        "OverlaySummary":row["overlay_summary"].as_object(),
+        "CustomOverlays":row["custom_overlays"].as_array(),
         "ProductionYear":row["year"].as_f64().filter(|&n| n != 0.0)
             .or_else(|| row["release_year"].as_f64()).map(number),
         "ReleaseDate":nonempty(&row["release_date"]).or_else(|| row["first_air_date"].as_str()),
@@ -129,6 +131,13 @@ pub(crate) fn catalog_card(row: &Value) -> Value {
         ("logo_url", "LogoUrl"),
     ] {
         if let Some(s) = row[from].as_str() { card[to] = s.into(); }
+    }
+    if kind == "series" || (kind == "season" && row["is_specials"] != true
+        && row["season_number"].as_u64().is_some_and(|n| n > 0)) {
+        let fraction = &row["availability"];
+        if let (Some(have), Some(total)) = (fraction["have"].as_u64(), fraction["total"].as_u64()) {
+            if total > 0 && have <= total { card["Availability"] = format!("{have}/{total}").into(); }
+        }
     }
     let index = if kind == "season" { "season_number" } else { "episode_number" };
     for (from, to) in [

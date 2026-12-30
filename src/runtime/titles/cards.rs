@@ -133,6 +133,7 @@ fn resolution_badge(value: &Value) -> Option<&'static str> {
 }
 
 mod badges;
+mod overlays;
 #[cfg(test)]
 mod badge_tests;
 
@@ -278,11 +279,8 @@ impl Cards {
             "id":id, "open":leads(item), "hold":hold, "title":item["Name"], "meta":meta(item, !wide),
             "image":image, "progress":progress, "watched":item["UserData"]["Played"] == true, "hero":hero
         });
-        if title {
-            if let Some(label) = resolution_badge(&item["Resolution"]) {
-                self.badges.wanted = true;
-                if self.badges.enabled { card["mediaBadge"] = label.into(); }
-            }
+        if title || item["Type"] == "Season" {
+            if let Some(badges) = self.badges.project(item) { card["mediaBadge"] = badges; }
         }
         card
     }

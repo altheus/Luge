@@ -61,7 +61,7 @@ impl Editor {
     }
 
     pub(super) fn load(&self) {
-        self.state.borrow_mut().badges = false;
+        self.state.borrow_mut().overlay_config = None;
         let before = self.state.borrow().writes.clone();
         self.spawn(move |e| async move {
             if !e.visible() { return }
@@ -112,10 +112,21 @@ impl Editor {
                 }
             }
             if e.state.borrow().has(api::OVERLAY_KEY) {
-                let page = e.clone();
-                e.ui.read_card_badges(&e.who, true, move |enabled| {
+                e.spawn(move |page| async move {
+                    let Some((rows, config)) = page.ui.badge_preferences(&page.who,
+                        &|| page.visible(), true).await else { return };
                     if !page.visible() { return }
-                    page.state.borrow_mut().badges = enabled;
+                    let mut s = page.state.borrow_mut();
+                    for key in [api::OVERLAY_KEY, api::OVERLAYS, api::CUSTOM] {
+                        if !s.unchanged(key, &before) || !s.remote(key) { continue }
+                        let row = &rows[key];
+                        if row.get("value").is_some() {
+                            s.values[key] = if row["source"] == "profile" { row["value"].clone() }
+                                else { Value::Null };
+                        }
+                    }
+                    s.overlay_config = Some(config);
+                    drop(s);
                     page.draw();
                 });
             }

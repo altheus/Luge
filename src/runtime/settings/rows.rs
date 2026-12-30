@@ -110,6 +110,7 @@ impl Editor {
             Group::new("Accessibility", vec![Row::toggle("reduce-motion", "Reduce Motion", reduced,
                 Action::Local("reduce-motion", json!(!reduced)))]),
             Group::new("Title Pages", titles),
+            Group::new("Poster Badges", s.badge_rows()),
             Group::new("Spoilers", spoilers),
         ]
     }

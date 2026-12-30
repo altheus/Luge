@@ -195,7 +195,7 @@ fn discovery_projects_the_native_sections_only_after_required_reads() {
         } else { f.answer(id, 200, json!({"items":[]})); }
     }
     let doc = page(&app);
-    assert!(!app.state.borrow().badges);
+    assert_eq!(app.state.borrow().overlay_config.as_ref().unwrap()["enabled"], false);
     assert_eq!(doc["who"]["under"], "Administrator");
     assert_eq!(list(&doc["sections"]).iter().map(|one| text(&one["id"])).collect::<Vec<_>>(),
         ["general","appearance","playback","subtitles","account","support","advanced"]);
@@ -339,6 +339,8 @@ fn poster_badges_wait_for_one_read_then_repaint_current_home_once() {
     assert_eq!(reads.len(), 1);
     seed("Latest");
     f.answer(reads[0], 200, json!({"items":[{"key":api::OVERLAY_KEY,"source":"profile","value":true}]}));
+    let config = fetch(&mut f, "GET", api::OVERLAY_CONFIG).0;
+    f.answer(config, 200, json!({"enabled":false}));
     let painted = frames();
     assert_eq!(painted.len(), 1);
     assert_eq!(painted[0][0]["title"], "Latest");
@@ -409,4 +411,51 @@ fn metadata_without_ai_saves_profile_language_and_preserves_other_exceptions() {
     choose(&app, "Original Language");
     let (_, body) = fetch(&mut f, "PUT", "/settings/values/catalog.metadata_language_overrides?scope=profile&");
     assert_eq!(body, json!({"value":{"it":"zh-Hant","de":"x-silo-original"}}));
+}
+
+#[test]
+fn badge_editor_preserves_unrendered_keys_and_rolls_back_rejected_changes() {
+    let (mut f, app, _) = ready();
+    let original = json!({"version":2,"preset":"band","order":["hdr","resolution"],
+        "style":{"shadow":true},"items":{"resolution":{"enabled":true,"position":"bottom-left"},
+        "studio":{"enabled":false,"position":"right-edge"}}});
+    {
+        let mut s = app.state.borrow_mut();
+        s.overlay_config = Some(json!({"enabled":true,"defaults":original}));
+        s.values[api::OVERLAY_KEY] = Value::Null;
+        s.values[api::OVERLAYS] = Value::Null;
+    }
+    app.editor().unwrap().draw();
+    assert_eq!(row(&page(&app),api::OVERLAY_KEY)["on"], true);
+    ok(&app,api::OVERLAYS);
+    choose(&app,"Resolution");
+    let (id, body) = fetch(&mut f, "PUT", "/settings/values/ui.card_overlays?scope=profile&");
+    let mut expected = original;
+    expected["items"]["resolution"]["enabled"] = false.into();
+    assert_eq!(body, json!({"value":expected}));
+    f.answer(id, 403, json!({}));
+    assert!(app.state.borrow().values[api::OVERLAYS].is_null());
+    ok(&app,api::OVERLAY_KEY);
+    let (id, body) = fetch(&mut f, "PUT", "/settings/values/ui.card_overlays_enabled?scope=profile&");
+    assert_eq!(body,json!({"value":false}));
+    f.answer(id,204,Value::Null);
+    assert_eq!(row(&page(&app),api::OVERLAY_KEY)["on"],false);
+}
+
+#[test]
+fn badge_config_decodes_admin_json_and_prefers_saved_profile_items() {
+    let (mut f, app, _) = ready();
+    let who = app.ui.session().unwrap();
+    for profile in [false,true] {
+        app.ui.read_card_badges(&who,true,|_| {});
+        let id = fetch(&mut f,"GET","/settings/values/effective?keys=ui.card_overlays_enabled&keys=ui.card_overlays").0;
+        f.answer(id,200,json!({"items":[{"key":api::OVERLAYS,"source":if profile {"profile"} else {"default"},
+            "value":{"items":{"hdr":{"enabled":false}}}}]}));
+        let config = fetch(&mut f,"GET",api::OVERLAY_CONFIG).0;
+        let defaults = json!({"items":{"resolution":{"enabled":false},"hdr":{"enabled":true}}});
+        f.answer(config,200,json!({"enabled":true,"defaults":defaults.to_string()}));
+        let item = json!({"Id":"m","Type":"Movie","Resolution":"2160p","OverlaySummary":{"hdr":"HDR10"}});
+        let card = app.ui.cards(&who).unwrap().borrow_mut().card(&item,false,false).unwrap();
+        assert_eq!(card["mediaBadge"], if profile {"4K"} else {"HDR10"});
+    }
 }
