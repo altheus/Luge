@@ -460,7 +460,7 @@ fn rc2_enabler_refresh_does_not_repeat_a_stale_receiver_claim() {
     use plx_os::tv::receiver::{self, Link, Output, Status};
     let (mut f, app, _) = ready();
     let before = Status { link: Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8 },
-        device: true, checking: false };
+        device: true, checking: false, dts_core: false };
     let previous = receiver::request();
     receiver::publish(before,previous);
     app.editor().unwrap().draw();
@@ -473,7 +473,7 @@ fn rc2_enabler_refresh_does_not_repeat_a_stale_receiver_claim() {
     assert_eq!(row(&detail,"receiver-output")["value"],"Checking…");
     receiver::publish(before,previous);
     assert!(receiver::menu_status().checking);
-    let after = Status { link: Link { true_hd: 0, dts_hd: 0, ..before.link }, device: false, checking: false };
+    let after = Status { link: Link { true_hd: 0, dts_hd: 0, ..before.link }, device: false, checking: false, dts_core: false };
     receiver::publish(after,receiver::request());
     let (id, work) = f.io.take().unwrap();
     assert!(matches!(work,Work::Timer(_)));

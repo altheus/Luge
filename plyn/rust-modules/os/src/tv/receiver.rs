@@ -87,6 +87,8 @@ pub struct Status {
     pub link: Link,
     pub device: bool,
     pub checking: bool,
+    /// Legacy 48 kHz core carrier admission from the current sound watch.
+    pub dts_core: bool,
 }
 
 /// Take a new sample at local Play. A short follow-up is useful only
@@ -102,7 +104,7 @@ fn inspect_with(read_link: impl Fn() -> Link, settle: impl Fn(), access: impl Fn
         settle();
         link = read_link();
     }
-    Status { link, device: link.ready() && access(), checking: false }
+    Status { link, device: link.ready() && access(), checking: false, dts_core: false }
 }
 
 // Only a sample started after the most recent request can answer Settings.
@@ -145,7 +147,7 @@ mod tests {
     #[test]
     fn a_fresh_load_requires_unchanged_channel_limits_and_digital_mode() {
         let receiver = Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8 };
-        let live = Status { link: receiver, device: true, checking: false };
+        let live = Status { link: receiver, device: true, checking: false, dts_core: false };
         assert!(matches_load(live,receiver,live));
         for link in [Link { dts_hd: 6, ..receiver }, Link { pass_through: false, ..receiver },
             Link { true_hd: 0, ..receiver }, Link::default()] {
@@ -167,7 +169,7 @@ mod tests {
                 count.set(count.get()+1);
                 if count.get()==1 { first } else { ready }
             }, || {}, || false);
-            assert_eq!(measured,Status {link:ready, device:false, checking:false});
+            assert_eq!(measured,Status {link:ready, device:false, checking:false,dts_core:false});
             assert_eq!(count.get(),2);
         }
         assert!(inspect_with(|| ready, || panic!("already ready"), || true).device);

@@ -11,7 +11,7 @@ fn names(set: Formats) -> String {
         let n = set.get(id)?;
         let name = match id {
             Pcm => "PCM", Aac => "AAC", Flac => "FLAC", Alac => "ALAC", Opus => "Opus",
-            Dd => "DD", Ddp => "DD+", Mat => "MAT / TrueHD", Dts => "DTS", DtsHd => "DTS-HD",
+            Dd => "DD", Ddp => "DD+", Mat => "MAT", TrueHd => "TrueHD", Dts => "DTS", DtsHd => "DTS-HD",
             DtsX => "DTS:X", Atmos => "Atmos",
         };
         Some(if n > 0 { format!("{name} {n} ch") } else { name.into() })
@@ -107,6 +107,13 @@ fn parts(caps: &Caps, table: Formats, now: Status, mode: &str, report: Option<Re
         else if caps.app_decodes_lossy_track("dts",6,48_000,true) { "Decode to stereo" }
         else { "Requires another track" };
     let extensions = if dts_native { "Use DTS core" } else { core };
+    let core = if matches!(mode,"dts" | "dts_truehd") {
+        format!("Ask before decoding\nAfter consent · {core}")
+    } else if mode == "auto" && !guarded && !status.checking && status.dts_core {
+        format!("Pass through at 48 kHz · Fallback · {core}")
+    } else if mode == "auto" && !guarded && !status.checking && matches!(status.link.output,Output::Optical|Output::Arc|Output::Unknown) {
+        format!("Passthrough unconfirmed · {core}")
+    } else { core.to_string() };
     let truehd = if caps.app_decodes_lossy_track("truehd",8,48_000,true) { "Decode to stereo" }
         else { "Requires another track" };
     let mut groups = Vec::new();
@@ -158,7 +165,7 @@ fn parts(caps: &Caps, table: Formats, now: Status, mode: &str, report: Option<Re
         "Luge preference · {}\nLuge eARC access · {access}\nDTS Enabler · {restoration}\nFactory declarations · Unknown\nExternal overrides · Unknown{restriction}",
         preference(mode)));
     section("At Play".into(),
-        "Luge checks the output and the selected track again. Auto can choose another compatible track before stereo decoding. DTS-HD needs a 48, 96 or 192 kHz stream. On older TVs a 48 kHz DTS core may also pass through in Auto.\nChannel limits describe the signal. Speaker layout depends on your equipment.".into());
+        "Luge checks the output and the selected track again. Auto can choose another compatible track before stereo decoding. DTS-HD needs a 48, 96 or 192 kHz stream. Channel limits describe the signal. Speaker layout depends on your equipment.".into());
     groups
 }
 
@@ -181,8 +188,15 @@ struct Change {
 
 #[cfg(any(test, feature = "tv"))]
 impl Change {
-    fn reconcile(&mut self, status: Status, report: Option<Report>, refresh: impl FnOnce()) -> Status {
+    fn reconcile(&mut self, status: Status, report: Option<Report>, failed: bool, refresh: impl FnOnce()) -> Status {
         if status.checking { return status }
+        // No reply is not the same as a pending first reading. Retire
+        // access until a fresh report agrees with the sound watch.
+        if failed {
+            if self.disputed.is_none() { refresh(); }
+            self.disputed = Some(receiver::Link::default());
+            return Status::default()
+        }
         if let Some(sample) = report {
             if sample.link == status.link {
                 self.disputed = None;
@@ -204,6 +218,7 @@ impl Change {
 struct Live {
     waiting: Option<std::sync::mpsc::Receiver<Option<Report>>>,
     observed: Option<Report>,
+    failed: bool,
     began: Option<std::time::Instant>,
     basis: Option<(u32,Status)>,
 }
@@ -223,11 +238,15 @@ impl Live {
             if time >= Duration::from_millis(1600) {
                 self.waiting = None;
                 self.observed = None;
+                self.failed = true;
             } else {
                 match rx.try_recv() {
-                    Ok(value) => { self.observed = value; self.waiting = None; }
-                    Err(TryRecvError::Disconnected) => { self.observed = None; self.waiting = None; }
                     Err(TryRecvError::Empty) => (),
+                    reply => {
+                        self.observed = reply.ok().flatten();
+                        self.failed = self.observed.is_none();
+                        self.waiting = None;
+                    }
                 }
             }
         }
@@ -236,10 +255,11 @@ impl Live {
             // discard it if a suspended UI skipped the whole sampling window.
             if self.began.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(4)) {
                 self.observed = None;
+                self.failed = true;
             }
             self.began = Some(now);
             self.waiting = start();
-            if self.waiting.is_none() { self.observed = None; }
+            if self.waiting.is_none() { self.observed = None; self.failed = true; }
         }
         self.observed
     }
@@ -256,7 +276,7 @@ impl Sampling {
             Some(recv)
         });
         let effective = if mode == "off" { status }
-            else { self.change.reconcile(status,observed,receiver::refresh) };
+            else { self.change.reconcile(status,observed,self.live.failed,receiver::refresh) };
         (effective,observed)
     }
 
@@ -305,7 +325,7 @@ mod tests {
 
     fn known() -> Status {
         Status { link: Link { output:Output::Earc,pass_through:true,dts_hd:6,true_hd:8 },
-            device:true,checking:false }
+            device:true,checking:false,dts_core:false }
     }
 
     fn details(s: Status, mode: &str, sampled: Option<Report>) -> String {
@@ -440,16 +460,111 @@ mod tests {
         let changed=Some(Report {link,..Report::default()});
         let mut gate=Change::default();
         let never=|| panic!("repeated request");
-        assert_eq!(gate.reconcile(s,same,never),s);
+        assert_eq!(gate.reconcile(s,same,false,never),s);
         let mut called=false;
-        assert!(gate.reconcile(s,changed,|| called=true).checking);
+        assert!(gate.reconcile(s,changed,false,|| called=true).checking);
         assert!(called);
-        assert!(!gate.reconcile(s,None,never).device);
-        assert!(!gate.reconcile(s,changed,never).device);
+        assert!(!gate.reconcile(s,None,false,never).device);
+        assert!(!gate.reconcile(s,changed,false,never).device);
         let fresh=Status {link,..s};
-        assert_eq!(gate.reconcile(fresh,changed,never),fresh);
-        assert_eq!(gate.reconcile(fresh,None,never),fresh);
-        assert!(!gate.reconcile(s,Some(Report::default()),never).device);
-        assert!(!gate.reconcile(s,None,never).device);
+        assert_eq!(gate.reconcile(fresh,changed,false,never),fresh);
+        assert_eq!(gate.reconcile(fresh,None,false,never),fresh);
+        assert!(!gate.reconcile(s,Some(Report::default()),false,never).device);
+        assert!(!gate.reconcile(s,None,false,never).device);
+    }
+
+    #[test]
+    fn plain_dts_in_either_force_mode_requires_consent_before_any_decode() {
+        for mode in ["dts","dts_truehd"] {
+            for s in [known(),Status::default()] {
+                let body=details(s,mode,None);
+                assert!(body.contains("DTS core · Ask before decoding"),"{body}");
+                assert!(body.contains("After consent"),"{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn core_carrier_requires_a_current_admission_and_an_eligible_track() {
+        let s=Status {link:Link{output:Output::Optical,..Link::default()},dts_core:true,..Status::default()};
+        let body=details(s,"auto",None);
+        assert!(body.contains("DTS core · Pass through at 48 kHz"),"{body}");
+        assert!(body.contains("Fallback · Decode to stereo"),"{body}");
+        assert!(!body.contains("DTS-HD MA · Pass through"));
+        assert!(!body.contains("DTS:X · Carrier eligible"));
+        for mode in ["off","dts","dts_truehd"] {
+            assert!(!details(s,mode,None).contains("DTS core · Pass through"));
+        }
+        let no=details(Status{dts_core:false,..s},"auto",None);
+        assert!(no.contains("DTS core · Passthrough unconfirmed"),"{no}");
+        assert!(!details(Status{checking:true,..s},"auto",None).contains("DTS core · Pass through"));
+        let confirmed=Some(Report {link:s.link,..Report::default()});
+        let arc=Status{link:Link{output:Output::Arc,..s.link},..s};
+        assert!(details(arc,"auto",None).contains("DTS core · Pass through at 48 kHz"));
+        assert!(!details(arc,"auto",confirmed).contains("DTS core · Pass through"));
+    }
+
+    #[test]
+    fn mat_says_nothing_about_truehd_width_or_its_carrier() {
+        for (explicit,text,admitted) in [(json!(6),"MAT 8 ch, TrueHD 6 ch",true),
+            (json!("8"),"MAT 8 ch, TrueHD\n",false),(json!(null),"MAT 8 ch\n",false)] {
+            let r=receiver::declarations::collect(&Default::default(),|uri,_| {
+                if uri.ends_with("/getSystemSettings") {
+                    return json!({"returnValue":true,"settings":{"soundOutput":"external_arc","soundOutputDigital":"passThrough"}})
+                }
+                if uri.ends_with("/getARCState") {
+                    let mut rows=vec![json!({"audioCodingType":"MAT2PCM","maxChannelNumber":8})];
+                    if !explicit.is_null() { rows.push(json!({"audioCodingType":"TrueHD","maxChannelNumber":explicit})); }
+                    return json!({"returnValue":true,"arcActivation":"eARC","advancedEarcCapability":rows})
+                }
+                serde_json::Value::Null
+            });
+            let body=details(Status{link:r.link,..known()},"auto",Some(r));
+            assert!(body.contains(&format!("Receiver · {text}")),"{body}");
+            assert_eq!(body.contains("TrueHD · Pass through up to 6 channels"),admitted);
+            assert!(!body.contains("TrueHD 8 ch"));
+        }
+    }
+
+    #[test]
+    fn loss_of_evidence_revokes_the_sheet_until_a_confirmed_recovery() {
+        use std::{time::{Duration,Instant},sync::mpsc::sync_channel};
+        for fault in ["denied","detached","timeout","spawn","suspend"] {
+            let t=Instant::now();
+            let at=|ms| t+Duration::from_millis(ms);
+            let s=known();
+            let item=Some(Report{link:s.link,..Report::default()});
+            let mut gate=Change::default();
+            let mut live=Live::default();
+            let never=|| panic!("unexpected worker");
+            let (send,recv)=sync_channel(1);
+            live.sample(t,1,s,|| Some(recv));
+            send.send(item).unwrap();
+            let first=live.sample(at(100),1,s,never);
+            let initial=gate.reconcile(s,first,live.failed,||panic!("no change"));
+            assert!(details(initial,"auto",first).contains("eARC access · Available"));
+            let (send,recv)=sync_channel(1);
+            let start=if fault=="suspend" { 9000 } else { 3000 };
+            live.sample(at(start),1,s,|| (fault!="spawn").then_some(recv));
+            let mut seen=false;
+            let delay=match fault {
+                "denied"=>{ send.send(None).unwrap(); 100 },
+                "detached"=>{ drop(send); 100 },
+                "timeout"=>1601,
+                _=>100,
+            };
+            let next=live.sample(at(start+delay),1,s,never);
+            let withdrawn=gate.reconcile(s,next,live.failed,||seen=true);
+            let body=details(withdrawn,"auto",next);
+            assert!(!body.contains("· Pass through") && !body.contains("eARC access · Available"),"{fault} {body}");
+            assert!(seen);
+            let (send,recv)=sync_channel(1);
+            let pending=live.sample(at(start+2000),2,s,|| Some(recv));
+            assert!(!gate.reconcile(s,pending,live.failed,||panic!("one recheck")).device);
+            send.send(item).unwrap();
+            let fresh=live.sample(at(start+2200),2,s,never);
+            let recovered=gate.reconcile(s,fresh,live.failed,||panic!("already recovered"));
+            assert!(details(recovered,"auto",fresh).contains("eARC access · Available"));
+        }
     }
 }

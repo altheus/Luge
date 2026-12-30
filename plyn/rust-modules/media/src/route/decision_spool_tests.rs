@@ -1192,3 +1192,37 @@ fn quality_auto_excluded_roles_and_languages_cannot_be_substituted_on_fallback()
     assert_eq!(silo::audio_name(&movie,cur_audio_sid(&ps)).as_deref(),Some("a1"));
     assert_eq!(stream_pcm(&ps),Some(Ok(PcmFormat::STEREO_48K)));
 }
+
+#[test]
+fn report_core_and_force_match_the_gate_before_planning_with_or_without_a_sibling() {
+    let _serial = plx_base::testlock::serial();
+    for count in [1,2] {
+        let mut order = with("dts","");
+        order.audio[0].channels = 6;
+        order.audio.truncate(count);
+        assert_eq!(order.audio.len(),count);
+        {
+            let _room=Room::new("external_arc",READY);
+            for mode in [Passthrough::Dts,Passthrough::DtsTrueHd] {
+                let k=keeper(mode);
+                assert!(k.sound.admission.hbr);
+                assert_eq!(k.audio_start(&order,500),AudioStart::Unavailable);
+                assert!(!receiver::menu_status().dts_core);
+            }
+        }
+        let _room=Room::new("external_optical",READY);
+        let mut k=SoundKeeper { offer: || ReceiverOffer::DtsCore, read: || Link {
+            output:Output::Optical,..Link::default()
+        }, ..SoundKeeper::default() };
+        k.follow(Passthrough::Auto);
+        settle(&mut k);
+        assert!(k.sound.admission.dts_core);
+        assert!(receiver::menu_status().dts_core);
+        assert_eq!(k.audio_start(&order,500),AudioStart::Ready);
+        let ps=play_on(&k,Caps::assumed(),&order);
+        assert!(matches!(receiver_plan(&ps),ReceiverAudioPlan::DtsCore{..}));
+        k.follow(Passthrough::Off);
+        k.frame();
+        assert!(!receiver::menu_status().dts_core);
+    }
+}

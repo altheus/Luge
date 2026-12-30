@@ -356,6 +356,7 @@ impl SoundKeeper {
     pub fn frame(&mut self) {
         self.poll();
         let status = receiver::Status { link: self.sound.link, device: self.sound.hbr_ready,
+            dts_core: self.sound.admission.dts_core,
             checking: self.asked.is_some() || self.sound.pending_hbr.is_some() };
         if self.published != Some((status, self.request)) {
             self.published = Some((status, self.request));

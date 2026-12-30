@@ -5,12 +5,12 @@ use crate::tv::device::Hardware;
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Codec { Pcm, Aac, Flac, Alac, Opus, Dd, Ddp, Mat, Dts, DtsHd, DtsX, Atmos }
+pub enum Codec { Pcm, Aac, Flac, Alac, Opus, Dd, Ddp, Mat, TrueHd, Dts, DtsHd, DtsX, Atmos }
 
 impl Codec {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Pcm, Self::Aac, Self::Flac, Self::Alac, Self::Opus, Self::Dd, Self::Ddp,
-        Self::Mat, Self::Dts, Self::DtsHd, Self::DtsX, Self::Atmos,
+        Self::Mat, Self::TrueHd, Self::Dts, Self::DtsHd, Self::DtsX, Self::Atmos,
     ];
 
     fn parse(name: &str) -> Option<Self> {
@@ -23,7 +23,8 @@ impl Codec {
             "opus" => Self::Opus,
             "ac3" | "ac-3" | "dd" | "dolby digital" => Self::Dd,
             "eac3" | "e-ac-3" | "e-ac3" | "dd+" | "ddp" | "dolby digital plus" => Self::Ddp,
-            "mat" | "mat2pcm" | "mlp" | "truehd" | "dolby truehd" => Self::Mat,
+            "mat" | "mat2pcm" | "mlp" => Self::Mat,
+            "truehd" | "dolby truehd" => Self::TrueHd,
             "dts" => Self::Dts,
             "dts-hd" | "dtsh" | "dtshd" | "dts-hd ma" | "dtshdma" | "dts_hd_ma" => Self::DtsHd,
             "dtsx" | "dts:x" | "dtsx_p1" | "dts_x_p1" | "dts:x_p1" | "dtsxp1" => Self::DtsX,
@@ -216,6 +217,7 @@ mod tests {
         assert_eq!(s.receiver.get(Dd),Some(6));
         assert_eq!(s.receiver.get(Ddp),Some(8));
         assert_eq!(s.receiver.get(Mat),Some(8));
+        assert_eq!(s.receiver.get(TrueHd),Some(0));
         assert_eq!(s.receiver.get(DtsHd),Some(8));
         assert_eq!(s.receiver.get(DtsX),None);
         assert_eq!(s.receiver.get(Atmos),None);
@@ -234,7 +236,8 @@ mod tests {
         assert_eq!(sample(reply.clone(),Value::Null,"TEST",false).receiver,Formats::default());
         reply["arcActivation"]="eARC".into();
         let state=sample(reply.clone(),Value::Null,"TEST",false);
-        for id in [Ddp,DtsX,Mat,Atmos,DtsHd] {
+        assert_eq!(state.receiver.get(Mat),None);
+        for id in [Ddp,DtsX,TrueHd,Atmos,DtsHd] {
             assert_eq!(state.receiver.get(id),Some(0));
         }
         assert!(!state.link.ready());
@@ -248,6 +251,9 @@ mod tests {
         let one=port(1,"29 09 07 07 15 07 01 5f 04 02");
         let two=port(2,"09:07:07,5d:04:00");
         let result=|rows:Value|sample(Value::Null,rows,"TEST",false).inputs;
+        let family=result(json!([port(1,"67 04 00")]));
+        assert_eq!(family.get(Mat),Some(8));
+        assert_eq!(family.get(TrueHd),None);
         let shared=result(json!([one,two]));
         assert_eq!(shared.get(Pcm),Some(2));
         assert_eq!(shared.get(DtsHd),Some(0));
