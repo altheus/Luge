@@ -65,27 +65,37 @@ impl Reading {
 /// A rolling window of positive display callbacks. Retain the supplied frame
 /// sums at the two endpoints, never substitute callback counts for frames.
 #[derive(Default)]
-pub(super) struct Window(std::collections::VecDeque<VideoSignal>);
+pub(super) struct Window {
+    // At most one anchor per half second, plus the endpoint at or before
+    // the four-second cutoff. Busy redraws can be much faster than polling.
+    anchors: std::collections::VecDeque<VideoSignal>,
+    previous: Option<VideoSignal>,
+}
 
 impl Window {
     pub(super) fn observe(&mut self, f: VideoSignal, now: Instant) -> Option<Reading> {
         if !f.bound || f.shown == 0 || !recent(now, f.last) {
-            self.0.clear();
+            self.anchors.clear();
+            self.previous = None;
             return None;
         }
         let last = f.last?;
-        if self.0.back().is_some_and(|p| {
+        if self.previous.as_ref().is_some_and(|p| {
             key(*p) != key(f) || f.shown < p.shown || f.batches < p.batches ||
                 !recent(last, p.last)
         }) {
-            self.0.clear();
+            self.anchors.clear();
         }
-        if self.0.back().is_none_or(|p| p.last != f.last) { self.0.push_back(f); }
-        while self.0.len() > 16 || self.0.get(1).and_then(|v| v.last)
+        self.previous = Some(f);
+        if self.anchors.back().and_then(|v| v.last)
+            .is_none_or(|t| last.saturating_duration_since(t) >= Duration::from_millis(500)) {
+            self.anchors.push_back(f);
+        }
+        while self.anchors.get(1).and_then(|v| v.last)
             .is_some_and(|t| last.saturating_duration_since(t) >= SAMPLE) {
-            self.0.pop_front();
+            self.anchors.pop_front();
         }
-        let first = self.0.front()?;
+        let first = self.anchors.front()?;
         let interval = last.checked_duration_since(first.last?)?;
         let frames = f.shown.checked_sub(first.shown)?;
         let batches = f.batches.checked_sub(first.batches)?;
@@ -193,8 +203,11 @@ impl Panel {
     }
 
     pub(super) fn rows(&mut self, about: Option<&About>, v: Option<VideoSignal>, d: &Diag) -> Vec<Vec<Row>> {
+        self.rows_at(about, v, d, Instant::now())
+    }
+
+    fn rows_at(&mut self, about: Option<&About>, v: Option<VideoSignal>, d: &Diag, now: Instant) -> Vec<Vec<Row>> {
         self.dirty = false;
-        let now = Instant::now();
         let src = about.and_then(|a| a.words.signal);
         let label = |v: Option<&'static str>| v.unwrap_or(UNKNOWN).to_owned();
         let delivery = src.map(|s| match s.delivery {
@@ -251,6 +264,61 @@ mod tests {
     use plx_playback_contract::feed::SignalBusy;
 
     #[test]
+    fn video_signal_frequent_busy_redraws_preserve_four_seconds_of_displayed_frames() {
+        let start = Instant::now();
+        let mut panel = Panel::default();
+        let d = Diag::default();
+        let displayed = |panel: &mut Panel, snapshot, t| {
+            let frame = panel.observe(snapshot, Some(1000), false);
+            assert!(panel.dirty());
+            let rows = panel.rows_at(None, frame, &d, t);
+            assert!(!panel.dirty());
+            rows.into_iter().flatten().find(|row| row.0 == "Displayed").unwrap().1
+        };
+        panel.polled = Some(start);
+        for i in 0..=30 {
+            let t = start + Duration::from_millis(i * 200);
+            let f = VideoSignal { bound: true, epoch: 1, revision: 1, last: Some(t),
+                shown: 5 * (i + 1), batches: i + 1, ..VideoSignal::default() };
+            if i > 0 {
+                assert_eq!(displayed(&mut panel, Err(SignalBusy), t), UNKNOWN);
+            }
+            let rate = displayed(&mut panel, Ok(Some(f)), t);
+            if i < 20 {
+                assert_eq!(rate, UNKNOWN);
+            } else {
+                assert!(rate.starts_with("~25.000 fps"), "frame batch {i}: {rate}");
+            }
+            assert_eq!(panel.polled, Some(start));
+        }
+    }
+
+    #[test]
+    fn video_signal_baselines_are_bounded_and_gaps_use_the_latest_observation() {
+        let start = Instant::now();
+        let mut window = Window::default();
+        let mut f = VideoSignal { bound: true, epoch: 1, revision: 1, ..VideoSignal::default() };
+        for ms in 0..=10_400 {
+            let at = start + Duration::from_millis(ms);
+            f.last = Some(at);
+            f.shown += 1;
+            f.batches += 1;
+            let rate = window.observe(f, at);
+            assert!(window.anchors.len() <= 9);
+            assert_eq!(rate.is_some(), ms >= 4000);
+        }
+        // The last anchor is 2.8 s old, but the latest observation is only 2.4 s old.
+        for (ms, live) in [(12_800, true), (15_301, false)] {
+            let at = start + Duration::from_millis(ms);
+            f.last = Some(at);
+            f.shown += 1;
+            f.batches += 1;
+            assert_eq!(window.observe(f, at).is_some(), live);
+        }
+        assert_eq!(window.anchors.len(), 1);
+    }
+
+    #[test]
     fn video_signal_contention_keeps_the_window_but_cannot_extend_a_stale_sample() {
         let start = Instant::now();
         let mut panel = Panel::default();
@@ -274,7 +342,7 @@ mod tests {
         }
         f.revision += 1;
         panel.observe(Ok(Some(f)), Some(1000), false);
-        assert!(panel.window.0.is_empty() && panel.sample.is_none());
+        assert!(panel.window.anchors.is_empty() && panel.window.previous.is_none() && panel.sample.is_none());
         assert_eq!(panel.polled, Some(start));
         panel.observe(Err(SignalBusy), Some(1000), true);
         assert!(panel.feed.is_none());
