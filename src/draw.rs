@@ -387,6 +387,51 @@ pub fn card(ui: &mut Ui, slot: Spot, card: &crate::view::Card, x: f32, top: f32,
     put(&cut(&card.title, w, face(27, 600)), x, top + h + 21.0, face(27, 600), white(if on { 1.0 } else { 0.78 }));
     put(&cut(&card.meta, w, face(24, 400)), x, top + h + 55.0, face(24, 400), white(0.7));
 }
+
+// Each mark is 32 px tall with a 4 px gap. Prefer a full label on the
+// next row to abbreviating it alongside the check or an opposite badge.
+fn badge_row(slot: usize, first: usize, w: f32, h: f32, natural: f32,
+    used: &[(f32, f32, f32)]) -> Option<(usize, f32, f32)> {
+    let right = matches!(slot, 2 | 4);
+    let mut fallback = None;
+    let limit = if slot >= 3 { 4 } else { 3 };
+    for row in first..limit {
+        let top = match slot {
+            0 => 8.0 + row as f32 * 36.0,
+            1 | 2 => h - 44.0 - row as f32 * 36.0,
+            _ => (h / 2.0).round() - 16.0 + [0.0, -36.0, 36.0, -72.0][row],
+        };
+        if top < 8.0 || top + 44.0 > h { continue }
+        let mut room = w - 16.0;
+        for &(x, y, width) in used {
+            if (top - y).abs() < 36.0 {
+                room = room.min(if right { w - x - width - 12.0 } else { x - 12.0 });
+            }
+        }
+        if room >= natural { return Some((row, top, room)) }
+        if room >= 42.0 && fallback.is_none_or(|(_, _, best)| room > best) {
+            fallback = Some((row, top, room));
+        }
+    }
+    fallback
+}
+
+#[test]
+fn ranked_badges_wrap_around_audio_and_preserve_the_watched_corner() {
+    // At 176 px, Atmos and #7 Chart cannot share the bottom line in either order.
+    let audio = (83.0, 220.0, 85.0);
+    let chart = (8.0, 220.0, 108.0);
+    assert_eq!(badge_row(1, 0, 176., 264., 108., &[audio]), Some((1, 184., 160.)));
+    assert_eq!(badge_row(2, 0, 176., 264., 85., &[chart]), Some((1, 184., 160.)));
+    assert_eq!(badge_row(1, 0, 176., 264., 68., &[audio]), Some((0, 220., 71.)));
+    let check = (140., 8., 28.);
+    assert_eq!(badge_row(0, 0, 176., 264., 145., &[check]), Some((1, 44., 160.)));
+    assert_eq!(badge_row(0, 2, 176., 264., 54., &[check]), Some((2, 80., 160.)));
+    assert_eq!(badge_row(0, 0, 176., 60., 145., &[check]), Some((0, 8., 128.)));
+    assert_eq!(badge_row(1, 0, 176., 60., 108., &[(83., 16., 85.)]), Some((0, 16., 71.)));
+    assert_eq!(badge_row(1, 0, 176., 60., 108., &[(8., 16., 130.)]), None);
+}
+
 // Lay out in rank order. Keep the watched corner and progress bar clear
 // even when opposite edges or centred rails compete for a narrow poster.
 fn poster_badges(badges: &crate::view::MediaBadges, x: f32, y: f32, w: f32, h: f32, watched: bool) {
@@ -400,23 +445,15 @@ fn poster_badges(badges: &crate::view::MediaBadges, x: f32, y: f32, w: f32, h: f
         let slot = match position {
             "bottom-left" => 1, "bottom-right" => 2, "left-edge" => 3, "right-edge" => 4, _ => 0,
         };
-        let row = counts[slot];
-        if row >= if slot >= 3 { 4 } else { 3 } { return }
-        let top = match slot {
-            0 => 8.0 + row as f32 * 36.0,
-            1 | 2 => h - 44.0 - row as f32 * 36.0,
-            _ => (h / 2.0).round() - 16.0 + [0.0, -36.0, 36.0, -72.0][row],
-        };
-        if top < 8.0 || top + 44.0 > h { return }
-        let available = if watched && top < 40.0 { w - 64.0 } else { w - 32.0 };
-        if available < 26.0 { return }
-        let label = cut(label, available, font);
+        if label.is_empty() { return }
+        let natural = wide(label, font).ceil() + 16.0;
+        let Some((row, top, room)) = badge_row(slot, counts[slot], w, h, natural, &used) else { return };
+        let label = cut(label, room - 16.0, font);
         let width = wide(&label, font).ceil() + 16.0;
+        if width > room { return }
         let left = if matches!(slot, 2 | 4) { w - width - 8.0 } else { 8.0 };
-        if label.is_empty() || used.iter().any(|&(a, b, span): &(f32, f32, f32)|
-            (top - b).abs() < 36.0 && left < a + span + 4.0 && a < left + width + 4.0) { return }
         used.push((left, top, width));
-        counts[slot] += 1;
+        counts[slot] = row + 1;
         fill(x + left, y + top, width, 32.0, 6.0, faint(rgb(8, 9, 10), 0.90));
         put(&label, x + left + 8.0, y + top + 3.0, font, TEXT);
     };

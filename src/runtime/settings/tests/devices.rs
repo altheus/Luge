@@ -217,3 +217,30 @@ fn borrowed_or_unverified_viewers_cannot_manage_devices_and_cursors_stay_private
     assert!(f.io.take().is_none());
     assert_eq!(page(&app)["over"]["title"],"Devices unavailable");
 }
+
+#[test]
+fn matching_long_names_keep_sign_in_times_visible_before_selection() {
+    let (mut f, app, _) = ready();
+    let name = "Upstairs West Wing Family Room Television by the North Window near the kitchen in the guest apartment on floor 3";
+    let mut body = sessions();
+    body["items"] = json!([
+        {"id":"private-first","current":false,"device_name":name,"created_at":"2026-12-29T12:30:25+01:00"},
+        {"id":"private-second","current":false,"device_name":name,"created_at":"2026-12-29T11:30:01Z"}
+    ]);
+    ok(&app, SIGNED);
+    answer_list(&mut f, SIGNED, body, true);
+    let doc = page(&app);
+    let lines = &doc["over"]["lines"];
+    assert_eq!(lines[1]["label"], name);
+    assert_eq!(lines[2]["label"], name);
+    assert_eq!(lines[1]["detail"], "Signed in 2026-12-29 11:30:25 UTC · Sign out");
+    assert_eq!(lines[2]["detail"], "Signed in 2026-12-29 11:30:01 UTC · Sign out");
+    assert!(!doc["over"].to_string().contains("private-"));
+    pick(&app, 2);
+    let confirm = page(&app);
+    let words = text(&confirm["over"]["text"]);
+    assert!(words.contains(name) && words.contains("11:30:01 UTC") && !words.contains("11:30:25"));
+    pick(&app, 0);
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
+}

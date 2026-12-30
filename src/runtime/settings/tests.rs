@@ -460,3 +460,13 @@ fn badge_config_decodes_admin_json_and_prefers_saved_profile_items() {
         assert_eq!(card["mediaBadge"], if profile {"4K"} else {"HDR10"});
     }
 }
+
+#[test]
+fn language_exception_heading_keeps_the_source_language_first() {
+    let (_, app, _) = ready();
+    app.state.borrow_mut().values[EXCEPTIONS] = json!({});
+    app.editor().unwrap().draw();
+    ok(&app, EXCEPTIONS);
+    choose(&app, "German");
+    assert_eq!(page(&app)["over"]["title"], "German titles");
+}

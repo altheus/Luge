@@ -196,15 +196,7 @@ impl Editor {
                 let Some(id) = identifier(&item[if registry { "device_id" } else { "id" }]) else { continue };
                 if !seen.insert(id) { return Err(Error::invalid()) }
                 let here = item["device_id"] == local;
-                let mut label = display_name(item, registry);
-                // Distinguish identically named sign-ins without showing an address or ID.
-                if !registry {
-                    if let Ok(date) = time::OffsetDateTime::parse(text(&item["created_at"]),
-                        &time::format_description::well_known::Rfc3339) {
-                        let utc = date.to_offset(time::UtcOffset::UTC);
-                        label.push_str(&format!(" · {} {:02}:{:02} UTC", utc.date(), utc.hour(), utc.minute()));
-                    }
-                }
+                let name = display_name(item, registry);
                 if registry {
                     if here || item["is_current_device"] == true {
                         rows.push((Choice::new("This TV", Value::Null).detail("Manage in Settings"), false, Action::Close));
@@ -215,15 +207,22 @@ impl Editor {
                     if id == current_id { continue }
                     if item["current"] != false || here || text(&item["device_name"]).is_empty() { continue }
                 }
+                // The picker truncates long names. Keep the time on its own
+                // line and retain it in the full confirmation and recheck.
+                let (label, detail) = if registry {
+                    (name.clone(), format!("{} settings", item["changed_count"].as_u64().unwrap_or_default()))
+                } else if let Ok(date) = time::OffsetDateTime::parse(text(&item["created_at"]),
+                    &time::format_description::well_known::Rfc3339) {
+                    let utc = date.to_offset(time::UtcOffset::UTC);
+                    let when = format!("{} {:02}:{:02}:{:02} UTC", utc.date(), utc.hour(), utc.minute(), utc.second());
+                    (format!("{name} · {when}"), format!("Signed in {when} · Sign out"))
+                } else { (name.clone(), "Sign out".into()) };
                 let t = Rc::new(Target { kind, id:id.into(), label, cursor:cursor.into(),
                     custom:registry && !text(&item["custom_name"]).is_empty(),
                     rename:registry && info["supports_device_rename"] == true,
                     keyed:!registry && !item["device_key_id"].is_null() });
-                let detail = if registry {
-                    format!("{} settings", item["changed_count"].as_u64().unwrap_or_default())
-                } else { "Sign out".into() };
                 let action = if registry { Options(t.clone()) } else { Confirm(t.clone(), Change::End) };
-                rows.push(choice(&t.label, &detail, action));
+                rows.push(choice(&name, &detail, action));
                 targets.push(t);
             }
             if data["page"]["has_more"] == true {

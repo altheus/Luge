@@ -32,7 +32,7 @@ impl Editor {
                 else { next.insert(code.clone(), choice.value.clone()); }
                 rows.push((choice, selected, Action::Save(EXCEPTIONS, Value::Object(next))));
             }
-            format!("Metadata for {} titles", language::language_name(&code))
+            format!("{} titles", language::language_name(&code))
         } else {
             let mut codes: BTreeSet<_> = map.keys().cloned().collect();
             for choice in choices {
