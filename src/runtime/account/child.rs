@@ -22,6 +22,26 @@ pub(crate) fn pin_set(store: &Store) -> bool {
     store.get(PIN).is_some()
 }
 
+/// Only carry restrictions forward from an independently private location.
+/// The legacy account, phone approvals and destinations never enter Store.
+#[cfg(any(test, feature = "tv"))]
+pub(crate) fn retained_pin(bytes: &[u8]) -> Option<std::collections::BTreeMap<String, String>> {
+    #[derive(serde::Deserialize)]
+    struct Lock {
+        #[serde(rename = "silo-webos-child-pin-v1")]
+        pin: String,
+        #[serde(rename = "silo-webos-child-pin-tries-v1")]
+        tries: Option<String>,
+    }
+    let lock: Lock = serde_json::from_slice(bytes).ok()?;
+    // A readable older PIN remains a lock even if new PINs are created
+    // with different parameters. Use the same verifier as begin_check.
+    proof(&lock.pin)?;
+    let mut values = std::collections::BTreeMap::from([(PIN.into(), lock.pin)]);
+    if let Some(tries) = lock.tries { values.insert(TRIES.into(), tries); }
+    Some(values)
+}
+
 // An opaque snapshot distinguishes an absent PIN from any stored value.
 // Never put this in a page, a callback argument to native code or a log.
 #[derive(PartialEq, Eq)]

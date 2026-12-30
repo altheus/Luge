@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 const ASKERS: usize = 6;
 
+#[cfg(any(test, feature = "tv"))]
+mod unlock;
+
 enum In {
     Action(Action),
     Show(Open, usize, bool),
@@ -95,11 +98,29 @@ impl Core {
         let answers = tx.clone();
         let prompt = crate::prompt::Prompt::default();
         let shown = prompt.clone();
-        // The player may ask before the thread runs.
-        follow(store.get(SETTINGS).as_deref());
-        still(store.get(STILL).as_deref());
-        store.observe(preference);
-        std::thread::Builder::new().name("core".into()).stack_size(1 << 20).spawn(move || run(store, rx, answers, out, orders, shown)).expect("the core's thread");
+        // The player may ask before the thread runs. Only restore preferences
+        // after the active store and any required PIN check are ready.
+        #[cfg(any(test, feature = "tv"))]
+        let opening = store.opening.take();
+        #[cfg(any(test, feature = "tv"))]
+        if opening.is_none() { prepare(&mut store); }
+        #[cfg(not(any(test, feature = "tv")))]
+        prepare(&mut store);
+        std::thread::Builder::new().name("core".into()).stack_size(1 << 20).spawn(move || {
+            #[cfg(any(test, feature = "tv"))]
+            if let Some(opening) = opening {
+                let Some(unlocked) = unlock::open(opening, &out, &rx) else { return };
+                store = unlocked;
+                prepare(&mut store);
+                // Discard input queued for setup, including the first
+                // begin. The new driver receives one fresh begin.
+                while let Ok(event) = rx.try_recv() {
+                    if !matches!(event, In::Silo(_, _, true)) { OPEN.fetch_sub(1, SeqCst); }
+                }
+                enqueue(&answers, In::Action(Action::new("begin")));
+            }
+            run(store, rx, answers, out, orders, shown)
+        }).expect("the core's thread");
         Core { tx, prompt }
     }
     pub fn begin(&self) { self.action(Action::new("begin")); }
@@ -133,6 +154,12 @@ impl Core {
         };
         enqueue(&self.tx, In::Group(json!({"order":order, "name":name, "seconds":seconds})));
     }
+}
+
+fn prepare(store: &mut Store) {
+    follow(store.get(SETTINGS).as_deref());
+    still(store.get(STILL).as_deref());
+    store.observe(preference);
 }
 
 // Keep the bounded shutdown wait open while the reader stops.
@@ -286,6 +313,9 @@ impl Loop {
             self.driver.drain();
             // The refresh that just completed may be the sole working login.
             self.native.store.borrow_mut().save();
+            if self.native.store.borrow().fenced() { return }
+            #[cfg(any(test, feature = "tv"))]
+            if self.native.store.borrow().pin_required() { return }
             while let Some((id, work)) = self.driver.io.take() { self.schedule(id, work); }
             let film = self.native.films.borrow_mut().desk.out.pop_front();
             if let Some(output) = film {
@@ -339,10 +369,18 @@ impl Loop {
         }
     }
 
-    fn listen(&mut self, rx: Receiver<In>) {
+    fn listen(&mut self, rx: &Receiver<In>) {
         let mut busy = Duration::ZERO;
         self.settle();
         loop {
+            if self.native.store.borrow().fenced() { return }
+            #[cfg(any(test, feature = "tv"))]
+            if self.native.store.borrow().pin_required() {
+                if !unlock::confirm(&mut self.native.store.borrow_mut(), &self.pages, rx) { return }
+                self.driver.action(Action::new("begin"));
+                self.settle();
+                continue;
+            }
             let film = self.native.films.borrow().next().map(|ms| self.native.began + Duration::from_millis(ms));
             let next = self.timers.keys().next().map(|k| k.0).into_iter()
                 .chain(self.native.phones.borrow().next()).chain(film).min();
@@ -365,6 +403,9 @@ impl Loop {
                     }
                     self.settle();
                     while self.timers.keys().next().is_some_and(|(due, _)| *due <= at) {
+                        if self.native.store.borrow().fenced() { return }
+                        #[cfg(any(test, feature = "tv"))]
+                        if self.native.store.borrow().pin_required() { break }
                         let ((_, id), _) = self.timers.pop_first().unwrap();
                         self.driver.io.deliver(id, Reply::Elapsed);
                         self.settle();
@@ -383,10 +424,18 @@ fn run(store: Store, rx: Receiver<In>, events: Sender<In>, pages: Sender<Message
     #[cfg(feature = "player")]
     native.films.borrow_mut().desk.use_reader_receipts();
     let driver = Driver::new(native.clone(), pages.clone());
-    Loop {
+    let mut running = Loop {
         native, driver, ask: askers(events.clone()), events, pages, orders,
         timers: BTreeMap::new(), socket: Default::default(), remote: None, retiring: None,
-    }.listen(rx);
+    };
+    running.listen(&rx);
+    #[cfg(any(test, feature = "tv"))]
+    if running.native.store.borrow().fenced() {
+        let _ = running.orders.send(Command::Stop);
+        let out = running.pages.clone();
+        drop(running);
+        unlock::failed(&out, &rx);
+    }
 }
 
 #[cfg(test)]

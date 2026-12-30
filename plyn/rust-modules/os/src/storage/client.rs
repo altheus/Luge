@@ -157,6 +157,16 @@ impl Transport for NativeTransport {
 }
 
 pub fn load_with(transport: &mut dyn Transport) -> Result<Load, ClientError> {
+    load_checked(transport, flavor)
+}
+
+/// Luge has exactly one storage identity, even in a generic host test
+/// executable. A document belonging to any other product must fail.
+pub fn load_spool_with(transport: &mut dyn Transport) -> Result<Load, ClientError> {
+    load_checked(transport, || Ok(Flavor::Spool))
+}
+
+fn load_checked(transport: &mut dyn Transport, expected: fn() -> Result<Flavor, ClientError>) -> Result<Load, ClientError> {
     match transport.transact(Request::Load {})? {
         Response::Missing => Ok(Load::Missing),
         Response::Loaded {
@@ -167,7 +177,7 @@ pub fn load_with(transport: &mut dyn Transport) -> Result<Load, ClientError> {
         } => {
             let bytes = serde_json::to_vec(&value).map_err(|_| ClientError::Corrupt)?;
             let state =
-                CanonicalState::decode(&bytes, flavor()?).map_err(|_| ClientError::Corrupt)?;
+                CanonicalState::decode(&bytes, expected()?).map_err(|_| ClientError::Corrupt)?;
             if db_rev.parse::<u64>().ok().map(|value| value.to_string()) != Some(db_rev.clone()) {
                 return Err(ClientError::Corrupt);
             }

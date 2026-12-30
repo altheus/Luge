@@ -7,6 +7,7 @@ use crate::{
 };
 use std::{cell::Cell, fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 
+mod cxgx;
 mod viewer_pages;
 mod household;
 mod allowances;

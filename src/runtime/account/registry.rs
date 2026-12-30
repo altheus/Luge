@@ -294,11 +294,11 @@ impl Registry {
 
     fn persist(&mut self, store: &mut Store, rows: &[Value], selected: Option<Option<String>>,
                hold: &Hold) -> Result<()> {
-        self.persist_with_removal(store, rows, selected, hold, None)
+        self.persist_change(store, rows, selected, hold, None, false)
     }
 
-    fn persist_with_removal(&mut self, store: &mut Store, rows: &[Value], selected: Option<Option<String>>,
-                            hold: &Hold, removal: Option<(&str, &[(String, Vec<String>)])>) -> Result<()> {
+    fn persist_change(&mut self, store: &mut Store, rows: &[Value], selected: Option<Option<String>>,
+                            hold: &Hold, removal: Option<(&str, &[(String, Vec<String>)])>, login: bool) -> Result<()> {
         // Only strip a legacy bearer if the account can open again with
         // its refresh grant. No newly issued bearer ever enters these rows.
         let mut disk = std::borrow::Cow::Borrowed(rows);
@@ -343,6 +343,9 @@ impl Registry {
                     after.stage_departure(candidate, url, user, &ids).is_ok()
                 })
             }) { return Err(Error::Save) }
+        } else if login && store.provisional() {
+            let edits = serde_json::to_string(&changes).map_err(|_| Error::Save)?;
+            if !store.first_login(&edits) { return Err(Error::Save) }
         } else {
             commit(store, &changes)?;
         }
@@ -550,6 +553,18 @@ impl Registry {
     // Only child::install_login may request the recovery transaction.
     pub(super) fn install_verified(&mut self, store: &mut Store, next: &Value, recover: bool, now: u64) -> Result<()> {
         let mode = if recover { Save::Recover } else { Save::Verified };
+        if store.protected() && ["refreshToken", "accessToken"].iter().any(|field|
+            text(next, field).is_none_or(|value| value.trim().is_empty())) {
+            return Err(Error::InvalidIdentity)
+        }
+        // A sign-in grants an account, never the choice of a viewer.
+        // A protected TV must ask Silo for its current profiles first.
+        let mut account;
+        let next = if store.protected() {
+            account = next.clone();
+            forget_profile(&mut account);
+            &account
+        } else { next };
         self.save(store, next, true, mode, now).map(|_| ())
     }
 
@@ -631,6 +646,7 @@ impl Registry {
         }
         let hold = match mode {
             Save::Recover => Hold::Recover,
+            Save::Verified if store.protected() => Hold::Keep,
             Save::Verified if activate && !profile::childs_app(&snapshot) => Hold::Release,
             Save::ReplaceProfile(_) if text(&snapshot, "profileId").is_none() => previous,
             _ if activate || active => Hold::for_profile(&snapshot)?,
@@ -638,7 +654,7 @@ impl Registry {
         };
         account["session"] = snapshot;
         let selection = if activate { Some(Some(mark_selected(row, Some(n), now)?)) } else { None };
-        self.persist(store, &rows, selection, &hold)?;
+        self.persist_change(store, &rows, selection, &hold, None, login)?;
         let id = key[2].clone();
         if login { self.lifetimes.remove(&key); }
         self.remember(key, text(next, "accessToken"));
@@ -697,7 +713,7 @@ impl Registry {
         if row["activeAccountId"] == old["id"] {
             remove(row, "activeAccountId");
         }
-        self.persist_with_removal(store, &rows, None, &Hold::Keep, Some((&key[1], &departed)))?;
+        self.persist_change(store, &rows, None, &Hold::Keep, Some((&key[1], &departed)), false)?;
         self.lifetimes.remove(&key);
         self.bearers.remove(&key);
         Ok(())
@@ -716,7 +732,7 @@ impl Registry {
         let clear = (store.get(SELECTED).as_deref() == Some(id)).then_some(None);
         let departed = accounts(&row).iter().map(|a| self.departure(&row, a)).collect::<Result<Vec<_>>>()?;
         let url = text(&row, "url").ok_or(Error::InvalidIdentity)?;
-        self.persist_with_removal(store, &rows, clear, &Hold::Keep, Some((url, &departed)))?;
+        self.persist_change(store, &rows, clear, &Hold::Keep, Some((url, &departed)), false)?;
         for account in accounts(&row) {
             if let Some(key) = slot(&row, account) {
                 self.lifetimes.remove(&key);

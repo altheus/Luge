@@ -50,6 +50,10 @@ qrcodegen = "1.8"
 getrandom = "0.4"
 time = { version = "0.3", features = ["parsing"] }
 
+[dev-dependencies]
+# Exercise the shipping storage coordinator and helper against an in-memory DB8 peer.
+plx_os = { path = "plyn/rust-modules/os", features = ["test-support"] }
+
 [profile.release]
 opt-level = 2
 lto = "fat"
