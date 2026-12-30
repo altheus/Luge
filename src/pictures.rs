@@ -289,7 +289,27 @@ impl Pictures {
                 e.used = self.frame;
             }
         }
-        for key in stale { self.retire(&key); }
+        // A rapid reversal can return to an already resident image while
+        // the next one is in flight. Let one started fetch finish in the
+        // spare slot. Never keep queued work, compete with a cold target,
+        // or carry a pending reply beyond Home or a profile change.
+        let mut spare = !url.is_empty();
+        for key in stale {
+            if let Key::Remote(_, w, h, Fit::Home) = &key {
+                let ready = |name: &str| self.there(name, *w, *h, Fit::Home).is_some();
+                if spare && ready(url) && neighbour.is_none_or(ready)
+                    && !self.wishes.0.lock().unwrap().pending.iter().any(|job| job.key == key)
+                {
+                    if let Some(Entry { state: State::Asked { optional, .. }, used }) = self.all.get_mut(&key) {
+                        *optional = true;
+                        *used = self.frame;
+                        spare = false;
+                        continue;
+                    }
+                }
+            }
+            self.retire(&key);
+        }
     }
 
     pub(crate) fn warm_home(&mut self, url: &str, w: u32, h: u32) -> bool {
@@ -302,8 +322,12 @@ impl Pictures {
         self.frame += 1;
         // Standalone checks busy after begin, embedded checks it before begin.
         self.busy = std::mem::take(&mut self.animating);
-        let stale: Vec<_> = self.all.iter().filter(|(_, e)| e.used + 1 < self.frame
-            && matches!(e.state, State::Asked { .. })).map(|(k, _)| k.clone()).collect();
+        // Keep a failed URL only while its fallback is visible. A new visit can
+        // retry after an outage without waking the UI or polling a broken URL.
+        let stale: Vec<_> = self.all.iter().filter(|(key, e)| e.used + 1 < self.frame
+            && (matches!(e.state, State::Asked { .. })
+                || matches!((key, &e.state), (Key::Remote(..), State::Failed))))
+            .map(|(k, _)| k.clone()).collect();
         for key in stale { self.retire(&key); }
         let start = Instant::now();
         for _ in 0..PER_FRAME {
@@ -468,9 +492,13 @@ impl Pictures {
     pub fn there(&self, url: &str, w: u32, h: u32, fit: Fit) -> Option<(u32, f32, f32)> {
         match self.all.get(&Key::Remote(url.to_string(), w, h, fit))?.state { State::Ready { tex, w, h, .. } => Some((tex, w as f32, h as f32)), _ => None }
     }
-    /// Whether it can never come, so words may take its place.
-    pub fn failed(&self, url: &str, w: u32, h: u32, fit: Fit) -> bool {
-        matches!(self.all.get(&Key::Remote(url.to_string(), w, h, fit)), Some(Entry { state: State::Failed, .. }))
+    /// A page drawing fallback text may skip the regular image lookup.
+    pub fn failed(&mut self, url: &str, w: u32, h: u32, fit: Fit) -> bool {
+        if let Some(Entry { state: State::Failed, used }) = self.all.get_mut(&Key::Remote(url.to_string(), w, h, fit)) {
+            *used = self.frame;
+            return true;
+        }
+        false
     }
     /// Pictures and their bytes on the graphics side.
     pub fn held(&self) -> (usize, u64) {
@@ -746,6 +774,54 @@ mod tests {
     }
 
     #[test]
+    fn visible_failure_waits_for_a_new_visit_before_loading_the_same_url() {
+        let now = Instant::now();
+        for fit in [Fit::Home, Fit::Cover, Fit::Whole, Fit::Series, Fit::Film] {
+            let mut art = logo_cache(now, 300, 90);
+            art.get("offline", 8, 4, fit, now);
+            {
+                let mut queue = art.wishes.0.lock().unwrap();
+                let job = queue.take().unwrap();
+                queue.finish(job, None, None);
+            }
+            art.begin(now);
+            for _ in 0..15 {
+                // Some callers draw the fallback immediately, without asking for the texture.
+                assert!(art.failed("offline", 8, 4, fit));
+                art.begin(now);
+            }
+            assert!(art.wishes.0.lock().unwrap().pending.is_empty());
+            assert!(!art.busy && !art.animating());
+            // A complete frame without this picture ends the visit.
+            art.begin(now);
+            assert!(!art.failed("offline", 8, 4, fit));
+            art.get("offline", 8, 4, fit, now);
+            art.get("offline", 8, 4, fit, now);
+            assert_eq!(art.wishes.0.lock().unwrap().pending.len(), 1);
+            assert!(art.there("logo", 880, 162, Fit::Whole).is_some());
+        }
+    }
+
+    #[test]
+    fn a_failed_image_does_not_accumulate_urls_on_long_outages() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 300, 90);
+        for n in 0..200 {
+            let url = format!("unavailable-{n}");
+            art.get(&url, 12, 12, Fit::Cover, now);
+            {
+                let mut queue = art.wishes.0.lock().unwrap();
+                let job = queue.take().unwrap();
+                queue.finish(job, None, None);
+            }
+            art.begin(now);
+            assert!(art.failed(&url, 12, 12, Fit::Cover));
+            assert!(art.all.len() <= 3);
+            assert_eq!(art.wishes.0.lock().unwrap().reserved, 0);
+        }
+    }
+
+    #[test]
     fn waiting_failure_and_hidden_art_do_not_count_as_motion() {
         let mut art = Pictures { all: HashMap::new(), wishes: Arc::default(), frame: 0, animating: false, busy: false };
         let now = Instant::now();
@@ -815,6 +891,46 @@ mod home_work_tests {
     use super::*;
 
     fn home(url: &str) -> Key { Key::Remote(url.into(), 1228, 626, Fit::Home) }
+
+    #[test]
+    fn warm_reversal_reuses_the_running_neighbour_but_exit_or_a_cold_target_cancels() {
+        let now = Instant::now();
+        for next in ["", "cold"] {
+            let mut art = super::tests::logo_cache(now, 300, 90);
+            let (_, entry) = art.all.drain().next().unwrap();
+            art.all.insert(home("warm"), entry);
+            art.warm_home("next", 1228, 626);
+            let job = art.wishes.0.lock().unwrap().take().unwrap();
+            art.select_home("warm", None);
+            art.begin(now);
+            art.select_home("next", None);
+            art.get("next", 1228, 626, Fit::Home, now);
+            art.select_home("warm", None);
+            assert!(!job.cancelled() && art.optional(&home("next")));
+            assert!(art.wishes.0.lock().unwrap().pending.is_empty());
+            art.select_home(next, None);
+            assert!(job.cancelled());
+            assert!(!art.all.contains_key(&home("next")));
+            art.wishes.0.lock().unwrap().finish(job, None, None);
+            assert_eq!(art.wishes.0.lock().unwrap().reserved, 0);
+        }
+    }
+
+    #[test]
+    fn warm_reversal_never_keeps_queued_work_or_delays_a_new_neighbour() {
+        let mut art = super::tests::logo_cache(Instant::now(), 300, 90);
+        let (_, entry) = art.all.drain().next().unwrap();
+        art.all.insert(home("warm"), entry);
+        art.warm_home("next", 1228, 626);
+        art.select_home("warm", None);
+        assert!(art.wishes.0.lock().unwrap().pending.is_empty());
+        art.warm_home("next", 1228, 626);
+        let job = art.wishes.0.lock().unwrap().take().unwrap();
+        art.select_home("warm", Some("new"));
+        assert!(job.cancelled());
+        art.wishes.0.lock().unwrap().finish(job, None, None);
+        assert!(art.warm_home("new", 1228, 626));
+    }
 
     #[test]
     fn full_queue_keeps_visible_home_and_retries_rejected_cards() {
