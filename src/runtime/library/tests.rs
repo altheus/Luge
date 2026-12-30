@@ -453,7 +453,7 @@ fn request_continuations_are_opaque_and_never_return_partial_results() {
     let (api, mut server) = fixture();
     for repeat in [true, false] {
         let mut index = 0;
-        let result = server.drive(api.get_my_requests(|| true), |_, path, _| {
+        let result = server.drive(api.requests_while(&|| true).get_my_requests(), |_, path, _| {
             index += 1;
             assert_eq!(path, if index == 1 { "/requests/mine?limit=50" }
                 else { "/requests/mine?limit=50&cursor=a%2Bb%2F" });
@@ -471,7 +471,7 @@ fn request_continuations_are_opaque_and_never_return_partial_results() {
         }
     }
     let mut count = 0;
-    let result = server.drive(api.get_my_requests(|| true), |_, _, _| {
+    let result = server.drive(api.requests_while(&|| true).get_my_requests(), |_, _, _| {
         count += 1;
         (200, json!({"items":[], "page":{"has_more":true, "next_cursor":count.to_string()}}))
     });
@@ -488,27 +488,27 @@ fn request_actions_and_writes_filter_fields_and_classify_removal_conflicts() {
     assert_eq!(item["requestable"], false);
     assert_eq!(item["following"], false);
     assert!(item.get("requestId").is_none());
-    let made = server.drive(api.create_media_request(&item), |method, path, body| {
+    let made = server.drive(api.requests_while(&|| true).create_media_request(&item), |method, path, body| {
         assert_eq!((method, path), ("POST", "/requests"));
         assert_eq!(body.unwrap(), json!({"media_type":"tv/special","tmdb_id":8,"title":"Eight","year":null,"overview":""}));
         (200, json!({"id":"a/b","outcome":"failed","targets":[{"status":"completed"}]}))
     }).unwrap();
     assert_eq!(made["removable"], false);
     for on in [true, false] {
-        server.drive(api.set_request_follow(&item, on), |method, path, body| {
+        server.drive(api.requests_while(&|| true).set_request_follow(&item, on), |method, path, body| {
             assert_eq!(method, if on { "PUT" } else { "DELETE" });
             assert_eq!(path, "/requests/follows/tv%2Fspecial/8");
             assert!(body.is_none());
             (204, Value::Null)
         }).unwrap();
     }
-    server.drive(api.cancel_media_request("a/b"), |method, path, body| {
+    server.drive(api.requests_while(&|| true).cancel_media_request("a/b"), |method, path, body| {
         assert_eq!((method, path), ("POST", "/requests/a%2Fb/cancel"));
         assert_eq!(body, Some(json!({})));
         (200, json!({"id":"a/b","outcome":"cancelled"}))
     }).unwrap();
     for status in [204, 404, 409, 403] {
-        let result = server.drive(api.remove_failed_request("a/b"), |method, path, body| {
+        let result = server.drive(api.requests_while(&|| true).remove_failed_request("a/b"), |method, path, body| {
             assert_eq!((method, path), ("DELETE", "/requests/a%2Fb"));
             assert!(body.is_none());
             (status, json!({}))
@@ -530,12 +530,12 @@ fn discovery_search_and_detail_return_only_explicit_actions() {
     let (api, mut server) = fixture();
     let media = json!({"title":"Sample", "media_type":"movie", "tmdb_id":42,
         "request":{"following":true, "requestable":false, "reason":"requested", "request_id":"r"}});
-    let status = server.drive(api.get_requests_feature_status(), |method, path, _| {
+    let status = server.drive(api.requests_while(&|| true).get_requests_feature_status(), |method, path, _| {
         assert_eq!((method, path), ("GET", "/requests/status"));
         (200, json!({"requests_enabled":true, "allowed":false}))
     }).unwrap();
     assert_eq!(status["allowed"], false);
-    let groups = server.drive(api.get_requests_discover(), |_, path, _| {
+    let groups = server.drive(api.requests_while(&|| true).get_requests_discover(), |_, path, _| {
         assert_eq!(path, "/requests/discover");
         (200, json!({"items":[{"key":"popular","title":"Popular","results":[media]}]}))
     }).unwrap();
@@ -543,12 +543,12 @@ fn discovery_search_and_detail_return_only_explicit_actions() {
     assert_eq!(item["requestId"], "r");
     assert_eq!(item["following"], true);
     assert_eq!(item["requestable"], false);
-    let results = server.drive(api.search_requests("Sample +"), |_, path, _| {
+    let results = server.drive(api.requests_while(&|| true).search_requests("Sample +"), |_, path, _| {
         assert_eq!(path, "/requests/search?q=Sample+%2B&page=1&media_type=all");
         (200, json!({"results":[media]}))
     }).unwrap();
     assert_eq!(&results[0], item);
-    let detail = server.drive(api.get_request_detail(item), |_, path, _| {
+    let detail = server.drive(api.requests_while(&|| true).get_request_detail(item), |_, path, _| {
         assert_eq!(path, "/requests/detail/movie/42");
         (200, media.clone())
     }).unwrap();
@@ -624,14 +624,14 @@ fn empty_request_writes_require_a_record_only_for_creation_and_cancellation() {
     let item = json!({"mediaType":"movie","tmdbId":8,"title":"Eight"});
     for (status, body) in [(204, ""), (200, ""), (200, "null")] {
         let bytes = body.as_bytes();
-        let create = write_reply(&server.io, api.create_media_request(&item), status, bytes);
-        let cancel = write_reply(&server.io, api.cancel_media_request("r"), status, bytes);
+        let create = write_reply(&server.io, api.requests_while(&|| true).create_media_request(&item), status, bytes);
+        let cancel = write_reply(&server.io, api.requests_while(&|| true).cancel_media_request("r"), status, bytes);
         assert_eq!(create, Err(Error::invalid()), "create {status} {body:?}");
         assert_eq!(cancel, Err(Error::invalid()), "cancel {status} {body:?}");
         for on in [true, false] {
-            assert_eq!(write_reply(&server.io, api.set_request_follow(&item, on), status, bytes), Ok(()));
+            assert_eq!(write_reply(&server.io, api.requests_while(&|| true).set_request_follow(&item, on), status, bytes), Ok(()));
         }
-        assert_eq!(write_reply(&server.io, api.remove_failed_request("r"), status, bytes), Ok("removed"));
+        assert_eq!(write_reply(&server.io, api.requests_while(&|| true).remove_failed_request("r"), status, bytes), Ok("removed"));
     }
 }
 

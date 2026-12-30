@@ -53,7 +53,7 @@ impl Read {
                 let epoch = app.request_epoch();
                 let current = || self.accepts(app,p,handle) && app.request_epoch() == epoch;
                 if !childs_app(who.fields()) {
-                    let reply = api.get_requests_feature_status().await;
+                    let reply = api.requests_while(&current).get_requests_feature_status().await;
                     if requests::denied(&reply) { app.revoke_requests(p,epoch); }
                     match reply {
                         Ok(data) if current() && requests::may(&data) => status = data,
@@ -62,7 +62,7 @@ impl Read {
                         Err(e) => partial = !matches!(e.status(),Some(403 | 404 | 409)),
                     }
                     if status["watchlist_titles_supported"] == true {
-                        match api.watchlist_titles(current).await {
+                        match api.requests_while(&current).watchlist_titles().await {
                             Ok(rows) => missing = rows,
                             Err(Error::Changed) if self.accepts(app,p,handle) => status = Value::Null,
                             Err(Error::Changed) => return Err(Error::Changed),
@@ -90,7 +90,8 @@ impl Read {
             Source::Requests => {
                 if childs_app(who.fields()) || app.requests_denied() { return Err(Error::Plain("Requests are unavailable for this profile.")) }
                 let epoch = app.request_epoch();
-                let reply = api.search_requests(&self.query).await;
+                let current = || self.accepts(app,p,handle) && app.request_epoch() == epoch && !app.requests_denied();
+                let reply = api.requests_while(&current).search_requests(&self.query).await;
                 if reply.as_ref().is_err_and(|e| e.status() == Some(403)) {
                     app.revoke_requests(p,epoch);
                 }
@@ -133,9 +134,17 @@ impl Read {
                 grid.parts.pending += 1;
             }
             let (library,query,owner,page) = (api.clone(),self.query.clone(),app.clone(),p.clone());
-            app.search_part(p,handle,self.ticket,"Requests",async move {
-                if owner.request_grant(&page) != Some(grant) { return Err(Error::Changed) }
-                library.search_requests(&query).await
+            let (origin,ticket) = (handle.clone(),self.ticket);
+            app.search_part(p,handle,ticket,"Requests",async move {
+                let current = || owner.request_grant(&page) == Some(grant)
+                    && origin.borrow().parts.ticket == Some(ticket);
+                let result = library.requests_while(&current).search_requests(&query).await;
+                // The refusal applies to the issuing grant even if typing has
+                // already replaced the query. Never use a newer ticket's epoch.
+                if result.as_ref().is_err_and(|e| e.status() == Some(403)) {
+                    owner.revoke_requests(&page,grant);
+                }
+                result
             });
         }
         let params = api.search_params(&self.query,episodes).await?;
@@ -341,11 +350,7 @@ impl Browse {
             let result = read.await;
             if !this.live(&p) || handle.borrow().parts.ticket != Some(ticket) { return }
             if part == "Requests" {
-                let Some(epoch) = handle.borrow().parts.grant else { return };
-                if result.as_ref().is_err_and(|e| e.status() == Some(403)) {
-                    this.revoke_requests(&p,epoch);
-                    return
-                }
+                if handle.borrow().parts.grant.is_none() { return }
                 handle.borrow_mut().parts.waiting_requests = false;
             }
             let mut grid = handle.borrow_mut();

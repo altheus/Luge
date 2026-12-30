@@ -208,7 +208,8 @@ impl Browse {
             let (this,p) = (self.clone(), page.clone());
             self.ui.spawn(async move {
                 let Ok(api) = this.ui.library(&p.who) else { return };
-                let reply = api.get_requests_feature_status().await;
+                let current = || this.bar_current(&p, turn) && this.request_epoch() == epoch;
+                let reply = api.requests_while(&current).get_requests_feature_status().await;
                 if !this.bar_current(&p, turn) || this.request_epoch() != epoch { return }
                 if requests::denied(&reply) {
                     this.revoke_requests(&p,epoch);

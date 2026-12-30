@@ -28,7 +28,9 @@ impl Page {
         let revision = self.ui().panel(json!({"title":"Checking season…","lines":[{"label":"Close"}]}),
             { let ui = self.ui().clone(); move |_| ui.close() },None);
         self.ui().spawn(async move {
-            let result = api.season_offer(&id,scope.1.as_deref()).await;
+            let current = || page.ui().current_panel() == revision && page.gap_season(&id).as_ref() == Some(&scope);
+            let reads = api.requests_while(&current);
+            let result = reads.season_offer(&id,scope.1.as_deref()).await;
             if page.ui().current_panel() != revision || page.gap_season(&id).as_ref() != Some(&scope) { return }
             let Ok(state) = result else {
                 page.ui().close();
@@ -46,7 +48,7 @@ impl Page {
             } else if requested && state["requested_by_viewer"] == false && state["following"].is_boolean() {
                 let tmdb = state["tmdb_id"].as_u64().unwrap_or(0);
                 let on = state["following"] != true;
-                let status = api.get_requests_feature_status().await.unwrap_or_default();
+                let status = reads.get_requests_feature_status().await.unwrap_or_default();
                 (tmdb > 0 && status["follow_supported"] == true && status["requests_enabled"] == true
                     && status["allowed"] == true && status["state"] == "available")
                     .then(|| (if on { "Follow series" } else { "Unfollow series" }.to_owned(),Offer::Follow(tmdb,on)))
@@ -66,6 +68,8 @@ impl Page {
                 let (offer,scope) = (offer.clone(),scope.clone());
                 page.ui().clone().spawn(async move {
                     if page.gap_season(&id).as_ref() != Some(&scope) { return }
+                    let current = || page.gap_season(&id).as_ref() == Some(&scope);
+                    let api = api.requests_while(&current);
                     let result = match &offer {
                         Offer::Follow(tmdb,on) => api.follow_season(&id,*tmdb,*on).await,
                         Offer::Request(body) => api.submit_request(body).await.map(|_| ()),

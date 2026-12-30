@@ -219,6 +219,8 @@ impl Browse {
             state.requests.follow_updates.clear();
         }
         let epoch = self.request_epoch();
+        let current = || self.current(p) && self.request_epoch() == epoch;
+        let api = api.requests_while(&current);
         let reply = api.get_requests_feature_status().await;
         if denied(&reply) { self.revoke_requests(p,epoch); }
         if !self.current(p) { return Err(Error::Changed) }
@@ -229,9 +231,7 @@ impl Browse {
         self.requests_allowed(status);
         let revision = self.state.borrow().requests.revision;
         if !self.state.borrow().requests.discover.is_empty() { self.draw_requests(p)?; }
-        let reply = pair(api.get_requests_discover(),api.get_my_requests(|| {
-            self.current(p) && self.request_epoch() == epoch
-        })).await;
+        let reply = pair(api.get_requests_discover(),api.get_my_requests()).await;
         if reply.as_ref().is_err_and(|e| e.status() == Some(403)) { self.revoke_requests(p,epoch); }
         if !self.current(p) || self.request_epoch() != epoch { return Err(Error::Changed) }
         let (discover,mine) = reply?;
@@ -264,7 +264,9 @@ impl Browse {
         let revision = self.request_list(&dialog, "");
         let this = self.clone();
         self.ui.spawn(async move {
-            if !this.current_request(&dialog) || this.ui.current_panel() != revision { return }
+            let current = || this.current_request(&dialog) && this.ui.current_panel() == revision;
+            if !current() { return }
+            let api = api.requests_while(&current);
             if search {
                 let reply = api.get_requests_feature_status().await;
                 if denied(&reply) { this.revoke_requests(&dialog.page,dialog.epoch); }
@@ -406,7 +408,8 @@ impl Browse {
             let (app,entry,item) = (this.clone(),d.clone(),item.clone());
             this.ui.spawn(async move {
                 if !app.current_request(&entry) { return }
-                let result = api.change_watchlist_title(&item,on).await;
+                let result = api.requests_while(&|| app.current_request(&entry))
+                    .change_watchlist_title(&item,on).await;
                 if result.as_ref().is_err_and(|e| e.status() == Some(403)) {
                     let visible = app.current_request(&entry);
                     app.revoke_requests(&entry.page,entry.epoch);
@@ -434,7 +437,9 @@ impl Browse {
         let Ok(api) = self.ui.library(&d.page.who) else { return };
         let (this, revision) = (self.clone(),self.ui.current_panel());
         self.ui.spawn(async move {
-            if !this.current_request(&d) || this.ui.current_panel() != revision { return }
+            let current = || this.current_request(&d) && this.ui.current_panel() == revision;
+            if !current() { return }
+            let api = api.requests_while(&current);
             let (result,failed) = match action {
                 Action::Create => (api.create_media_request(&item).await,"Couldn't submit this request."),
                 Action::Follow => (api.set_request_follow(&item, item["following"] != true).await.map(|_| Value::Null),
@@ -502,7 +507,9 @@ impl Browse {
         let Ok(api) = self.ui.library(&entry.page.who) else { return };
         let (this,p,id) = (self.clone(),entry.page.clone(),key(&request["id"]));
         self.ui.spawn(async move {
-            if !this.current_request(&entry) { return }
+            let current = || this.current_request(&entry);
+            if !current() { return }
+            let api = api.requests_while(&current);
             let result = async {
                 let result = api.remove_failed_request(&id).await?;
                 if !this.current_request(&entry) { return Err(Error::Changed) }
@@ -511,7 +518,7 @@ impl Browse {
                     this.ui.notice("Request removed");
                 } else {
                     this.ui.notice("The request has changed. Refreshing your list.");
-                    let rows = api.get_my_requests(|| this.current_request(&entry)).await?;
+                    let rows = api.get_my_requests().await?;
                     if !this.current_request(&entry) { return Err(Error::Changed) }
                     this.state.borrow_mut().requests.mine = list(&rows).to_vec();
                 }

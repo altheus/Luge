@@ -89,6 +89,27 @@ impl Library {
         Ok(Value::Array(days))
     }
 
+    pub(crate) fn requests_while<'a>(&'a self, current: &'a dyn Fn() -> bool) -> RequestAccess<'a> {
+        RequestAccess { api: self, current }
+    }
+}
+
+/// A temporary view of the library, tied to the visit or grant that owns
+/// these operations. Every page and retry crosses the same dispatch check.
+pub(crate) struct RequestAccess<'a> {
+    api: &'a Library,
+    current: &'a dyn Fn() -> bool,
+}
+
+impl RequestAccess<'_> {
+    async fn send(&self, request: Request) -> Result<Value> {
+        self.api.client.request_when(&self.api.who, request, self.current).await
+    }
+
+    async fn get(&self, path: impl Into<String>) -> Result<Value> {
+        self.send(Request::get(path)).await
+    }
+
     pub(crate) async fn get_requests_feature_status(&self) -> Result<Value> {
         self.get("/requests/status").await
     }
@@ -118,12 +139,11 @@ impl Library {
         Ok(suggestion(&data))
     }
 
-    pub(crate) async fn get_my_requests(&self, current: impl Fn() -> bool) -> Result<Value> {
+    pub(crate) async fn get_my_requests(&self) -> Result<Value> {
         let mut items = vec![];
         let mut seen = HashSet::new();
         let mut cursor = None;
         while seen.len() < 100 {
-            if !current() { return Err(Error::Changed) }
             let mut params = Params::default();
             params.add("limit", 50);
             params.optional("cursor", cursor.as_deref());
@@ -138,7 +158,7 @@ impl Library {
     }
 
     async fn request_record(&self, request: Request) -> Result<Value> {
-        let row = self.client.request(&self.who, request).await?;
+        let row = self.send(request).await?;
         if !row.is_object() { return Err(Error::invalid()) }
         Ok(submitted(&row))
     }
@@ -162,7 +182,7 @@ impl Library {
     pub(crate) async fn set_request_follow(&self, item: &Value, on: bool) -> Result<()> {
         let method = if on { "PUT" } else { "DELETE" };
         let request = Request::write(method, format!("/requests/follows/{}", route(item)), None);
-        self.client.request(&self.who, request).await?;
+        self.send(request).await?;
         Ok(())
     }
 
@@ -173,7 +193,7 @@ impl Library {
 
     pub(crate) async fn remove_failed_request(&self, id: &str) -> Result<&'static str> {
         let request = Request::write("DELETE", format!("/requests/{}", segment(id)), None);
-        match self.client.request(&self.who, request).await {
+        match self.send(request).await {
             Ok(_) => Ok("removed"),
             Err(error) if error.answered(409) || error.answered(404) => Ok("changed"),
             Err(error) => Err(error),
@@ -181,13 +201,12 @@ impl Library {
     }
 }
 
-impl Library {
-    pub(crate) async fn watchlist_titles(&self, current: impl Fn() -> bool) -> Result<Vec<Value>> {
+impl RequestAccess<'_> {
+    pub(crate) async fn watchlist_titles(&self) -> Result<Vec<Value>> {
         let mut titles = vec![];
         let mut seen = HashSet::new();
         let mut cursor = None;
         while seen.len() < 100 {
-            if !current() { return Err(Error::Changed) }
             let mut query = Params::default();
             query.add("limit",50);
             query.optional("cursor",cursor.as_deref());
@@ -214,7 +233,7 @@ impl Library {
             return Err(Error::invalid())
         }
         let path = format!("/watchlist/titles/{}",route(item));
-        self.client.request(&self.who,Request::write(if on { "PUT" } else { "DELETE" },path,None).without_replay()).await?;
+        self.send(Request::write(if on { "PUT" } else { "DELETE" },path,None).without_replay()).await?;
         Ok(())
     }
 
@@ -228,7 +247,7 @@ impl Library {
         let mut query = Params::default();
         query.add("catalog_season_id",id);
         let path = query.path(&format!("/requests/follows/series/{tmdb}"));
-        self.client.request(&self.who,Request::write(if on { "PUT" } else { "DELETE" },path,None).without_replay()).await?;
+        self.send(Request::write(if on { "PUT" } else { "DELETE" },path,None).without_replay()).await?;
         Ok(())
     }
 }

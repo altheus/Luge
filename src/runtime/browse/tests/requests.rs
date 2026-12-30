@@ -533,3 +533,33 @@ fn request_write_refusal_invalidates_visible_actions_but_outages_do_not() {
         }
     }
 }
+
+#[test]
+fn renewal_rechecks_the_request_visit_and_grant_before_resending_remove() {
+    for mode in ["same","denied","new grant","left"] {
+        let mut tv = Tv::new();
+        load(&mut tv,json!([{"id":"r","media_type":"movie","tmdb_id":1,"title":"One","outcome":"failed"}]));
+        tv.act("request",&[json!("request:movie:1")]);
+        tv.answer("/requests/detail/",json!({"media_type":"movie","tmdb_id":1,"title":"One","availability":"missing"}));
+        choose_label(&mut tv,"Remove request");
+        tv.choose(1);
+        let id = tv.fetch("/requests/r");
+        tv.f.answer(id,401,json!({}));
+        let renewal = tv.native("renew");
+        match mode {
+            "left" => {
+                tv.app.on_show("film");
+                tv.app.ui.begin_page("film","a");
+            }
+            "denied" | "new grant" => {
+                tv.app.bar();
+                tv.answer("/requests/status",if mode=="denied" { json!({"allowed":false}) } else { enabled() });
+            }
+            _ => {}
+        }
+        tv.f.reply(renewal,json!({"ok":{"accessToken":"new","refreshToken":"replacement"}}));
+        tv.drain();
+        assert_eq!(tv.queue.iter().filter(|(_,w)| matches!(w,Work::Fetch {method,url,..}
+            if *method=="DELETE" && url.ends_with("/requests/r"))).count(),usize::from(mode=="same"),"{mode}");
+    }
+}
