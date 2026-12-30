@@ -32,6 +32,8 @@ fn scope_params(library: Option<i64>, scope: &Value) -> Params {
     params
 }
 
+// These grids consume items and the continuation token, never the exact count.
+// Ask only catalog endpoints to skip it. History has its own keyset endpoint.
 // Options use the page's camelCase scope and the wire groups from query_groups.
 fn library_request(library: Option<i64>, options: &Value, art: &Params) -> Request {
     let scope = &options["scope"];
@@ -43,7 +45,7 @@ fn library_request(library: Option<i64>, options: &Value, art: &Params) -> Reque
     let letter = options["letter"].as_str();
     if !list(&options["groups"]).is_empty() {
         let mut body = json!({"source":scope["source"].as_str().unwrap_or("query"),
-            "limit":limit, "groups":options["groups"],
+            "limit":limit, "skip_total":true, "groups":options["groups"],
             "match":options["match"].as_str().unwrap_or("all")});
         if let Some(id) = library { body["library_id"] = id.to_string().into(); }
         if let Some(id) = scope.get("collectionId") { body["collection_id"] = id.clone(); }
@@ -59,6 +61,7 @@ fn library_request(library: Option<i64>, options: &Value, art: &Params) -> Reque
         let mut params = scope_params(library, scope);
         params.optional("type", kind.as_deref());
         params.add("limit", limit);
+        params.add("skip_total", true);
         params.optional("cursor", cursor);
         params.optional("name_prefix", letter);
         if sort != "collection" {
@@ -189,6 +192,9 @@ impl Library {
 
     async fn listing(&self, path: &str, mut params: Params, cursor: Option<&str>, library: Option<&str>) -> Result<Value> {
         params.add("limit", 100);
+        if path == "/catalog" {
+            params.add("skip_total", true);
+        }
         params.optional("cursor", cursor);
         params.append(&self.artwork_width_params(&[("poster", 272)]).await?);
         let data = self.get(params.path(path)).await?;
@@ -282,6 +288,7 @@ impl Library {
         params.add("source", "query");
         params.add("q", query);
         params.add("limit", 100);
+        params.add("skip_total", true);
         Ok(params)
     }
 

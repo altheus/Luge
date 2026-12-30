@@ -194,7 +194,7 @@ fn home_uses_matching_preview_ids_and_preserves_card_library_through_explore() {
     assert_eq!(row["items"][0]["CardBackdropUrl"], "/large");
     assert_eq!(row["items"][1]["CardBackdropUrl"], "/small");
     let page = server.drive(api.get_section_browse_page(row, Some("a/+b")), |_, path, _| {
-        assert_eq!(path, "/catalog?source=section&section_id=a%2Fb+%3F&scope=home&limit=100&cursor=a%2F%2Bb&poster_width=272");
+        assert_eq!(path, "/catalog?source=section&section_id=a%2Fb+%3F&scope=home&limit=100&skip_total=true&cursor=a%2F%2Bb&poster_width=272");
         (200, json!({"items":[{"content_id":"m"},{}],"page":{"has_more":true,"next_cursor":"next"}}))
     }).unwrap();
     assert_eq!(page["items"][0]["LibraryId"], "73");
@@ -281,7 +281,7 @@ fn browse_post_keeps_boolean_facets_and_collection_order_has_no_sort() {
     let page = server.drive(api.get_library_items_page(Some(73), &options), |method, path, body| {
         if path == "/images/capabilities" { return (200, widths()) }
         assert_eq!((method, path), ("POST", "/catalog/query?poster_width=256"));
-        assert_eq!(body.unwrap(), json!({"type":"movie","limit":40,"source":"library_collection",
+        assert_eq!(body.unwrap(), json!({"type":"movie","limit":40,"skip_total":true,"source":"library_collection",
             "collection_id":"r/+","library_id":"73","name_prefix":"#","groups":options["groups"],"match":"all"}));
         (200, json!({"items":[{"content_id":"m"}]}))
     }).unwrap();
@@ -289,7 +289,7 @@ fn browse_post_keeps_boolean_facets_and_collection_order_has_no_sort() {
     assert!(page.get("nextCursor").is_none());
     let options = json!({"order":"desc", "cursor":"a =+&🙂"});
     server.drive(api.get_library_items_page(Some(0), &options), |method, path, body| {
-        assert_eq!((method, path), ("GET", "/catalog?source=query&library_id=0&limit=100&cursor=a+%3D%2B%26%F0%9F%99%82&sort=-title&poster_width=256"));
+        assert_eq!((method, path), ("GET", "/catalog?source=query&library_id=0&limit=100&skip_total=true&cursor=a+%3D%2B%26%F0%9F%99%82&sort=-title&poster_width=256"));
         assert!(body.is_none());
         (200, json!({"items":[]}))
     }).unwrap();
@@ -355,9 +355,9 @@ fn global_search_keeps_duplicate_title_ids_and_retries_failed_image_discovery() 
                 _ => {}
             }
             let expected = if retry {
-                "/catalog?poster_width=282&type=video_with_episodes&source=query&q=A+%2B%7E%21&limit=100"
+                "/catalog?poster_width=282&type=video_with_episodes&source=query&q=A+%2B%7E%21&limit=100&skip_total=true"
             } else {
-                "/catalog?type=video&source=query&q=A+%2B%7E%21&limit=100"
+                "/catalog?type=video&source=query&q=A+%2B%7E%21&limit=100&skip_total=true"
             };
             assert_eq!(path, expected);
             (200, json!({"items":[{"content_id":"hd","title":"Film"},{"content_id":"uhd","title":"Film"}]}))
@@ -574,7 +574,7 @@ fn home_layout_library_is_a_card_hint_and_small_art_is_optional() {
     assert_eq!(rows[0]["items"][0]["LibraryId"], "73");
     assert_eq!(rows[0]["items"][0]["CardBackdropUrl"], "large");
     let page = server.drive(api.get_library_items_page(None, &json!({"scope":{"source":"user_collection","collectionId":"c/1"},"sort":"collection"})), |_, path, _| {
-        assert_eq!(path, "/catalog?source=user_collection&collection_id=c%2F1&limit=100");
+        assert_eq!(path, "/catalog?source=user_collection&collection_id=c%2F1&limit=100&skip_total=true");
         (200, json!({"items":[{"content_id":"m"}]}))
     }).unwrap();
     assert!(page["items"][0].get("LibraryId").is_none());
@@ -734,4 +734,44 @@ fn remote_portrait_does_not_promote_a_still_when_series_art_disappears() {
         episode[field] = Value::Null;
     }
     assert!(catalog_card(&episode)["EpisodePosterUrl"].is_null());
+}
+
+#[test]
+fn catalog_lists_follow_cursors_without_recounting_or_loading_per_episode_state() {
+    let (api, mut server) = fixture();
+    let mut lookups = 0;
+    for cursor in [None, Some("c /+🌊")] {
+        let options=json!({"type":"Episode","cursor":cursor});
+        let page=server.drive(api.get_library_items_page(Some(4), &options), |method,path,body| {
+            if path=="/images/capabilities" { return (200,widths()) }
+            assert_eq!(method,"GET");
+            assert!(body.is_none());
+            assert!(path.starts_with("/catalog?source=query&library_id=4&type=episode&limit=100"),"{path}");
+            assert_eq!(path.matches("skip_total=true").count(),1,"{path}");
+            assert_eq!(path.contains("cursor=c+%2F%2B%F0%9F%8C%8A"),cursor.is_some());
+            lookups+=1;
+            let data=if cursor.is_none() {
+                json!({"items":[{"content_id":"a","type":"episode","user_state":{"is_favorite":true,"in_watchlist":false}},
+                    {"content_id":"b","type":"episode","user_state":{"is_favorite":false,"in_watchlist":true}}],
+                    "page":{"has_more":true,"next_cursor":"c /+🌊"},"total":0,"total_exact":false})
+            } else {
+                json!({"items":[{"content_id":"c","type":"episode"}],"page":{"has_more":false},"total":9999,"total_exact":false})
+            };
+            (200,data)
+        }).unwrap();
+        if cursor.is_none() {
+            assert_eq!(page["nextCursor"],"c /+🌊");
+            let a=&page["items"][0]["UserData"];
+            let b=&page["items"][1]["UserData"];
+            assert_eq!(a["IsFavorite"],true);
+            assert_eq!(a["InWatchlist"],false);
+            assert_eq!(b["IsFavorite"],false);
+            assert_eq!(b["InWatchlist"],true);
+        } else {
+            assert!(page["nextCursor"].is_null());
+            assert!(page["items"][0]["UserData"]["IsFavorite"].is_null());
+            assert!(page["items"][0]["UserData"]["InWatchlist"].is_null());
+        }
+    }
+    assert_eq!(lookups,2);
 }

@@ -172,7 +172,7 @@ fn search_continues_the_same_query_without_repeating_boxes_or_losing_late_people
     let people = tv.native("searchPeople");
     tv.answer("/images/capabilities",json!({}));
     tv.answer("/catalog/box-sets?q=Am%C3%A9lie+%2B+A%26B",json!({"items":[{"id":"s","library_id":"4","title":"Set"}]}));
-    let path = "/catalog?type=video_with_episodes&source=query&q=Am%C3%A9lie+%2B+A%26B&limit=100";
+    let path = "/catalog?type=video_with_episodes&source=query&q=Am%C3%A9lie+%2B+A%26B&limit=100&skip_total=true";
     let items: Vec<_> = (0..100).map(|id| json!({"content_id":id.to_string(),"type":"movie","title":"Same"})).collect();
     tv.answer(path,json!({"items":items,"page":{"has_more":true,"next_cursor":"x+/="}}));
     assert_eq!(tv.last("grid")["more"],true);
@@ -505,7 +505,7 @@ fn personal_and_library_collections_filter_page_reset_and_reload_effective_order
         if !library.is_empty() { tv.reply("libraries",json!([{"id":4,"type":"mixed"}])); }
         tv.answer("/images/capabilities",json!({}));
         let scope = format!("source={kind}&collection_id=c{}",if library.is_empty() { "" } else { "&library_id=4" });
-        let path = format!("/catalog?{scope}&limit=100");
+        let path = format!("/catalog?{scope}&limit=100&skip_total=true");
         tv.answer(&path,movies());
         tv.answer(&format!("/catalog/filters?{scope}"),json!({}));
         tv.answer("/capabilities/ratings",json!({"sources":[]}));
@@ -522,6 +522,7 @@ fn personal_and_library_collections_filter_page_reset_and_reload_effective_order
             assert_eq!(method,"POST");
             let body: Value = serde_json::from_str(&body).unwrap();
             assert_eq!(body["source"],kind);
+            assert_eq!(body["skip_total"],true);
             assert_eq!(body["collection_id"],"c");
             assert_eq!(body["library_id"].as_str(),(!library.is_empty()).then_some(library));
             assert_eq!(body["groups"][0]["rules"][0]["value"],false);
