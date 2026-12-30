@@ -976,3 +976,179 @@ fn grid_shuffle_is_grant_scoped_and_posts_the_complete_source() {
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap(),json!({"scope":{"kind":kind,"id":if kind=="library" {"4"} else {"c"}}}));
     }
 }
+
+#[test]
+fn search_groups_only_missing_and_partial_requests_after_permission() {
+    let mut tv = Tv::new();
+    tv.app.bar();
+    tv.answer("/requests/status",json!({"state":"available","allowed":true,"requests_enabled":true}));
+    tv.show("grid","search");
+    let people = search(&mut tv,"Same",true);
+    tv.f.reply(people,json!({"ok":[{"id":"p","name":"Sam"}]}));
+    tv.answer("/catalog?",movies());
+    tv.answer("/requests/search?q=Same",json!({"results":[
+        {"title":"Here","media_type":"movie","tmdb_id":1,"availability":"available"},
+        {"title":"Partial","media_type":"series","tmdb_id":2,"availability":"partial"},
+        {"title":"Missing","media_type":"movie","tmdb_id":3},
+        {"title":"Duplicate","media_type":"movie","tmdb_id":3},
+        {"title":"Bad","media_type":"person","tmdb_id":4}
+    ]}));
+    assert_eq!(tv.last("grid")["tabs"][0][2]["label"],"Requests  2");
+    tv.act("gridTab",&[json!("requests")]);
+    let frame = tv.last("grid");
+    assert_eq!(frame["cards"][0]["open"][1],"request:series:2");
+    assert_eq!(frame["cards"][1]["open"][1],"request:movie:3");
+    assert_eq!(frame["more"],false);
+    tv.act("gridTab",&[json!("titles")]);
+    assert_eq!(tv.last("grid")["cards"][0]["id"],"hd");
+    tv.act("gridType",&[json!("New")]);
+    assert_eq!(tv.last("grid")["cards"],json!([]));
+}
+
+#[test]
+fn optional_request_lookup_requires_a_current_adult_grant_and_two_characters() {
+    for case in ["child","pending","unsupported","denied","short","stale"] {
+        let mut who = viewer();
+        who["profileIsChild"] = json!(case == "child");
+        let mut tv = Tv::as_viewer(who);
+        tv.app.bar();
+        if !matches!(case,"child" | "pending") {
+            tv.answer("/requests/status",json!({"state":if case == "unsupported" { "unsupported" } else { "available" },
+                "requests_enabled":true,"allowed":case != "denied"}));
+        }
+        if case == "stale" { tv.app.bar(); }
+        tv.show("grid","search");
+        search(&mut tv,if case == "short" { "X" } else { "Same" },true);
+        tv.drain();
+        assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch {url,..} if url.contains("/requests/search"))),"{case}");
+    }
+}
+
+#[test]
+fn late_optional_requests_cannot_cross_a_bar_refresh() {
+    let mut tv = Tv::new();
+    tv.app.bar();
+    tv.answer("/requests/status",json!({"state":"available","allowed":true,"requests_enabled":true}));
+    tv.show("grid","search");
+    let people = search(&mut tv,"Same",true);
+    tv.f.reply(people,json!({"ok":[]}));
+    tv.answer("/catalog?",json!({"items":[]}));
+    let late = tv.fetch("/requests/search?q=Same");
+    tv.app.bar();
+    tv.f.answer(late,200,json!({"results":[{"media_type":"movie","tmdb_id":2,"title":"Late"}]}));
+    let after_refresh = tv.last("grid");
+    assert_eq!(after_refresh["cards"],json!([]));
+    assert_eq!(after_refresh["awaiting_search"],false);
+}
+
+fn large_catalog() -> Tv {
+    let mut tv = Tv::new();
+    tv.show("grid","browse:movies:4");
+    tv.reply("libraries",json!([{"id":4,"type":"mixed"}]));
+    tv.answer("/images/capabilities",json!({}));
+    tv
+}
+
+// Each server response overlaps the preceding one by a single title.
+fn catalog_batch(page: usize) -> Value {
+    let items: Vec<_> = (page*99..page*99+100).map(|id| json!({
+        "content_id":id.to_string(),"type":"movie","title":format!("Film {id}"),
+        "year":2001,"original_language":"en","overview":"Synthetic film",
+        "user_data":{"progress_percent":id%100}
+    })).collect();
+    json!({"items":items,"page":{"has_more":true,"next_cursor":format!("batch{}",page+1)}})
+}
+
+#[test]
+fn large_grid_projection_across_pages_keeps_focus_and_actions() {
+    use crate::{action::Action, grid::Page as Wall, pages::{Did, Screen}, view::Data, Key};
+    let mut tv = large_catalog();
+    let now = std::time::Instant::now();
+    let mut wall: Option<Wall> = None;
+    for page in 0..13 {
+        if page > 0 { tv.act("gridMore",&[]); }
+        tv.answer("/catalog?",catalog_batch(page));
+        let frame = tv.last("grid");
+        let (built, elapsed) = tv.app.state.borrow().grids["browse:movies:4"].borrow().projection.get();
+        let cards = list(&frame["cards"]);
+        assert_eq!(cards.len(),page*99+100);
+        assert_eq!(built,cards.len() - (page*99 + usize::from(page > 0)).min(512));
+        eprintln!("grid page={page} count={} projected={built} us={}",cards.len(),elapsed.as_micros());
+        for (n,card) in cards.iter().enumerate() {
+            assert_eq!(card["id"],n.to_string());
+            assert_eq!(card["title"],format!("Film {n}"));
+            assert_eq!(card["open"],json!(["film",n.to_string()]));
+            assert_eq!(card["hold"]["args"],json!([n.to_string()]));
+        }
+        let data = serde_json::from_value(frame).unwrap();
+        if let Some(screen) = &mut wall {
+            screen.renew(Data::Grid(Box::new(data)), now);
+        } else {
+            let mut screen = Wall::new(data, true);
+            for _ in 0..16 { screen.key(Key::Down, now); }
+            for _ in 0..3 { screen.key(Key::Right, now); }
+            wall = Some(screen);
+        }
+        assert_eq!(wall.as_mut().unwrap().key(Key::Ok,now),
+            Did::Hold(("film".into(),"99".into()),Action::one("titleMenu","99")));
+    }
+}
+
+#[test]
+fn large_grid_replaces_actions_after_sort_and_rejects_retired_pages() {
+    let mut tv = large_catalog();
+    tv.answer("/catalog?",catalog_batch(0));
+    tv.act("gridMore",&[]);
+    let stale = tv.fetch("/catalog?");
+    tv.act("gridPill",&[json!("sort")]);
+    tv.choose(0);
+    let mut next = catalog_batch(0);
+    next["items"][0] = json!({"content_id":"0","title":"Éire","type":"series","original_language":"ga"});
+    tv.answer("/catalog?",next);
+    tv.f.answer(stale,200,catalog_batch(1));
+    let frame = tv.last("grid");
+    assert_eq!(list(&frame["cards"]).len(),100);
+    assert_eq!(frame["cards"][0]["title"],"Éire");
+    assert_eq!(frame["cards"][0]["open"],json!(["series","0"]));
+    tv.act("gridMore",&[]);
+    tv.answer("/catalog?",catalog_batch(1));
+    assert_eq!(tv.last("grid")["cards"][0]["open"],json!(["series","0"]));
+    let who = tv.app.ui.session().unwrap();
+    let cards = tv.app.ui.cards(&who).unwrap();
+    assert_eq!(cards.borrow().latest("0").unwrap().unwrap()["BadgeLanguage"],"ga");
+    tv.act("gridMore",&[]);
+    let late = tv.fetch("/catalog?");
+    let mut restricted = viewer();
+    restricted["profileIsChild"] = true.into();
+    tv.f.replace(restricted);
+    tv.f.answer(late,200,catalog_batch(2));
+    assert!(tv.pages("grid").is_empty());
+    assert!(cards.borrow().latest("0").is_err());
+    tv.switch();
+    let current = tv.app.ui.session().unwrap();
+    assert!(tv.app.ui.cards(&current).unwrap().borrow().latest("0").unwrap().is_none());
+}
+
+#[test]
+fn large_grid_repairs_a_competing_library_target_and_refreshes_watch_marks() {
+    let mut tv = large_catalog();
+    tv.answer("/catalog?",catalog_batch(0));
+    let before = tv.last("grid");
+    let cards = tv.app.ui.cards(&tv.app.ui.session().unwrap()).unwrap();
+    let other = json!({"Id":"12","LibraryId":"5","Name":"Different copy","Type":"Series"});
+    cards.borrow_mut().card(&other,false,false).unwrap();
+    tv.act("gridMore",&[]);
+    tv.answer("/catalog?",catalog_batch(1));
+    let after = tv.last("grid");
+    assert_eq!(&list(&after["cards"])[..100],list(&before["cards"]));
+    assert_eq!(cards.borrow().latest("12").unwrap().unwrap()["LibraryId"],"4");
+    assert_eq!(cards.borrow().item("12",Some("5")).unwrap(),Some(&other));
+    let handle = tv.app.state.borrow().grids["browse:movies:4"].clone();
+    assert_eq!(handle.borrow().projection.get().0,100);
+    let mark = WatchMark::new(&json!({"Id":"12","Type":"Movie"}),"12",true);
+    cards.borrow_mut().mark(&mark);
+    handle.borrow_mut().mark(&mark);
+    tv.act("gridMore",&[]);
+    tv.answer("/catalog?",catalog_batch(2));
+    assert_eq!(tv.last("grid")["cards"][12]["watched"],true);
+}

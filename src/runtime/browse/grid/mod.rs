@@ -31,17 +31,24 @@ enum Source {
 struct SearchParts {
     ticket: Option<u64>,
     boxes: Vec<Value>,
+    requests: Vec<Value>,
+    grant: Option<u64>,
+    showing_requests: bool,
     pending: usize,
     failed: Vec<&'static str>,
 }
 
 pub(super) struct Grid {
+    #[cfg(test)]
+    pub(super) projection: std::cell::Cell<(usize, std::time::Duration)>,
     id: String,
     source: Source,
     look: &'static str,
     eyebrow: &'static str,
     title: String,
     items: Vec<Value>,
+    // Only the active library visit can retain a projected prefix.
+    prefix: Vec<Value>,
     cursor: Option<String>,
     paged: bool,
     here: bool,
@@ -80,10 +87,12 @@ pub(super) struct Grid {
 
 impl Grid {
     pub(super) fn mark(&mut self, change: &WatchMark) {
+        self.prefix.clear();
         for item in &mut self.items { change.apply(item); }
     }
 
     pub(super) fn interrupt(&mut self) {
+        self.prefix = Vec::new();
         self.ticket += 1;
         if self.busy && self.person.is_some() {
             self.view = self.shown.clone();
@@ -94,8 +103,10 @@ impl Grid {
 
     fn new(id: &str) -> Self {
         Self {
+            #[cfg(test)]
+            projection: Default::default(),
             id:id.into(), source:Source::Search, look:"collection", eyebrow:"", title:String::new(),
-            items:vec![], cursor:None, paged:false, here:false, busy:false, ticket:0, error:String::new(),
+            items:vec![], prefix:vec![], cursor:None, paged:false, here:false, busy:false, ticket:0, error:String::new(),
             empty:["Nothing here yet","Titles show here once the server has some."],
             sort:String::new(), order:"asc".into(), filters:json!({}), all:true, letter:String::new(),
             query:String::new(), words:vec![], person:None, view:json!({"sort":"newest"}),
@@ -365,6 +376,7 @@ impl Browse {
                 let prefs = json!({"sort":grid.sort,"order":grid.order,"filters":grid.filters,"matchAll":grid.all});
                 write_browse_prefs(&mut self.ui.saved().store.borrow_mut(),Some(key),&prefs);
             }
+            grid.prefix.clear();
             grid.items.clear();
             grid.cursor = None;
             grid.here = false;
@@ -378,7 +390,14 @@ impl Browse {
             drop(grid);
             return self.read_grid(p,handle,read::Mode::First)
         }
-        if grid.id == "search" && !grid.people.is_empty() && (!grid.items.is_empty() || !grid.parts.boxes.is_empty()) {
+        if grid.id == "search" {
+            match what {
+                "titles" if !grid.items.is_empty() || !grid.parts.boxes.is_empty() => {}
+                "people" if !grid.people.is_empty() => {}
+                "requests" if !grid.parts.requests.is_empty() && grid.parts.grant == self.request_grant(p) => {}
+                _ => return,
+            }
+            grid.parts.showing_requests = what == "requests";
             grid.showing_people = what == "people";
             drop(grid);
             return self.draw_grid(p,handle)

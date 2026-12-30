@@ -107,6 +107,18 @@ impl Read {
         });
         let (library,query) = (api.clone(),self.query.clone());
         app.search_part(p,handle,self.ticket,"Box sets",async move { library.search_box_sets(&query).await });
+        if let Some(grant) = app.request_grant(p).filter(|_| self.query.chars().count() >= 2) {
+            {
+                let mut grid = handle.borrow_mut();
+                grid.parts.grant = Some(grant);
+                grid.parts.pending += 1;
+            }
+            let (library,query,owner,page) = (api.clone(),self.query.clone(),app.clone(),p.clone());
+            app.search_part(p,handle,self.ticket,"Requests",async move {
+                if owner.request_grant(&page) != Some(grant) { return Err(Error::Changed) }
+                library.search_requests(&query).await
+            });
+        }
         let params = api.search_params(&self.query,episodes).await?;
         if !self.accepts(app,p,handle) { return Err(Error::Changed) }
         let page = api.search_page(params.clone(),None).await?;
@@ -132,6 +144,9 @@ impl Browse {
             grid.error.clear();
             if grid.look == "search" && mode == Mode::First { grid.pending_search = true; }
             if mode == Mode::First && grid.id == "search" {
+                grid.parts.grant = None;
+                grid.parts.requests.clear();
+                grid.parts.showing_requests = false;
                 grid.parts.ticket = None;
                 grid.parts.failed.clear();
                 grid.parts.pending = 0;
@@ -175,6 +190,7 @@ impl Browse {
                         grid.title = key(&reply.page["title"]);
                     }
                     if read.mode != Mode::More {
+                        grid.prefix.clear();
                         grid.items.clear();
                         grid.search_params = reply.params;
                     }
@@ -237,7 +253,7 @@ impl Browse {
 
     fn remember_hits(&self, p: &Page, handle: &Handle, ticket: u64, serial: u64) {
         let grid = handle.borrow();
-        if grid.parts.ticket != Some(ticket) || grid.items.is_empty() && grid.people.is_empty() && grid.parts.boxes.is_empty()
+        if grid.parts.ticket != Some(ticket) || grid.items.is_empty() && grid.people.is_empty() && grid.parts.boxes.is_empty() && grid.parts.requests.is_empty()
             || self.state.borrow().search.serial != serial { return }
         let query = grid.query.trim().to_owned();
         let (this,p,handle) = (self.clone(),p.clone(),handle.clone());
@@ -271,9 +287,20 @@ impl Browse {
             let result = read.await;
             if !this.live(&p) || handle.borrow().parts.ticket != Some(ticket) { return }
             let mut grid = handle.borrow_mut();
-            let first_hit = !grid.busy && grid.here && grid.items.is_empty() && grid.people.is_empty() && grid.parts.boxes.is_empty();
+            let first_hit = !grid.busy && grid.here && grid.items.is_empty() && grid.people.is_empty() && grid.parts.boxes.is_empty() && grid.parts.requests.is_empty();
             grid.parts.pending -= 1;
             match result {
+                _ if part == "Requests" && grid.parts.grant != this.request_grant(&p) => {}
+                Ok(rows) if part == "Requests" => {
+                    let mut seen = std::collections::HashSet::new();
+                    let suggestions: Vec<_> = list(&rows).iter().filter(|row| {
+                        let kind = text(&row["mediaType"]);
+                        let id = row["tmdbId"].as_u64().unwrap_or_default();
+                        row["availability"] != "available" && matches!(kind, "movie" | "series")
+                            && id > 0 && seen.insert((kind.to_owned(),id))
+                    }).cloned().collect();
+                    grid.parts.requests = this.request_items(&suggestions);
+                }
                 Ok(rows) if part == "People" => grid.people = list(&rows).to_vec(),
                 Ok(rows) => {
                     grid.parts.boxes.clear();

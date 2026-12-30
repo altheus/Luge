@@ -36,15 +36,30 @@ impl Grid {
         items
     }
 
+    fn search_groups(&self, titles: usize) -> (bool,bool) {
+        let requests = !self.parts.requests.is_empty() &&
+            (self.parts.showing_requests || (titles == 0 && self.people.is_empty()));
+        let people = !requests && !self.people.is_empty() && (self.showing_people || titles == 0);
+        (people,requests)
+    }
+
     fn tabs(&self) -> Value {
         if self.id == "search" {
             let count = self.items.len() + self.parts.boxes.len();
             let mut tabs = vec![];
-            if !self.people.is_empty() && count > 0 {
-                tabs.push(json!({"what":"titles","label":format!("Titles  {count}"),"on":!self.showing_people}));
-                tabs.push(json!({"what":"people","label":format!("People  {}",self.people.len()),"on":self.showing_people}));
+            let (people,requests) = self.search_groups(count);
+            if count > 0 {
+                tabs.push(json!({"what":"titles","label":format!("Titles  {count}"),"on":!people && !requests}));
             }
-            if !self.parts.failed.is_empty() && (count > 0 || !self.people.is_empty()) && !self.busy {
+            if !self.people.is_empty() {
+                tabs.push(json!({"what":"people","label":format!("People  {}",self.people.len()),"on":people}));
+            }
+            if !self.parts.requests.is_empty() {
+                tabs.push(json!({"what":"requests","label":format!("Requests  {}",self.parts.requests.len()),"on":requests}));
+            }
+            let hits = !tabs.is_empty();
+            if tabs.len() == 1 { tabs.clear(); }
+            if !self.parts.failed.is_empty() && hits && !self.busy {
                 tabs.push(json!({"what":"retry","label":format!("Retry · {}",self.parts.failed.join(", ")),"on":false}));
             }
             return if tabs.is_empty() { json!([]) } else { json!([tabs]) }
@@ -65,11 +80,12 @@ impl Grid {
         Value::Array(rows)
     }
 
-    fn project(&self, cache: &mut Cards) -> Result<Value> {
+    fn project(&self, cache: &mut Cards, prefix: &mut Vec<Value>) -> Result<Value> {
         let shown = self.shown();
-        let people = !self.people.is_empty() && (self.showing_people || shown.is_empty());
-        let empty = shown.is_empty() && !people;
+        let (people,requests) = self.search_groups(shown.len());
+        let empty = shown.is_empty() && !people && !requests;
         let note = if self.parts.pending != 0 && !empty { "Loading more results…".into() }
+            else if requests { "Requests".to_string() }
             else if people { "People".to_string() }
             else if self.look == "collection" && self.here {
                 format!("{}{} {}",shown.len(),if self.cursor.is_some() { "+" } else { "" },
@@ -78,7 +94,24 @@ impl Grid {
         let mut cards = vec![];
         if people { cards.extend(self.people.iter().map(person_card)); }
         else {
-            for item in shown {
+            let items = if requests { self.parts.requests.iter().collect() } else { shown };
+            // Catalog pages append distinct IDs in order. Never cache the source,
+            // episodes with spoiler controls, or request and search results.
+            const LIMIT: usize = 512;
+            let library = self.look == "browse" && matches!(self.source, Source::Catalog(Some(_)));
+            cards.reserve(items.len());
+            for (n,item) in items.into_iter().enumerate() {
+                let id = text(&item["Id"]);
+                if let Some(card) = prefix.get(n).filter(|card| !card.is_null()) {
+                    // latest checks the session and the item currently targeted by
+                    // OK and Hold. A competing projection must register ours again.
+                    if card["id"] == id && cache.latest(id)? == Some(item) {
+                        cards.push(card.clone());
+                        continue
+                    }
+                }
+                #[cfg(test)]
+                self.projection.set((self.projection.get().0 + 1, std::time::Duration::ZERO));
                 let mut card = cache.card(item,false,false)?;
                 card.as_object_mut().unwrap().remove("hero");
                 if self.look == "collections" {
@@ -87,6 +120,15 @@ impl Grid {
                 }
                 else if matches!(self.look,"browse" | "collection" | "person") && item["Type"] != "Episode" {
                     card["meta"] = key(&item["ProductionYear"]).into();
+                }
+                if library && self.cursor.is_some() && n < LIMIT {
+                    // Keep the prefix positional, including gaps. Large artwork
+                    // URLs and arbitrary overlay documents stay on the full path.
+                    let keep = matches!(text(&item["Type"]), "Movie" | "Series")
+                        && !id.starts_with("request:") && card["mediaBadge"].is_null()
+                        && ["id","title","image","meta"].iter().all(|k| text(&card[*k]).len() <= 1024);
+                    let saved = if keep { card.clone() } else { Value::Null };
+                    if n == prefix.len() { prefix.push(saved); } else { prefix[n] = saved; }
                 }
                 cards.push(card);
             }
@@ -104,7 +146,7 @@ impl Grid {
             "letters":if self.look == "browse" { LETTERS } else { &[] as &[&str] },
             "letter":letter,"query":self.query,"words":self.words,"note":note,
             "awaiting_search":self.pending_search || (waiting && cards.is_empty() && error.is_empty()),
-            "more":!people && self.cursor.is_some(),"busy":(self.busy || waiting) && cards.is_empty() && error.is_empty(),"error":error,"empty":empty
+            "more":!people && !requests && self.cursor.is_some(),"busy":(self.busy || waiting) && cards.is_empty() && error.is_empty(),"error":error,"empty":empty
         });
         if let Some(person) = &self.person { data["person"] = person.clone(); }
         data["cards"] = Value::Array(cards);
@@ -117,9 +159,26 @@ impl Browse {
         if !self.current(p) { return }
         let Ok(cache) = self.ui.cards(&p.who) else { return };
         cache.borrow_mut().begin_badge_page(p.visit);
+        {
+            let mut grid = handle.borrow_mut();
+            if grid.parts.grant.is_some() && grid.parts.grant != self.request_grant(p) {
+                grid.parts.requests.clear();
+                grid.parts.showing_requests = false;
+            }
+        }
         let (id, data) = {
-            let grid = handle.borrow();
-            (grid.id.clone(),grid.project(&mut cache.borrow_mut()))
+            let mut grid = handle.borrow_mut();
+            #[cfg(test)]
+            let start = {
+                grid.projection.set(Default::default());
+                std::time::Instant::now()
+            };
+            let mut prefix = std::mem::take(&mut grid.prefix);
+            let data = grid.project(&mut cache.borrow_mut(), &mut prefix);
+            if data.is_ok() && grid.cursor.is_some() { grid.prefix = prefix; }
+            #[cfg(test)]
+            grid.projection.set((grid.projection.get().0, start.elapsed()));
+            (grid.id.clone(),data)
         };
         if let Ok(data) = data {
             self.ui.page("grid",&id,data);
@@ -128,6 +187,7 @@ impl Browse {
             self.ui.read_card_badges(&p.who, false, move |enabled| {
                 if enabled && this.current(&page) && this.ui.at("grid", &id)
                     && this.state.borrow().grids.get(&id).is_some_and(|active| Rc::ptr_eq(active, &handle)) {
+                    handle.borrow_mut().prefix.clear();
                     this.draw_grid(&page, &handle);
                 }
             });

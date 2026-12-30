@@ -322,10 +322,14 @@ impl Entry {
         let Some(login) = Login::capture(self) else { return self.ask_server("", "", None) };
         if !login.current(self) { return login.cancel(self); }
         let name = name.or_else(|| self.ui.saved().store.borrow().get("silo-username")).unwrap_or_default();
-        self.type_line(json!({"title":"Sign in with a password","text":"Username",
+        self.type_line(json!({"title":"Sign in with a password","text":"Username or email",
             "value":name,"error":error,"label":"Next"}), move |app, input| {
             if !login.current(app) { return login.cancel(app); }
             let Some(name) = input else { return app.current_code(false) };
+            let name = name.trim().to_owned();
+            if name.is_empty() {
+                return app.username("Enter your username or email.", Some(name));
+            }
             app.type_line(json!({"title":"Sign in with a password","text":format!("Password for {name}"),
                 "secret":true,"label":"Sign in"}), move |app, input| {
                 if !login.current(app) { return login.cancel(app); }

@@ -143,3 +143,46 @@ impl Tv {
         panic!("expected a redraw after the confirmed change")
     }
 }
+
+#[test]
+fn for_you_retains_rows_on_outage_but_clears_after_access_loss() {
+    let mut tv = Tv::new();
+    let path = "/recommendations/for-you/rows";
+    tv.show("rails","foryou");
+    tv.answer("/images/capabilities",json!({}));
+    tv.answer(path,json!({"items":[{"type":"top","title":"Top","items":[
+        {"content_id":"a","type":"movie","title":"First"}]}]}));
+    assert_eq!(tv.last("rails")["rows"][0]["cards"][0]["id"],"a");
+    let saved = tv.f.saved.active().unwrap();
+    for code in [503,403] {
+        tv.show("rails","foryou");
+        let read = tv.fetch(path);
+        tv.f.answer(read,code,json!({}));
+        let frame = tv.last("rails");
+        if code == 503 { assert_eq!(frame["rows"][0]["cards"][0]["id"],"a"); }
+        else { assert_eq!(frame["rows"],json!([])); }
+    }
+    assert_eq!(tv.f.saved.active().unwrap(),saved);
+    tv.show("rails","foryou");
+    assert!(tv.pages("rails").is_empty());
+}
+
+#[test]
+fn for_you_initial_failure_is_scoped_to_the_current_page() {
+    for stale in [false,true] {
+        let mut tv = Tv::new();
+        tv.show("rails","foryou");
+        tv.answer("/images/capabilities",json!({}));
+        let read = tv.fetch("/recommendations/for-you/rows");
+        if stale { tv.switch(); }
+        tv.f.answer(read,503,json!({}));
+        let mut failed = false;
+        while let Some(effect) = tv.app.ui.take() {
+            if let Effect::Failed(kind,id,_) = effect {
+                assert_eq!((kind.as_str(),id.as_str()),("rails","foryou"));
+                failed = true;
+            }
+        }
+        assert_eq!(failed,!stale);
+    }
+}

@@ -1,5 +1,61 @@
 use super::*;
 
+#[test]
+fn optional_request_lookup_failure_keeps_titles_and_retry_can_return_only_requests() {
+    let mut tv = Tv::new();
+    tv.app.bar();
+    tv.answer("/requests/status",enabled());
+    tv.show("grid","search");
+    tv.act("gridType",&[json!("Same")]);
+    tv.elapse(350);
+    let saved = tv.f.saved.active().unwrap();
+    for retry in [false,true] {
+        if retry { tv.act("gridTab",&[json!("retry")]); }
+        tv.answer("/catalog/search/capabilities",json!({}));
+        if !retry { tv.answer("/images/capabilities",json!({})); }
+        tv.reply("searchPeople",json!([]));
+        tv.answer("/catalog/box-sets?",json!({"items":[]}));
+        let read = tv.fetch("/requests/search?q=Same");
+        if retry {
+            tv.answer("/catalog?",json!({"items":[]}));
+            tv.f.answer(read,200,json!({"results":[{"media_type":"movie","tmdb_id":8,"title":"Same"}]}));
+            let page = tv.last("grid");
+            assert_eq!(page["cards"][0]["open"],json!(["request","request:movie:8"]));
+            assert_eq!(page["awaiting_search"],false);
+            assert_eq!(page["more"],false);
+        } else {
+            tv.answer("/catalog?",json!({"items":[{"content_id":"here","type":"movie","title":"Same"}]}));
+            tv.f.answer(read,503,json!({}));
+            let page = tv.last("grid");
+            assert_eq!(page["cards"][0]["id"],"here");
+            assert_eq!(page["tabs"][0][0]["what"],"retry");
+            assert!(text(&page["tabs"][0][0]["label"]).contains("Requests"));
+        }
+    }
+    assert_eq!(tv.f.saved.active().unwrap(),saved);
+}
+
+#[test]
+fn a_new_bar_check_invalidates_search_actions_even_after_detail_succeeds() {
+    let mut tv = Tv::new();
+    load(&mut tv,json!([]));
+    tv.app.bar();
+    tv.answer("/requests/status",enabled());
+    tv.show("grid","search");
+    tv.act("request",&[json!("request:movie:1")]);
+    tv.answer("/requests/status",enabled());
+    tv.answer("/requests/detail/",json!({"media_type":"movie","tmdb_id":1,"title":"One","request":{"requestable":true}}));
+    let panel = tv.last("panel");
+    assert_eq!(panel["lines"][0]["label"],"Request");
+    let saved = tv.f.saved.active().unwrap();
+    tv.app.bar();
+    tv.answer("/requests/status",json!({"requests_enabled":true,"allowed":false,"state":"available"}));
+    tv.choose(0);
+    tv.drain();
+    assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch {method,..} if *method != "GET")));
+    assert_eq!(tv.f.saved.active().unwrap(),saved);
+}
+
 fn load(tv: &mut Tv, mine: Value) {
     tv.show("rails","requests");
     tv.answer("/requests/status",json!({"requests_enabled":true,"allowed":true,"state":"available",
@@ -111,6 +167,64 @@ fn follow_from_cached_requests_keeps_both_fresh_lists_and_the_new_notification_c
     let panel = tv.last("panel");
     assert_eq!(panel["lines"][0]["label"],"Notify me");
     assert_eq!(panel["lines"][0]["tick"],2);
+}
+
+#[test]
+fn pending_and_denied_refresh_cannot_reopen_cached_requests() {
+    for code in [200,403] {
+        let mut tv = Tv::new();
+        load(&mut tv,json!([]));
+        tv.show("rails","requests");
+        let probe = tv.fetch("/requests/status");
+        tv.act("request",&[json!("request:movie:1")]);
+        assert_eq!(tv.app.ui.current_panel(),0);
+        tv.pages("");
+        let viewer = tv.f.saved.active().unwrap();
+        tv.f.answer(probe,code,json!({"requests_enabled":true,"allowed":false,"state":"available"}));
+        assert_eq!(tv.last("rails")["rows"],json!([]));
+        assert_eq!(tv.app.ui.current_panel(),0);
+        tv.act("request",&[json!("request:movie:1")]);
+        tv.drain();
+        assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch {url,..} if url.contains("/requests/detail/"))));
+        assert_eq!(tv.f.saved.active().unwrap(),viewer);
+    }
+}
+
+#[test]
+fn search_permission_reply_cannot_follow_a_profile_or_child_change() {
+    for child in [true,false] {
+        let mut tv = Tv::new();
+        tv.app.bar();
+        let pending = tv.fetch("/requests/status");
+        let mut next = viewer();
+        next["profileIsChild"] = child.into();
+        if !child { next["profileId"] = "two".into(); }
+        tv.f.replace(next);
+        tv.app.ui.forget();
+        tv.app.forget();
+        tv.app.bar();
+        let saved = tv.f.saved.active().unwrap();
+        tv.f.answer(pending,200,enabled());
+        let page = tv.app.page().unwrap();
+        assert!(tv.app.request_grant(&page).is_none());
+        assert_eq!(tv.f.saved.active().unwrap(),saved);
+    }
+}
+
+#[test]
+fn search_detail_denial_never_dispatches_a_write_or_detail_read() {
+    let mut tv = Tv::new();
+    load(&mut tv,json!([]));
+    tv.app.bar();
+    tv.answer("/requests/status",enabled());
+    tv.show("grid","search");
+    tv.act("request",&[json!("request:movie:1")]);
+    let probe = tv.fetch("/requests/status");
+    tv.f.answer(probe,403,json!({}));
+    tv.drain();
+    assert_eq!(tv.app.ui.current_panel(),0);
+    assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch {url,method,..}
+        if url.contains("/requests/detail/") || *method != "GET")));
 }
 
 fn enabled() -> Value {
@@ -275,5 +389,23 @@ fn unavailable_actions_stay_hidden_and_favorites_remain_library_scoped() {
         tv.f.reply(id,json!({"ok":null}));
         tv.drain();
         assert!(!tv.queue.iter().any(|(_,w)| matches!(w,Work::Fetch {url,..} if url.contains("/watchlist"))));
+    }
+}
+
+#[test]
+fn request_captions_distinguish_download_from_library_arrival() {
+    for (state,status,outcome,label) in [
+        ("approved","queued","active","Queued"),
+        ("processing","downloading","active","Downloading"),
+        ("processing","completed","active","Adding to library"),
+        ("partially_available","completed","active","Partly in library"),
+        ("available","completed","active","In library"),
+        ("future","completed","failed","Failed"),
+        ("","completed","","In library"),
+    ] {
+        let mut tv = Tv::new();
+        load(&mut tv,json!([{"id":"r","media_type":"movie","tmdb_id":2,
+            "title":"Two","state":state,"status":status,"outcome":outcome}]));
+        assert_eq!(tv.last("rails")["rows"][0]["cards"][1]["meta"],label);
     }
 }

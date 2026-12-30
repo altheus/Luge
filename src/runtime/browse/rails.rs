@@ -288,6 +288,11 @@ impl Browse {
                 self.paint_rails(p, id, &[])?;
                 Err(error)
             }
+            Err(error) if section == "foryou" && matches!(error.status(), Some(401 | 403)) => {
+                self.state.borrow_mut().rails.known.remove(id);
+                if before.is_some() { self.paint_rails(p, id, &[])?; }
+                Err(error)
+            }
             Err(_) if before.is_some() => {
                 if home { self.ui.notice("Home couldn’t update. Open Home again to retry."); }
                 Ok(())

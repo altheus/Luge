@@ -355,6 +355,9 @@ fn sleep_menu_off_clears_the_timer_and_episode_end_is_only_for_series() {
         assert_eq!(changed["lines"][off + 4]["tick"], 2);
         pages.ui.choose(pages.ui.current_panel(), off);
         assert!(pages.film("m").unwrap().choices.get("sleep").is_none());
+        let cleared = last_page(&pages,"panel");
+        assert_eq!(cleared["lines"][off]["tick"],2);
+        assert!(list(&cleared["lines"])[off+1..].iter().all(|row| row["tick"] != 2));
     }
 }
 

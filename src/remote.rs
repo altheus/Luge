@@ -77,6 +77,17 @@ fn record(of: &str, kind: u16, class: u16, ttl: u32, data: &[u8]) -> Vec<u8> {
     [&name(of)[..], &kind.to_be_bytes(), &class.to_be_bytes(), &ttl.to_be_bytes(), &(data.len() as u16).to_be_bytes(), data].concat()
 }
 fn answer(records: &[Vec<u8>]) -> Vec<u8> { [&[0, 0, 0x84, 0, 0, 0, 0, records.len() as u8, 0, 0, 0, 0][..], &records.concat()].concat() }
+fn announcement(instance: &str, host: &str, port: u16, txt: &[String], ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+    let words: Vec<u8> = txt.iter().flat_map(|w| [&[w.len().min(255) as u8][..], &w.as_bytes()[..w.len().min(255)]].concat()).collect();
+    let place = [&[0, 0, 0, 0][..], &port.to_be_bytes(), &name(host)].concat();
+    answer(&[
+        record(SERVICE, 12, 1, ttl, &name(instance)),
+        record(instance, 33, 0x8001, ttl, &place),
+        record(instance, 16, 0x8001, ttl, &words),
+        record(host, 1, 0x8001, ttl, &ip.octets()),
+    ])
+}
+
 /// The names a packet asks for.
 fn questions(p: &[u8]) -> Vec<String> {
     let mut out = vec![];
@@ -143,9 +154,7 @@ impl Live {
     }
     fn announce(&self, ttl: u32) {
         let Some((_, ip)) = &self.air else { return };
-        let words: Vec<u8> = self.txt.iter().flat_map(|w| [&[w.len().min(255) as u8][..], &w.as_bytes()[..w.len().min(255)]].concat()).collect();
-        let place = [&[0, 0, 0, 0][..], &self.port.to_be_bytes(), &name(&self.host)].concat();
-        self.cast(&answer(&[record(SERVICE, 12, 1, ttl, &name(&self.instance)), record(&self.instance, 33, 0x8001, ttl, &place), record(&self.instance, 16, 0x8001, ttl, &words), record(&self.host, 1, 0x8001, ttl, &ip.octets())]));
+        self.cast(&announcement(&self.instance, &self.host, self.port, &self.txt, *ip, ttl));
     }
     fn cast(&self, packet: &[u8]) { if let Some((udp, _)) = &self.air { let _ = udp.send_to(packet, (GROUP, 5353)); } }
     fn asked(&mut self, now: Instant) {
@@ -385,6 +394,18 @@ mod tests {
     fn only_the_home_network_comes_in() {
         for ip in ["192.168.1.9", "10.0.0.4", "172.31.0.2", "169.254.7.7", "127.0.0.1", "::ffff:192.168.1.9"] { assert!(near(ip.parse().unwrap()), "{ip}") }
         for ip in ["8.8.8.8", "172.32.0.1", "100.64.0.1", "::ffff:8.8.8.8", "2001:db8::1", "::1"] { assert!(!near(ip.parse().unwrap()), "{ip}") }
+    }
+    #[test]
+    fn advertised_address_and_port_follow_the_chosen_interface_even_on_withdrawal() {
+        for (ip,ttl) in [(Ipv4Addr::new(192,168,1,7),120),(Ipv4Addr::new(10,0,0,9),0)] {
+            let packet = announcement("unit.local","screen.local",4567,&["v=1".into()],ip,ttl);
+            assert_eq!(&packet[6..8], &[0,4]);
+            let host = name("screen.local");
+            let place = [&[0,0,0,0,0x11,0xd7][..],host.as_slice()].concat();
+            let srv = record("unit.local",33,0x8001,ttl,&place);
+            assert!(packet.windows(srv.len()).any(|window| window == srv.as_slice()));
+            assert!(packet.ends_with(&record("screen.local",1,0x8001,ttl,&ip.octets())));
+        }
     }
     #[test]
     fn a_question_is_read_and_nonsense_is_not() {

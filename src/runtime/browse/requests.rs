@@ -29,6 +29,44 @@ fn words(state: &Value, other: &Value) -> String {
     format!("{}{}", first.to_uppercase(), chars.as_str()).replace('_', " ")
 }
 
+fn stage(row: &Value) -> String {
+    let state = text(&row["state"]);
+    let status = text(&row["status"]);
+    let label = match state {
+        "pending" => "Pending",
+        "declined" => "Declined",
+        "failed" => "Failed",
+        "cancelled" => "Unavailable",
+        "available" => "In library",
+        "partially_available" => "Partly in library",
+        _ => {
+            if !matches!(state, "approved" | "processing") {
+                match text(&row["outcome"]) {
+                    "declined" => return "Declined".into(),
+                    "failed" => return "Failed".into(),
+                    "cancelled" => return "Unavailable".into(),
+                    _ => {}
+                }
+                match status {
+                    "pending" => return "Pending".into(),
+                    "completed" => return "In library".into(),
+                    "failed" => return "Failed".into(),
+                    "cancelled" => return "Unavailable".into(),
+                    "" => return words(&row["state"], &row["status"]),
+                    _ => {}
+                }
+            }
+            match status {
+                "approved" | "queued" => "Queued",
+                "downloading" => "Downloading",
+                "completed" => "Adding to library",
+                _ => "On the way",
+            }
+        }
+    };
+    label.into()
+}
+
 fn progress(row: &Value) -> String {
     list(&row["seasons"]).iter().filter_map(|season| {
         let n = season.as_u64().filter(|n| *n > 0)?;
@@ -91,7 +129,7 @@ impl Requests {
     }
 
     fn own(&mut self, row: &Value) -> Value {
-        let mut status = words(&row["state"], &row["status"]);
+        let mut status = stage(row);
         let seasons = progress(row);
         if !seasons.is_empty() { status = format!("{seasons} · {status}"); }
         let found = self.known.get(&id(row)).cloned().unwrap_or_else(|| {
@@ -101,7 +139,7 @@ impl Requests {
         });
         let mut item = self.item(&found);
         item["CardCaption"] = caption(&row["year"], &status).into();
-        item["RequestStatus"] = words(&row["state"], &row["status"]).into();
+        item["RequestStatus"] = stage(row).into();
         item
     }
 
@@ -156,20 +194,29 @@ impl Browse {
 
     pub(super) async fn requests_page(&self, p: &Page) -> Result<()> {
         if childs_app(p.who.fields()) { return Err(REFUSED) }
-        if !self.state.borrow().requests.discover.is_empty() { self.draw_requests(p)?; }
+        // A previous visit's grant cannot authorize a fresh Requests page.
         let api = self.ui.library(&p.who)?;
-        self.state.borrow_mut().requests.follow_updates.clear();
-        let status = api.get_requests_feature_status().await?;
-        if !self.current(p) { return Err(Error::Changed) }
-        if !may(&status) {
-            self.state.borrow_mut().requests = Requests::default();
-            return Err(REFUSED)
+        {
+            let mut state = self.state.borrow_mut();
+            state.requests.status = Value::Null;
+            state.requests.follow_updates.clear();
         }
+        let reply = api.get_requests_feature_status().await;
+        if !self.current(p) { return Err(Error::Changed) }
+        let status = match reply {
+            Ok(status) if may(&status) => status,
+            other => {
+                self.state.borrow_mut().requests = Requests::default();
+                self.ui.page("rails", "requests", json!({"rows":[]}));
+                return Err(other.err().unwrap_or(REFUSED))
+            }
+        };
         let revision = {
             let mut state = self.state.borrow_mut();
             state.requests.status = status;
             state.requests.revision
         };
+        if !self.state.borrow().requests.discover.is_empty() { self.draw_requests(p)?; }
         let (discover,mine) = pair(api.get_requests_discover(),api.get_my_requests()).await?;
         if !self.current(p) { return Err(Error::Changed) }
         {
@@ -190,16 +237,34 @@ impl Browse {
     }
 
     pub(super) fn request(&self, key: &str) {
+        if self.ui.at("rails","requests") && !may(&self.state.borrow().requests.status) { return }
         let Ok(p) = self.page() else { return };
         if childs_app(p.who.fields()) { return }
         let Some(item) = self.state.borrow().requests.known.get(key).cloned() else { return };
         let Ok(api) = self.ui.library(&p.who) else { return };
+        let search = self.ui.at("grid","search");
+        let grant = self.request_grant(&p);
+        if search && grant.is_none() { return }
         let dialog = Rc::new(Dialog { page:p, id:key.into(), busy:Cell::new(true) });
         let revision = self.request_list(&dialog, "");
         let this = self.clone();
         self.ui.spawn(async move {
+            if search {
+                let status = api.get_requests_feature_status().await.unwrap_or_default();
+                if !this.current(&dialog.page) || this.ui.current_panel() != revision { return }
+                if this.request_grant(&dialog.page) != grant || !may(&status) {
+                    this.ui.close();
+                    this.ui.notice("Requests are unavailable for this profile.");
+                    return
+                }
+                this.state.borrow_mut().requests.status = status;
+            }
             let reply = api.get_request_detail(&item).await;
             if !this.current(&dialog.page) || this.ui.current_panel() != revision { return }
+            if search && this.request_grant(&dialog.page) != grant {
+                this.ui.close();
+                return
+            }
             dialog.busy.set(false);
             let error = match reply {
                 Ok(found) => {
@@ -265,7 +330,8 @@ impl Browse {
         add(json!({"label":"Close"}), Action::Close);
         let reason = if own["status"].is_null() { &item["reason"] } else { &own["status"] };
         let mut message = if available { "Available in your library.".to_owned() }
-            else if own["state"].is_null() && text(reason).is_empty() { "Not in your library.".to_owned() }
+            else if own.is_object() { format!("{}.", stage(&own)) }
+            else if text(reason).is_empty() { "Not in your library.".to_owned() }
             else { format!("{}.", words(&own["state"], reason)) };
         let seasons = progress(&own);
         if !seasons.is_empty() { message = format!("{seasons} · {message}"); }
@@ -274,8 +340,14 @@ impl Browse {
             .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ").to_uppercase();
         let input = json!({"eyebrow":eyebrow,"title":item["title"],"text":if error.is_empty() { &message } else { error },"lines":lines});
         let (this,d) = (self.clone(),dialog.clone());
+        let search = self.ui.at("grid","search");
+        let grant = self.request_grant(&d.page);
         self.ui.panel(input, move |n| {
             if !this.current(&d.page) { return }
+            if search && (grant.is_none() || this.request_grant(&d.page) != grant) {
+                this.ui.close();
+                return
+            }
             let Some(&action) = actions.get(n) else { return };
             match action {
                 Action::Go => {

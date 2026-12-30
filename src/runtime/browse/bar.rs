@@ -119,17 +119,20 @@ impl Browse {
         Ok(some.iter().find(|row| key(&row["id"]) == id).or_else(|| some.first()).map(|row| (**row).clone()))
     }
 
+    pub(super) fn request_grant(&self, p: &Page) -> Option<u64> {
+        if !self.live(p) || childs_app(p.who.fields()) { return None }
+        let state = self.state.borrow();
+        state.bar.asks.then_some(state.bar.turn)
+    }
+
     pub(super) fn draw_bar(&self, p: &Page) {
         if !self.live(p) { return }
         let who = p.who.fields();
         let people = self.ui.profiles_of(who);
         let child = childs_app(who);
-        let (items, asks) = {
-            let state = self.state.borrow();
-            (state.bar.items(who), state.bar.asks)
-        };
+        let items = self.state.borrow().bar.items(who);
         let mut first = vec![];
-        if asks && !child { first.push(link("Requests","requests","rails","requests")); }
+        if self.request_grant(p).is_some() { first.push(link("Requests","requests","rails","requests")); }
         first.push(link("History","history","grid","history"));
         if crate::runtime::inbox::available(who) {
             first.push(json!({"label":"Notifications","icon":"requests","call":"openInbox"}));

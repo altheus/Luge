@@ -723,3 +723,15 @@ fn featured_preview_clearance_comes_only_from_the_matching_small_reply() {
         assert_eq!(card["hero"]["backdrop"], if large { "" } else { "https://example.invalid/Mount/large" });
     }
 }
+
+#[test]
+fn remote_portrait_does_not_promote_a_still_when_series_art_disappears() {
+    let mut episode = json!({"content_id":"ep","type":"episode","series_id":"show",
+        "still_url":"/wide","poster_url":"/wide","poster_is_episode_still":true,
+        "series_poster_url":"/series","season_poster_url":"/season"});
+    for (field,expected) in [("series_poster_url","/series"),("season_poster_url","/season")] {
+        assert_eq!(catalog_card(&episode)["EpisodePosterUrl"],expected);
+        episode[field] = Value::Null;
+    }
+    assert!(catalog_card(&episode)["EpisodePosterUrl"].is_null());
+}

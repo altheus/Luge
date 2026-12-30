@@ -211,3 +211,15 @@ impl Editor {
         self.ui.page("settings", "", doc);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn measurement_commands_keep_the_same_focus_keys_while_labels_change() {
+    for (running,data) in [(false,false),(true,false),(true,true),(false,true)] {
+        let group = super::performance::group(running,data);
+        let keys = group.rows.iter().map(|r| r.doc["key"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(keys,["diag-measure","diag-performance","diag-reset-performance"]);
+        assert_eq!(group.rows[0].doc["label"],if running { "Stop Measurements" } else { "Start Measurements" });
+        assert_eq!(group.rows[2].doc["dim"],!running && !data);
+    }
+}
