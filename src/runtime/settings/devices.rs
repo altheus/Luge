@@ -107,7 +107,7 @@ impl Editor {
                     Change::Name(Some(name)) => ("Rename device?", format!("Show {} as {name} for this profile?", t.label), "Rename"),
                     Change::Name(None) => ("Remove custom name?", format!("Use the name reported by {}?", t.label), "Remove"),
                     Change::Clear => ("Clear device settings?", format!("Reset this profile’s settings on {}. It stays listed and signed in.", t.label), "Clear"),
-                    Change::Forget => ("Forget device?", format!("Remove {} and its settings from this profile. It stays signed in.", t.label), "Forget"),
+                    Change::Forget => ("Forget device?", format!("Remove {} from this profile, including its settings and direct access. It stays signed in.", t.label), "Forget"),
                     Change::End => ("Sign out device?", format!("End the sign-in on {}.{}", t.label,
                         if t.keyed { " Its app key can sign it in again." } else { " Its device settings will remain." }), "Sign out"),
                 };

@@ -56,7 +56,14 @@ fn registry_changes_are_confirmed_profile_only_and_never_end_the_login() {
         pick(&app,1);
         choose(&app,label);
         if label == "Rename" { choose(&app,"Office"); }
-        assert_eq!(page(&app)["over"]["kind"],"ask");
+        let prompt = page(&app);
+        assert_eq!(prompt["over"]["kind"],"ask");
+        let warning = prompt["over"].to_string();
+        assert_eq!(warning.contains("direct access"), label == "Forget device");
+        if method == "DELETE" {
+            assert!(warning.contains("signed in"));
+            assert_eq!(warning.contains("stays listed"), label == "Clear settings");
+        }
         assert!(f.io.take().is_none());
         pick(&app,1);
         verify(&mut f,false);
