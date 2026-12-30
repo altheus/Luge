@@ -40,6 +40,10 @@ pub(super) fn selection(saved: VideoSettings) -> Value {
         let caps = plx_os::devcaps::caps();
         video["av1"] = caps.av1.into();
         video["vp9"] = caps.vp9.into();
+        video["hevc"] = caps.hevc.into();
+        for codec in ["h264", "hevc", "av1", "vp9"] {
+            video["raster"][codec] = json!(caps.raster_bound(codec));
+        }
         video
     }
     // A simulator has no panel. Keep its explicit, fixture-defined routes.

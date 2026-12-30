@@ -68,8 +68,16 @@ fn deliveries(server: &Server, sound: &[&str]) -> Value {
 
 /// The part a start and a replan share. Dolby Vision 7 is claimed twice: servers that don't know the claim that this player
 /// manages the picture's range itself go by the conversions, which never touch the file either.
-fn request(server: &Server, app: &App, channels: f64) -> Map<String, Value> {
-    let sound: Vec<&str> = SOUND.iter().chain(if channels <= 2.0 { &STEREO[..] } else { &[] }).copied().collect();
+fn request(server: &Server, app: &App, file: &Value, requested: Option<i64>) -> Map<String, Value> {
+    let channels = channels(file, requested);
+    let mut sound: Vec<&str> = SOUND.iter().chain(if channels <= 2.0 { &STEREO[..] } else { &[] }).copied().collect();
+    // Declare a chosen extra codec only when the original can travel
+    // through the existing pipeline. Conversion replaces both lists.
+    if let Some((_,track)) = requested.and_then(|id| super::pick::audio_row(file,id))
+        .filter(|(_,track)| super::pick::candidate_codec(track)) {
+        let codec = text(&track["codec"]);
+        if !sound.iter().any(|name| name.eq_ignore_ascii_case(codec)) { sound.push(codec); }
+    }
     let range = json!({ "hdr10": true, "hdr10_plus": false, "hlg": true, "dolby_vision_profiles": [5, 7, 8] });
     let features: Vec<&str> = FEATURES.into_iter().chain(LATER.into_iter().filter(|f| server.has(f))).collect();
     let mut all = json!({
@@ -98,7 +106,7 @@ fn channels(file: &Value, sound: Option<i64>) -> f64 {
 /// `/playback/start`. Never with a subtitle: the player draws them, and a plan that carries one could draw it into the picture.
 pub fn start(server: &Server, app: &App, profile: &str, attempt: &str, file: &Value, sound: Option<i64>, at: f64) -> Value {
     let name = id(&file["file_id"]);
-    let mut all = with(request(server, app, channels(file, sound)), json!({
+    let mut all = with(request(server, app, file, sound), json!({
         "file_id": name, "profile_id": profile, "playback_attempt_id": attempt, "subtitle_fidelity_preference": "compatible", "progress_persistence": "server", "start_position": at,
     }));
     if let Some(at) = sound { all["audio_track_id"] = track(&name, at).into(); all["audio_track_index"] = at.into() }
@@ -133,7 +141,7 @@ impl Active {
         // The same plan is wanted again, only from the main server: naming it would rule it out.
         let tried = if node.is_some() { self.tried.clone() } else { vec![key.clone()] };
         let selected = sound.map_or_else(|| self.plan["selected_tracks"]["audio"].clone(), |at| json!({ "id": track(&id(&file["file_id"]), at), "index": at }));
-        let mut all = with(request(server, app, channels(file, sound)), json!({
+        let mut all = with(request(server, app, file, sound), json!({
             "operation": if node.is_some() { "failure_recovery" } else { "track_change" }, "playback_attempt_id": self.attempt, "replan_request_id": request_id, "failed_plan_id": self.plan["plan_id"],
             "plan_attempt_id": self.step, "plan_attempt_key": key, "attempted_plan_keys": tried, "attempt_count": tried.len().clamp(1, MOST_COUNTED), "position_seconds": at,
             "selected_tracks": if selected.is_null() { json!({}) } else { json!({ "audio": selected }) }, "local_mutations": [],

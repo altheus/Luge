@@ -2,12 +2,22 @@
 //! receiver choice and range declaration must all describe that same copy.
 use super::{id, json, list, num, order, p7, pick, text, yes, Parts, Value};
 
+pub(super) fn codec(file: &Value) -> &str {
+    let stream = text(&file["video_tracks"][0]["codec"]);
+    if stream.is_empty() { text(&file["codec_video"]) } else { stream }
+}
+
 fn playable(open: &Value, file: &Value) -> bool {
     if order::needs_another(open, file) { return false }
     let track = &file["video_tracks"][0];
-    let codec = if text(&track["codec"]).is_empty() { &file["codec_video"] } else { &track["codec"] };
-    match text(codec).to_ascii_lowercase().as_str() {
-        "h264" | "hevc" => {}
+    let name = codec(file).to_ascii_lowercase();
+    let bounds = &open["video"]["raster"][&name];
+    let over = |value: &Value, limit: &Value| num(limit).is_some_and(|cap| cap > 0.0 && num(value) > Some(cap));
+    if over(&track["width"],&bounds[0]) || over(&track["height"],&bounds[1])
+        || num(&track["height"]).is_none() && over(&pick::resolution(file).into(),&bounds[1]) { return false }
+    match name.as_str() {
+        "h264" => {}
+        "hevc" if open["video"]["hevc"] != false => {}
         "av1" if open["video"]["av1"] == true => {}
         "vp9" if open["video"]["vp9"] == true => {}
         "" if list(&file["audio_tracks"]).is_empty() => {}
@@ -46,11 +56,12 @@ pub(crate) fn version<'a>(open: &Value, watch: &'a Value, choices: &mut Value) -
     }
     let Some(mut cut) = pick::editions(watch).into_iter()
         .find(|cut| cut.files.iter().any(|f| id(&f["file_id"]) == key)) else { return Some(first) };
-    if playable(open, first) { return Some(first) }
+    let usable = |f: &Value| playable(open,f) && (!choices["audioIndex"].is_null() || pick::main_available(f));
+    if usable(first) { return Some(first) }
     cut.files.retain(|file| {
         let name = id(&file["file_id"]);
         !name.is_empty() && name != key && Parts::of(watch, file).is_none()
-            && playable(open, file) && remap(first, file, choices).is_some()
+            && usable(file) && remap(first, file, choices).is_some()
     });
     let Some(best) = cut.auto(cap) else {
         // Leave the original for the existing conversion or P7 prompt.
@@ -65,8 +76,17 @@ pub(crate) fn version<'a>(open: &Value, watch: &'a Value, choices: &mut Value) -
 pub(super) fn capabilities(open: &Value, file: &Value, body: &mut Value) {
     let video = &open["video"];
     if video["detected"] != true || yes(&open["convert"]) { return }
+    for path in ["/client_capabilities/codecs_video",
+        "/client_playback_context/deliveries/original_http/video_codecs"] {
+        if let Some(items) = body.pointer_mut(path).and_then(Value::as_array_mut) {
+            if video["hevc"] == false { items.retain(|v| v != "hevc"); }
+            for name in ["av1", "vp9"] {
+                if video[name] == true && !items.iter().any(|v| v == name) { items.push(name.into()); }
+            }
+        }
+    }
     let hdr10 = video["hdr"] == true && video["hdr10"] == true;
-    let dv = video["hdr"] == true && video["dolbyVision"] == true;
+    let dv = video["hdr"] == true && video["dolbyVision"] == true && video["hevc"] != false;
     let mut profiles = Vec::new();
     if dv {
         profiles.push(5);

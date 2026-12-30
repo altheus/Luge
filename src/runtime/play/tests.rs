@@ -814,3 +814,26 @@ fn live_off_replaces_opening_choices_and_consent_cannot_follow_a_viewer() {
         }
     }
 }
+
+#[test]
+fn quality_follow_confirmed_conversion_only_carries_its_own_resolved_mix() {
+    for accept in [false,true] {
+        let (_f,play,host,who)=setup();
+        play.ui.begin_page("film","m");
+        play.start_ready(who,movie(),json!(0),json!({}),watch());
+        let n=host.last("open")["n"].clone();
+        let mix=json!(["truehd","Atmos",8]);
+        play.event(&json!({"is":"over","n":n,"how":"cannot","at":12,
+            "offerConversion":"8","sound":9,"conversionMix":mix}));
+        assert_eq!(host.all("open").len(),1);
+        play.ui.choose(play.ui.current_panel(),usize::from(accept));
+        assert_eq!(host.all("open").len(),1+usize::from(accept));
+        if accept {
+            let again=host.last("open");
+            assert_eq!(again["convert"],true);
+            assert_eq!(again["choices"]["fileId"],"8");
+            assert_eq!(again["choices"]["audioIndex"],9);
+            assert_eq!(again["conversionMix"],mix);
+        }
+    }
+}

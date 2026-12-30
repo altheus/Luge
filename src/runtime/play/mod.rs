@@ -72,6 +72,7 @@ struct Launch {
     shuffle: Option<super::details::shuffle::Shuffle>,
     room: Option<u64>,
     convert: bool,
+    conversion_mix: Option<Value>,
     local_audio: Option<(String, Value, Option<u64>)>,
     local_p81: Option<(String, Value)>,
     watch: Option<Value>,
@@ -222,7 +223,10 @@ impl Play {
             message["localP81"] = file.into();
             message["p81Mix"] = mix;
         }
-        if launch.convert { message["convert"] = true.into(); }
+        if launch.convert {
+            message["convert"] = true.into();
+            if let Some(mix) = launch.conversion_mix { message["conversionMix"] = mix; }
+        }
         if !start.is_null() { message["start"] = if explicit { start["seek"].clone() } else { start }; }
         let local_audio = (launch.remote.is_none() || run.room.is_some()) && !launch.convert;
         if let Some(remote) = launch.remote { message["remote"] = remote; }

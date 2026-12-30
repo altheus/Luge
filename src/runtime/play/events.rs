@@ -165,7 +165,9 @@ impl Play {
                     fields.insert("subtitleOff".into(), true.into());
                 }
             }
-            if local.or(audio).is_some() && message["sound"].is_i64() {
+            let conversion_mix = message.get("conversionMix").filter(|mix| mix.is_array()
+                && local.or(audio).is_none() && message["sound"].is_i64()).cloned();
+            if (local.or(audio).is_some() || conversion_mix.is_some()) && message["sound"].is_i64() {
                 choices["audioIndex"] = message["sound"].clone();
             }
             choices["fileId"] = file.into();
@@ -196,7 +198,8 @@ impl Play {
                         || play.ui.client().check(&who).is_err() { return }
                     play.open(who.clone(), item.clone(), start.clone(), choices.clone(),
                         Launch { convert: local_p81.is_none() && local_audio.is_none(), local_p81: local_p81.clone(),
-                            local_audio: local_audio.clone(), shuffle: shuffle.clone(), ..Launch::default() });
+                            conversion_mix: conversion_mix.clone(), local_audio: local_audio.clone(),
+                            shuffle: shuffle.clone(), ..Launch::default() });
                 }, if audio.is_some() { "Back" } else { "Cancel" }, false);
             return
         }

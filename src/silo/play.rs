@@ -544,7 +544,7 @@ impl Play {
             }
             choices["audioIndex"] = at.into();
         }
-        let only_sound = text(&file["codec_video"]).is_empty() && !list(&file["audio_tracks"]).is_empty();
+        let only_sound = picture::codec(&file).is_empty() && !list(&file["audio_tracks"]).is_empty();
         if file.is_null() || only_sound { return self.cannot(desk, now) }
         if let Some(retry) = self.open.get("localAudio") {
             if self.converting() || self.open.get("localP81").is_some() || !self.pinned()
@@ -563,6 +563,12 @@ impl Play {
         }
         if self.open.get("localP81").is_some() && self.open["p81Mix"] != p7::mix(&file, choices["audioIndex"].as_i64()) {
             return self.leave(desk, now, Some(super::phone::NO_MIX))
+        }
+        if let Some(identity) = self.open.get("conversionMix") {
+            if !self.converting() || !identity.is_array() || id(&choices["fileId"]) != id(&file["file_id"])
+                || identity != &p7::mix(&file, choices["audioIndex"].as_i64()) {
+                return self.leave(desk, now, Some(super::phone::NO_MIX))
+            }
         }
         if self.converting() && (!transcode::allowed(&file, &desk.kept) || !self.pinned()
             || self.who.temporary || self.open["remote"].is_object() || Parts::of(watch, &file).is_some()) {
@@ -596,7 +602,7 @@ impl Play {
         } else if self.auto_mix() {
             // Original files retain their complete inventory. Ask for the
             // chosen index even if a legacy plan echoes a different default.
-            self.sound = pick::auto_sounds(&self.file).first().copied();
+            self.sound = pick::request_mix(&self.file);
         }
         // A retry can already have a negotiated identity. Rebind it to the
         // refreshed inventory in dressed, never to the old Watch number.
@@ -861,7 +867,12 @@ impl Play {
     }
     fn adopt(&mut self, desk: &mut Desk, now: u64, mut plan: Value) {
         if self.converting() {
-            if !transcode::accepts(&plan, &self.file, num(&self.open["cap"]).unwrap_or(1080.0) as u32)
+            // The converted feed carries a single mix. The player cannot
+            // correct an absent or conflicting server selection afterwards.
+            let selected = &plan["selected_tracks"]["audio"];
+            let wrong_mix = self.sound.is_some_and(|at| selected["index"].as_i64() != Some(at)
+                || !selected["id"].is_null() && text(&selected["id"]) != format!("file:{}:audio:{at}",id(&self.file["file_id"])));
+            if wrong_mix || !transcode::accepts(&plan, &self.file, num(&self.open["cap"]).unwrap_or(1080.0) as u32)
                 || !transcode::valid_url(&order::media(&self.way, &plan, false).url.0) {
                 return self.reject_file(desk, now, &plan)
             }
@@ -919,9 +930,25 @@ impl Play {
         // never replace the local selection on the new player order.
         let wanted = if changed {
             selected.and_then(|f| pick::same_sound(&self.file, f, self.sound))
+        } else if self.sound.is_none() && self.auto_mix()
+            && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First)) {
+            pick::auto_sounds(&self.file).first().copied()
         } else { self.sound };
         if self.sound.is_some() && wanted.is_none() {
             return self.reject_file(desk, now, &plan)
+        }
+        // A server echo is never a way to resolve a duplicate or invalid
+        // stream ID. Refuse an ambiguous original before adopting it.
+        if wanted.is_none() && self.auto_mix() {
+            let playing = selected.unwrap_or(&self.file);
+            let audio = list(&playing["audio_tracks"]);
+            if !audio.is_empty() {
+                let echo = &plan["selected_tracks"]["audio"]["index"];
+                if !echo.is_null() && echo.as_i64().and_then(|at| pick::audio_row(playing, at)).is_none()
+                    || echo.is_null() && pick::audio_row(playing, super::index(&audio[0],0)).is_none() {
+                    return self.reject_file(desk, now, &plan)
+                }
+            }
         }
         // Switching asks for an exact copy, including when restoring the old
         // one. A new copy without a Watch entry has no usable track map.
@@ -1703,9 +1730,18 @@ impl Play {
             return self.cannot(desk, now)
         }
         let at = self.seconds(now);
+        let mut offer = json!({"is":"over","n":self.who.n,"how":if self.in_room() { "local" } else if pick::is_4k(&self.file) { "back" } else { "cannot" },"at":at,
+            "offerConversion":id(&self.file["file_id"])});
+        // Only this confirmed file may carry a resolved choice through the
+        // consent prompt. Validate its identity again on the next Watch.
+        if self.explicit_audio || self.auto_mix() && self.sound.is_some() {
+            let identity = p7::mix(&self.file, self.sound);
+            if identity.is_null() { return self.leave(desk,now,Some(super::phone::NO_MIX)) }
+            offer["sound"] = self.sound.into();
+            offer["conversionMix"] = identity;
+        }
         self.finish(desk, now, Player::Stops);
-        desk.page(json!({"is":"over","n":self.who.n,"how":if self.in_room() { "local" } else if pick::is_4k(&self.file) { "back" } else { "cannot" },"at":at,
-            "offerConversion":id(&self.file["file_id"])}));
+        desk.page(offer);
     }
 
     /// Not for this player: the pages say what the file is.

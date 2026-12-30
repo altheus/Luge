@@ -329,11 +329,11 @@ fn comments(t: &Value) -> bool {
         || yes(&t["commentary"]) || yes(&t["is_commentary"])
 }
 
+pub(super) const ROLES: &[&str] = &["audio_description", "is_audio_description", "descriptive", "is_descriptive",
+    "hearing_impaired", "is_hearing_impaired", "visual_impaired", "visually_impaired", "commentary", "is_commentary"];
+
 fn main_mix(track: &Value) -> bool {
-    !comments(track)
-        && !["audio_description", "is_audio_description", "descriptive", "is_descriptive",
-            "hearing_impaired", "is_hearing_impaired", "visual_impaired", "visually_impaired", "unplayable"]
-            .iter().any(|key| yes(&track[*key]))
+    !yes(&track["unplayable"]) && !ROLES.iter().any(|key| yes(&track[*key]))
         && !["title", "embedded_title", "label"].iter().any(|key| {
             let name = low(&track[*key]);
             commentary(&track[*key]) || name.contains("descripti") || name.contains("described audio")
@@ -344,16 +344,40 @@ fn main_mix(track: &Value) -> bool {
 
 // Do not put an unavailable decoder first in a start request. The actual
 // room and the current channel limits are checked later by the player.
-fn candidate_codec(track: &Value) -> bool {
+pub(super) fn candidate_codec(track: &Value) -> bool {
     #[cfg(any(feature = "player", test))]
     {
-        use plx_os::devcaps::{audio_codec_id, APP_DECODED, DP_AUDIO_CODECS};
+        use plx_os::devcaps::{audio_codec_id, audio_track_fits, APP_DECODED, DP_AUDIO_CODECS};
+        let channels = num(&track["channels"]).unwrap_or(0.0);
+        let sample = num(&track["sample_rate"]).unwrap_or(0.0);
+        if !(0.0..=8.0).contains(&channels) || channels.fract() != 0.0
+            || sample < 0.0 || sample.fract() != 0.0 || sample > u32::MAX as f64
+            || !audio_track_fits(text(&track["codec"]), channels as i64, sample as i64) { return false }
         let codec = audio_codec_id(text(&track["codec"]));
         DP_AUDIO_CODECS.split(',').any(|name| name == codec)
             || APP_DECODED.iter().any(|entry| entry.id == codec)
     }
     #[cfg(not(any(feature = "player", test)))]
     { known(track) }
+}
+
+// Do not discard an original just because an older Watch supplied no
+// sound information. When it does, a commentary or a different language
+// cannot make an otherwise unplayable version win.
+pub(super) fn main_available(file: &Value) -> bool {
+    let tracks = list(&file["audio_tracks"]);
+    if !tracks.iter().any(known) { return true }
+    let lang = &file["effective_audio_language"];
+    let anchor = file["effective_audio_track_index"].as_i64().and_then(|i| audio_row(file,i))
+        .map(|(_,t)| t).or_else(|| tracks.iter().find(|t| yes(&t["default"])));
+    let wanted = if language(lang).is_some() { lang } else { &anchor.unwrap_or(&Value::Null)["language"] };
+    let base = language(wanted);
+    let region = variant(wanted);
+    tracks.iter().take(spool_handoff::TRACK_LIMIT as usize).any(|t| {
+        if !main_mix(t) || !candidate_codec(t) || base.is_some() && spoken(t) != base { return false }
+        let tag = variant(&t["language"]);
+        region.is_empty() || tag.is_empty() || tag == region
+    })
 }
 
 /// Rank only the main programme in the language selected for this copy.
@@ -401,12 +425,24 @@ pub(super) fn auto_sounds(file: &Value) -> Vec<i64> {
             !yes(&track["default"]), Some(n) != effective);
         ranked.push((priority,at));
     }
-    // A lone unambiguous choice needs no override on legacy servers.
-    if matches == 1 && ranked.first().is_some_and(|&(_,at)| rows[&at] == Some(anchor)) {
-        return vec![]
-    }
+    // No declared language, track or default and only one row for that
+    // language means there was never an instruction to choose it.
+    if matches == 1 && effective.is_none() && default.is_none() && base.is_some()
+        && language(lang).is_none() { return vec![] }
     ranked.sort_by_key(|&(priority,_)| priority);
     ranked.into_iter().map(|(_,at)| at).collect()
+}
+
+// Older replies sometimes only name the effective ordinal. Preserve
+// their start shape, then protect that track on the confirmed original.
+pub(super) fn request_mix(file: &Value) -> Option<i64> {
+    let rows = auto_sounds(file);
+    let at = *rows.first()?;
+    let (_,track) = audio_row(file,at)?;
+    let legacy = rows.len() == 1 && num(&file["effective_audio_track_index"]) == Some(at as f64)
+        && language(&file["effective_audio_language"]).is_none() && !yes(&track["default"])
+        && track["index"].is_null() && rate(&track["bitrate"]).is_none();
+    (!legacy).then_some(at)
 }
 
 fn known(t: &Value) -> bool { !matches!(low(&t["codec"]).as_str(), "" | "unknown") }
@@ -417,7 +453,7 @@ fn spoken(t: &Value) -> Option<String> {
 
 fn identical(a: &Value, b: &Value) -> bool {
     spoken(a) == spoken(b) && variant(&a["language"]) == variant(&b["language"])
-        && comments(a) == comments(b)
+        && comments(a) == comments(b) && ROLES.iter().all(|&key| a[key] == b[key])
         && ["title", "embedded_title", "layout", "codec"].iter().all(|&k| low(&a[k]) == low(&b[k]))
         && num(&a["channels"]).unwrap_or_default() == num(&b["channels"]).unwrap_or_default()
 }
@@ -431,8 +467,7 @@ pub(super) fn exact_sound(from: &Value, to: &Value, at: i64) -> Option<i64> {
     }
     let unique = |file: &Value| {
         let mut rows = list(&file["audio_tracks"]).iter().enumerate().filter(|(_, row)|
-            identical(was,row) && ["profile", "sample_rate", "audio_description", "descriptive",
-                "is_descriptive", "hearing_impaired", "label"].iter().all(|&k| row[k] == was[k]));
+            identical(was,row) && ["profile", "sample_rate", "label"].iter().all(|&k| row[k] == was[k]));
         let (n, row) = rows.next()?;
         let index = super::index(row, n);
         (rows.next().is_none() && audio_row(file,index).is_some_and(|(i,_)| i == n)).then_some(index)
@@ -498,7 +533,7 @@ pub fn same_sound(from: &Value, to: &Value, at: Option<i64>) -> Option<i64> {
 pub(crate) fn needs_audio_preference(file: &Value) -> bool {
     let rows = list(&file["audio_tracks"]);
     let mut languages = std::collections::HashSet::new();
-    rows.iter().any(|t| comments(t) || !languages.insert(spoken(t))
+    rows.iter().any(|t| !main_mix(t) || !languages.insert(spoken(t))
         || spoken(t).is_none() && rows.len() > 1 && !file["effective_audio_track_index"].is_null())
 }
 
@@ -509,8 +544,6 @@ pub(crate) fn saved_sound(file: &Value, pref: &Value) -> Option<i64> {
     // The preference endpoint stores a smaller signature than Watch. Filter
     // by everything it returned before using the episode's original ordinal.
     // Two otherwise identical rows can differ in role or receiver format.
-    const ROLES: &[&str] = &["audio_description", "descriptive", "is_descriptive",
-        "hearing_impaired", "commentary", "is_commentary"];
     let tracks = list(&file["audio_tracks"]);
     let known_only = tracks.iter().any(known);
     let mut selected: Option<(usize, &Value)> = None;
@@ -526,7 +559,7 @@ pub(crate) fn saved_sound(file: &Value, pref: &Value) -> Option<i64> {
             continue
         }
         if let Some((_, first)) = selected {
-            if !identical(first, track) || ROLES.iter().any(|&k| first[k] != track[k])
+            if !identical(first, track)
                 || ["profile", "sample_rate", "label"].iter().any(|&k| first[k] != track[k]) {
                 return None
             }
