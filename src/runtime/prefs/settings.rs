@@ -256,6 +256,7 @@ pub(crate) fn tv_badge_defaults() -> Value {
         ("resolution_hdr_audio", "top-left"),
         ("audio_channels", "top-left"),
         ("rating_rt", "bottom-right"),
+        ("request_status", "top-left"),
     ];
     let mut doc = json!({
         "version":2, "preset":"square",

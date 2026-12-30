@@ -562,3 +562,92 @@ fn tv_badge_defaults_are_read_only_and_shared_with_the_editor() {
     }
     assert!(f.io.take().is_none());
 }
+
+fn tv_badges(rev: u64) -> (Fixture, Rc<Settings>) {
+    let (f, app, _) = ready();
+    {
+        let mut s = app.state.borrow_mut();
+        s.contract.as_mut().unwrap()["revision"] = rev.into();
+        s.overlay_config = Some(json!({"enabled":true}));
+        s.values[api::OVERLAYS] = Value::Null;
+    }
+    app.editor().unwrap().draw();
+    (f,app)
+}
+
+#[test]
+fn tv_badge_edit_needs_consent_before_copying_the_layout_to_a_profile() {
+    let (mut f,app) = tv_badges(39);
+    for accept in [false,true] {
+        ok(&app,"badge-size");
+        choose(&app,"100%");
+        let doc = page(&app);
+        assert_eq!(doc["over"]["kind"], "ask");
+        assert!(text(&doc["over"]["text"]).contains("other devices"));
+        assert_eq!(doc["over"]["buttons"][0]["label"],"Cancel");
+        f.tasks.drain();
+        assert!(f.io.take().is_none());
+        assert!(app.state.borrow().values[api::OVERLAYS].is_null());
+        pick(&app,usize::from(accept));
+        if !accept {
+            assert_eq!(row(&page(&app),"badge-size")["value"],"75%");
+            f.tasks.drain();
+            assert!(f.io.take().is_none());
+        }
+    }
+    let (id,body) = fetch(&mut f,"PUT","/settings/values/ui.card_overlays?scope=profile&");
+    let mut expected = api::tv_badge_defaults();
+    expected["style"]["size"] = json!(1.0);
+    assert_eq!(body["value"],expected);
+    f.answer(id,204,Value::Null);
+    assert_eq!(app.state.borrow().values[api::OVERLAYS],expected);
+}
+
+#[test]
+fn tv_badge_legacy_contract_preserves_square_size_and_splits_the_combined_item() {
+    let (mut f,app) = tv_badges(25);
+    let doc = page(&app);
+    assert_eq!(row(&doc,"badge-preset")["value"],"Square");
+    assert_eq!(row(&doc,"badge-size")["value"],"75%");
+    ok(&app,"badge-size");
+    choose(&app,"95%");
+    assert_eq!(page(&app)["over"]["kind"],"ask");
+    pick(&app,1);
+    let (_,body) = fetch(&mut f,"PUT","/settings/values/ui.card_overlays?scope=profile&");
+    let doc = &body["value"];
+    assert_eq!(doc["preset"],"square");
+    assert_eq!(doc["style"]["size"],0.95);
+    assert!(!doc.to_string().contains("resolution_hdr_audio"));
+    assert!(api::badge_on(doc,"resolution_hdr") && api::badge_on(doc,"audio"));
+    assert!(api::badge_on(doc,"audio_channels"));
+}
+
+#[test]
+fn tv_badge_switching_presets_resets_inherited_paint_but_retains_size() {
+    let (mut f,app) = tv_badges(39);
+    ok(&app,"badge-preset");
+    choose(&app,"Vibrant");
+    assert_eq!(page(&app)["over"]["kind"],"ask");
+    pick(&app,1);
+    let (_,body) = fetch(&mut f,"PUT","/settings/values/ui.card_overlays?scope=profile&");
+    let doc = &body["value"];
+    assert_eq!(doc["preset"], "vibrant");
+    assert_eq!(doc["style"], json!({"size":0.75}));
+    assert_eq!(doc["items"], api::tv_badge_defaults()["items"]);
+}
+
+#[test]
+fn tv_badge_request_status_is_visible_when_no_layout_is_set() {
+    let (mut f,app) = tv_badges(39);
+    let who = app.ui.session().unwrap();
+    app.ui.read_card_badges(&who,true,|_| {});
+    let prefs = fetch(&mut f,"GET","/settings/values/effective?keys=ui.card_overlays_enabled").0;
+    f.answer(prefs,200,json!({"items":[]}));
+    let read = fetch(&mut f,"GET",api::OVERLAY_CONFIG).0;
+    f.answer(read,200,json!({"enabled":true}));
+    let cards = app.ui.cards(&who).unwrap();
+    let item = json!({"Id":"request:17","Name":"Sunrise","Type":"Movie","RequestStatus":"Pending"});
+    let card = cards.borrow_mut().card(&item,false,false).unwrap();
+    assert_eq!(card["mediaBadge"][0]["label"],"Pending");
+    assert_eq!(card["mediaBadge"][0]["position"],"top-left");
+}

@@ -1,7 +1,47 @@
 use super::*;
 use api::{CUSTOM, OVERLAYS, OVERLAY_KEY};
 
+// Keep the editor as close as the contract allows to the local poster.
+// Older servers support the same fields as separate badges.
+fn tv_layout(rev: u64) -> Value {
+    let mut doc = api::tv_badge_defaults();
+    if rev < 26 {
+        let items = doc["items"].as_object_mut().unwrap();
+        if let Some(item) = items.remove("resolution_hdr_audio") {
+            items.insert("resolution_hdr".into(),item.clone());
+            items.insert("audio".into(),item);
+            if let Some(order) = doc["order"].as_array_mut() {
+                if let Some(i) = order.iter().position(|k| k == "resolution_hdr_audio") {
+                    order.splice(i..=i,[Value::from("resolution_hdr"),Value::from("audio")]);
+                }
+            }
+        }
+        if rev < 25 { doc.as_object_mut().unwrap().remove("style"); }
+        for &(name,_,since) in api::TECHNICAL {
+            if rev < since {
+                doc["items"].as_object_mut().unwrap().remove(name);
+                doc["order"].as_array_mut().unwrap().retain(|v| v != name);
+            }
+        }
+    }
+    doc
+}
+
 impl State {
+    fn tv_badges(&self) -> bool {
+        self.values.get(OVERLAYS).is_some_and(Value::is_null)
+            && self.overlay_config.as_ref().is_some_and(|c| c["defaults"].is_null())
+    }
+
+    fn badge_save(&self,key: &'static str,doc: Value) -> Action {
+        let save = Action::Save(key,doc);
+        if key == OVERLAYS && self.tv_badges() {
+            Action::Confirm("Save layout to profile?",
+                "This saves the entire TV badge layout to your Silo profile. It may also change badges on your other devices.",
+                "Save layout",Box::new(save))
+        } else { save }
+    }
+
     fn badge_document(&self, key: &str) -> Option<Value> {
         if !self.remote(key) { return None }
         let config = self.overlay_config.as_ref()?;
@@ -15,10 +55,7 @@ impl State {
             if !config["enabled"].is_boolean() { return None }
             doc = config["defaults"].clone();
             if doc.is_null() {
-                // Older contracts cannot save the combined A/V item. Keep
-                // the legacy editor schema on those servers.
-                doc = if self.badge_revision() >= 26 { api::tv_badge_defaults() }
-                    else { json!({"version":2,"preset":"classic","order":[],"items":{}}) };
+                doc = tv_layout(self.badge_revision());
             }
         }
         (doc["version"] == 2 && doc["items"].is_object() && doc["order"].is_array()
@@ -77,7 +114,7 @@ impl Editor {
             if !item.is_object() { return }
             item["enabled"] = (!enabled).into();
             normalize(&mut next,s.badge_revision());
-            rows.push((Choice::new(label, id), enabled, Action::Save(key, next)));
+            rows.push((Choice::new(label, id), enabled, s.badge_save(key, next)));
         };
         if key == CUSTOM {
             let config = s.overlay_config.as_ref().unwrap();
@@ -178,11 +215,16 @@ impl Editor {
             let choice = Choice::new(name,v.clone());
             let on = choice.matches(&target[field]);
             assign(target,field,v);
+            // The local Square preset includes its own paint. Carry only the
+            // size to a different preset. Existing Silo overrides are explicit.
+            if field == "preset" && !on && s.tv_badges() && rev >= 25 {
+                next["style"] = json!({"size":doc["style"]["size"]});
+            }
             if next["style"].is_null() || next["style"].as_object().is_some_and(|m| m.is_empty()) {
                 next.as_object_mut().unwrap().remove("style");
             }
             normalize(&mut next,rev);
-            (choice,on,Action::Save(OVERLAYS,next))
+            (choice,on,s.badge_save(OVERLAYS,next))
         }).collect();
         drop(s);
         self.pick(title,rows);
@@ -221,7 +263,7 @@ impl Editor {
             first.extend(list(&doc["order"]).iter().filter(|v| v.as_str() != Some(id)).cloned());
             doc["order"] = first.into();
             normalize(&mut doc,rev);
-            rows.push((Choice::new("Move to first",id),false,Action::Save(key,doc)));
+            rows.push((Choice::new("Move to first",id),false,s.badge_save(key,doc)));
         }
         for (field,label) in [("position","Position"),("accentColor","Accent"),("showIcon","Icon"),("image","Badge image")] {
             if key == CUSTOM && field == "showIcon" { continue }
@@ -268,7 +310,7 @@ impl Editor {
                 else if v.is_null() { item.get(field).is_none() } else { item[field] == v };
             if clear { item[field] = Value::Null; } else { assign(item,field,v.clone()); }
             normalize(&mut next,rev);
-            rows.push((Choice::new(name,v),on,Action::Save(key,next)));
+            rows.push((Choice::new(name,v),on,s.badge_save(key,next)));
         }
         drop(s);
         self.pick("Badge appearance",rows);
