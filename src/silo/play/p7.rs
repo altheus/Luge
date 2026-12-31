@@ -129,15 +129,12 @@ impl Play {
             // The caller already validated this separately approved HLS recipe.
             return self.open.get("localP81").is_none()
         }
-        let local = self.local_p81(desk, plan);
+        // A non-P7 Load clears the parser failure, not the file-bound
+        // decision. Keep it through page relaunches as well as renewals.
+        if self.local_p81(desk, plan) { return true }
         let original = !failed() && kept();
-        // Loading the approved stream may restore native capability. A link
-        // renewal still belongs to the existing order and its chosen route.
-        let continuing = self.ordered_file == id(&self.file["file_id"])
-            && self.order.as_ref().is_some_and(|o| o.local_p81);
-        if compatible(&self.file, plan)
-            && (local || list(&plan["transformations"]).is_empty())
-            && (original && self.open.get("localP81").is_none() || local && (!original || continuing)) {
+        if original && self.open.get("localP81").is_none() && compatible(&self.file, plan)
+            && list(&plan["transformations"]).is_empty() {
             return true
         }
         // The server already supplied this original. A guest or a transfer

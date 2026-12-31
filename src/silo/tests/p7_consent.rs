@@ -83,7 +83,7 @@ fn guest_and_moved_failures_retry_the_same_file_and_session_once() {
                         t.event(serde_json::from_value(json!({"is":"failed","order_id":t.order().id,"at_ms":0,
                             "why":"passthrough","attempted_audio":"a0","message":"unavailable"})).unwrap());
                     } else {
-                        TEST_FAILED.with(|p| p.set(true));
+                        if !t.order().local_p81 { TEST_FAILED.with(|p| p.set(true)); }
                         t.fails(Failure::Decoder);
                         TEST_FAILED.with(|p| p.set(false));
                     }
@@ -359,7 +359,6 @@ fn a_late_fel_refusal_uses_an_intact_sibling_before_dropping_the_layer() {
     t.picture();
     TEST_FAILED.with(|p| p.set(true));
     t.fails(Failure::Decoder);
-    TEST_FAILED.with(|p| p.set(false));
     let stop = t.asked("/playback/fel");
     t.answer(&stop, 200, json!({}));
     let next = t.asked("/start");
@@ -368,6 +367,7 @@ fn a_late_fel_refusal_uses_an_intact_sibling_before_dropping_the_layer() {
     t.dress(1);
     t.wait(1);
     assert_eq!(t.order().video.dolby_vision.unwrap().profile, 8);
+    assert!(!TEST_FAILED.with(|p| p.get()));
 }
 
 #[test]
@@ -403,4 +403,20 @@ fn mel_starts_as_8_1_without_a_retry_even_if_the_parser_failed() {
     }
     TEST_PARSER.with(|p| p.set(true));
     TEST_FAILED.with(|p| p.set(false));
+}
+
+#[test]
+fn healthy_guest_and_move_keep_the_base_through_sound_recovery_and_renewal() {
+    for open in same_session_starts() {
+        for seen in [false, true] {
+            for paused in [false, true] {
+                let (mut t, ask) = start(open.clone(), 6);
+                t.answer(&ask, 200, plan("one", 8, "/film"));
+                t.dress(1);
+                t.extras(1, json!({}));
+                if paused { assert!(t.tell(json!({"do":"command","name":"pause"})).is_null()); }
+                t.layer_then_sound(seen, paused, "one", 0);
+            }
+        }
+    }
 }

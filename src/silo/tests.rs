@@ -26,7 +26,16 @@ impl Trial {
             match out {
                 Out::Page(p) if p["is"] == "ask" => self.asks.push(p),
                 Out::Page(p) => self.pages.push(p),
-                Out::Player(c) => self.player.push(c),
+                Out::Player(c) => {
+                    // plx_fel_check clears a failed parser on every non-P7 Load.
+                    // An 8.1 order retains the encoded P7 metadata for demux.
+                    if let Command::Play { order } = &c {
+                        if order.local_p81 || order.video.dolby_vision.is_none_or(|dv| dv.profile != 7) {
+                            super::play::p7::TEST_FAILED.with(|p| p.set(false));
+                        }
+                    }
+                    self.player.push(c);
+                }
                 Out::Socket(c) => self.sockets.push(c),
                 Out::Keep(LEFT, v) => self.kept = v,
                 _ => {}
@@ -85,6 +94,23 @@ impl Trial {
         t.extras(1, json!({ "plays_on": true, "next": { "main": "B" } }));
         t
     }
+    fn renew_base(&mut self, session: &str, track: i64) {
+        assert!(self.order().local_p81);
+        assert!(!super::play::p7::TEST_FAILED.with(|p| p.get()));
+        let order_id = self.order().id.clone();
+        let at_ms = self.order().start_ms;
+        self.event(Event::Wanted { order_id:order_id.clone(), at_ms, what:Want::NewLink, auto:false, reason:None });
+        let ask = self.asked(&format!("/playback/{session}/replan"));
+        let who = &self.films.play.as_ref().unwrap().who;
+        let mut reply = plan(session, 8, "/renewed");
+        reply["playback_plan"]["selected_tracks"]["audio"]["index"] = track.into();
+        self.tell(json!({"do":"answer","id":ask["id"],"status":200,"body":reply.to_string(),
+            "server":who.server,"profile":who.profile}));
+        assert!(matches!(self.player.last(), Some(Command::Renew { order_id:id, media, .. })
+            if *id == order_id && media.url.0.ends_with("/renewed")));
+        assert!(self.quiet("/start") && self.quiet(&format!("/playback/{session}")));
+    }
+
     fn picture(&mut self) { let order_id = self.order().id.clone(); self.event(Event::Started { order_id, at_ms: 43_000, took: Default::default() }) }
     fn progress(&mut self, at_ms: u64, state: State) { let order_id = self.order().id.clone(); self.event(Event::Progress { order_id, at_ms, state }) }
     fn wants(&mut self, what: Want, auto: bool) { let order_id = self.order().id.clone(); self.event(Event::Wanted { order_id, at_ms: 100_000, what, auto, reason: None }) }
@@ -1350,3 +1376,26 @@ mod quality;
 mod remux;
 mod local_recovery;
 mod bookmark_stall;
+
+impl Trial {
+    fn layer_then_sound(&mut self, seen: bool, paused: bool, session: &str, track: i64) {
+        let state = if paused { State::Paused } else { State::Playing };
+        let start = self.order().start_ms;
+        assert!(!self.order().local_p81);
+        if seen { self.picture(); self.progress(47_123, state); }
+        super::play::p7::TEST_FAILED.with(|p| p.set(true));
+        self.fails(Failure::Decoder);
+        assert!(self.order().local_p81 && !self.order().local_audio);
+        assert!(!super::play::p7::TEST_FAILED.with(|p| p.get()));
+        if seen { self.picture(); self.progress(55_123, state); }
+        let audio = format!("a{track}");
+        self.event(Event::Failed { order_id:self.order().id.clone(), at_ms:0, why:Failure::Passthrough,
+            attempted_audio:Some(audio.clone()), retry_at_ms:None, renewal_rejected:false, message:String::new() });
+        assert_eq!(self.orders(), 3);
+        assert!(self.order().local_p81 && self.order().local_audio);
+        assert_eq!(self.order().selected_audio.as_ref(), Some(&audio));
+        assert_eq!(self.order().start_ms, if seen { 55_123 } else { start });
+        assert_eq!(matches!(self.player.last(), Some(Command::Pause)), paused);
+        self.renew_base(session, track);
+    }
+}

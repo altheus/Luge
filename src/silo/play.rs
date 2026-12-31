@@ -547,10 +547,17 @@ impl Play {
         }
     }
 
+    fn audio_retry_used(&self) -> bool {
+        // A mid-film layer failure spends the picture retry only.
+        self.open.get("localAudio").is_some() || self.open["recoveryUsed"] == true
+            && !(self.open.get("localP81").is_some() && self.order.as_ref().is_some_and(|o| o.local_p81))
+    }
+
     fn retry_in_place(&mut self, desk: &mut Desk, now: u64, route: LocalRetry) -> bool {
         let exhausted = match route {
             LocalRetry::Stereo(_) => self.stereo_only,
-            _ => self.open["recoveryUsed"] == true,
+            LocalRetry::Decode(_) => self.audio_retry_used(),
+            LocalRetry::BaseLayer => self.open["recoveryUsed"] == true,
         };
         if exhausted || !self.mounted_original() { return false }
         self.bind_local(route);
@@ -1801,7 +1808,7 @@ impl Play {
                 && self.order.as_ref().is_some_and(|o| o.local_audio);
             if file.is_empty() || self.ordered_file != file || self.order.is_none() || self.busy()
                 || mix.is_null() || self.converting() || self.stereo_only
-                || !encoder && (self.open.get("localAudio").is_some() || self.open["recoveryUsed"] == true) {
+                || !encoder && self.audio_retry_used() {
                 return self.leave(desk, now, Some("Audio passthrough unavailable. Check eARC access or turn off forced passthrough."))
             }
             if encoder {

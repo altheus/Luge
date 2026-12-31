@@ -8,7 +8,6 @@ fn answer(t: &mut Trial, request: Value, status: u16, body: Value) {
 
 fn play(t: &mut Trial, [mut open, watch]: [Value; 2], session: &str, panel: bool) {
     let n = open["n"].as_u64().unwrap();
-    let base_layer = open.get("localP81").is_some();
     let convert = open["convert"] == true;
     if panel {
         // Only the simulated display is missing from the page's launch.
@@ -31,9 +30,7 @@ fn play(t: &mut Trial, [mut open, watch]: [Value; 2], session: &str, panel: bool
         p["effective_recipe"] = json!({"segment_container":"mpegts","video_codec":"h264",
             "audio_codec":"aac","audio_channels":2,"height":1080,"dynamic_range":"sdr"});
     }
-    TEST_FAILED.with(|p| p.set(base_layer));
     answer(t, ask, 200, reply);
-    TEST_FAILED.with(|p| p.set(false));
     t.dress(n);
     t.extras(n, json!({}));
 }
@@ -56,12 +53,11 @@ fn watch(layer: bool, sibling: bool) -> Value {
 }
 
 fn fail(t: &mut Trial, cause: &str) {
-    TEST_FAILED.with(|p| p.set(cause == "layer"));
+    if cause == "layer" && !t.order().local_p81 { TEST_FAILED.with(|p| p.set(true)); }
     t.event(Event::Failed { order_id:t.order().id.clone(), at_ms:0,
         why:if cause == "sound" { Failure::Passthrough } else { Failure::Decoder },
         attempted_audio:(cause == "sound").then(|| "a0".into()), retry_at_ms:None,
         renewal_rejected:false, message:String::new() });
-    TEST_FAILED.with(|p| p.set(false));
 }
 
 fn stop(t: &mut Trial, session: &str) -> Value {
@@ -174,7 +170,8 @@ fn fallback(accepted: bool, seen: bool, paused: bool, seek_during: bool) {
         let target = if seek_during { 82_000 } else if !seen { 83_000 } else if accepted { 54_321 } else { 47_123 };
         assert_eq!(t.order().start_ms, target);
         assert_eq!(matches!(t.player.last(), Some(Command::Pause)), paused);
-        fail(&mut t, "layer");
+        t.renew_base("base", 0);
+        fail(&mut t, "decoder");
         assert!(t.over().get("offerP81").is_none() && !text(&t.over()["notice"]).is_empty());
         assert_eq!(page(t.over()), [json!(at), json!(at)]);
         assert_eq!(stop(&mut t, "base"), at);
@@ -194,3 +191,41 @@ fn fallback(accepted: bool, seen: bool, paused: bool, seek_during: bool) {
 #[test] fn sibling_failed_playing() { fallback(true, true, false, false) }
 #[test] fn sibling_failed_paused() { fallback(true, true, true, false) }
 #[test] fn sibling_failed_before_seek_lands() { fallback(true, true, true, true) }
+
+fn owner_sound_after_layer(seen: bool, paused: bool, base_picture: bool) {
+    let mut movie = watch(true, false);
+    movie["versions"][0]["audio_tracks"] = json!([{"index":0,"language":"en","codec":"truehd","channels":8}]);
+    let mut page = crate::runtime::bookmark_page(movie, json!(90), json!({"fileId":"8","pinsVersion":true,"audioIndex":0}));
+    let mut t = Trial::new();
+    play(&mut t, page(&Value::Null), "fel", true);
+    assert!(!t.order().local_p81 && t.order().video.dolby_vision.unwrap().profile == 7);
+    let state = if paused { State::Paused } else { State::Playing };
+    if seen { t.picture(); t.progress(47_123, state); }
+    else if paused { assert!(t.tell(json!({"do":"command","name":"pause"})).is_null()); }
+    fail(&mut t, "layer");
+    let base = page(t.over());
+    stop(&mut t, "fel");
+    play(&mut t, base, "base", true);
+    assert!(t.order().local_p81 && !t.order().local_audio);
+    assert!(!TEST_FAILED.with(|p| p.get()));
+    if base_picture { t.picture(); t.progress(55_123, state); }
+    fail(&mut t, "sound");
+    assert_eq!(t.over()["offerLocalAudio"], "8");
+    let both = page(t.over());
+    assert_eq!(both[0]["localP81"], "8");
+    stop(&mut t, "base");
+    play(&mut t, both, "both", true);
+    assert!(t.order().local_p81 && t.order().local_audio);
+    assert_eq!(t.order().selected_audio.as_deref(), Some("a0"));
+    assert_eq!(t.order().start_ms, if base_picture { 55_123 } else if seen { 47_123 } else { 83_000 });
+    assert_eq!(matches!(t.player.last(), Some(Command::Pause)), paused);
+    t.renew_base("both", 0);
+    assert_eq!(t.orders(), 3);
+}
+
+#[test] fn healthy_owner_open() { owner_sound_after_layer(false, false, false) }
+#[test] fn healthy_owner_open_paused() { owner_sound_after_layer(false, true, false) }
+#[test] fn healthy_owner_base_playing() { owner_sound_after_layer(false, false, true) }
+#[test] fn healthy_owner_base_paused() { owner_sound_after_layer(false, true, true) }
+#[test] fn healthy_owner_mid_playing() { owner_sound_after_layer(true, false, true) }
+#[test] fn healthy_owner_mid_paused() { owner_sound_after_layer(true, true, true) }

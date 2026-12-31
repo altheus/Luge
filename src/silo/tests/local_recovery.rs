@@ -82,18 +82,22 @@ fn check(room: bool, seen: bool, paused: bool, why: Failure, layer: bool) {
         assert!(t.quiet("/start") && t.quiet("/replan") && t.quiet("/playback/viewer"));
         assert!(!t.pages.iter().any(|p| matches!(text(&p["is"]), "over" | "roomPress")));
     };
-    TEST_FAILED.with(|p| p.set(layer));
+    if layer { TEST_FAILED.with(|p| p.set(true)); }
     fail(&mut t, why);
-    TEST_FAILED.with(|p| p.set(false));
     verify(&t, 2, why == Failure::Surround);
     if !layer && why != Failure::Surround {
         fail(&mut t, Failure::Surround);
         verify(&t, 3, true);
     }
+    if layer {
+        // The base Load cleared the layer refusal. A decoder error can now
+        // change the sound once, without retrying the failed full layer.
+        fail(&mut t, Failure::Decoder);
+        assert_eq!(t.orders(), 3);
+        assert!(t.order().local_p81 && t.order().local_audio);
+    }
     let count = t.orders();
-    TEST_FAILED.with(|p| p.set(layer));
     fail(&mut t, Failure::Decoder);
-    TEST_FAILED.with(|p| p.set(false));
     assert_eq!(t.orders(), count);
     assert!(t.over()["how"] == "cannot" || !text(&t.over()["notice"]).is_empty());
     assert!(t.quiet("/start") && t.quiet("/replan"));
@@ -135,4 +139,16 @@ fn bookmark_stall_network_reopening_is_not_a_local_retry() {
     assert_eq!(t.orders(), 3);
     assert!(t.order().local_audio);
     assert_eq!(t.films.play.as_ref().unwrap().room_sample(t.now)["localRetry"], false);
+}
+
+#[test]
+fn healthy_room_and_parts_keep_the_base_through_sound_recovery_and_renewal() {
+    for room in [true, false] {
+        for seen in [false, true] {
+            for paused in [false, true] {
+                let mut t = launch(room, paused, true);
+                t.layer_then_sound(seen, paused, "viewer", 1);
+            }
+        }
+    }
 }
