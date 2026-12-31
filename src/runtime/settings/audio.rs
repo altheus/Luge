@@ -53,7 +53,10 @@ impl Editor {
             Action::Audio(Choice::Refresh)));
         rows.extend(audio::formats(status, mode, &plxnative_modules::host::spool_audio_caps(),
             plx_os::tv::device::device().lm21u).into_iter()
-            .map(|(name, now)| Row::fixed(name, &now)));
+            .map(|(name, now)| {
+                let (label, output) = self.ui.language().sound_format(name, &now);
+                Row::fixed(&label, &output)
+            }));
         if s.primary && self.ui.lossless().primary(&self.ui, &self.who) {
             rows.push(Row::value("dts-enabler", "DTS Enabler", "Homebrew Channel", Action::Audio(Choice::Guide)));
         }

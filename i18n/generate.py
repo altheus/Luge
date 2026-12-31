@@ -17,6 +17,7 @@ PARAMS = {
     "signIn.code.headline": ["{server}"],
     "detail.season": ["{number}"],
     "home.timeLeft": ["{time}"],
+    "player.stats.dynamicRangeUnconfirmed": ["{range}"],
     "catalog.runtimeSeconds": ["{seconds}"],
     "catalog.runtimeMinutesShort": ["{minutes}"],
     "catalog.runtimeHoursMinutes": ["{hours}", "{minutes}"],

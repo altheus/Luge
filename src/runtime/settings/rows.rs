@@ -18,7 +18,7 @@ const PASSTHROUGH: [(&str, &str, &str); 4] = [
     ("auto", "Automatic", "Dolby Digital, DD+, TrueHD, Atmos, DTS-HD and DTS:X, whenever your receiver supports them."),
     ("dts_truehd", "Always, All Formats", "Try TrueHD, Atmos, DTS-HD and DTS:X up to 7.1, even if the receiver reports less."),
     ("dts", "Always DTS-HD and DTS:X", "Try DTS-HD and DTS:X up to 7.1, even if the receiver reports less. Decode TrueHD."),
-    ("off", "Decode on TV", "Lower quality. TrueHD and DTS-HD lose surround, Atmos or DTS:X. Dolby Digital, DD+ and DTS still go to the TV."),
+    ("off", "Decode on TV", "The TV handles Dolby Digital, DD+ and DTS. TrueHD and DTS-HD may lose channels, Atmos or DTS:X."),
 ];
 
 fn passthrough_name(mode: &str) -> &'static str {
@@ -33,14 +33,16 @@ impl Editor {
     pub(super) fn choose_passthrough(&self) {
         let mode = local::local_force_audio_passthrough(&self.ui.saved().store.borrow());
         self.pick(self.passthrough_label(), PASSTHROUGH.into_iter().map(|(value, label, words)|
-            (Choice::new(label, value).detail(words), value == mode, Action::Local("force-audio-passthrough", json!(value)))).collect());
+            (Choice::new(self.ui.language().setting("force-audio-passthrough", label), value).detail(words),
+             value == mode, Action::Local("force-audio-passthrough", json!(value)))).collect());
     }
 
     pub(super) fn choose_profile7(&self) {
         let always = local::profile7_always(&self.ui.saved().store.borrow());
         self.pick("Dolby Vision Profile 7", [(false, "Automatic", "Use both layers when the TV confirms support."),
             (true, "Always", "Try both layers of a full enhancement layer (FEL) film even if TV support is unconfirmed.")].into_iter().map(|(value, label, words)|
-            (Choice::new(label, value).detail(words), value == always, Action::Local("dolby-vision-profile7", json!(value)))).collect());
+            (Choice::new(self.ui.language().setting("dolby-vision-profile7", label), value).detail(words),
+             value == always, Action::Local("dolby-vision-profile7", json!(value)))).collect());
     }
 }
 
@@ -101,7 +103,7 @@ impl Editor {
     pub(super) fn launch_picker(&self) {
         let current = launch(&self.ui).0;
         self.pick("Profile Selection", LAUNCHES.into_iter().map(|(mode, label, detail)| {
-            (Choice::new(label, Value::Null).detail(detail), current == mode, Action::SetLaunch(mode))
+            (Choice::new(self.ui.language().setting("profile-launch", label), Value::Null).detail(detail), current == mode, Action::SetLaunch(mode))
         }).collect());
     }
 
@@ -225,7 +227,7 @@ impl Editor {
                 Action::Profile7).with("dim", !vision_on));
         }
         video.push(Row::value("picture-output", "Picture now",
-            crate::runtime::picture::label(self.ui.video_settings(&self.who)), Action::Picture));
+            &self.ui.language().picture_status(crate::runtime::picture::label(self.ui.video_settings(&self.who))), Action::Picture));
         let mode = local::local_force_audio_passthrough(&self.ui.saved().store.borrow());
         #[cfg_attr(not(feature = "player"), allow(unused_mut))]
         let mut audio = vec![Row::value("force-audio-passthrough", self.passthrough_label(), passthrough_name(mode), Action::Passthrough)];

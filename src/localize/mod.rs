@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 #[rustfmt::skip]
 mod table;
+mod settings;
 pub(crate) use table::Key;
 use table::{EPISODES, LANGUAGES, WORDS};
 

@@ -543,6 +543,14 @@ fn passthrough_is_one_dropdown_and_sound_now_opens_the_breakdown() {
     assert_eq!(row(&page(&app),"force-audio-passthrough")["value"],"Decode on TV");
     for (label, saved) in [("Always, All Formats","dts_truehd"),("Always DTS-HD and DTS:X","dts"),("Automatic","auto")] {
         ok(&app,"force-audio-passthrough");
+        let doc = page(&app);
+        let lines = doc["over"]["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines.iter().filter(|line| line["on"] == true).count(), 1);
+        assert!(lines.iter().all(|line| line["detail"].as_str().is_some_and(|s| !s.is_empty())));
+        let off = lines.iter().find(|line| line["label"] == "Decode on TV").unwrap();
+        assert!(off["detail"].as_str().unwrap().contains("TV handles Dolby Digital, DD+ and DTS"));
+        assert!(off["detail"].as_str().unwrap().contains("channels, Atmos or DTS:X"));
         choose(&app,label);
         assert_eq!(row(&page(&app),"force-audio-passthrough")["value"],label);
         assert_eq!(local::local_force_audio_passthrough(&f.saved.store.borrow()),saved);

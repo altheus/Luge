@@ -54,7 +54,11 @@ fn source_library<'a>(file: &Value, visible: &'a [Value]) -> Option<&'a str> {
     let row = matching.next()?;
     if matching.next().is_some() || row["unnamed"] == true { return None }
     let name = row["name"].as_str()?.trim();
-    (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
+    // Keep ordinary right-to-left script and joining characters. A library
+    // label must not change the direction of the adjacent version details.
+    let unsafe_mark = |c: char| c.is_control() || matches!(c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    (!name.is_empty() && !name.chars().any(unsafe_mark)).then_some(name)
 }
 
 #[cfg(test)]

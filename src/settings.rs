@@ -46,6 +46,8 @@ fn heading_text<'a>(lang: Language, section: &str, title: &'a str) -> &'a str {
         ("playback", "Reset") => Text::SettingsSectionReset,
         ("playback" | "advanced", "Video") => Text::SettingsSectionVideo,
         ("playback", "Audiobooks") => Text::SettingsSectionAudiobooks,
+        ("subtitles", "Tracks") => Text::SettingsSectionTracks,
+        ("subtitles", "While Watching") => Text::LugeWhileWatching,
         ("subtitles", "Appearance") => Text::SettingsCategoryAppearance,
         _ => return title,
     };
@@ -79,8 +81,28 @@ fn control_text(lang: Language, row: &Setting) -> &str {
         "player.audiobook_skip_forward_seconds" => Text::SettingsControlSkipForward,
         "reset-playback" => Text::SettingsPlaybackResetForDevice,
         "playback-advanced-back" => Text::SettingsCategoryPlayback,
+        "picture-output" => Text::LugePictureNow,
+        "receiver-output" => Text::LugeSoundNow,
+        "playback.subtitle_language" => Text::SettingsControlLanguage,
+        "playback.subtitle_mode" => Text::SettingsControlBehavior,
         "playback.show_forced_subtitles" => Text::SettingsControlForced,
+        "subtitles-after-skip-back" => Text::LugeAfterSkipBack,
+        "subtitle-device-only" => Text::SettingsSubtitlesThisDeviceOnly,
+        "subtitle-appearance-fontSize" => Text::SettingsSubtitlesFontSize,
+        "subtitle-appearance-fontColor" => Text::SettingsSubtitlesFontColor,
+        "subtitle-appearance-textOpacity" => Text::SettingsSubtitlesTextOpacity,
+        "subtitle-appearance-backgroundStyle" => Text::SettingsSubtitlesBackground,
+        "subtitle-appearance-backgroundColor" => Text::SettingsSubtitlesBackgroundColor,
+        "subtitle-appearance-backgroundOpacity" => Text::SettingsSubtitlesBackgroundOpacity,
+        "subtitle-appearance-textOutline" => Text::SettingsSubtitlesTextOutline,
+        "subtitle-appearance-textOutlineColor" => Text::SettingsSubtitlesOutlineColor,
+        "subtitle-appearance-position" => Text::SettingsSubtitlesPosition,
+        "subtitle-appearance-reset" => Text::SettingsSubtitlesResetStyle,
+        "subtitle-brightness-sdr" => Text::SettingsSubtitlesBrightnessSdr,
+        "subtitle-brightness-hdr" => Text::SettingsSubtitlesBrightnessHdr,
+        "subtitle-brightness-dolbyVision" => Text::SettingsSubtitlesBrightnessDolbyVision,
         "catalog.metadata_language" => Text::SettingsControlMetadataLanguage,
+        "catalog.metadata_language_overrides" => Text::SettingsManifestCatalogMetadataLanguageOverridesLabel,
         "playback-advanced" => Text::LugePictureSound,
         _ => return &row.label,
     };
@@ -421,7 +443,10 @@ impl Page {
         // The words about the row with the focus, in the middle of their bar.
         let w = if self.docked() { 1182.0 } else { 1080.0 };
         framed(LEFT, 970.0, w, 76.0, 14.0, 1.0, 0.06, 0.035);
-        let words = self.row().map(|r| r.caption.as_str()).filter(|c| !c.is_empty()).unwrap_or(blurb);
+        let words = self.row().map(|r| match r.key.as_str() {
+            "playback-advanced-back" => lang.caption(Text::LugeBackPlayback, &r.caption),
+            _ => &r.caption,
+        }).filter(|c| !c.is_empty()).unwrap_or(blurb);
         let lines = wrap(words, w - 48.0, face(22, 400), 2);
         let y = 1008.0 - 14.0 * lines.len() as f32;
         for (n, line) in lines.iter().enumerate() { put(line, LEFT + 24.0, y + 28.0 * n as f32, face(22, 400), SOFT); }
@@ -445,12 +470,13 @@ impl Page {
             }
             Kind::Pills => {
                 let f = |n| face(22, if n == row.at { 600 } else { 500 });
-                let wides: Vec<f32> = row.pills.iter().enumerate().map(|(n, p)| wide(p, f(n)).ceil() + 28.0).collect();
+                let pills = row.pills.iter().map(|p| lang.setting(&row.key, p));
+                let wides: Vec<f32> = pills.clone().enumerate().map(|(n, p)| wide(p, f(n)).ceil() + 28.0).collect();
                 let all = wides.iter().sum::<f32>() + 4.0 * (wides.len() as f32 - 1.0) + 8.0;
                 end -= all;
                 if on { fill(end, y + 9.0, all, 44.0, 11.0, [0.0, 0.0, 0.0, 0.11]) } else { outline(end, y + 9.0, all, 44.0, 11.0, 1.0, white(0.08), [0.0, 0.0, 0.0, 0.36]) }
                 let mut x = end + 4.0;
-                for (n, (pill, w)) in row.pills.iter().zip(wides).enumerate() {
+                for (n, (pill, w)) in pills.zip(wides).enumerate() {
                     if n == row.at { fill(x, y + 13.0, w, 36.0, 8.0, if on { DARK } else { white(0.2) }) }
                     put(pill, x + 14.0, y + 17.0, f(n), match (n == row.at, on) { (true, _) => INK, (_, true) => faint(DARK, 0.72), _ => faint(INK, 0.68) });
                     x += w + 4.0;
@@ -460,7 +486,8 @@ impl Page {
                 if row.kind == Kind::Value { ui.icon(Icon::Next, end - 18.0, y + 19.0, 24, 24, faint(ink, 0.5 * a)); end -= 28.0 }
                 if !row.value.is_empty() {
                     // The name comes first; a long value gives way.
-                    let words = cut(&row.value, (w - 180.0 - wide(label, face(24, 500))).max(160.0), face(24, 400));
+                    let value = lang.setting(&row.key, &row.value);
+                    let words = cut(value, (w - 180.0 - wide(label, face(24, 500))).max(160.0), face(24, 400));
                     end -= wide(&words, face(24, 400)).ceil();
                     put(&words, end, y + 16.0, face(24, 400), faint(ink, 0.68 * a));
                 }
@@ -494,7 +521,8 @@ impl Page {
         let px = match p.size { ..=20 => 22, 21..=24 => 24, 25..=28 => 27, 29..=32 => 32, _ => 36 };
         let f = face(px, 400);
         let step = (px as f32 * 1.3).round();
-        let lines = wrap("Subtitles will look like this", 322.0, f, 3);
+        let sample = localize::active().caption(Text::SettingsSubtitlesPreview, "Subtitles will look like this");
+        let lines = wrap(sample, 322.0, f, 3);
         let high = lines.len() as f32 * step + 4.0;
         let top = match p.place.as_str() { "top" => y + 12.0, "lower-third" => y + h - 44.0 - high, _ => y + h - 14.0 - high };
         if now.ground[3] > 0.0 {
@@ -614,12 +642,20 @@ impl Top {
         let (list, high) = places(lines);
         let room = high.min(MOST);
         let y = panel(580.0, 760.0, room + 178.0);
-        put(&cut(title, 470.0, face(40, 700)), 610.0, y + 27.0, face(40, 700), INK);
-        let hint = if high > room { format!("Choose an option  ·  {} of {}", self.on + 1, lines.len()) } else { "Choose an option".into() };
+        let lang = localize::active();
+        let close = lang.caption(Text::SettingsPickerBackToClose, "Back to close");
+        let close_font = face(22, 500);
+        let close_w = (wide(close, close_font) + 72.0).ceil().clamp(200.0, 340.0);
+        let left = 1310.0 - close_w;
+        put(&cut(title, left - 640.0, face(40, 700)), 610.0, y + 27.0, face(40, 700), INK);
+        let choose = lang.caption(Text::SettingsPickerChooseOption, "Choose an option");
+        let hint = if high <= room { choose.to_owned() }
+            else if lang.tag() == "en" { format!("{choose}  ·  {} of {}", self.on + 1, lines.len()) }
+            else { format!("{choose}  ·  {}/{}", self.on + 1, lines.len()) };
         put(&hint, 610.0, y + 79.0, face(22, 400), SOFT);
-        fill(1110.0, y + 32.0, 200.0, 44.0, 22.0, white(0.06));
-        ui.icon(Icon::Undo, 1126.0, y + 43.0, 22, 22, SOFT);
-        put("Back to close", 1156.0, y + 41.0, face(22, 500), SOFT);
+        fill(left, y + 32.0, close_w, 44.0, 22.0, white(0.06));
+        ui.icon(Icon::Undo, left + 16.0, y + 43.0, 22, 22, SOFT);
+        put(&cut(close, close_w - 62.0, close_font), left + 46.0, y + 41.0, close_font, SOFT);
         fill(610.0, y + 125.0, 700.0, 1.0, 0.0, white(0.08));
         let from = y + 148.0;
         expect_cue();
@@ -732,7 +768,7 @@ type Place = (f32, (Vec<String>, f32));
 fn places(lines: &[Choice]) -> (Vec<Place>, f32) {
     let mut y = 0.0;
     let list = lines.iter().map(|l| {
-        let detail = if l.detail.is_empty() { vec![] } else { wrap(&l.detail, 580.0, face(22, 400), 2) };
+        let detail = if l.detail.is_empty() { vec![] } else { wrap(&l.detail, 580.0, face(22, 400), 3) };
         let h = if detail.is_empty() { 64.0 } else { 66.0 + 27.0 * detail.len() as f32 };
         let at = y;
         y += h + 10.0;
