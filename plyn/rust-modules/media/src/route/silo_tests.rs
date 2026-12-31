@@ -48,6 +48,12 @@ fn webm_preserves_opus_and_obeys_the_measured_video_decoder() {
     for codec in ["vp9", "av1"] {
         film.video.codec = codec.into();
         let mut caps = television();
+        // The conservative fallback table grants neither Opus nor a
+        // WebM decoder. A read table includes the pipeline Opus entry.
+        caps.vp9 = codec == "vp9";
+        caps.av1 = codec == "av1";
+        assert!(plan_on(&film, &caps).url.is_empty(), "no Opus path on an unread table");
+        caps.audio.push_str(",opus");
         for enabled in [false, true] {
             caps.vp9 = enabled && codec == "vp9";
             caps.av1 = enabled && codec == "av1";
