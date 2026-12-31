@@ -212,6 +212,7 @@ fn back_while_replacing_delivery_ignores_outgoing_samples_and_late_replies() {
         assert_eq!(t.over()["at"], 47.123);
         let stop = t.asked("/playback/kept");
         assert_eq!(stop["method"], "DELETE");
+        assert_eq!(stop["body"]["position"], 47.123);
         t.answer(&request, 200, replacement_hls());
         assert!(t.quiet("/replan") && t.quiet("/start") && t.quiet("/playback/kept"));
         assert_eq!(t.orders(), 1);
@@ -394,8 +395,11 @@ fn seeking_while_replanning_saves_the_last_picture_until_the_replacement_starts(
                     t.event(Event::Started { order_id:order_id.clone(), at_ms:target, took:Default::default() });
                 }
                 t.event(Event::Closing { order_id:Some(order_id),at_ms:target,exit_app:false });
-                assert_eq!(t.over()["at"], if landed {target as f64/1000.} else {47.123});
-                assert_eq!(t.asked("/playback/kept")["method"],"DELETE");
+                let expected = if landed { target as f64 / 1000. } else { 47.123 };
+                assert_eq!(t.over()["at"], expected);
+                let stop = t.asked("/playback/kept");
+                assert_eq!(stop["method"], "DELETE");
+                assert_eq!(stop["body"]["position"], expected);
             }
         }
     }
