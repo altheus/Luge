@@ -356,7 +356,7 @@ fn a_new_installation_or_a_retryable_no_gets_one_new_attempt() {
     }
 }
 #[test]
-fn a_refused_file_is_told_and_a_4k_one_never_converted() {
+fn an_original_refusal_can_retry_the_same_file_but_unsolicited_hls_is_retired() {
     let terminal = json!({ "outcome": "terminal", "terminal": { "reason": "no_playable_file" } });
     let mut hls = plan("s1", 8, "/f");
     hls["playback_plan"]["delivery"] = "server_hls".into();
@@ -369,6 +369,14 @@ fn a_refused_file_is_told_and_a_4k_one_never_converted() {
         t.answer(&start, 200, answer.clone());
         assert_eq!(t.over()["how"], how);
         assert_eq!(!t.quiet("/playback/s1"), answer["outcome"] == "playable", "a converted session is stopped");
+        if answer["outcome"] == "playable" {
+            assert_ne!(t.over()["autoConvert"], true);
+            assert_eq!(t.over()["notice"], "Silo couldn’t send the original 4K file.");
+        } else {
+            assert_eq!(t.over()["autoConvert"], true);
+            assert_eq!(t.over()["offerConversion"], if cap == 2160 { "8" } else { "7" });
+            assert!(t.over()["notice"].is_null());
+        }
         assert_eq!(t.orders(), 0);
     }
 }
