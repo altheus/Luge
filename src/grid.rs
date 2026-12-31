@@ -310,7 +310,7 @@ impl Page {
         }
     }
     fn words(&self, ui: &Ui) {
-        put("Recent Searches", 88.0, 307.0, face(32, 600), TEXT);
+        put(&cut(tr(K::LugeRecentSearches, "Recent Searches"), 1640.0, face(32, 600)), 88.0, 307.0, face(32, 600), TEXT);
         for (n, word) in self.data.words.iter().map(String::as_str).chain(["Clear recent searches"]).take(6).enumerate() {
             let (y, on) = (362.0 + n as f32 * 56.0, !ui.away && self.zone == Zone::Words && self.word == n);
             spot(74.0, y, 640.0, 56.0, self::on(Zone::Words, n));
@@ -470,7 +470,15 @@ impl Screen for Page {
         }
         unclip();
         let d = &self.data;
-        if !d.error.is_empty() { spot(480.0, 400.0, 960.0, 240.0, on(Zone::Cards, 0)); self.middle(&d.error, if self.typing() { "Choose Retry on the keyboard" } else { "Press OK to try again" }) } else if d.busy { self.middle("Loading…", "") } else if !d.empty.0.is_empty() { self.middle(&d.empty.0, &d.empty.1) } else if d.look == Look::Search && self.typed.is_empty() {
+        if !d.error.is_empty() {
+            spot(480.0, 400.0, 960.0, 240.0, on(Zone::Cards, 0));
+            self.middle(&d.error, if self.typing() { "Choose Retry on the keyboard" } else { "Press OK to try again" })
+        } else if d.busy {
+            let key = if d.look == Look::Search { K::SearchSearching } else { K::CommonLoading };
+            self.middle(tr(key, "Loading…"), "")
+        } else if !d.empty.0.is_empty() {
+            self.middle(&d.empty.0, &d.empty.1)
+        } else if d.look == Look::Search && self.typed.is_empty() {
             if voice::busy() {
                 put("Press Back to stop listening.", 88.0, 290.0, face(24, 400), GREY);
             } else if d.words.is_empty() {

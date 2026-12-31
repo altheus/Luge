@@ -232,6 +232,8 @@
     "detail.specials",
     "detail.more.shuffleSeries",
     "search.initialBodyPeople",
+    "search.emptyBody",
+    "curation.titles",
     "search.people",
     "search.boxSets",
     "requests.title",

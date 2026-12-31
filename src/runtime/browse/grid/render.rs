@@ -1,8 +1,22 @@
 use super::*;
+use crate::localize::{Key as K, Language};
 use crate::runtime::titles::cards::Cards;
 
 pub(super) const LETTERS: &[&str] = &["All","#","A","B","C","D","E","F","G","H","I","J","K","L",
     "M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"];
+
+// These names are the fixed search sources used by read.rs. A result title,
+// query or tab action never goes through the label catalogue.
+fn source_label(lang: Language, part: &str) -> &str {
+    let key = match part {
+        "Titles" => K::CurationTitles,
+        "People" => K::SearchPeople,
+        "Box sets" => K::SearchBoxSets,
+        "Requests" => K::RequestsTitle,
+        _ => return part,
+    };
+    lang.caption(key, part)
+}
 
 fn person_card(person: &Value) -> Value {
     let id = format!("person:{}",key(&person["id"]));
@@ -43,24 +57,28 @@ impl Grid {
         (people,requests)
     }
 
-    fn tabs(&self) -> Value {
+    fn failed_sources(&self, lang: Language) -> String {
+        self.parts.failed.iter().map(|name| source_label(lang, name)).collect::<Vec<_>>().join(", ")
+    }
+
+    fn tabs(&self, lang: Language) -> Value {
         if self.id == "search" {
             let count = self.items.len() + self.parts.boxes.len();
             let mut tabs = vec![];
             let (people,requests) = self.search_groups(count);
             if count > 0 {
-                tabs.push(json!({"what":"titles","label":format!("Titles  {count}"),"on":!people && !requests}));
+                tabs.push(json!({"what":"titles","label":format!("{}  {count}",source_label(lang,"Titles")),"on":!people && !requests}));
             }
             if !self.people.is_empty() {
-                tabs.push(json!({"what":"people","label":format!("People  {}",self.people.len()),"on":people}));
+                tabs.push(json!({"what":"people","label":format!("{}  {}",source_label(lang,"People"),self.people.len()),"on":people}));
             }
             if !self.parts.requests.is_empty() {
-                tabs.push(json!({"what":"requests","label":format!("Requests  {}",self.parts.requests.len()),"on":requests}));
+                tabs.push(json!({"what":"requests","label":format!("{}  {}",source_label(lang,"Requests"),self.parts.requests.len()),"on":requests}));
             }
             let hits = !tabs.is_empty();
             if tabs.len() == 1 { tabs.clear(); }
             if !self.parts.failed.is_empty() && hits && !self.busy {
-                tabs.push(json!({"what":"retry","label":format!("Retry · {}",self.parts.failed.join(", ")),"on":false}));
+                tabs.push(json!({"what":"retry","label":format!("{} · {}",lang.caption(K::CommonRetry,"Retry"),self.failed_sources(lang)),"on":false}));
             }
             return if tabs.is_empty() { json!([]) } else { json!([tabs]) }
         }
@@ -80,13 +98,13 @@ impl Grid {
         Value::Array(rows)
     }
 
-    fn project(&self, cache: &mut Cards, prefix: &mut Vec<Value>) -> Result<Value> {
+    fn project(&self, cache: &mut Cards, prefix: &mut Vec<Value>, lang: Language) -> Result<Value> {
         let shown = self.shown();
         let (people,requests) = self.search_groups(shown.len());
         let empty = shown.is_empty() && !people && !requests;
-        let note = if self.parts.pending != 0 && !empty { "Loading more results…".into() }
-            else if requests { "Requests".to_string() }
-            else if people { "People".to_string() }
+        let note = if self.parts.pending != 0 && !empty { lang.caption(K::CommonLoading,"Loading more results…").into() }
+            else if requests { source_label(lang,"Requests").to_string() }
+            else if people { source_label(lang,"People").to_string() }
             else if self.look == "collection" && self.here {
                 format!("{}{} {}",shown.len(),if self.cursor.is_some() { "+" } else { "" },
                     if shown.len() == 1 { "item" } else { "items" })
@@ -136,13 +154,18 @@ impl Grid {
         let letter = LETTERS.iter().position(|&s| s == self.letter).unwrap_or(0);
         let waiting = self.parts.pending != 0;
         let error = if empty && !self.busy && !self.parts.failed.is_empty() {
-            format!("Couldn’t load {}",self.parts.failed.join(", "))
+            let failed = self.failed_sources(lang);
+            if lang.tag() == "en" { format!("Couldn’t load {failed}") }
+            else { format!("{} · {failed}",lang.word(K::SearchFailed)) }
         } else { self.error.clone() };
         let empty = if self.here && error.is_empty() && !self.busy && !waiting && empty && (self.look != "search" || !self.query.trim().is_empty()) {
-            self.empty
+            if self.look == "search" {
+                [lang.caption(K::SearchEmpty,self.empty[0]), lang.caption(K::SearchEmptyBody,self.empty[1])]
+            } else { self.empty }
         } else { ["",""] };
+        let title = if self.id == "search" { lang.caption(K::SearchTitle,&self.title) } else { &self.title };
         let mut data = json!({
-            "tabs":self.tabs(),"look":if self.look == "collections" { "collection" } else { self.look },"eyebrow":self.eyebrow,"title":self.title,"pills":self.pills(),
+            "tabs":self.tabs(lang),"look":if self.look == "collections" { "collection" } else { self.look },"eyebrow":self.eyebrow,"title":title,"pills":self.pills(),
             "letters":if self.look == "browse" { LETTERS } else { &[] as &[&str] },
             "letter":letter,"query":self.query,"words":self.words,"note":note,
             "awaiting_search":self.pending_search || (waiting && cards.is_empty() && error.is_empty()),
@@ -174,7 +197,7 @@ impl Browse {
                 std::time::Instant::now()
             };
             let mut prefix = std::mem::take(&mut grid.prefix);
-            let data = grid.project(&mut cache.borrow_mut(), &mut prefix);
+            let data = grid.project(&mut cache.borrow_mut(), &mut prefix, self.ui.language());
             if data.is_ok() && grid.cursor.is_some() { grid.prefix = prefix; }
             #[cfg(test)]
             grid.projection.set((grid.projection.get().0, start.elapsed()));
