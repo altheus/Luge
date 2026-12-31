@@ -10641,7 +10641,8 @@ fn transport_and_surround_real_media() {
         std::fs::write(root.join("six.aac.es"),packets.into_iter().flat_map(|p| p.data).collect::<Vec<_>>()).unwrap();
     }
     let mut files=vec!["hlg.ts", "hlg.m2ts", "six.mkv", "eight.mov", "pcm.mov"];
-    for extra in ["truehd.mkv","dts.mkv","pcm51.mkv","pcm71.mkv","pcm71.mov","vp9.webm","av1.webm"] {
+    for extra in ["truehd.mkv","dts.mkv","pcm51.mkv","pcm71.mkv","pcm71.mov",
+                  "hlg-single.ts","hlg-single.m2ts","vp9.webm","av1.webm"] {
         if root.join(extra).exists() { files.push(extra) }
     }
     for file in files {
