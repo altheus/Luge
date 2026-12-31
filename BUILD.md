@@ -1,6 +1,6 @@
 # Build Luge
 
-Use Docker on an ARM64 machine, Python 3 and the matching source for v0.1.7-rc.2. The webOS package version is 0.1.7. The app ID is `io.github.altheus.luge`. Luge stores its settings separately from Plyn.
+Use Docker on an ARM64 machine, Python 3 and the matching source for v0.1.8-rc.2.1. The webOS package version is 0.1.8. The app ID is `io.github.altheus.luge`. Luge stores its settings separately from Plyn.
 
 The same IPK covers all supported models. It includes the native storage service `io.github.altheus.luge.storage` for LG OLED CX and GX TVs running webOS 5. The build compiles `plxnative-storage` alongside the player and checks the service descriptor during packaging. Other models keep their existing storage path.
 
@@ -43,6 +43,6 @@ python3 -IB package.py out "$LEGACY_FEL" "$MODERN_FEL" --icon-style text-off --i
 
 Choose `text-on` or `text-off` and `midnight`, `silo` or `black` (near-black). Each invocation writes the same package filename in the output directory. Save the previous package before building another variant. Run `sh brand/make.sh` to refresh the loose default icons. It leaves the splash and startup animation alone.
 
-The script writes `out/io.github.altheus.luge_0.1.7_arm.ipk` and prints its SHA-256. See [LUGE-NOTICES.md](LUGE-NOTICES.md) for attribution and [plyn/THIRD-PARTY-NOTICES.md](plyn/THIRD-PARTY-NOTICES.md) for dependency licences.
+The script writes `out/io.github.altheus.luge_0.1.8_arm.ipk` and prints its SHA-256. See [LUGE-NOTICES.md](LUGE-NOTICES.md) for attribution and [plyn/THIRD-PARTY-NOTICES.md](plyn/THIRD-PARTY-NOTICES.md) for dependency licences.
 
 The optional [DTS Enabler app](https://repo.webosbrew.org/apps/io.github.josippapez.dtsenabler/) manages its own audio driver. Building and installing Luge leaves audio access unchanged. The bundled [FEL parsers](FEL-NOTICE.md) are independent of audio passthrough.
