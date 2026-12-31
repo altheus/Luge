@@ -3191,17 +3191,10 @@ impl RbspBits<'_> {
     }
 }
 
-/// The VUI `transfer_characteristics` of an HEVC SPS NAL (header included), or `None` for any other
-/// NAL, an SPS with no colour description, or one that does not parse. Reads ITU-T H.265 7.3.2.2
-/// up to the VUI's `video_signal_type` (E.2.1): everything ahead of it, the short-term reference
-/// picture sets included, has to be walked because none of it has a fixed width.
-fn hevc_sps_transfer(nal: &[u8]) -> Option<c_int> {
-    if nal.len() < 3 || (nal[0] >> 1) & 0x3f != 33 {
-        return None;
-    }
-    let rbsp = sei_rbsp(&nal[2..]);
-    let r = &mut RbspBits { b: &rbsp, pos: 0 };
-    r.skip(4)?; // sps_video_parameter_set_id
+/// The same SPS prefix identifies its VPS and the PPS's parent for a
+/// continuous transport stream. Keep the bit cursor for VUI parsing.
+fn hevc_sps_ids(r: &mut RbspBits<'_>) -> Option<(u32, u32)> {
+    let vps = r.u(4)?; // sps_video_parameter_set_id
     let max_sub_layers_minus1 = r.u(3)? as usize;
     r.skip(1)?; // sps_temporal_id_nesting_flag
     // profile_tier_level(1, max_sub_layers_minus1): the general part is 96 bits.
@@ -3216,7 +3209,20 @@ fn hevc_sps_transfer(nal: &[u8]) -> Option<c_int> {
     for &(profile, level) in sub.iter().take(max_sub_layers_minus1) {
         r.skip(if profile { 88 } else { 0 } + if level { 8 } else { 0 })?;
     }
-    r.ue()?; // sps_seq_parameter_set_id
+    Some((vps, r.ue()?))
+}
+
+/// The VUI `transfer_characteristics` of an HEVC SPS NAL (header included), or `None` for any other
+/// NAL, an SPS with no colour description, or one that does not parse. Reads ITU-T H.265 7.3.2.2
+/// up to the VUI's `video_signal_type` (E.2.1): everything ahead of it, the short-term reference
+/// picture sets included, has to be walked because none of it has a fixed width.
+fn hevc_sps_transfer(nal: &[u8]) -> Option<c_int> {
+    if nal.len() < 3 || (nal[0] >> 1) & 0x3f != 33 {
+        return None;
+    }
+    let rbsp = sei_rbsp(&nal[2..]);
+    let r = &mut RbspBits { b: &rbsp, pos: 0 };
+    hevc_sps_ids(r)?;
     if r.ue()? == 3 {
         r.skip(1)?; // separate_colour_plane_flag
     }
@@ -4064,27 +4070,106 @@ pub fn annexb_start(data: &[u8], from: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// Transport HEVC has no hvcC. Reacquire the complete parameter set
-/// at a random access picture, also after seeks and at segment boundaries.
-/// No enhancement layers or unconfigured Dolby Vision may reach an SDR Load.
+/// A continuous HEVC file may carry its VPS, SPS and PPS only once. Never
+/// combine partial updates, carry headers between files or apply them to
+/// a different slice configuration. A splice disables reuse for this file.
+#[derive(Default, PartialEq)]
+enum FileHevcHeaders {
+    #[default]
+    Empty,
+    Fixed { pps: u32, bytes: Vec<u8> },
+    Changed,
+}
+
+impl FileHevcHeaders {
+    fn read(prefix: &[u8]) -> Option<Self> {
+        let mut sets = [None; 3];
+        for nal in annexb_nals(prefix) {
+            if !single_layer_hevc(nal) { return None }
+            match nal[0] >> 1 {
+                kind @ 32..=34 => {
+                    if nal.len() > 64 * 1024 || sets[(kind - 32) as usize].replace(nal).is_some() { return None }
+                }
+                62 | 63 => return None,
+                _ => {}
+            }
+        }
+        let [Some(vps), Some(sps), Some(pps)] = sets else { return None };
+        let s = sei_rbsp(&sps[2..]);
+        let (vps_id, sps_id) = hevc_sps_ids(&mut RbspBits { b: &s, pos: 0 })?;
+        let p = sei_rbsp(&pps[2..]);
+        let mut bits = RbspBits { b: &p, pos: 0 };
+        let pps_id = bits.ue()?;
+        if vps_id != u32::from(vps[2] >> 4) || sps_id > 15 || pps_id > 63 || bits.ue()? != sps_id {
+            return None
+        }
+        let mut bytes = Vec::new();
+        for nal in [vps, sps, pps] {
+            bytes.extend_from_slice(&[0, 0, 0, 1]);
+            bytes.extend_from_slice(nal);
+        }
+        Some(Self::Fixed { pps: pps_id, bytes })
+    }
+
+    fn observe(&mut self, prefix: &[u8]) {
+        if matches!(self, Self::Changed) { return }
+        let next = Self::read(prefix).unwrap_or(Self::Changed);
+        if matches!(self, Self::Empty) { *self = next; }
+        else if *self != next { *self = Self::Changed; }
+    }
+
+    fn for_irap(&self, nal: &[u8]) -> Option<&[u8]> {
+        let Self::Fixed { pps, bytes } = self else { return None };
+        // First slice and no_output_of_prior_pics_flag precede slice_pic_parameter_set_id.
+        // A valid identifier fits within the first two payload bytes.
+        let mut bits = RbspBits { b: nal.get(2..)?, pos: 2 };
+        (bits.ue()? == *pps).then_some(bytes)
+    }
+}
+
+fn single_layer_hevc(nal: &[u8]) -> bool {
+    nal.len() >= 3 && nal[0] & 0x81 == 0 && nal[1] & 0xf8 == 0 && nal[1] & 7 != 0
+}
+
+/// HLS segments must always be independent. No earlier file or segment
+/// can supply the missing setup for the next one.
 fn ts_hevc_access_unit(data: &[u8], out: &mut Vec<u8>) -> Result<Keyframe, &'static str> {
+    annexb_hevc_access_unit(data, None, out)
+}
+
+fn annexb_hevc_access_unit(
+    data: &[u8], mut file: Option<&mut FileHevcHeaders>, out: &mut Vec<u8>,
+) -> Result<Keyframe, &'static str> {
     out.clear();
     let (at, _) = annexb_start(data, 0).ok_or("missing HEVC start code")?;
     if data[..at].iter().any(|&v| v != 0) { return Err("invalid HEVC prefix") }
     let mut sets = 0;
     let mut key = Keyframe::No;
     let mut picture = false;
+    let mut after_delimiter = 0;
     for nal in annexb_nals(data) {
-        if nal.len() < 3 || nal[0] & 0x81 != 0 || nal[1] & 0xf8 != 0 || nal[1] & 7 == 0 {
+        if !single_layer_hevc(nal) {
             return Err("invalid or layered HEVC unit")
         }
         let kind = nal[0] >> 1;
         match kind {
+            32..=34 if picture => {
+                if let Some(h) = file.as_deref_mut() { *h = FileHevcHeaders::Changed; }
+            }
             32..=34 => sets |= 1 << (kind - 32),
             62 | 63 => return Err("Dolby Vision transport requires a verified configuration"),
             0..=31 if !picture => {
                 picture = true;
+                if sets != 0 {
+                    if let Some(h) = file.as_deref_mut() { h.observe(out); }
+                }
                 if (16..=21).contains(&kind) {
+                    if sets == 0 && nal[2] & 0x80 != 0 {
+                        if let Some(prefix) = file.as_deref().and_then(|h| h.for_irap(nal)) {
+                            out.splice(after_delimiter..after_delimiter, prefix.iter().copied());
+                            sets = 7;
+                        }
+                    }
                     if sets != 7 || nal[2] & 0x80 == 0 { return Err("incomplete HEVC random access unit") }
                     key = if matches!(kind,19|20) { Keyframe::Clean } else { Keyframe::HevcIrapNotIdr(kind) };
                 }
@@ -4099,6 +4184,10 @@ fn ts_hevc_access_unit(data: &[u8], out: &mut Vec<u8>) -> Result<Keyframe, &'sta
         };
         out.extend_from_slice(&[0,0,0,1]);
         out.extend_from_slice(bytes);
+        if kind == 35 && !picture { after_delimiter = out.len(); }
+    }
+    if !picture && sets != 0 {
+        if let Some(h) = file { h.observe(out); }
     }
     Ok(key)
 }
@@ -4115,6 +4204,52 @@ fn transport_hevc_requires_a_fresh_random_access_unit_and_rejects_dolby_layers()
     assert_eq!(ts_hevc_access_unit(&packet(&[1]), &mut out), Ok(Keyframe::No));
     for kind in [62,63] { assert!(ts_hevc_access_unit(&packet(&[kind]), &mut out).is_err()); }
     assert!(ts_hevc_access_unit(&[0,0,1,2], &mut out).is_err());
+}
+
+#[test]
+fn file_hevc_reuses_only_a_stable_matching_set_and_never_uses_another_segments_headers() {
+    // Main 10, 320x180, HLG from the synthetic transport fixture.
+    let vps: &[u8] = &[0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3c, 0x95, 0x94, 0x09];
+    let sps: &[u8] = &[0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3c, 0xa0, 0x0a, 0x08, 0x0c, 0x1f, 0x3b, 0x65, 0x95, 0x95, 0x29, 0x30, 0xbc, 0x05, 0xa8, 0x48, 0x90, 0x48, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x03, 0x03, 0x01];
+    let pps: &[u8] = &[0x44, 0x01, 0xc0, 0x73, 0xc1, 0x89];
+    let aud: &[u8] = &[70, 1, 0x10];
+    let key: &[u8] = &[40, 1, 0xac, 0x74];
+    let packet = |units: &[&[u8]]| {
+        let mut bytes = vec![];
+        for unit in units {
+            bytes.extend_from_slice(&[0, 0, 1]);
+            bytes.extend_from_slice(unit);
+        }
+        bytes
+    };
+    let first = packet(&[aud, vps, sps, pps, key]);
+    let next = packet(&[aud, key]);
+    let mut out = vec![];
+    let mut h = FileHevcHeaders::default();
+    assert!(annexb_hevc_access_unit(&next, Some(&mut h), &mut out).is_err());
+    assert!(annexb_hevc_access_unit(&first, Some(&mut h), &mut out).unwrap().is_key());
+    let expected = out.clone();
+    assert!(annexb_hevc_access_unit(&next, Some(&mut h), &mut out).unwrap().is_key());
+    assert_eq!(out, expected);
+    assert_eq!(annexb_nals(&out).map(|n| n[0] >> 1).collect::<Vec<_>>(), [35, 32, 33, 34, 20]);
+    assert_eq!(stream_transfer(2, &out), (18, true));
+    assert!(ts_hevc_access_unit(&next, &mut out).is_err());
+    let wrong = packet(&[aud, &[40, 1, 0x90, 0x80]]);
+    assert!(annexb_hevc_access_unit(&wrong, Some(&mut h), &mut out).is_err());
+    let mut other = sps.to_vec();
+    other[2] ^= 0x10;
+    assert!(FileHevcHeaders::read(&packet(&[vps, &other, pps])).is_none());
+    assert!(FileHevcHeaders::read(&packet(&[vps, sps, pps, pps])).is_none());
+    assert!(FileHevcHeaders::read(&packet(&[vps, sps, pps, &[124, 1, 0x80]])).is_none());
+    let mut changed = pps.to_vec();
+    changed[3] ^= 1;
+    for update in [packet(&[pps]), packet(&[vps, sps, &changed, key])] {
+        let mut h = FileHevcHeaders::read(&first).unwrap();
+        annexb_hevc_access_unit(&update, Some(&mut h), &mut out).unwrap();
+        assert!(annexb_hevc_access_unit(&next, Some(&mut h), &mut out).is_err());
+        assert!(annexb_hevc_access_unit(&first, Some(&mut h), &mut out).unwrap().is_key());
+        assert!(annexb_hevc_access_unit(&next, Some(&mut h), &mut out).is_err());
+    }
 }
 
 /// An HLS segment's access unit: [`annexb_h264_access_unit`] where only an IDR is a keyframe, which
@@ -9064,6 +9199,13 @@ pub fn demux(
                     RpuOnlyScan::NONE
                 };
                 let av1_cfg = if is_av1 { parse_av1c(extradata) } else { Vec::new() };
+                // A resume may skip the only in-band headers. Use this file's
+                // probe before seeking and reject ambiguous or partial updates.
+                let mut file_headers = if is_hevc && nal_input == NalInput::StartCodes {
+                    FileHevcHeaders::read(extradata).unwrap_or_default()
+                } else {
+                    FileHevcHeaders::default()
+                };
                 let av1_framing = if is_av1 {
                     Av1Framing::from_trigger(plx_base::devtrig::read("av1obu").as_deref())
                 } else {
@@ -9428,7 +9570,7 @@ pub fn demux(
                         } else if is_vp9 {
                             Keyframe::of(vp9_packet_to_frame(pkt_bytes, (*pkt).flags & AV_PKT_FLAG_KEY != 0, &mut aubuf))
                         } else if nal_input == NalInput::StartCodes && is_hevc {
-                            match ts_hevc_access_unit(pkt_bytes, &mut aubuf) {
+                            match annexb_hevc_access_unit(pkt_bytes, Some(&mut file_headers), &mut aubuf) {
                                 Ok(key) => {
                                     if key.is_key() {
                                         sub_tracks.set_video_transfer(stream_transfer((*vcp).color_trc, &aubuf).0);
@@ -10711,6 +10853,15 @@ fn transport_and_surround_real_media() {
             let mut pkt = av_packet_alloc();
             assert!(!pkt.is_null());
             let mut frames = 0;
+            let mut file_headers = FileHevcHeaders::default();
+            let mut at_seek = if file.starts_with("hlg-single") && !(*par).extradata.is_null()
+                && (*par).extradata_size > 0
+            {
+                let bytes = std::slice::from_raw_parts((*par).extradata, (*par).extradata_size as usize);
+                FileHevcHeaders::read(bytes).unwrap_or_default()
+            } else {
+                FileHevcHeaders::default()
+            };
             while av_read_frame(fmt,pkt) >= 0 {
                 if (*pkt).stream_index == index {
                     if let Some(enc) = encoder.as_mut() {
@@ -10760,7 +10911,14 @@ fn transport_and_surround_real_media() {
                         // TS has no container colour record. Require transfer 18
                         // on every emitted random access point, with no MDCV.
                         let mut out = vec![];
-                        let key = ts_hevc_access_unit(packet_bytes(pkt), &mut out).unwrap();
+                        let input = packet_bytes(pkt);
+                        let key = annexb_hevc_access_unit(input, Some(&mut file_headers), &mut out).unwrap();
+                        if file.starts_with("hlg-single") && frames == 24 {
+                            let mut random = vec![];
+                            assert!(ts_hevc_access_unit(input, &mut random).is_err());
+                            assert!(annexb_hevc_access_unit(input, Some(&mut at_seek), &mut random).unwrap().is_key());
+                            assert_eq!(random, out);
+                        }
                         if frames == 0 { assert!(key.is_key()); }
                         if key.is_key() {
                             assert_eq!(stream_transfer((*par).color_trc, &out).0,18);
