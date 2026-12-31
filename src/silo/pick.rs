@@ -54,6 +54,15 @@ pub(super) fn resolution(file: &Value) -> u32 {
     })
 }
 
+pub(super) fn resolution_label(lines: u32) -> String {
+    match lines {
+        0 => String::new(),
+        4320 => "8K".into(),
+        2160 => "4K".into(),
+        n => format!("{n}p"),
+    }
+}
+
 fn rate(value: &Value) -> Option<f64> {
     num(value).filter(|n| *n > 0.0 && *n <= u32::MAX as f64)
 }

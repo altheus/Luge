@@ -142,7 +142,6 @@ pub(super) fn lost_on_source(open: &Value, watch: &Value, file: &Value, source: 
         pick::editions(watch).into_iter().find(|cut| cut.files.iter().any(|f| id(&f["file_id"]) == key))
             .and_then(|cut| cut.auto(cap)).unwrap_or(file)
     };
-    let name = |lines: u32| match lines { 4320 => "8K".into(), 2160 => "4K".into(), n => format!("{n}p") };
     let mut words = Vec::new();
     if video["hdr10"] == true && video["hdr10Plus"] != true
         && (file["video_tracks"][0]["hdr10_plus"] == true
@@ -152,13 +151,23 @@ pub(super) fn lost_on_source(open: &Value, watch: &Value, file: &Value, source: 
     }
     let (full, now) = (pick::resolution(best), pick::resolution(file));
     if now > 0 && full > now && full <= cap {
-        words.push(format!("The {} version can’t play on this TV. You’re watching {}.", name(full), name(now)));
+        words.push(format!("The {} version can’t play on this TV. You’re watching {}.",
+            pick::resolution_label(full), pick::resolution_label(now)));
     }
-    if full == now && now > 0 && full <= cap && id(&best["file_id"]) != key
-        && video["hdrOff"] != true && video["dolbyVisionOff"] != true
-        && (!playable(open,best) || !pick::main_available(best))
+    // The parser may have recovered since selection. Describe the copies
+    // actually compared, independently of the parser's current health.
+    let replaced = full <= cap && id(&best["file_id"]) != key
+        && video["hdrOff"] != true && video["dolbyVisionOff"] != true;
+    let full_layer = |f: &Value| p7::known(f, &Value::Null)
+        && text(&f["video_tracks"][0]["dv_enhancement_layer"]).eq_ignore_ascii_case("fel");
+    let lost_layer = replaced && full_layer(best) && !full_layer(file);
+    if lost_layer {
+        words.push("This copy plays without the original Dolby Vision full enhancement layer.".into());
+    }
+    if replaced && full == now && now > 0
+        && (lost_layer || !playable(open,best) || !pick::main_available(best))
         && pick::file_rate(best).zip(pick::file_rate(file)).is_some_and(|(higher,chosen)| higher > chosen) {
-        words.push("The higher-bitrate version can’t play here. This copy has the same resolution at a lower bitrate.".into());
+        words.push("This copy has the same resolution at a lower bitrate.".into());
     }
     let wanted = range(best).min(if video["hdrOff"] == true { 1 } else if video["dolbyVisionOff"] == true { 2 } else { 3 });
     let shown = range(file).min(if video["hdr"] == true && video["dolbyVision"] == true { 3 } else if video["hdr10"] == true || (video["hlg"] == true &&

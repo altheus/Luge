@@ -78,20 +78,58 @@ pub fn request(body: &mut Value, cap: u32, open: &Value) {
     });
 }
 
+fn picture_range(source: &Value, file: &Value) -> &'static str {
+    let track = &file["video_tracks"][0];
+    let ranges = [text(&source["dynamic_range"]), text(&file["dynamic_range"])];
+    if ranges.contains(&"dolby_vision") || super::num(&source["dolby_vision_profile"]).is_some_and(|p| p > 0.0)
+        || super::num(&track["dv_profile"]).is_some_and(|p| p > 0.0) {
+        return "Dolby Vision"
+    }
+    if track["hdr10_plus"] == true || ranges.iter().any(|r| matches!(*r, "hdr10_plus" | "hdr10+")) {
+        return "HDR10+"
+    }
+    for range in ranges {
+        match range {
+            "hlg" => return "HLG",
+            "hdr10" => return "HDR10",
+            "sdr" => return "SDR",
+            _ => {}
+        }
+    }
+    if file["hdr"] == true { "HDR" } else { "" }
+}
+
+fn picture_change(plan: &Value, file: &Value) -> Option<String> {
+    let source = &plan["source"];
+    let r = &plan["effective_recipe"];
+    let before = picture_range(source, file);
+    let after = match text(&r["dynamic_range"]) {
+        "hdr10" => "HDR10", "hlg" => "HLG", "sdr" => "SDR", _ => "",
+    };
+    if plan["delivery"] == "server_remux_hls" {
+        return match (before, after) {
+            ("Dolby Vision", "HDR10" | "HLG" | "SDR") => Some(format!("Playing in {after} without Dolby Vision.")),
+            ("HDR10+", "HDR10") => Some("HDR10+ scene adjustments are unavailable in HDR10.".into()),
+            ("HLG" | "HDR10+" | "HDR10" | "HDR", "SDR") => Some(format!("Playing in SDR without {before}.")),
+            _ => None,
+        }
+    }
+    if plan["delivery"] != "server_transcode_hls" { return None }
+    let mut lines = super::pick::resolution(file);
+    if lines == 0 { lines = super::pick::resolution(&json!({"video_tracks":[source]})); }
+    let size = super::pick::resolution_label(lines);
+    let from = [size.as_str(), before].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    let from = if from.is_empty() { "the picture".to_owned() } else { format!("the {from} picture") };
+    let codec = low(&r["video_codec"]).to_uppercase();
+    let range = if after.is_empty() { "SDR" } else { after };
+    let height = r["height"].as_u64().filter(|&n| n > 0).map(|n| format!(" at {n}p")).unwrap_or_default();
+    Some(format!("Silo converted {from} to {codec} {range}{height}."))
+}
+
 pub fn notice(plan: &Value, file: &Value, sound: Option<i64>) -> Option<String> {
     let r = &plan["effective_recipe"];
-    let source = &plan["source"];
     let track = sound.and_then(|n| super::sound(file,n)).unwrap_or(&file["audio_tracks"][0]);
-    let mut words = Vec::new();
-    if plan["delivery"] == "server_remux_hls" && r["dynamic_range"] == "hdr10"
-        && (source["dynamic_range"] == "dolby_vision" || file["video_tracks"][0]["dv_profile"].as_u64().unwrap_or(0) > 0) {
-        words.push("Playing in HDR10 without Dolby Vision.".into());
-    }
-    if plan["delivery"] == "server_transcode_hls" {
-        let height = r["height"].as_u64().map(|n| format!(" at {n}p")).unwrap_or_default();
-        let range = match text(&r["dynamic_range"]) { "hdr10" => "HDR10", "hlg" => "HLG", _ => "SDR" };
-        words.push(format!("Silo converted this version’s picture to {} {range}{height}.", low(&r["video_codec"]).to_uppercase()));
-    }
+    let mut words = picture_change(plan, file).into_iter().collect::<Vec<_>>();
     let original = low(&track["codec"]);
     let target = low(&r["audio_codec"]);
     let width = r["audio_channels"].as_u64().unwrap_or(2);
@@ -102,9 +140,6 @@ pub fn notice(plan: &Value, file: &Value, sound: Option<i64>) -> Option<String> 
         let objects = if track["atmos"] == true || low(&track["profile"]).contains("atmos") { " without Atmos" }
             else if low(&track["profile"]).contains("dts:x") { " without DTS:X" } else { "" };
         words.push(format!("{name} is playing as {} {layout}{objects}.",target.to_uppercase()));
-    }
-    if (source["dynamic_range"] == "hdr10_plus" || file["video_tracks"][0]["hdr10_plus"] == true) && r["dynamic_range"] == "hdr10" {
-        words.push("HDR10+ scene adjustments are unavailable in HDR10.".into());
     }
     (!words.is_empty()).then(|| words.join("\n"))
 }
