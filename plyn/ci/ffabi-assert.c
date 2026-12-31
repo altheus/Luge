@@ -166,6 +166,8 @@ SAME32(offsetof(AVPacket, flags), 36, "AVPacket.flags moved");
 SAME64(offsetof(AVPacket, flags), 40, "AVPacket.flags moved [host]");
 SAME32(offsetof(AVPacket, duration), 48, "AVPacket.duration moved");
 SAME64(offsetof(AVPacket, duration), 64, "AVPacket.duration moved [host]");
+SAME32(offsetof(AVPacket, pos), 56, "AVPacket.pos moved");
+SAME64(offsetof(AVPacket, pos), 72, "AVPacket.pos moved [host]");
 SAME32(offsetof(AVPacket, time_base), 72, "AVPacket.time_base moved");
 SAME64(offsetof(AVPacket, time_base), 96, "AVPacket.time_base moved [host]");
 

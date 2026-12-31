@@ -1,4 +1,4 @@
-//! Bounded fallback for Matroska files without a usable video index.
+//! Bounded keyframe landing for Matroska files and MPEG transport streams.
 //!
 //! Interpolation chooses where to look for cluster headers. A byte estimate
 //! is never handed to the decoder. Only a declared video key with a real
@@ -303,6 +303,7 @@ fn find<'a>(
     ts: i64,
     num: i32,
     den: i32,
+    hint: Option<Anchor>,
 ) -> Option<Anchor> {
     if size < 32 || num <= 0 || den <= 0 || ts < 0 {
         return None;
@@ -329,7 +330,24 @@ fn find<'a>(
     let mut last = (first, 0i64);
     let mut scale = (end - first, dur);
     let mut best = None;
-    let mut forward = false;
+    // A final cue is a useful lower bound only if the cluster really
+    // starts with that key. Follow element lengths from there, since a
+    // truncated index may be missing a nearer key. Distant or bogus cues
+    // still take the independent interpolation path.
+    if let Some(p) = hint.filter(|p| p.pos >= first && p.pos < end
+        && p.ts >= 0 && p.ts <= ts && ts - p.ts <= close)
+    {
+        if let Some(e) = r.element(p.pos, end).filter(|e| e.id == CLUSTER) {
+            if matches!(r.inspect(e, track, ts, close), Some((_, Some(t), _)) if t == p.ts) {
+                best = Some(p);
+                lo = e.end;
+                if p.ts == ts {
+                    return best;
+                }
+            }
+        }
+    }
+    let mut forward = best.is_some();
     let mut step = WINDOW as i64;
     let mut earlier = 0;
     // Several dozen tiny clusters can fit in a single buffer.
@@ -353,6 +371,10 @@ fn find<'a>(
                 lo + (hi - lo) / 2
             };
         let Some((at, e)) = r.next_header(pos, end, hi) else {
+            // The final cluster can be followed by Cues or other metadata.
+            if forward && pos == lo && r.remaining > 0 {
+                return best;
+            }
             if pos <= lo || r.remaining == 0 {
                 return None;
             }
@@ -415,6 +437,7 @@ pub struct Limit {
     jumps: u8,
     hit: bool,
     allow_index: bool,
+    pub(super) transport: bool,
 }
 impl Limit {
     pub(super) fn new(start: u64) -> Self {
@@ -422,12 +445,13 @@ impl Limit {
             until: Instant::now() + Duration::from_secs(12),
             end: start.saturating_add(1024 * 1024),
             jumps: 32,
+            transport: false,
             hit: false,
             allow_index: true,
         }
     }
     pub(super) fn room(&mut self, received: u64, wanted: i32) -> i32 {
-        if received >= self.end || Instant::now() >= self.until {
+        if received >= self.end || Instant::now() >= self.until || (self.transport && replaced()) {
             self.hit = true
         }
         if self.hit {
@@ -437,7 +461,7 @@ impl Limit {
         }
     }
     pub(super) fn jump(&mut self) -> bool {
-        if self.jumps == 0 || Instant::now() >= self.until {
+        if self.jumps == 0 || Instant::now() >= self.until || (self.transport && replaced()) {
             self.hit = true
         }
         if self.hit {
@@ -459,6 +483,7 @@ impl Limit {
             until: Instant::now() + duration,
             end: start.saturating_add(24 * 1024 * 1024),
             jumps: 32,
+            transport: false,
             hit: false,
             allow_index: false,
         }
@@ -491,7 +516,14 @@ impl Limit {
         self.hit = self.jumps == 0 || Instant::now() >= self.until;
     }
 }
+// Observe without consuming the request. The owning demux loop takes it
+// after the superseded walk has released FFmpeg and its IO budget.
+pub(super) fn replaced() -> bool {
+    crate::shared::FEED_SHARED.seek_to_ns.load(Ordering::Acquire) >= 0
+}
+
 pub(super) struct Wake {
+    pub(super) transport: bool,
     pub(super) aq: *mut AuQueue,
     pub(super) until: Instant,
 }
@@ -499,7 +531,7 @@ impl plx_base::checkpoint::Checkpoint for Wake {
     fn check(&mut self) -> plx_base::checkpoint::Flow {
         use plx_base::checkpoint::Flow;
         let now = Instant::now();
-        if now >= self.until || unsafe { crate::aq::aq_is_aborted(self.aq) } {
+        if now >= self.until || (self.transport && replaced()) || unsafe { crate::aq::aq_is_aborted(self.aq) } {
             return Flow::Stop;
         }
         Flow::Continue {
@@ -511,7 +543,11 @@ impl plx_base::checkpoint::Checkpoint for Wake {
 /// Safety: only the demux thread calls this, with its own live FFmpeg objects.
 /// No reference to the IO state may cross an FFmpeg call into read_cb/seek_cb.
 pub(super) unsafe fn eligible(fmt: *mut AVFormatContext, size: i64, seek_ns: i64) -> bool {
-    if size <= 0 || seek_ns <= 0 || (*fmt).iformat.is_null() {
+    size > 0 && ((seek_ns > 0 && format_is(fmt, b"matroska")) || format_is(fmt, b"mpegts"))
+}
+
+unsafe fn format_is(fmt: *mut AVFormatContext, name: &[u8]) -> bool {
+    if (*fmt).iformat.is_null() {
         return false;
     }
     let names = (*fmt).iformat.cast::<*const std::os::raw::c_char>().read();
@@ -519,7 +555,7 @@ pub(super) unsafe fn eligible(fmt: *mut AVFormatContext, size: i64, seek_ns: i64
         && std::ffi::CStr::from_ptr(names)
             .to_bytes()
             .split(|b| *b == b',')
-            .any(|n| n == b"matroska")
+            .any(|n| n == name)
 }
 
 unsafe fn permitted(io: *mut AvioState) -> bool {
@@ -631,7 +667,15 @@ pub(super) unsafe fn land(
     if let Src::Curl(cs) = &mut (*io).src {
         cs.set_seeking(true)
     }
-    let rv = locate(io, fmt, pkt, vi, ts, start);
+    let rv = if format_is(fmt, b"mpegts") {
+        let walk = &crate::shared::FEED_SHARED.transport_walk;
+        walk.store(true, Ordering::Release);
+        let result = transport(io, fmt, pkt, vi, ts, start);
+        walk.store(false, Ordering::Release);
+        result
+    } else {
+        locate(io, fmt, pkt, vi, ts, start)
+    };
     if let Src::Curl(cs) = &mut (*io).src {
         cs.set_seeking(false)
     }
@@ -650,6 +694,133 @@ pub(super) unsafe fn land(
         -1
     }
 }
+
+// MPEG-TS timestamp probes index arbitrary PES packets by DTS. Use them
+// only to start a bounded walk, then replay from the actual demuxed key.
+// Packet positions come from the demuxer (including M2TS framing).
+unsafe fn transport(
+    io: *mut AvioState,
+    fmt: *mut AVFormatContext,
+    pkt: *mut AVPacket,
+    vi: i32,
+    goal: i64,
+    start: u64,
+) -> Option<()> {
+    const BYTE: i32 = 2; // AVSEEK_FLAG_BYTE
+    const CORRUPT: i32 = 2; // AV_PKT_FLAG_CORRUPT
+    let tb = stream_time_base(*(*fmt).streams.add(vi as usize));
+    if tb.num <= 0 || tb.den <= 0 { return None }
+    let second = i64::from(tb.den) / i64::from(tb.num);
+    let origin = av_rescale_q(stream_origin_ns(fmt_start_time(fmt), NalInput::StartCodes), NS_TB, tb);
+    let max_age = av_rescale_q(crate::native_executor::SEEK_STALE_BEHIND_NS, NS_TB, tb);
+    let latest = goal.saturating_add(av_rescale_q(crate::native_executor::SEEK_STALE_AHEAD_NS, NS_TB, tb));
+
+    // Ten seconds at 80 Mbit/s plus transport framing, timestamp probes
+    // and decoder reordering. Never buffer a GOP. Reserve 8 MiB, 16 jumps
+    // and 1.5 s for recovery, and a final jump for the proven key.
+    let budget = (*io).seek_limit.as_mut()?;
+    budget.transport = true;
+    budget.jumps = 79;
+    budget.extend(start.saturating_add(120 * 1024 * 1024));
+    let stop = budget.until - Duration::from_millis(1500);
+    let mut best = None;
+    let mut upper = i64::MAX;
+    let mut packets = 65536;
+    // The overlap is just enough to recognize the first video packet
+    // already inspected in the previous window. FFmpeg unwraps the clock.
+    for back in [second, 2 * second, 4 * second, 10 * second, max_age, 0] {
+        let recovery = back == 0;
+        if recovery {
+            if best.is_some() { break }
+            let budget = (*io).seek_limit.as_mut()?;
+            budget.jumps += 16;
+            budget.extend(start.saturating_add(128 * 1024 * 1024));
+            packets = 8192;
+        }
+        let from = if recovery {
+            // A timestamp probe is not a landing. If the opening key is
+            // still usable, prefer it to guessing a dependent packet.
+            if goal.saturating_sub(origin) <= max_age { origin }
+            else { goal.saturating_sub(10 * second + second / 5) }
+        } else {
+            goal.saturating_sub(back + second / 5)
+        };
+        let beginning = from <= origin;
+        let allowed = |io: *mut AvioState| permitted(io) && !(*io).io_failed && !replaced()
+            && (recovery || Instant::now() < stop);
+        if !allowed(io) { continue }
+        let rv = if beginning {
+            av_seek_frame(fmt, vi, 0, BYTE)
+        } else {
+            av_seek_frame(fmt, vi, from, AVSEEK_FLAG_BACKWARD)
+        };
+        if rv < 0 { continue }
+        let mut first = upper;
+        while packets > 0 && allowed(io) {
+            packets -= 1;
+            if av_read_frame(fmt, pkt) < 0 { break }
+            let video = (*pkt).stream_index == vi;
+            let (pts, dts, flags, pos) = ((*pkt).pts, (*pkt).dts, (*pkt).flags, (*pkt).pos);
+            av_packet_unref(pkt);
+            if !video { continue }
+            if pos >= 0 {
+                if pos >= upper && !recovery { break }
+                first = first.min(pos);
+            }
+            let time = if pts == AV_NOPTS_VALUE { dts } else { pts };
+            if time != AV_NOPTS_VALUE && flags & AV_PKT_FLAG_KEY != 0 && flags & CORRUPT == 0 && pos >= 0 {
+                if time > goal {
+                    // Only recovery may look past the request, after all
+                    // preceding windows failed. Replay the real key, never
+                    // the dependent packet returned by a timestamp probe.
+                    if best.is_none() && ((recovery && time <= latest)
+                        || (beginning && at_video_start(goal.saturating_sub(origin), time.saturating_sub(origin), tb)))
+                    {
+                        best = Some(pos);
+                    }
+                    break;
+                }
+                if goal.saturating_sub(time) <= max_age {
+                    best = Some(pos);
+                    if time == goal || recovery { break }
+                }
+            }
+            if dts > (if recovery { latest } else { goal }) { break }
+        }
+        if best.is_some() { break }
+        upper = first;
+    }
+    let pos = best?;
+    let budget = (*io).seek_limit.as_mut()?;
+    budget.jumps += 1;
+    budget.extend(start.saturating_add(128 * 1024 * 1024));
+    // Byte seeks can return success even when the underlying seek
+    // failed. Confirm the cursor before releasing the A/V streams.
+    (permitted(io) && !(*io).io_failed && !replaced()
+        && av_seek_frame(fmt, vi, pos, BYTE) >= 0
+        && avio_seek((*fmt).pb, 0, SEEK_CUR) == pos
+        && permitted(io) && !(*io).io_failed).then_some(())
+}
+
+// Even an exact seek to the final cue makes Matroska scan for a later
+// entry. Limit that lookahead on both verification and replay. FFmpeg
+// resets its parser but its final IO rewind can be refused at the cutoff.
+// Complete that rewind only for a matching, independently inspected cue.
+unsafe fn seek_anchor(io: *mut AvioState, fmt: *mut AVFormatContext, vi: i32, p: Anchor) -> bool {
+    if !permitted(io) || (*io).io_failed { return false }
+    let Some(limit) = (*io).seek_limit.as_mut() else { return false };
+    let end = limit.end;
+    limit.end = end.min((*io).body_bytes.saturating_add(WINDOW as u64));
+    let rc = av_seek_frame(fmt, vi, p.ts, AVSEEK_FLAG_BACKWARD);
+    let Some(limit) = (*io).seek_limit.as_mut() else { return false };
+    limit.extend(end);
+    if rc < 0 || !permitted(io) || (*io).io_failed || (*io).body_bytes >= end { return false }
+    let stream = *(*fmt).streams.add(vi as usize);
+    let entry = avformat_index_get_entry_from_timestamp(stream, p.ts, AVSEEK_FLAG_BACKWARD);
+    entry.as_ref().is_some_and(|e| e.pos == p.pos && e.timestamp == p.ts)
+        && avio_seek((*fmt).pb, p.pos, SEEK_SET) == p.pos && permitted(io)
+}
+
 unsafe fn locate(
     io: *mut AvioState,
     fmt: *mut AVFormatContext,
@@ -701,14 +872,15 @@ unsafe fn locate(
         }
         Some(())
     };
-    let p = find(&mut read, (*io).size, fmt_duration(fmt), ts, tb.num, tb.den)?;
+    let entry = avformat_index_get_entry_from_timestamp(stream, ts, AVSEEK_FLAG_BACKWARD);
+    let hint = entry.as_ref().map(|e| Anchor { pos: e.pos, ts: e.timestamp });
+    let p = find(&mut read, (*io).size, fmt_duration(fmt), ts, tb.num, tb.den, hint)?;
     if !permitted(io) || av_add_index_entry(stream, p.pos, p.ts, 0, 0, 1) < 0 {
         return None;
     }
-    if av_seek_frame(fmt, vi, p.ts, AVSEEK_FLAG_BACKWARD) < 0 {
-        return None;
-    }
-    verify(io, fmt, pkt, vi, ts, p.ts, tb, Some(p.ts)).then_some(())
+    (seek_anchor(io, fmt, vi, p)
+        && read_key(io, fmt, pkt, vi) == Some(p.ts)
+        && seek_anchor(io, fmt, vi, p)).then_some(())
 }
 
 #[cfg(test)]
@@ -737,7 +909,7 @@ mod tests {
             bytes += out.len();
             Some(())
         };
-        let found = find(&mut read, size, duration, ts, 1, 1000);
+        let found = find(&mut read, size, duration, ts, 1, 1000, None);
         assert!(bytes <= 8 * 1024 * 1024);
         found
     }
@@ -856,6 +1028,23 @@ mod tests {
                 assert_eq!(found.ts, expected);
                 assert_eq!(&data[found.pos as usize..][..4], &MAGIC);
             }
+        }
+    }
+
+    #[test]
+    fn remux_sparse_last_cue_does_not_hide_a_nearer_key_or_require_a_successor() {
+        let mut data = file(false);
+        let hint = get(&data, 1_185_000, data.len() as i64, 1_200_000_000).unwrap();
+        data.extend(item(&[0x1c, 0x53, 0xbb, 0x6b], &[]));
+        let size = data.len() as i64;
+        data[12..16].copy_from_slice(&(0x10000000 | (size - 16) as u32).to_be_bytes());
+        let mut read = |pos: i64, dst: &mut [u8]| {
+            dst.copy_from_slice(data.get(pos as usize..pos as usize + dst.len())?);
+            Some(())
+        };
+        for (target, key) in [(1_186_000, hint.ts), (1_199_999, 1_197_000)] {
+            let found = find(&mut read, size, 1_200_000_000, target, 1, 1000, Some(hint));
+            assert_eq!(found.map(|p| p.ts), Some(key));
         }
     }
 
