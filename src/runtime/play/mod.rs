@@ -206,6 +206,7 @@ impl Play {
         if local::profile7_always(&self.ui.saved().store.borrow()) { video["always7"] = true.into(); }
         let mut message = json!({
             "video":video,
+            "directOnly":local::local_direct_play(&self.ui.saved().store.borrow()) == "only",
             "do":"open", "n":n, "item":run.id(), "kind":run.item["Type"], "user":fields["userId"],
             "temporary":run.who.temporary(), "server":run.who.server(), "heads":heads,
             "app":{"version":include_str!("../../../brand/version").trim(), "agent":crate::APP.trim()},

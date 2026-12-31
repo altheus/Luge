@@ -43,6 +43,10 @@ fn unframed(file: &Value) -> bool {
 }
 
 fn playable(open: &Value, file: &Value) -> bool {
+    !needs_delivery_change(open, file) && picture_supported(open, file)
+}
+
+fn picture_supported(open: &Value, file: &Value) -> bool {
     if order::needs_another(open, file) || unframed(file) { return false }
     let track = &file["video_tracks"][0];
     let name = codec(file).to_ascii_lowercase();
@@ -94,10 +98,18 @@ pub(crate) fn version<'a>(open: &Value, watch: &'a Value, choices: &mut Value) -
     let usable = |f: &Value| playable(open,f) && (!choices["audioIndex"].is_null() || pick::main_available(f));
     let keep = usable(first);
     if keep && (range(first) != 1 || open["video"]["hdr"] != true) { return Some(first) }
+    // Silo can repackage AVC or HEVC without changing the picture. Prefer
+    // an equivalent native copy, but don't trade away 4K just for its
+    // container. Direct Play Only explicitly rules out that server route.
+    let repack = open["directOnly"] != true && needs_delivery_change(open, first)
+        && picture_supported(open, first)
+        && matches!(codec(first).to_ascii_lowercase().as_str(), "h264" | "hevc");
     cut.files.retain(|file| {
         let name = id(&file["file_id"]);
         !name.is_empty() && name != key && Parts::of(watch, file).is_none()
             && usable(file) && remap(first, file, choices).is_some()
+            && (!repack || pick::resolution(file) >= pick::resolution(first)
+                && range(file) >= range(first) && pick::file_rate(file) >= pick::file_rate(first))
     });
     let candidate = if keep { first } else if let Some(best) = cut.auto(cap) { best } else { return Some(first) };
     let best = prefer_hdr(open, &mut cut, candidate, cap);

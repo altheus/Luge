@@ -1076,7 +1076,8 @@ impl Play {
         if (self.order.is_some() && effective.is_empty())
             || changed && (self.switching() || self.open["video"]["detected"] == true && parts.is_none()
                 || (selected.is_none() && parts.is_none()))
-            || !self.converting() && (selected.is_some_and(|f| order::needs_another(&self.open, f))
+            || !self.converting() && (selected.is_some_and(|f| order::needs_another(&self.open, f)
+                || picture::needs_delivery_change(&self.open, f))
             || order::needs_another_source(&self.open, selected.unwrap_or(&self.file), &plan["source"])) {
             return self.reject_file(desk, now, &plan)
         }
