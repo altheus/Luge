@@ -21,7 +21,7 @@ I built Luge to play my 4K Blu-ray remuxes straight from [Silo](https://siloserv
 ## From the sofa
 
 - **Pick up where you left off.** Switch Silo profiles, resume a series from Continue Watching or browse your collections. Your progress syncs back to Silo.
-- **Choose the cut and soundtrack.** Select the edition, file and audio mix before you press Play. Luge tries the original file first and asks before converting it for a single play.
+- **Choose the cut and soundtrack.** Select the edition, file and audio mix before you press Play. Luge tries the original first. If it needs a lower-quality version, it tells you what changed.
 - **Watch with two subtitle tracks.** Show a second language at the top of the screen and adjust its timing. Luge can also draw Blu-ray PGS subtitles locally without a server-side video transcode.
 
 | Browse and filter your movies | Choose a version, audio and subtitles |
@@ -36,9 +36,9 @@ Pick an edition, choose the file and select your soundtrack and subtitles. Luge 
 
 For example, play a 4K MKV with Dolby TrueHD Atmos and Blu-ray PGS subtitles. With [compatible eARC audio](#do-i-need-dts-enabler), Luge can send the soundtrack to your receiver while it draws the subtitles on the TV.
 
-Luge picks the best original that fits your settings. You decide whether to convert a file for a single play. Direct play delivers the original audio track to the TV.
+“Bit for bit” describes the file Silo delivers. The TV can still decode a soundtrack or adapt a Dolby Vision picture. For example, if the receiver can’t play the original soundtrack, Luge can convert the sound on the TV while keeping the original 4K picture.
 
-“Bit for bit” describes the file delivered by Silo. On the TV, Luge supports local audio decoding and Dolby Vision Profile 7 conversion to Profile 8.1 or HDR10.
+When an original won’t play, Luge can ask Silo automatically to repackage the selected file or convert it for this play. The **Direct Play Only** preference prevents server conversion. A full picture conversion currently produces SDR video and can replace lossless audio with AAC. Luge tells you when you lose picture or sound quality.
 
 ## How Luge differs from Hopper and other webOS apps
 
@@ -48,7 +48,7 @@ Luge picks the best original that fits your settings. You decide whether to conv
 | --- | --- | --- |
 | Interface | Native Rust interface drawn on the GPU | Web interface running in the TV’s browser engine |
 | Playback | Płyń feeds the TV’s hardware decoder directly | The webOS video player handles playback |
-| When a file won’t play directly | Asks before converting for this play only | Silo can repackage or convert the stream for HLS playback |
+| When a file won’t play directly | Can adapt the sound on the TV or ask Silo for a compatible stream | Silo can repackage or convert the stream for HLS playback |
 | TrueHD and Blu-ray image subtitles | Can pass TrueHD Atmos to a compatible receiver on the configured C1 and render PGS locally | Hopper documents HLS playback for TrueHD or image subtitles |
 | Libraries | Movies and series | Movies, series, music and audiobooks |
 
@@ -56,21 +56,22 @@ Luge controls how the file opens, which tracks reach the decoder and receiver, a
 
 ## Silo feature coverage
 
-RC2 adds automatic picture and sound selection to Silo’s core movie and series features on webOS.
+RC2.1 adds automatic picture and sound selection to Silo’s core movie and series features on webOS.
 
 - **Sign in and switch viewers.** Scan a QR code, enter a sign-in code or enter your username or email and password. Switch between saved accounts and servers, choose a household profile and use profile PINs and child restrictions.
+- **Use your preferred language.** Luge uses your Silo profile language for supported menus and controls. If Silo doesn’t send a supported language, Luge checks the TV language. Some controls are still in English.
 - **Make Home your own.** Choose which rows appear on Home and in each library and rearrange them. Change poster badges in **Poster Badges**. If your profile and server leave the layout open, Luge starts with 75% Custom Square badges.
 - **Browse movies and series.** Search across your library, sort and filter titles, manage collections, browse seasons and episodes, and check the release calendar.
 - **Find something to watch.** Browse For You, open Favorites and Watchlist, or use Pick Something for Us. Request missing titles and follow requests where your server allows it.
 - **Keep your place.** Resume from Continue Watching, review your history, mark titles watched or unwatched and sync progress with Silo.
-- **Choose what plays.** Pick an edition or file version, audio track and subtitles. Jump to chapters, skip intros, recaps and credits, and choose when the next episode prompt appears.
+- **Choose what plays.** Pick an edition or file version, audio track and subtitles. **Playback Options → Version** shows a library name when Silo identifies the file’s library and your profile can see it. Jump to chapters, skip intros, recaps and credits, and choose when the next episode prompt appears.
 - **Use subtitles without burning them in.** Choose embedded or external tracks, including SRT, WebVTT and styled ASS/SSA. Embedded image formats include Blu-ray PGS, DVD and DVB subtitles. Save preferences by profile and search for downloadable subtitles where your server offers them.
 - **Use your phone as a remote.** Approve a Silo phone connection on the TV to control playback.
 - **Recover from a connection problem.** If a delivery node fails before the first frame, Luge can ask your main Silo server for the same original file.
 
 ### Playback formats
 
-Luge requests H.264 and HEVC video in MKV, MP4, MOV and M4V files. Audio options include AAC, Dolby Digital, Dolby Digital Plus, Dolby TrueHD and DTS. Luge decodes FLAC, ALAC and Opus to stereo on the TV.
+Luge requests H.264 and HEVC video in MKV, MP4, MOV and M4V files. It can also read compatible HEVC transport streams. Audio options include AAC, Dolby Digital, Dolby Digital Plus, Dolby TrueHD and DTS. The local player can unpack mono and stereo FLAC and ALAC to PCM. For multichannel sound, it can encode Dolby Digital 5.1 at 640 kb/s when the output supports it. Otherwise it can play stereo.
 
 ### What you need
 
@@ -78,25 +79,27 @@ You'll need an LG webOS TV and access to a Silo server.
 
 ### Do I need DTS Enabler?
 
-You can watch with Luge without root or DTS Enabler. For DTS-HD or Dolby TrueHD passthrough over eARC, Luge needs an active audio driver it can access and a receiver that supports the selected soundtrack.
+You can watch with Luge without root or DTS Enabler. For DTS-HD or Dolby TrueHD passthrough over eARC, Luge needs access to DTS Enabler’s active driver and a compatible receiver. Plain DTS goes to the TV, where DTS Enabler can pass it on. Dolby Digital and Dolby Digital Plus use LG’s sound settings.
 
 If you already use [DTS Restore Plus (DTS Enabler)](https://repo.webosbrew.org/apps/io.github.josippapez.dtsenabler/), keep your setup. Use DTS Enabler to install, activate, update, repair or remove its driver. Luge checks the active audio path and leaves your TV settings alone.
 
 **Upgrading from Luge’s experimental C1 audio setup?** If you used that setup, the update leaves the old permission and cached files in place. To remove them, open **Settings → Playback → Advanced → Remove Luge audio access** in the old version before updating. A shared driver can remain active until the TV restarts.
 
-Luge no longer loads or repairs the driver after a restart. For DTS-HD or Dolby TrueHD passthrough, use DTS Enabler on a supported TV and check **Audio output** in Luge.
+Luge no longer loads or repairs the driver after a restart. Use DTS Enabler on a supported TV, then check **Sound now** in Luge.
 
-### Enabling advanced playback
+### Choosing picture and sound
 
-Open **Settings → Playback → Advanced** in Luge. **Picture output** explains the display capabilities and your HDR and Dolby Vision settings. Auto chooses the highest playable resolution of the same cut within your quality limit. When resolutions match, it prefers the higher bitrate. For audio, Auto prefers the highest known compatible bitrate for your language and track type. A saved or manual choice takes priority. Selecting a specific version keeps your choice.
+Open **Settings → Playback → Picture & Sound**. Start with **Picture now** to check your display and the HDR and Dolby Vision settings. Luge chooses the best playable original of the same cut within your quality limit. A saved or manual choice takes priority.
 
-Leave **Force Audio Passthrough** on **Auto** to check the current receiver, format, channel count and app access at Play. Select **Auto** to see how Luge can play each format and the channel limits it found. Reopen the report from **Audio output**. The report lists TV decoders, the connected receiver and HDMI inputs separately. The receiver still decides how to render Atmos or DTS:X. **Off** uses the TV or player to decode sound. **DTS** requires passthrough for DTS tracks. **DTS + TrueHD** requires it for both formats.
+Leave **Passthrough** on **Automatic** to check the receiver, format, channel count and driver access when you press Play. Open **Sound now** to see the audio report for your current setup. The receiver decides how to render Atmos or DTS:X.
 
-Forcing a format cannot grant eARC access. If a required format is unavailable, choose **Play with decoded audio** for this play or **Back** to return. Decoding can produce stereo. Your saved setting stays the same.
+If the receiver’s capabilities are unclear, **Always, All Formats** tries lossless passthrough for both Dolby TrueHD and DTS-HD. **Always DTS-HD and DTS:X** tries it for DTS-HD and DTS:X only. Both need a working eARC connection and driver. **Decode on TV** can lose surround or object audio. If playback needs a fallback, your saved choice stays the same.
 
 ### Dolby Vision Profile 7 FEL
 
-Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOTICE.md) from DTS Restore Plus. Enable **HDR** and **Dolby Vision** under **Settings → Playback → Advanced**. For compatible Profile 7 remuxes, Luge automatically selects the FEL playback path on supported TVs and firmware. Open **Dolby Vision Profile 7 FEL** in **Advanced** to check availability. Detecting the parser alone cannot confirm how the screen processes a film.
+Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOTICE.md) from DTS Restore Plus. Under **Settings → Playback → Picture & Sound**, enable **HDR** and **Dolby Vision**. Leave **Dolby Vision Profile 7** on **Automatic** to use both layers when the TV confirms support. Choose **Always** to try both layers even when support is unclear.
+
+A film with a minimal enhancement layer (MEL) plays in Dolby Vision 8.1 without losing picture detail. If the TV refuses the full layer, Luge tells you what changed and tries again on the next film. **Profile 7 Details** shows the last playback check. Detecting the parser alone cannot confirm how the screen processes a film.
 
 **No root, separate DTS Enabler installation or additional FEL switch is required for this feature.**
 
@@ -108,7 +111,7 @@ During playback, open **More → Signal Information**. Compare the original fram
 
 **Upgrading an LG OLED CX or GX on webOS 5**
 
-Install the same Luge package as on other TVs. Install it over the existing app to keep a valid sign-in and PIN from 0.1.6.
+Install the same Luge package as on other TVs. Install 0.1.8 over the existing app to keep a valid sign-in and PIN from 0.1.6 or 0.1.7.
 
 If you’re coming from 0.1.5 or earlier, revoke this TV’s old sessions in Silo before signing in again. Set up your server and preferences again and approve your phone when prompted. Luge leaves the old files in place and skips their credentials. Avoid downgrading, as older versions could read those files.
 
@@ -123,9 +126,9 @@ Luge asks webOS to encrypt a new sign-in. If the TV’s key manager is unavailab
 **For lossless passthrough on a supported rooted TV**
 
 1. Connect the receiver to your TV’s eARC port. Select **HDMI ARC**, enable **eARC** and set **Digital Sound Output** to **Pass Through**.
-2. If you need DTS Enabler, the primary adult viewer can open **Settings → Playback → Advanced → DTS Enabler** in Luge. Choose **Open Homebrew** and select **DTS Enabler** in Homebrew Channel. You can also find it in the [Homebrew catalogue](https://repo.webosbrew.org/apps/io.github.josippapez.dtsenabler/).
+2. If you need DTS Enabler, the primary adult viewer can open **Settings → Playback → Picture & Sound → DTS Enabler** in Luge. Choose **Open Homebrew** and select **DTS Enabler** in Homebrew Channel. You can also find it in the [Homebrew catalogue](https://repo.webosbrew.org/apps/io.github.josippapez.dtsenabler/).
 3. After installation, open DTS Enabler to activate it. Check **DTS-HD** and **Full-rate** where offered. Luge needs its own access to the eARC device. Access for another app doesn’t carry over.
-4. Return to Luge and check **Audio output** in Advanced. Press **OK** to check again. Leave passthrough on **Auto** for compatible playback if a format is unavailable. Your receiver’s display can confirm which format arrived.
+4. Return to **Picture & Sound** and open **Sound now**. Leave **Passthrough** on **Automatic** for compatible playback if a format is unavailable. Your receiver’s display can confirm which format arrived.
 
 ### Privacy and security
 
