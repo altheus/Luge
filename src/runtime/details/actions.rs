@@ -1,5 +1,6 @@
 use super::{episodes, playback, render::trailers_of, series::season_name, text, titles, Details, Error, Page, Shared, Title, Value};
 use serde_json::json;
+use crate::localize::Key as K;
 use std::rc::Rc;
 
 impl Details {
@@ -216,6 +217,7 @@ impl Page {
     }
 
     pub(super) fn more_with(&self, cap: &Value) {
+        let lang = self.ui().language();
         let mut lines = vec![];
         let mut actions = vec![];
         let title = self.title.borrow();
@@ -225,7 +227,7 @@ impl Page {
             name = "More Actions".to_owned();
             lines.push(json!({"label":"Rate","more":true}));
             actions.push(Action::Rate);
-            let label = if show.liked { "Remove from Favorites" } else { "Add to Favorites" };
+            let label = lang.favorite_action(show.liked);
             lines.push(json!({"label":label}));
             actions.push(Action::Favorite);
             let mut mark = |id: &str, words: &str, watched: bool| {
@@ -248,7 +250,7 @@ impl Page {
         } else {
             name = text(&item["Name"]).into();
             let seen = episodes::is_watched(item);
-            let label = if seen { "Mark as Unwatched" } else { "Mark as Watched" };
+            let label = lang.watched_action(seen);
             lines.push(json!({"label":label}));
             actions.push(Action::Mark(self.id.clone(), !seen));
             if item["Type"] == "Movie" {
@@ -258,13 +260,13 @@ impl Page {
             }
         }
         if title.show.is_some() || item["Type"] == "Movie" {
-            lines.push(json!({"label":"Collections","more":true}));
+            lines.push(json!({"label":lang.caption(K::CollectionsTitle, "Collections"),"more":true}));
             actions.push(Action::Collections);
         }
         let selected = title.show.as_ref().and_then(|show| show.on.clone())
             .or_else(|| (item["Type"] == "Movie").then(|| self.id.clone()));
         if let Some(id) = selected.filter(|_| crate::runtime::rooms::eligible(&self.who)) {
-            lines.push(json!({"label":"Watch Together","more":true}));
+            lines.push(json!({"label":lang.caption(K::WatchPartyPickerWatchTogether, "Watch Together"),"more":true}));
             actions.push(Action::Together(id));
         }
         if let Some(show) = &title.show {
@@ -279,9 +281,11 @@ impl Page {
             lines.push(json!({"label":format!("Translate description to {language}")}));
             actions.push(Action::Translate);
         }
+        // A movie actually named “More Actions” keeps its own title.
+        let caption = title.show.as_ref().map(|_| lang.caption(K::DetailMoreTitle, &name));
         drop(title);
         let page = self.clone();
-        self.ui().panel(json!({"title":name,"lines":lines}), move |i| {
+        self.ui().panel(json!({"title":name,"caption":caption,"lines":lines}), move |i| {
             if !page.current() { return }
             match actions.get(i) {
                 Some(Action::Translate) => {

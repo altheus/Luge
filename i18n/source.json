@@ -295,6 +295,12 @@
     "settings.accounts.signOut",
     "settings.profileSettings.useRow",
     "settings.control.language",
-    "settings.playback.customBadge"
+    "settings.playback.customBadge",
+    "detail.edition",
+    "detail.version",
+    "subtitleSearch.find",
+    "web.subtitles.menu.toolsLabel",
+    "player.sleepTimer.pickerTitle",
+    "watchParty.picker.watchTogether"
   ]
 }

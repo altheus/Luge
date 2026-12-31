@@ -1,4 +1,5 @@
 use super::*;
+use crate::localize::Key as K;
 use crate::runtime::{catalog::home::dropped_series_id, titles::cards::meta};
 
 #[derive(Clone, Copy)]
@@ -51,6 +52,7 @@ impl Browse {
 
     fn choices(&self, p: &Page, item: &Value, title: Option<&str>, launch: Option<Rc<dyn Fn()>>,
                membership: Option<(bool,bool)>) -> u64 {
+        let lang = self.ui.language();
         let mut lines = vec![];
         let mut actions = vec![];
         if let Some(title) = title {
@@ -59,10 +61,10 @@ impl Browse {
             actions.push(Choice::Remove(title.into()));
         }
         let seen = item["UserData"]["Played"] == true;
-        lines.push(json!({"label":if seen { "Mark as Unwatched" } else { "Mark as Watched" }}));
+        lines.push(json!({"label":lang.watched_action(seen)}));
         actions.push(Choice::Change(Change::Watched(!seen)));
         if let Some(target) = self.history_target(p, text(&item["Id"])) {
-            lines.push(json!({"label":"Remove from History","more":true}));
+            lines.push(json!({"label":lang.caption(K::PersonalHistoryRemove, "Remove from History"),"more":true}));
             actions.push(Choice::History(target));
         }
         if let Some(launch) = launch {
@@ -70,13 +72,13 @@ impl Browse {
             actions.push(Choice::Launch(launch));
         }
         if let Some((listed,liked)) = membership {
-            lines.push(json!({"label":if listed { "Remove from Watchlist" } else { "Add to Watchlist" }}));
+            lines.push(json!({"label":lang.watchlist_action(listed)}));
             actions.push(Choice::Change(Change::List(!listed)));
-            lines.push(json!({"label":if liked { "Remove from Favorites" } else { "Add to Favorites" }}));
+            lines.push(json!({"label":lang.favorite_action(liked)}));
             actions.push(Choice::Change(Change::Favorite(!liked)));
         }
         if matches!(text(&item["Type"]), "Movie" | "Episode") && crate::runtime::rooms::eligible(&p.who) {
-            lines.push(json!({"label":"Watch Together","more":true}));
+            lines.push(json!({"label":lang.caption(K::WatchPartyPickerWatchTogether, "Watch Together"),"more":true}));
             actions.push(Choice::Together);
         }
         let (this,p,item) = (self.clone(),p.clone(),item.clone());

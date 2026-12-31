@@ -31,6 +31,8 @@ impl Ui {
         self.0.revision.set(revision);
         let lines: Vec<_> = list["lines"].as_array().into_iter().flatten().map(project).collect();
         let title = string(&list, "title");
+        // Keep the controller identity stable when a translated caption is shown.
+        let caption = list["caption"].as_str().unwrap_or(title);
         let shown = Panel {
             title: title.into(), revision, choose: Rc::new(choose), back,
             selectable: lines.iter().map(|line| line["heading"] != true).collect(),
@@ -39,7 +41,7 @@ impl Ui {
         self.page("panel", "", json!({
             "action_menu":list["action_menu"] == true,
             "revision":revision, "reset":list["resetFocus"] == true, "at":list["at"].as_i64().unwrap_or(-1),
-            "eyebrow":string(&list,"eyebrow"), "title":title, "text":string(&list,"text"), "lines":lines,
+            "eyebrow":string(&list,"eyebrow"), "title":caption, "text":string(&list,"text"), "lines":lines,
         }));
         revision
     }

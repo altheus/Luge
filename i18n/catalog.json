@@ -208,7 +208,13 @@
     "settings.accounts.signOut": "Sign Out",
     "settings.profileSettings.useRow": "Use Profile Setting",
     "settings.control.language": "Language",
-    "settings.playback.customBadge": "Custom"
+    "settings.playback.customBadge": "Custom",
+    "detail.edition": "Edition",
+    "detail.version": "Version",
+    "subtitleSearch.find": "Find subtitles",
+    "web.subtitles.menu.toolsLabel": "Subtitle tools",
+    "player.sleepTimer.pickerTitle": "Sleep Timer",
+    "watchParty.picker.watchTogether": "Watch together"
   },
   "es": {
     "nav.home": "Inicio",
@@ -419,7 +425,13 @@
     "settings.accounts.signOut": "Cerrar sesión",
     "settings.profileSettings.useRow": "Usar configuración del perfil",
     "settings.control.language": "Idioma",
-    "settings.playback.customBadge": "Personalizado"
+    "settings.playback.customBadge": "Personalizado",
+    "detail.edition": "Edición",
+    "detail.version": "Versión",
+    "subtitleSearch.find": "Buscar subtítulos",
+    "web.subtitles.menu.toolsLabel": "Herramientas de subtítulos",
+    "player.sleepTimer.pickerTitle": "Temporizador de apagado",
+    "watchParty.picker.watchTogether": "Ver juntos"
   },
   "de": {
     "nav.home": "Startseite",
@@ -630,7 +642,13 @@
     "settings.accounts.signOut": "Abmelden",
     "settings.profileSettings.useRow": "Profileinstellung verwenden",
     "settings.control.language": "Sprache",
-    "settings.playback.customBadge": "Angepasst"
+    "settings.playback.customBadge": "Angepasst",
+    "detail.edition": "Fassung",
+    "detail.version": "Version",
+    "subtitleSearch.find": "Untertitel finden",
+    "web.subtitles.menu.toolsLabel": "Untertitel-Werkzeuge",
+    "player.sleepTimer.pickerTitle": "Sleep-Timer",
+    "watchParty.picker.watchTogether": "Gemeinsam schauen"
   },
   "fr": {
     "nav.home": "Accueil",
@@ -841,7 +859,13 @@
     "settings.accounts.signOut": "Se déconnecter",
     "settings.profileSettings.useRow": "Utiliser le paramètre du profil",
     "settings.control.language": "Langue",
-    "settings.playback.customBadge": "Personnalisé"
+    "settings.playback.customBadge": "Personnalisé",
+    "detail.edition": "Édition",
+    "detail.version": "Version",
+    "subtitleSearch.find": "Trouver des sous-titres",
+    "web.subtitles.menu.toolsLabel": "Outils de sous-titres",
+    "player.sleepTimer.pickerTitle": "Minuteur de mise en veille",
+    "watchParty.picker.watchTogether": "Regarder ensemble"
   },
   "pt-BR": {
     "nav.home": "Início",
@@ -1052,7 +1076,13 @@
     "settings.accounts.signOut": "Sair",
     "settings.profileSettings.useRow": "Usar configuração do perfil",
     "settings.control.language": "Idioma",
-    "settings.playback.customBadge": "Personalizado"
+    "settings.playback.customBadge": "Personalizado",
+    "detail.edition": "Edição",
+    "detail.version": "Versão",
+    "subtitleSearch.find": "Encontrar legendas",
+    "web.subtitles.menu.toolsLabel": "Ferramentas de legendas",
+    "player.sleepTimer.pickerTitle": "Temporizador",
+    "watchParty.picker.watchTogether": "Assistir juntos"
   },
   "nl": {
     "nav.home": "Home",
@@ -1263,7 +1293,13 @@
     "settings.accounts.signOut": "Uitloggen",
     "settings.profileSettings.useRow": "Profielinstelling gebruiken",
     "settings.control.language": "Taal",
-    "settings.playback.customBadge": "Aangepast"
+    "settings.playback.customBadge": "Aangepast",
+    "detail.edition": "Editie",
+    "detail.version": "Versie",
+    "subtitleSearch.find": "Ondertitels zoeken",
+    "web.subtitles.menu.toolsLabel": "Ondertitelhulpmiddelen",
+    "player.sleepTimer.pickerTitle": "Slaaptimer",
+    "watchParty.picker.watchTogether": "Samen kijken"
   },
   "it": {
     "nav.home": "Home",
@@ -1474,7 +1510,13 @@
     "settings.accounts.signOut": "Esci",
     "settings.profileSettings.useRow": "Usa l’impostazione del profilo",
     "settings.control.language": "Lingua",
-    "settings.playback.customBadge": "Personalizzato"
+    "settings.playback.customBadge": "Personalizzato",
+    "detail.edition": "Edizione",
+    "detail.version": "Versione",
+    "subtitleSearch.find": "Cerca sottotitoli",
+    "web.subtitles.menu.toolsLabel": "Strumenti sottotitoli",
+    "player.sleepTimer.pickerTitle": "Timer di spegnimento",
+    "watchParty.picker.watchTogether": "Guarda insieme"
   },
   "pl": {
     "nav.home": "Główna",
@@ -1685,7 +1727,13 @@
     "settings.accounts.signOut": "Wyloguj",
     "settings.profileSettings.useRow": "Użyj ustawienia profilu",
     "settings.control.language": "Język",
-    "settings.playback.customBadge": "Własne"
+    "settings.playback.customBadge": "Własne",
+    "detail.edition": "Wydanie",
+    "detail.version": "Wersja",
+    "subtitleSearch.find": "Znajdź napisy",
+    "web.subtitles.menu.toolsLabel": "Narzędzia napisów",
+    "player.sleepTimer.pickerTitle": "Wyłącznik czasowy",
+    "watchParty.picker.watchTogether": "Wspólne oglądanie"
   },
   "tr": {
     "nav.home": "Ana sayfa",
@@ -1896,7 +1944,13 @@
     "settings.accounts.signOut": "Oturumu kapat",
     "settings.profileSettings.useRow": "Profil ayarını kullan",
     "settings.control.language": "Dil",
-    "settings.playback.customBadge": "Özel"
+    "settings.playback.customBadge": "Özel",
+    "detail.edition": "Edisyon",
+    "detail.version": "Sürüm",
+    "subtitleSearch.find": "Altyazı bul",
+    "web.subtitles.menu.toolsLabel": "Altyazı araçları",
+    "player.sleepTimer.pickerTitle": "Uyku zamanlayıcısı",
+    "watchParty.picker.watchTogether": "Birlikte izle"
   },
   "sv": {
     "nav.home": "Hem",
@@ -2107,7 +2161,13 @@
     "settings.accounts.signOut": "Logga ut",
     "settings.profileSettings.useRow": "Använd profilens inställning",
     "settings.control.language": "Språk",
-    "settings.playback.customBadge": "Anpassad"
+    "settings.playback.customBadge": "Anpassad",
+    "detail.edition": "Utgåva",
+    "detail.version": "Version",
+    "subtitleSearch.find": "Hitta undertexter",
+    "web.subtitles.menu.toolsLabel": "Undertextverktyg",
+    "player.sleepTimer.pickerTitle": "Insomningstimer",
+    "watchParty.picker.watchTogether": "Titta tillsammans"
   },
   "da": {
     "nav.home": "Hjem",
@@ -2318,7 +2378,13 @@
     "settings.accounts.signOut": "Log ud",
     "settings.profileSettings.useRow": "Brug profilindstilling",
     "settings.control.language": "Sprog",
-    "settings.playback.customBadge": "Tilpasset"
+    "settings.playback.customBadge": "Tilpasset",
+    "detail.edition": "Udgave",
+    "detail.version": "Version",
+    "subtitleSearch.find": "Find undertekster",
+    "web.subtitles.menu.toolsLabel": "Undertekstværktøjer",
+    "player.sleepTimer.pickerTitle": "Slumretimer",
+    "watchParty.picker.watchTogether": "Se sammen"
   },
   "nb": {
     "nav.home": "Hjem",
@@ -2529,7 +2595,13 @@
     "settings.accounts.signOut": "Logg ut",
     "settings.profileSettings.useRow": "Bruk profilinnstillingen",
     "settings.control.language": "Språk",
-    "settings.playback.customBadge": "Tilpasset"
+    "settings.playback.customBadge": "Tilpasset",
+    "detail.edition": "Utgave",
+    "detail.version": "Versjon",
+    "subtitleSearch.find": "Finn undertekster",
+    "web.subtitles.menu.toolsLabel": "Undertekstverktøy",
+    "player.sleepTimer.pickerTitle": "Søvntimer",
+    "watchParty.picker.watchTogether": "Se sammen"
   },
   "fi": {
     "nav.home": "Etusivu",
@@ -2740,7 +2812,13 @@
     "settings.accounts.signOut": "Kirjaudu ulos",
     "settings.profileSettings.useRow": "Käytä profiilin asetusta",
     "settings.control.language": "Kieli",
-    "settings.playback.customBadge": "Mukautettu"
+    "settings.playback.customBadge": "Mukautettu",
+    "detail.edition": "Laitos",
+    "detail.version": "Versio",
+    "subtitleSearch.find": "Etsi tekstityksiä",
+    "web.subtitles.menu.toolsLabel": "Tekstitystyökalut",
+    "player.sleepTimer.pickerTitle": "Uniajastin",
+    "watchParty.picker.watchTogether": "Katso yhdessä"
   },
   "cs": {
     "nav.home": "Domů",
@@ -2951,7 +3029,13 @@
     "settings.accounts.signOut": "Odhlásit se",
     "settings.profileSettings.useRow": "Použít nastavení profilu",
     "settings.control.language": "Jazyk",
-    "settings.playback.customBadge": "Vlastní"
+    "settings.playback.customBadge": "Vlastní",
+    "detail.edition": "Edice",
+    "detail.version": "Verze",
+    "subtitleSearch.find": "Najít titulky",
+    "web.subtitles.menu.toolsLabel": "Nástroje titulků",
+    "player.sleepTimer.pickerTitle": "Časovač vypnutí",
+    "watchParty.picker.watchTogether": "Sledovat společně"
   },
   "hr": {
     "nav.home": "Početna",
@@ -3162,7 +3246,13 @@
     "settings.accounts.signOut": "Odjavi se",
     "settings.profileSettings.useRow": "Koristi postavku profila",
     "settings.control.language": "Jezik",
-    "settings.playback.customBadge": "Prilagođeno"
+    "settings.playback.customBadge": "Prilagođeno",
+    "detail.edition": "Izdanje",
+    "detail.version": "Verzija",
+    "subtitleSearch.find": "Pronađi titlove",
+    "web.subtitles.menu.toolsLabel": "Alati za titlove",
+    "player.sleepTimer.pickerTitle": "Mjerač vremena za spavanje",
+    "watchParty.picker.watchTogether": "Gledajte zajedno"
   },
   "ru": {
     "nav.home": "Главная",
@@ -3373,7 +3463,13 @@
     "settings.accounts.signOut": "Выйти",
     "settings.profileSettings.useRow": "Использовать настройку профиля",
     "settings.control.language": "Язык",
-    "settings.playback.customBadge": "Изменено"
+    "settings.playback.customBadge": "Изменено",
+    "detail.edition": "Издание",
+    "detail.version": "Версия",
+    "subtitleSearch.find": "Найти субтитры",
+    "web.subtitles.menu.toolsLabel": "Инструменты субтитров",
+    "player.sleepTimer.pickerTitle": "Таймер сна",
+    "watchParty.picker.watchTogether": "Смотреть вместе"
   },
   "uk": {
     "nav.home": "Головна",
@@ -3584,7 +3680,13 @@
     "settings.accounts.signOut": "Вийти",
     "settings.profileSettings.useRow": "Використовувати параметр профілю",
     "settings.control.language": "Мова",
-    "settings.playback.customBadge": "Власне"
+    "settings.playback.customBadge": "Власне",
+    "detail.edition": "Видання",
+    "detail.version": "Версія",
+    "subtitleSearch.find": "Знайти субтитри",
+    "web.subtitles.menu.toolsLabel": "Інструменти субтитрів",
+    "player.sleepTimer.pickerTitle": "Таймер сну",
+    "watchParty.picker.watchTogether": "Дивитися разом"
   },
   "ja": {
     "nav.home": "ホーム",
@@ -3795,7 +3897,13 @@
     "settings.accounts.signOut": "サインアウト",
     "settings.profileSettings.useRow": "プロフィールの設定を使用",
     "settings.control.language": "言語",
-    "settings.playback.customBadge": "カスタム"
+    "settings.playback.customBadge": "カスタム",
+    "detail.edition": "エディション",
+    "detail.version": "バージョン",
+    "subtitleSearch.find": "字幕を検索",
+    "web.subtitles.menu.toolsLabel": "字幕ツール",
+    "player.sleepTimer.pickerTitle": "スリープタイマー",
+    "watchParty.picker.watchTogether": "一緒に見る"
   },
   "ko": {
     "nav.home": "홈",
@@ -4006,7 +4114,13 @@
     "settings.accounts.signOut": "로그아웃",
     "settings.profileSettings.useRow": "프로필 설정 사용",
     "settings.control.language": "언어",
-    "settings.playback.customBadge": "사용자 지정"
+    "settings.playback.customBadge": "사용자 지정",
+    "detail.edition": "에디션",
+    "detail.version": "버전",
+    "subtitleSearch.find": "자막 찾기",
+    "web.subtitles.menu.toolsLabel": "자막 도구",
+    "player.sleepTimer.pickerTitle": "수면 타이머",
+    "watchParty.picker.watchTogether": "함께 보기"
   },
   "zh-Hans": {
     "nav.home": "首页",
@@ -4217,7 +4331,13 @@
     "settings.accounts.signOut": "退出登录",
     "settings.profileSettings.useRow": "使用个人资料设置",
     "settings.control.language": "语言",
-    "settings.playback.customBadge": "自定义"
+    "settings.playback.customBadge": "自定义",
+    "detail.edition": "版本",
+    "detail.version": "版本",
+    "subtitleSearch.find": "查找字幕",
+    "web.subtitles.menu.toolsLabel": "字幕工具",
+    "player.sleepTimer.pickerTitle": "睡眠定时器",
+    "watchParty.picker.watchTogether": "一起看"
   },
   "zh-Hant": {
     "nav.home": "首頁",
@@ -4428,7 +4548,13 @@
     "settings.accounts.signOut": "登出",
     "settings.profileSettings.useRow": "使用個人檔案設定",
     "settings.control.language": "語言",
-    "settings.playback.customBadge": "自訂"
+    "settings.playback.customBadge": "自訂",
+    "detail.edition": "發行版本",
+    "detail.version": "版本",
+    "subtitleSearch.find": "尋找字幕",
+    "web.subtitles.menu.toolsLabel": "字幕工具",
+    "player.sleepTimer.pickerTitle": "睡眠定時器",
+    "watchParty.picker.watchTogether": "一起看"
   },
   "ar": {
     "nav.home": "الرئيسية",
@@ -4639,7 +4765,13 @@
     "settings.accounts.signOut": "تسجيل الخروج",
     "settings.profileSettings.useRow": "استخدام إعداد الملف الشخصي",
     "settings.control.language": "اللغة",
-    "settings.playback.customBadge": "مخصص"
+    "settings.playback.customBadge": "مخصص",
+    "detail.edition": "الإصدار",
+    "detail.version": "الإصدار",
+    "subtitleSearch.find": "البحث عن ترجمات",
+    "web.subtitles.menu.toolsLabel": "أدوات الترجمة",
+    "player.sleepTimer.pickerTitle": "مؤقت النوم",
+    "watchParty.picker.watchTogether": "المشاهدة الجماعية"
   },
   "hu": {
     "nav.home": "Kezdőlap",
@@ -4850,7 +4982,13 @@
     "settings.accounts.signOut": "Kijelentkezés",
     "settings.profileSettings.useRow": "Profilbeállítás használata",
     "settings.control.language": "Nyelv",
-    "settings.playback.customBadge": "Egyéni"
+    "settings.playback.customBadge": "Egyéni",
+    "detail.edition": "Kiadás",
+    "detail.version": "Verzió",
+    "subtitleSearch.find": "Feliratok keresése",
+    "web.subtitles.menu.toolsLabel": "Felirateszközök",
+    "player.sleepTimer.pickerTitle": "Alvásidőzítő",
+    "watchParty.picker.watchTogether": "Közös nézés"
   },
   "ro": {
     "nav.home": "Acasă",
@@ -5061,7 +5199,13 @@
     "settings.accounts.signOut": "Deconectați-vă",
     "settings.profileSettings.useRow": "Folosiți setarea profilului",
     "settings.control.language": "Limbă",
-    "settings.playback.customBadge": "Personalizată"
+    "settings.playback.customBadge": "Personalizată",
+    "detail.edition": "Ediție",
+    "detail.version": "Versiune",
+    "subtitleSearch.find": "Găsiți subtitrări",
+    "web.subtitles.menu.toolsLabel": "Instrumente pentru subtitrări",
+    "player.sleepTimer.pickerTitle": "Temporizator de oprire",
+    "watchParty.picker.watchTogether": "Vizionați împreună"
   },
   "sk": {
     "nav.home": "Domov",
@@ -5272,7 +5416,13 @@
     "settings.accounts.signOut": "Odhlásiť sa",
     "settings.profileSettings.useRow": "Použiť nastavenie profilu",
     "settings.control.language": "Jazyk",
-    "settings.playback.customBadge": "Vlastné"
+    "settings.playback.customBadge": "Vlastné",
+    "detail.edition": "Edícia",
+    "detail.version": "Verzia",
+    "subtitleSearch.find": "Nájsť titulky",
+    "web.subtitles.menu.toolsLabel": "Nástroje titulkov",
+    "player.sleepTimer.pickerTitle": "Časovač spánku",
+    "watchParty.picker.watchTogether": "Spoločné sledovanie"
   },
   "sl": {
     "nav.home": "Domov",
@@ -5483,7 +5633,13 @@
     "settings.accounts.signOut": "Odjava",
     "settings.profileSettings.useRow": "Uporabi nastavitev profila",
     "settings.control.language": "Jezik",
-    "settings.playback.customBadge": "Po meri"
+    "settings.playback.customBadge": "Po meri",
+    "detail.edition": "Izdaja",
+    "detail.version": "Različica",
+    "subtitleSearch.find": "Iskanje podnapisov",
+    "web.subtitles.menu.toolsLabel": "Orodja za podnapise",
+    "player.sleepTimer.pickerTitle": "Časovnik za spanje",
+    "watchParty.picker.watchTogether": "Skupni ogled"
   },
   "bg": {
     "nav.home": "Начало",
@@ -5694,7 +5850,13 @@
     "settings.accounts.signOut": "Изход",
     "settings.profileSettings.useRow": "Използване на настройката на профила",
     "settings.control.language": "Език",
-    "settings.playback.customBadge": "Персонализирано"
+    "settings.playback.customBadge": "Персонализирано",
+    "detail.edition": "Издание",
+    "detail.version": "Версия",
+    "subtitleSearch.find": "Търсене на субтитри",
+    "web.subtitles.menu.toolsLabel": "Инструменти за субтитри",
+    "player.sleepTimer.pickerTitle": "Таймер за заспиване",
+    "watchParty.picker.watchTogether": "Гледайте заедно"
   },
   "el": {
     "nav.home": "Αρχική",
@@ -5905,7 +6067,13 @@
     "settings.accounts.signOut": "Αποσύνδεση",
     "settings.profileSettings.useRow": "Χρήση της ρύθμισης προφίλ",
     "settings.control.language": "Γλώσσα",
-    "settings.playback.customBadge": "Προσαρμοσμένο"
+    "settings.playback.customBadge": "Προσαρμοσμένο",
+    "detail.edition": "Εκδοχή",
+    "detail.version": "Έκδοση",
+    "subtitleSearch.find": "Εύρεση υπότιτλων",
+    "web.subtitles.menu.toolsLabel": "Εργαλεία υποτίτλων",
+    "player.sleepTimer.pickerTitle": "Χρονοδιακόπτης ύπνου",
+    "watchParty.picker.watchTogether": "Κοινή παρακολούθηση"
   },
   "ca": {
     "nav.home": "Inici",
@@ -6116,7 +6284,13 @@
     "settings.accounts.signOut": "Tanca la sessió",
     "settings.profileSettings.useRow": "Utilitza la configuració del perfil",
     "settings.control.language": "Idioma",
-    "settings.playback.customBadge": "Personalitzat"
+    "settings.playback.customBadge": "Personalitzat",
+    "detail.edition": "Edició",
+    "detail.version": "Versió",
+    "subtitleSearch.find": "Troba subtítols",
+    "web.subtitles.menu.toolsLabel": "Eines de subtítols",
+    "player.sleepTimer.pickerTitle": "Temporitzador de repòs",
+    "watchParty.picker.watchTogether": "Veure junts"
   },
   "lt": {
     "nav.home": "Pagrindinis",
@@ -6327,7 +6501,13 @@
     "settings.accounts.signOut": "Atsijungti",
     "settings.profileSettings.useRow": "Naudoti profilio nustatymą",
     "settings.control.language": "Kalba",
-    "settings.playback.customBadge": "Tinkinta"
+    "settings.playback.customBadge": "Tinkinta",
+    "detail.edition": "Leidimas",
+    "detail.version": "Versija",
+    "subtitleSearch.find": "Rasti subtitrus",
+    "web.subtitles.menu.toolsLabel": "Subtitrų įrankiai",
+    "player.sleepTimer.pickerTitle": "Miego laikmatis",
+    "watchParty.picker.watchTogether": "Žiūrėti kartu"
   },
   "lv": {
     "nav.home": "Sākums",
@@ -6538,7 +6718,13 @@
     "settings.accounts.signOut": "Izrakstīties",
     "settings.profileSettings.useRow": "Izmantot profila iestatījumu",
     "settings.control.language": "Valoda",
-    "settings.playback.customBadge": "Pielāgots"
+    "settings.playback.customBadge": "Pielāgots",
+    "detail.edition": "Izdevums",
+    "detail.version": "Versija",
+    "subtitleSearch.find": "Atrast subtitrus",
+    "web.subtitles.menu.toolsLabel": "Subtitru rīki",
+    "player.sleepTimer.pickerTitle": "Miega taimeris",
+    "watchParty.picker.watchTogether": "Skatīties kopā"
   },
   "et": {
     "nav.home": "Avaleht",
@@ -6749,7 +6935,13 @@
     "settings.accounts.signOut": "Logi välja",
     "settings.profileSettings.useRow": "Kasuta profiili seadistust",
     "settings.control.language": "Keel",
-    "settings.playback.customBadge": "Kohandatud"
+    "settings.playback.customBadge": "Kohandatud",
+    "detail.edition": "Väljaanne",
+    "detail.version": "Versioon",
+    "subtitleSearch.find": "Leia subtiitrid",
+    "web.subtitles.menu.toolsLabel": "Subtiitrite tööriistad",
+    "player.sleepTimer.pickerTitle": "Unetaimer",
+    "watchParty.picker.watchTogether": "Vaata koos"
   },
   "vi": {
     "nav.home": "Trang chủ",
@@ -6960,7 +7152,13 @@
     "settings.accounts.signOut": "Đăng xuất",
     "settings.profileSettings.useRow": "Dùng cài đặt hồ sơ",
     "settings.control.language": "Ngôn ngữ",
-    "settings.playback.customBadge": "Tùy chỉnh"
+    "settings.playback.customBadge": "Tùy chỉnh",
+    "detail.edition": "Ấn bản",
+    "detail.version": "Phiên bản",
+    "subtitleSearch.find": "Tìm phụ đề",
+    "web.subtitles.menu.toolsLabel": "Công cụ phụ đề",
+    "player.sleepTimer.pickerTitle": "Hẹn giờ tắt",
+    "watchParty.picker.watchTogether": "Xem cùng nhau"
   },
   "pt-PT": {
     "nav.home": "Início",
@@ -7171,7 +7369,13 @@
     "settings.accounts.signOut": "Terminar sessão",
     "settings.profileSettings.useRow": "Usar definição do perfil",
     "settings.control.language": "Idioma",
-    "settings.playback.customBadge": "Personalizado"
+    "settings.playback.customBadge": "Personalizado",
+    "detail.edition": "Edição",
+    "detail.version": "Versão",
+    "subtitleSearch.find": "Encontrar legendas",
+    "web.subtitles.menu.toolsLabel": "Ferramentas de legendas",
+    "player.sleepTimer.pickerTitle": "Temporizador de suspensão",
+    "watchParty.picker.watchTogether": "Ver juntos"
   },
   "id": {
     "nav.home": "Beranda",
@@ -7382,7 +7586,13 @@
     "settings.accounts.signOut": "Keluar",
     "settings.profileSettings.useRow": "Gunakan pengaturan profil",
     "settings.control.language": "Bahasa",
-    "settings.playback.customBadge": "Kustom"
+    "settings.playback.customBadge": "Kustom",
+    "detail.edition": "Edisi",
+    "detail.version": "Versi",
+    "subtitleSearch.find": "Cari subtitel",
+    "web.subtitles.menu.toolsLabel": "Alat subtitel",
+    "player.sleepTimer.pickerTitle": "Timer tidur",
+    "watchParty.picker.watchTogether": "Tonton bersama"
   },
   "ms": {
     "nav.home": "Laman Utama",
@@ -7593,7 +7803,13 @@
     "settings.accounts.signOut": "Log keluar",
     "settings.profileSettings.useRow": "Guna tetapan profil",
     "settings.control.language": "Bahasa",
-    "settings.playback.customBadge": "Tersuai"
+    "settings.playback.customBadge": "Tersuai",
+    "detail.edition": "Edisi",
+    "detail.version": "Versi",
+    "subtitleSearch.find": "Cari sari kata",
+    "web.subtitles.menu.toolsLabel": "Alat sari kata",
+    "player.sleepTimer.pickerTitle": "Pemasa tidur",
+    "watchParty.picker.watchTogether": "Tonton bersama"
   },
   "he": {
     "nav.home": "דף הבית",
@@ -7804,7 +8020,13 @@
     "settings.accounts.signOut": "התנתקות",
     "settings.profileSettings.useRow": "שימוש בהגדרת הפרופיל",
     "settings.control.language": "שפה",
-    "settings.playback.customBadge": "מותאם"
+    "settings.playback.customBadge": "מותאם",
+    "detail.edition": "מהדורה",
+    "detail.version": "גרסה",
+    "subtitleSearch.find": "חיפוש כתוביות",
+    "web.subtitles.menu.toolsLabel": "כלי כתוביות",
+    "player.sleepTimer.pickerTitle": "טיימר שינה",
+    "watchParty.picker.watchTogether": "צפייה משותפת"
   },
   "hi": {
     "nav.home": "होम",
@@ -8015,7 +8237,13 @@
     "settings.accounts.signOut": "साइन आउट करें",
     "settings.profileSettings.useRow": "प्रोफ़ाइल की सेटिंग इस्तेमाल करें",
     "settings.control.language": "भाषा",
-    "settings.playback.customBadge": "कस्टम"
+    "settings.playback.customBadge": "कस्टम",
+    "detail.edition": "एडिशन",
+    "detail.version": "वर्शन",
+    "subtitleSearch.find": "सबटाइटल ढूँढें",
+    "web.subtitles.menu.toolsLabel": "सबटाइटल टूल",
+    "player.sleepTimer.pickerTitle": "स्लीप टाइमर",
+    "watchParty.picker.watchTogether": "साथ में देखें"
   },
   "th": {
     "nav.home": "หน้าแรก",
@@ -8226,6 +8454,12 @@
     "settings.accounts.signOut": "ออกจากระบบ",
     "settings.profileSettings.useRow": "ใช้การตั้งค่าของโปรไฟล์",
     "settings.control.language": "ภาษา",
-    "settings.playback.customBadge": "กำหนดเอง"
+    "settings.playback.customBadge": "กำหนดเอง",
+    "detail.edition": "ฉบับ",
+    "detail.version": "เวอร์ชัน",
+    "subtitleSearch.find": "ค้นหาคำบรรยาย",
+    "web.subtitles.menu.toolsLabel": "เครื่องมือคำบรรยาย",
+    "player.sleepTimer.pickerTitle": "ตั้งเวลาปิด",
+    "watchParty.picker.watchTogether": "ดูด้วยกัน"
   }
 }

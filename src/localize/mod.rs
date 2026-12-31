@@ -72,6 +72,22 @@ impl Language {
     }
 
     pub(crate) fn tag(self) -> &'static str { LANGUAGES[self.0 as usize].0 }
+
+    pub(crate) fn watched_action(self, seen: bool) -> &'static str {
+        if seen { self.caption(Key::MenuCardMarkUnwatched, "Mark as Unwatched") }
+        else { self.caption(Key::MenuCardMarkWatched, "Mark as Watched") }
+    }
+
+    pub(crate) fn favorite_action(self, liked: bool) -> &'static str {
+        if liked { self.caption(Key::DetailFavoriteRemove, "Remove from Favorites") }
+        else { self.caption(Key::DetailFavoriteAdd, "Add to Favorites") }
+    }
+
+    pub(crate) fn watchlist_action(self, listed: bool) -> &'static str {
+        if listed { self.caption(Key::DetailWatchlistRemove, "Remove from Watchlist") }
+        else { self.caption(Key::CardMenuAddWatchlist, "Add to Watchlist") }
+    }
+
     pub(crate) fn rtl(self) -> bool { LANGUAGES[self.0 as usize].1 }
 
     pub(crate) fn word(self, key: Key) -> &'static str {

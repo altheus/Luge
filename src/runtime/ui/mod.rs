@@ -118,6 +118,10 @@ impl Ui {
     #[cfg(feature = "player")]
     pub(super) fn lossless(&self) -> &super::lossless::Controller { &self.0.lossless }
     pub fn saved(&self) -> &Saved { &self.0.saved }
+    // Menus are built on the core thread, before projection to the renderer.
+    pub fn language(&self) -> crate::localize::Language {
+        self.0.language.get().unwrap_or_else(crate::localize::device)
+    }
     pub fn session(&self) -> Result<Session> { self.client().session() }
     pub fn spawner(&self) -> &Spawner { &self.0.spawner }
     pub fn spawn(&self, job: impl Future<Output = ()> + 'static) { self.spawner().spawn(job) }

@@ -94,6 +94,8 @@ impl Search {
     // Every replacement gets its own revision, including the busy panels.
     pub(super) fn panel(&self, mut data: Value, act: impl Fn(&Self, Option<usize>) + 'static) -> u64 {
         data["title"] = "Playback Options".into();
+        data["caption"] = self.page.ui().language()
+            .caption(crate::localize::Key::DetailPlaybackOptions, "Playback Options").into();
         data["resetFocus"] = true.into();
         let search = self.clone();
         let run = Rc::new(move |row| {
@@ -104,7 +106,8 @@ impl Search {
     }
 
     pub(super) fn message(&self, heading: &str, words: &str, back: fn(&Self)) -> u64 {
-        self.panel(json!({"eyebrow":heading,"text":words,"lines":[{"label":"Back"}]}),
+        let back_label = self.page.ui().language().caption(crate::localize::Key::CommonBack, "Back");
+        self.panel(json!({"eyebrow":heading,"text":words,"lines":[{"label":back_label}]}),
             move |search, _| back(search))
     }
 
