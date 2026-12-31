@@ -1,6 +1,112 @@
 use super::*;
 use crate::silo::{plan as protocol,transcode};
 
+fn transferred_or_guest(moved: bool, only: bool) -> (Trial, Value) {
+    let mut t = Trial::new();
+    if only { t.settings["player.direct_play"] = "only".into(); }
+    let mut open = json!({"start":25,"choices":{"fileId":"8","pinsVersion":true,"audioIndex":1}});
+    if moved {
+        open["remote"] = json!({"attempt":"11111111-2222-4333-8444-555555555555"});
+    } else {
+        open["temporary"] = true.into();
+    }
+    let mut film = file(8, "2160p");
+    film["container"] = "mkv".into();
+    film["audio_tracks"] = json!([{"index":0,"codec":"ac3","language":"en","channels":6},
+                                 {"index":1,"codec":"truehd","language":"de","channels":8}]);
+    t.open(1, open);
+    t.server();
+    t.tell(json!({"do":"watch","n":1,"watch":{"versions":[film]}}));
+    let start = t.asked("/start");
+    let mut original = plan("kept", 8, "/film");
+    original["playback_plan"]["selected_tracks"]["audio"]["index"] = 1.into();
+    t.answer(&start, 200, original);
+    t.dress(1);
+    t.extras(1, json!({}));
+    (t, start)
+}
+
+fn replacement_hls() -> Value {
+    let mut answer = plan("kept", 8, "/film.m3u8");
+    let next = &mut answer["playback_plan"];
+    next["plan_id"] = "other".into();
+    next["plan_attempt_key"] = "changed".into();
+    next["selected_tracks"]["audio"] = json!({"index":1,"id":"file:8:audio:1"});
+    next["delivery"] = "server_transcode_hls".into();
+    next["effective_recipe"] = json!({"segment_container":"mpegts","video_codec":"h264",
+        "audio_codec":"aac","audio_channels":2,"height":1080,"dynamic_range":"sdr"});
+    answer
+}
+
+#[test]
+fn guest_and_transfer_decoder_recovery_keeps_the_attempt_track_position_and_pause() {
+    for moved in [false, true] {
+        for seen in [false, true] {
+            let (mut t, start) = transferred_or_guest(moved, false);
+            let old = t.order().id.clone();
+            let at = if seen {
+                t.picture();
+                t.progress(47_123, State::Paused);
+                t.progress(47_123, State::Buffering);
+                47_123
+            } else { t.order().start_ms };
+            t.fails(Failure::Decoder);
+            assert!(t.quiet("/start") && t.quiet("/playback/kept"));
+            let request = t.asked("/playback/kept/replan");
+            let body = &request["body"];
+            assert_eq!(body["operation"], "failure_recovery");
+            assert_eq!(body["playback_attempt_id"], start["body"]["playback_attempt_id"]);
+            assert_eq!(body["attempted_plan_keys"], json!(["k"]));
+            assert_eq!(body["position_seconds"], at as f64 / 1000.);
+            assert_eq!(body["selected_tracks"]["audio"]["id"], "file:8:audio:1");
+            assert_eq!(body["client_playback_context"]["deliveries"]["hls"]["enabled"], true);
+            t.answer(&request, 200, replacement_hls());
+            t.dress(1);
+            assert_eq!(t.orders(), 2);
+            assert_ne!(t.order().id, old);
+            assert_eq!(t.order().delivery, spool_handoff::Delivery::Hls);
+            assert_eq!(t.order().start_ms, at);
+            assert!(t.order().picture_notice.as_deref().is_some_and(|s| s.contains("1080p") && s.contains("TRUEHD")));
+            assert_eq!(matches!(t.player.last(), Some(Command::Pause)), seen);
+            assert_eq!(t.films.play.as_ref().unwrap().who.temporary, !moved);
+            if !moved { assert!(t.kept.is_none()); }
+            t.event(Event::Closing { order_id: Some(old), at_ms: 99_000, exit_app: false });
+            assert!(t.quiet("/playback/kept"));
+            t.fails(Failure::Decoder);
+            assert!(t.quiet("/start") && t.quiet("/replan"));
+            assert!(t.over().get("offerConversion").is_none());
+        }
+    }
+}
+
+#[test]
+fn guest_and_transfer_recovery_cannot_switch_session_file_or_mix_or_repeat_a_plan() {
+    for moved in [false, true] {
+        for invalid in ["session", "file", "track", "key", "plan", "gone", "only"] {
+            let (mut t, _) = transferred_or_guest(moved, invalid == "only");
+            t.fails(Failure::Decoder);
+            let mut answer = replacement_hls();
+            let p = &mut answer["playback_plan"];
+            match invalid {
+                "session" => p["session_id"] = "other".into(),
+                "file" => p["effective_media_file_id"] = 7.into(),
+                "track" => p["selected_tracks"]["audio"]["index"] = 0.into(),
+                "key" => p["plan_attempt_key"] = "k".into(),
+                "plan" => p["plan_id"] = "p".into(),
+                "gone" => answer = problem("playback-session-not-found"),
+                _ => {}
+            }
+            if invalid != "only" {
+                let request = t.asked("/playback/kept/replan");
+                t.answer(&request, if invalid == "gone" { 404 } else { 200 }, answer);
+            }
+            assert_eq!(t.orders(), 1);
+            assert!(t.quiet("/start") && t.quiet("/replan"));
+            assert!(t.over().get("offerConversion").is_none(), "{invalid}");
+        }
+    }
+}
+
 #[test]
 fn converted_picture_names_what_changed_on_the_way_to_the_screen() {
     let mut f = file(8, "2160p");
