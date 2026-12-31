@@ -12,6 +12,13 @@ const W: f32 = 480.0;
 const MOST: f32 = 560.0;
 const INK: Ink = rgb(17, 18, 20);
 
+// Keep the old value allowance when the name needs all of its column.
+// A shorter name leaves room for the rest of the track or subtitle choice.
+fn value_width(available: f32, label: f32) -> f32 {
+    let columns = (available - 12.0).max(0.0);
+    (columns - label.ceil()).max(200.0).min(columns)
+}
+
 // Keep the full item name available on a held OK before an action
 // such as removing an episode. Only the action menu gets extra lines.
 fn action_title(name: &str, fit: impl Fn(&str) -> String) -> Vec<String> {
@@ -144,7 +151,8 @@ impl Panel {
         let mut end = X + 450.0;
         if line.more { end = X + 427.0; ui.icon(Icon::Chevron, X + 434.0, y + 15.0, 18, 18, faint(ink, alpha * 0.55)) }
         if !line.value.is_empty() {
-            let value = cut(&line.value, 200.0, face(22, 400));
+            let room = value_width(end - x, wide(&line.label, face(22, 400)));
+            let value = cut(&line.value, room, face(22, 400));
             end -= wide(&value, face(22, 400)).round();
             put(&value, end, y + 11.0, face(22, 400), faint(ink, alpha * 0.68));
             end -= 12.0;
@@ -218,6 +226,15 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_option_names_leave_their_unused_width_for_the_value() {
+        assert_eq!(value_width(384.0, 76.2), 295.0);
+        assert_eq!(value_width(384.0, 255.0), 200.0);
+        assert_eq!(value_width(361.0, 64.0), 285.0);
+        assert_eq!(value_width(190.0, 125.0), 178.0);
+        assert_eq!(value_width(8.0, 12.0), 0.0);
+    }
+
     #[test]
     fn action_titles_wrap_at_words_or_unicode_boundaries_with_a_bounded_last_line() {
         let fit = |s: &str| if s.chars().count() <= 7 { s.to_owned() }
