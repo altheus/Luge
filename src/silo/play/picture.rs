@@ -249,6 +249,25 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_full_layer_copy_is_reported_even_if_the_parser_recovers() {
+        let mut watch = film();
+        watch["versions"][3]["bitrate"] = 90_000.into();
+        watch["versions"][0]["bitrate"] = 50_000.into();
+        let mut open = panel(true, true);
+        p7::TEST_PARSER.with(|p| p.set(false));
+        let picked = version(&open, &watch, &mut json!({})).unwrap();
+        p7::TEST_PARSER.with(|p| p.set(true));
+        assert_eq!(picked["file_id"], 1);
+        let words = lost(&open, &watch, picked).unwrap_or_default();
+        assert!(words.contains("full enhancement layer") && words.contains("lower bitrate"), "{words}");
+        open["choices"] = json!({"pinsVersion":true,"fileId":1});
+        assert_eq!(lost(&open, &watch, picked), None);
+        open["choices"] = json!({});
+        watch["versions"][3]["video_tracks"][0]["dv_enhancement_layer"] = "MEL".into();
+        assert_eq!(lost(&open, &watch, &watch["versions"][3]), None);
+    }
+
+    #[test]
     fn automatic_lower_rate_is_named_only_with_evidence_and_no_viewer_pin() {
         let mut watch=film();
         watch["versions"][0]["bitrate"]=90_000.into();

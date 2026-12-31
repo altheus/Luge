@@ -2,6 +2,39 @@ use super::*;
 use crate::silo::{plan as protocol,transcode};
 
 #[test]
+fn converted_picture_names_what_changed_on_the_way_to_the_screen() {
+    let mut f = file(8, "2160p");
+    f["audio_tracks"] = json!([{"index":0,"codec":"ac3","channels":6}]);
+    let mut p = json!({"delivery":"server_transcode_hls","effective_recipe":{
+        "video_codec":"h264","height":1080,"dynamic_range":"sdr","audio_codec":"ac3","audio_channels":6}});
+    for (from, label) in [("dolby_vision","Dolby Vision"), ("hdr10","HDR10"),
+        ("hlg","HLG"), ("hdr10_plus","HDR10+")] {
+        p["source"] = json!({"dynamic_range":from});
+        let note = transcode::notice(&p, &f, Some(0)).unwrap();
+        for expected in [label, "4K", "H264", "SDR", "1080p"] {
+            assert!(note.contains(expected), "{expected} missing from {note}");
+        }
+    }
+}
+
+#[test]
+fn copying_a_dolby_vision_base_names_the_loss_even_with_only_file_metadata() {
+    let mut f = file(8, "2160p");
+    f["video_tracks"] = json!([{"dv_profile":8}]);
+    f["audio_tracks"] = json!([{"index":0,"codec":"ac3","channels":6}]);
+    let mut p = json!({"delivery":"server_remux_hls","effective_recipe":{
+        "video_codec":"hevc","height":2160,"audio_codec":"ac3","audio_channels":6}});
+    for (base, name) in [("hlg","HLG"), ("sdr","SDR"), ("hdr10","HDR10")] {
+        p["effective_recipe"]["dynamic_range"] = base.into();
+        let note = transcode::notice(&p, &f, Some(0)).unwrap_or_default();
+        assert!(note.contains("Dolby Vision") && note.contains(name), "{base} yielded {note}");
+    }
+    f["video_tracks"] = json!([{"dv_profile":0}]);
+    f["dynamic_range"] = "hdr10".into();
+    assert_eq!(transcode::notice(&p, &f, Some(0)), None);
+}
+
+#[test]
 fn retry_after_first_picture_keeps_the_confirmed_clock_and_mix() {
     let mut t = Trial::playing("/film");
     t.picture();
