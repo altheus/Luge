@@ -438,15 +438,16 @@ impl SoundKeeper {
         }
     }
 
-    /// Retry the selected mix without any passthrough admission. After an
-    /// Always refusal, retain only the evidence needed to encode Dolby 5.1.
-    /// A failed encoder also requests local audio, but it must go to stereo.
+    /// A refused carrier can still have a confirmed Dolby Digital route.
+    /// Keep only that evidence, never passthrough admission or a failed encoder.
     pub fn local_decode(&self, order: &spool_handoff::Order) -> Self {
         let mut local = Self::default();
         let link = self.sound.link;
-        if order.local_audio && link.dolby_surround()
-            && super::super::silo::ordered_sound(order)
-                .is_some_and(|t| self.forces(&t.codec, t.has_dts_extension()).is_some()) {
+        if order.local_audio && !order.stereo_only && link.dolby_surround()
+            && super::super::silo::ordered_sound(order).is_some_and(|track| {
+                let codec = plx_os::devcaps::audio_codec_id(&track.codec);
+                codec == "truehd" || codec == "dts" && track.has_dts_extension()
+            }) {
             local.sound.link = Link {
                 output: link.output, pass_through: link.pass_through,
                 ac3_51: link.ac3_51, ..Link::default()

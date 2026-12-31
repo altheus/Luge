@@ -168,7 +168,7 @@ enum Go { Next(bool), Previous, End }
 /// What the player does when the film is over.
 enum Player { Stops, Waits, Gone }
 
-enum LocalRetry { Decode(i64), BaseLayer }
+enum LocalRetry { Decode(i64), Stereo(i64), BaseLayer }
 
 /// A complete projection that can be inspected without retiring the
 /// current film or reinterpreting any of its track numbers.
@@ -226,6 +226,8 @@ pub struct Play {
     resume: Option<(f64, f64)>,
     pub sound: Option<i64>,
     pub(super) explicit_audio: bool,
+    /// Once the local encoder fails, no renewal of this play may reopen it.
+    stereo_only: bool,
     pub(super) phone_audio: super::phone::PhoneAudio,
     pub subtitle: Option<i64>,
     pick: Pick,
@@ -339,7 +341,7 @@ impl Films {
         let seed = open.as_object_mut().and_then(|o| o.remove("upperPrefs"));
         let upper = seed.as_ref().filter(|_| retain_upper).map(crate::upper::Preferences::from_seed).unwrap_or_default();
         let mut play = Play {
-            upper, retain_upper,
+            upper, retain_upper, stereo_only: false,
             who, way: Way { server: text(&message["server"]).into(), ..Way::default() }, open, watch: Value::Null, file: Value::Null, active: None, control: Control::default(), preview: preview::Preview::default(), order_id: name(), order: None, ordered_file: String::new(), ordered_captions: Vec::new(), paired: None, dress: Value::Null, extras: json!({}),
             started: false, unplayed_resume: None, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
             reported: now, reporting: None, report_again: false, node: String::new(), node_renewed: None, failed_meanwhile: None, renewed: None, restarted: None, recovery: None, sign_in: false, over: false,
@@ -511,9 +513,10 @@ impl Play {
         let file = id(&self.file["file_id"]);
         self.pin_current_file();
         match route {
-            LocalRetry::Decode(at) => {
+            LocalRetry::Decode(at) | LocalRetry::Stereo(at) => {
                 self.sound = Some(at);
                 self.explicit_audio = true;
+                self.stereo_only = matches!(route, LocalRetry::Stereo(_));
                 self.open["localAudio"] = file.into();
             }
             LocalRetry::BaseLayer => self.open["localP81"] = file.into(),
@@ -521,7 +524,11 @@ impl Play {
     }
 
     fn retry_in_place(&mut self, desk: &mut Desk, now: u64, route: LocalRetry) -> bool {
-        if self.open["recoveryUsed"] == true || !self.mounted_original() { return false }
+        let exhausted = match route {
+            LocalRetry::Stereo(_) => self.stereo_only,
+            _ => self.open["recoveryUsed"] == true,
+        };
+        if exhausted || !self.mounted_original() { return false }
         self.bind_local(route);
         if self.started { self.open["recoveryUsed"] = true.into(); }
         // send_order keeps the same server session and uses a fresh player
@@ -1302,6 +1309,7 @@ impl Play {
         order.local_audio = !self.converting() && self.open["localAudio"].as_str().is_some_and(|file| {
             !file.is_empty() && file == id(&self.file["file_id"]) && file == id(&target.active.plan["effective_media_file_id"])
         });
+        order.stereo_only = order.local_audio && self.stereo_only;
         if Parts::of(&self.watch, &self.file).is_some_and(|p| !p.last()) {
             order.next = None;
             order.up_next = None;
@@ -1701,7 +1709,7 @@ impl Play {
         }
         // Receiver loss says nothing about the video, server or delivery node.
         // The retry must belong to this exact file and attempted mix.
-        if why == Failure::Passthrough {
+        if matches!(why, Failure::Passthrough | Failure::Surround) {
             let file = id(&self.file["file_id"]);
             // After a live switch the last acknowledged mix can still be
             // the old one. Identify the failed route without saving it.
@@ -1714,10 +1722,20 @@ impl Play {
                 None => None,
             };
             let mix = p7::mix(&self.file, sound);
+            // Legacy players also used Passthrough for an encoder refusal.
+            // A local order cannot attempt a carrier. Its named failure can
+            // therefore only advance to stereo, once, on that same mix.
+            let encoder = why == Failure::Surround || attempted_audio.is_some()
+                && self.order.as_ref().is_some_and(|o| o.local_audio);
             if file.is_empty() || self.ordered_file != file || self.order.is_none() || self.busy()
-                || mix.is_null() || self.converting() || self.open.get("localAudio").is_some() || self.open["recoveryUsed"] == true
+                || mix.is_null() || self.converting() || self.stereo_only
+                || !encoder && (self.open.get("localAudio").is_some() || self.open["recoveryUsed"] == true)
                 || self.in_room() || Parts::of(&self.watch, &self.file).is_some() {
                 return self.leave(desk, now, Some("Audio passthrough unavailable. Check eARC access or turn off forced passthrough."))
+            }
+            if encoder {
+                if sound.is_some_and(|at| self.retry_in_place(desk, now, LocalRetry::Stereo(at))) { return }
+                return self.leave(desk, now, Some("The selected soundtrack could not be decoded."))
             }
             if self.needs_same_session() {
                 if sound.is_some_and(|at| self.retry_in_place(desk, now, LocalRetry::Decode(at))) { return }

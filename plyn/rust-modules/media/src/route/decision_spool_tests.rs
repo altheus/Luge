@@ -1401,6 +1401,16 @@ fn automatic_recovers_a_refused_lossless_mix_at_the_confirmed_output_width() {
             assert!(ps.src_dovi.el_present);
             let words = quality_lost(&ps, &film, &local, true).unwrap();
             assert!(words.contains(if declared { "Dolby Digital 5.1" } else { "stereo" }), "{words}");
+            film.stereo_only = true;
+            let last = output.local_decode(&film);
+            let stereo = play_on(&last, caps.clone(), &film);
+            assert_eq!(stream_surround(&stereo), None);
+            assert!(matches!(stream_pcm(&stereo), Some(Ok(_))));
+            assert!(!receiver_plan(&stereo).is_passthrough());
+            assert_eq!(silo::audio_name(&film, cur_audio_sid(&stereo)), film.selected_audio);
+            let words = quality_lost(&stereo, &film, &last, true).unwrap();
+            assert!(words.contains("stereo") && words.contains("7.1"), "{words}");
+            film.stereo_only = false;
         }
     }
 }

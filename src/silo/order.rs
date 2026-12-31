@@ -718,7 +718,7 @@ pub fn order(p: Parts) -> Order {
     let duration = ms(either(&plan["source"]["duration_seconds"], &file["duration"]));
     let media = media(p.way, plan, p.sign_in);
     let mut order = Order {
-        id: p.id.into(), local_p81: false, local_audio: false, keep_audio: false, auto_audio: Vec::new(), delivery: Delivery::File, container: container(plan, file), bitrate_kbps: whole(either(&plan["source"]["bitrate_kbps"], &file["bitrate"])),
+        id: p.id.into(), local_p81: false, local_audio: false, stereo_only: false, keep_audio: false, auto_audio: Vec::new(), delivery: Delivery::File, container: container(plan, file), bitrate_kbps: whole(either(&plan["source"]["bitrate_kbps"], &file["bitrate"])),
         duration_ms: (duration > 0).then_some(duration), start_ms: p.at_ms, words: words(p.active, file, &video, dolby_vision, media.monitor_node), media, video,
         selected_audio: p.sound.map(sound_id).filter(|id| audio.iter().any(|a| a.id == *id)), audio,
         selected_subtitle: p.subtitle.map(subtitle_id).and_then(known),

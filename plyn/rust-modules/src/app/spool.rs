@@ -529,7 +529,7 @@ impl Report {
             return out;
         }
         if let Some((why, message)) = &seen.failure {
-            let attempted = if *why == Failure::Passthrough { seen.tracks.0.clone() } else { None };
+            let attempted = if matches!(why, Failure::Passthrough | Failure::Surround) { seen.tracks.0.clone() } else { None };
             out.extend(self.fail(*why, message.clone(), false, attempted, retry_at_ms.filter(|_| *why == Failure::Network)));
             return out;
         }
@@ -1345,8 +1345,9 @@ impl Spool {
                     if exit == Some(DemuxExitClass::NoAudioAu.latch())
                         && order.delivery == spool_handoff::Delivery::File
                         && plx_media::route::stream_surround(ps).is_some() {
-                        // Reuse the same-file, same-track stereo re-entry.
-                        (Failure::Passthrough, "Dolby Digital encoding unavailable.".into())
+                        // This mix already used the encoder. Re-enter directly
+                        // in stereo, even if the receiver reports 5.1.
+                        (Failure::Surround, "Dolby Digital encoding unavailable.".into())
                     } else if exit == Some(DemuxExitClass::SeekUnavailable.latch()) {
                         (Failure::Position, "Couldn’t find that position in this file.".into())
                     } else { (why(f.kind()), f.shape().readout.to_owned()) }
@@ -1691,7 +1692,8 @@ mod tests {
 
     #[test]
     fn a_queued_audio_reload_cannot_be_acknowledged_by_the_outgoing_frame() {
-        for fail in [true,false] {
+        for failure in [Some(Failure::Passthrough), Some(Failure::Surround), None] {
+            let fail = failure.is_some();
             let mut r = Report::new(&order());
             let mut s = Seen { tracks:r.tracks.clone().unwrap(), ..playing(1) };
             r.frame(0,&s);
@@ -1703,12 +1705,13 @@ mod tests {
             }
             s.state = Some(State::Paused);
             s.audio_pending = false;
-            if fail { s.failure = Some((Failure::Passthrough,"unavailable".into())); }
+            if let Some(why) = failure { s.failure = Some((why,"unavailable".into())); }
             let events = r.frame(2000,&s);
             assert_eq!(events.iter().any(|e| matches!(e, Event::Tracks { audio:Some(a), .. } if a=="a99")),!fail);
             assert_eq!(events.iter().any(|e| matches!(e, Event::Failed { .. })),fail);
             if fail {
-                assert!(matches!(&events[..], [Event::Failed { attempted_audio:Some(id), .. }] if id == "a99"));
+                assert!(matches!(&events[..], [Event::Failed { attempted_audio:Some(id), why, .. }]
+                    if id == "a99" && Some(*why) == failure));
             }
         }
     }

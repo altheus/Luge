@@ -106,7 +106,16 @@ fn guest_and_moved_failures_retry_the_same_file_and_session_once() {
                 assert!(t.quiet("/playback/one"));
                 t.picture();
                 fail(&mut t);
-                assert_eq!(t.orders(), 2);
+                if audio {
+                    // This local mix cannot retry eARC. One failed 5.1
+                    // attempt may still keep the film going in stereo.
+                    assert_eq!(t.orders(), 3);
+                    assert!(t.order().local_audio && t.order().stereo_only);
+                    assert_eq!(t.order().selected_audio.as_deref(), Some("a0"));
+                    assert!(t.quiet("/replan") && t.quiet("/start"));
+                    fail(&mut t);
+                }
+                assert_eq!(t.orders(), if audio { 3 } else { 2 });
                 assert!(t.over().get("offerP81").is_none() && t.over().get("offerLocalAudio").is_none());
             }
         }

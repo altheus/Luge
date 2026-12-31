@@ -164,9 +164,12 @@ pub struct Order {
     /// Allow this original file’s Profile 7 enhancement layer to be dropped locally.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_p81: bool,
-    /// The viewer chose local audio for this play only. Never change the saved receiver mode.
+    /// Decode this mix for this play only. Never change the saved receiver mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_audio: bool,
+    /// Local surround encoding already failed. Do not retry it on this order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stereo_only: bool,
     /// A named viewer choice or saved mix. Only an unselected default can
     /// move to a similar track to improve receiver compatibility.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -737,6 +740,8 @@ pub enum Want {
 pub enum Failure {
     /// A requested receiver route could not be established or was lost.
     Passthrough,
+    /// The local Dolby Digital encoder could not deliver this soundtrack.
+    Surround,
     /// The server or the network.
     Network,
     /// The file can't be read.

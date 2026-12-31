@@ -154,10 +154,12 @@ fn a_failed_surround_retry_keeps_the_same_picture_and_mix_for_one_stereo_attempt
             if seen { t.picture(); t.progress(47_123, State::Paused); }
             failed_sound(&mut t);
             assert_eq!(t.orders(), 2);
+            assert!(t.order().local_audio && !t.order().stereo_only);
             let position = t.order().start_ms;
             if seen { t.picture(); t.progress(position, State::Paused); }
             failed_sound(&mut t);
             assert_eq!(t.orders(), 3);
+            assert!(t.order().local_audio && t.order().stereo_only);
             assert_eq!(t.order().selected_audio.as_deref(), Some("a1"));
             assert_eq!(t.order().video.codec, original_video);
             assert_eq!(t.order().delivery, spool_handoff::Delivery::File);
@@ -170,6 +172,28 @@ fn a_failed_surround_retry_keeps_the_same_picture_and_mix_for_one_stereo_attempt
             assert!(t.quiet("/replan") && t.quiet("/start"));
         }
     }
+}
+
+#[test]
+fn original_surround_encoder_failure_never_retries_that_encoder_or_changes_the_file() {
+    let mut t = Trial::playing("/film");
+    t.picture();
+    t.progress(47_123, State::Paused);
+    let fail = |t: &mut Trial| {
+        t.event(Event::Failed { order_id: t.order().id.clone(), at_ms: 0,
+            why: Failure::Surround, attempted_audio: Some("a0".into()),
+            renewal_rejected: false, retry_at_ms: None, message: String::new() });
+    };
+    fail(&mut t);
+    assert_eq!(t.orders(), 2);
+    assert!(t.order().local_audio && t.order().stereo_only);
+    assert_eq!(t.order().selected_audio.as_deref(), Some("a0"));
+    assert_eq!(t.order().start_ms, 47_123);
+    assert!(matches!(t.player.last(), Some(Command::Pause)));
+    assert!(t.quiet("/replan") && t.quiet("/start") && t.quiet("/playback/s1"));
+    fail(&mut t);
+    assert_eq!(t.orders(), 2);
+    assert!(t.over().get("offerConversion").is_none());
 }
 
 #[test]
