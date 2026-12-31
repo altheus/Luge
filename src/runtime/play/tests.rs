@@ -791,6 +791,29 @@ fn next_up_requires_known_settings_except_on_a_proven_legacy_server() {
 }
 
 #[test]
+fn only_the_matching_automatic_relaunch_inherits_pause() {
+    for key in ["offerLocalAudio","offerConversion","offerP81"] {
+        for paused in [false,true] {
+            let (_f,play,host,who)=setup();
+            play.ui.begin_page("film","m");
+            play.start_ready(who,movie(),json!(0),json!({}),watch());
+            assert!(host.last("open").get("retryPaused").is_none());
+            let n=host.last("open")["n"].clone();
+            let mut over=json!({"is":"over","n":n,"how":"back","at":47.123,"retryPaused":paused,
+                "autoConvert":key=="offerConversion","sound":0,"audioMix":["ac3"],"p81Mix":["ac3"],"conversionMix":["ac3"]});
+            over[key]="8".into();
+            play.event(&over);
+            play.event(&over);
+            assert_eq!(host.all("open").len(),2);
+            let next=host.last("open");
+            assert_eq!(next["retryPaused"]==true,paused,"{key}");
+            assert_eq!(next["start"],47.123);
+            assert_eq!(next["choices"]["fileId"],"8");
+        }
+    }
+}
+
+#[test]
 fn live_off_replaces_opening_choices_and_a_retry_cannot_follow_a_viewer() {
     for leave in [false,true] {
         let (_f,play,host,who)=setup();

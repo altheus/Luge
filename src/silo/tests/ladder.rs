@@ -329,6 +329,104 @@ fn a_guest_or_transfer_renegotiates_encoded_hevc_once_inside_the_original_sessio
 }
 
 #[test]
+fn an_own_profile_retry_carries_only_the_last_pause_and_keeps_the_same_clock() {
+    for reason in [Failure::Passthrough, Failure::Decoder, Failure::Media] {
+        for paused in [true, false] {
+            let mut t = Trial::playing("/film");
+            t.picture();
+            t.progress(47_123, State::Paused);
+            if !paused { t.progress(47_123, State::Playing); }
+            t.progress(47_123, State::Buffering);
+            let audio = reason == Failure::Passthrough;
+            t.event(Event::Failed { order_id:t.order().id.clone(), at_ms:47_123, why:reason,
+                attempted_audio:audio.then(|| "a0".into()), retry_at_ms:None,
+                renewal_rejected:false, message:String::new() });
+            let offer = t.over().clone();
+            assert_eq!(offer["at"],47.123);
+            assert_eq!(offer["retryPaused"] == true, paused, "{reason:?}");
+            let mut next = json!({"start":offer["at"],"explicit":true,"recoveryUsed":true,
+                "choices":{"fileId":"8","pinsVersion":true,"audioIndex":offer["sound"]}});
+            if paused { next["retryPaused"] = true.into(); }
+            if audio {
+                assert_eq!(offer["offerLocalAudio"],"8");
+                next["localAudio"] = "8".into();
+                next["audioMix"] = offer["audioMix"].clone();
+            } else {
+                assert_eq!(offer["offerConversion"],"8");
+                next["convert"] = true.into();
+                next["conversionMix"] = offer["conversionMix"].clone();
+            }
+            t.open(2,next);
+            t.watch(2);
+            let stop = t.asked("/playback/s1");
+            t.answer(&stop,200,json!({}));
+            let ask = t.asked("/start");
+            let mut reply = if audio { plan("s2",8,"/film") } else { replacement_hls() };
+            reply["playback_plan"]["session_id"] = "s2".into();
+            reply["playback_plan"]["selected_tracks"]["audio"] = json!({"index":0,"id":"file:8:audio:0"});
+            t.answer(&ask,200,reply);
+            t.dress(2);
+            t.extras(2,json!({}));
+            assert_eq!(t.orders(),2);
+            assert_eq!(t.order().start_ms,47_123);
+            assert_eq!(matches!(t.player.last(),Some(Command::Pause)),paused);
+        }
+    }
+}
+
+#[test]
+fn seeking_while_replanning_saves_the_last_picture_until_the_replacement_starts() {
+    for moved in [false,true] {
+        for target in [0,82_000] {
+            for landed in [false,true] {
+                let (mut t, _) = transferred_or_guest(moved,false);
+                t.picture();
+                t.progress(47_123, State::Paused);
+                t.fails(Failure::Decoder);
+                let request = t.asked("/playback/kept/replan");
+                seek(&mut t, target as f64 / 1000.);
+                t.answer(&request,200,replacement_hls());
+                t.dress(1);
+                assert_eq!(t.order().start_ms,target);
+                let order_id = t.order().id.clone();
+                t.progress(target,State::Buffering);
+                if landed {
+                    t.event(Event::Started { order_id:order_id.clone(), at_ms:target, took:Default::default() });
+                }
+                t.event(Event::Closing { order_id:Some(order_id),at_ms:target,exit_app:false });
+                assert_eq!(t.over()["at"], if landed {target as f64/1000.} else {47.123});
+                assert_eq!(t.asked("/playback/kept")["method"],"DELETE");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_generic_player_refusal_uses_only_the_existing_bounded_conversion_route() {
+    let mut own=Trial::playing("/film");
+    own.fails(Failure::Player);
+    assert_eq!(own.over()["offerConversion"],"8");
+    assert_eq!(own.over()["autoConvert"],true);
+    for moved in [false,true] {
+        let (mut t,_) = transferred_or_guest(moved,false);
+        t.picture();
+        t.progress(47_123,State::Paused);
+        t.fails(Failure::Player);
+        let request=t.asked("/playback/kept/replan");
+        t.answer(&request,200,replacement_hls());
+        t.dress(1);
+        assert_eq!(t.order().start_ms,47_123);
+        assert!(matches!(t.player.last(),Some(Command::Pause)));
+        t.fails(Failure::Player);
+        assert!(t.quiet("/replan") && t.quiet("/start"));
+        assert!(t.over().get("offerConversion").is_none());
+        let (mut direct,_) = transferred_or_guest(moved,true);
+        direct.fails(Failure::Player);
+        assert!(direct.quiet("/replan") && direct.over().get("offerConversion").is_none());
+    }
+}
+
+#[test]
 fn retry_after_first_picture_keeps_the_confirmed_clock_and_mix() {
     let mut t = Trial::playing("/film");
     t.picture();

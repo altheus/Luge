@@ -203,6 +203,22 @@ fn unsupported_base_guest_and_substitutions_cannot_inherit_consent() {
 }
 
 #[test]
+fn a_paused_film_keeps_pause_when_the_full_layer_is_unavailable() {
+    let (mut t, ask) = start(json!({}), 6);
+    t.answer(&ask, 200, plan("first", 8, "/film"));
+    t.dress(1);
+    t.extras(1, json!({}));
+    t.picture();
+    t.progress(47_123,State::Paused);
+    TEST_PARSER.with(|p| p.set(false));
+    t.fails(Failure::Decoder);
+    TEST_PARSER.with(|p| p.set(true));
+    assert_eq!(t.over()["offerP81"], "8");
+    assert_eq!(t.over()["retryPaused"],true);
+    assert_eq!(t.over()["at"],47.123);
+}
+
+#[test]
 fn late_failure_stops_the_original_before_asking_again() {
     let (mut t, ask) = start(json!({}), 6);
     t.answer(&ask, 200, plan("first", 8, "/film"));
