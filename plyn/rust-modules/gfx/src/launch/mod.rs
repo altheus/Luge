@@ -258,7 +258,7 @@ impl Renderer {
                 vao: 0,
                 es,
                 scale: -1,
-                vertices: Vec::with_capacity(2100),
+                vertices: Vec::with_capacity(motion::capacity() + 6),
                 _thread: PhantomData,
             };
             if renderer.program == 0 {
@@ -330,14 +330,15 @@ impl Renderer {
         }
     }
 
-    /// Composite the entire scene once, including its backdrop. Fading the
-    /// individual sprites would let the page bleed through the sled twice.
-    pub fn draw(&mut self, ms: f32, opacity: f32, brand: f32, width: i32, height: i32) -> bool {
-        if width <= 0 || height <= 0 || !ms.is_finite() || !(0.0..=1.0).contains(&opacity) {
+    /// Composite the entire scene once, including its backdrop. Fading its
+    /// shapes one by one would let the page bleed through where they overlap.
+    /// `exit` is when the mark leaves, infinite while there is no page to reveal.
+    pub fn draw(&mut self, ms: f32, exit: f32, opacity: f32, brand: f32, width: i32, height: i32) -> bool {
+        if width <= 0 || height <= 0 || !ms.is_finite() || exit.is_nan() || !(0.0..=1.0).contains(&opacity) {
             return false;
         }
         self.vertices.clear();
-        motion::scene(ms.max(0.), brand, &mut self.vertices);
+        motion::scene(ms.max(0.), exit, brand, &mut self.vertices);
         let count = self.vertices.len() as i32;
         // The FBO origin is bottom left. Preserve the aspect ratio and
         // centre the art on surfaces that differ from the design viewport.

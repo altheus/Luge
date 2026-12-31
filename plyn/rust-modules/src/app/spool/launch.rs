@@ -6,7 +6,13 @@ use plx_gfx::launch::Renderer;
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_micros(16_667);
-const FADE_AT: Duration = Duration::from_millis(1900);
+const LATE: Duration = Duration::from_millis(50);
+/// The mark leaves here at the earliest. Until the page is ready it is held in view.
+const EXIT_AT: Duration = Duration::from_millis(925);
+const REVEAL: Duration = Duration::from_millis(275);
+const FADE_AT: Duration = Duration::from_millis(1200);
+/// A page still waiting for its content or posters is revealed from here all the same.
+const LIMIT: Duration = Duration::from_millis(1900);
 const SKIP: Duration = Duration::from_millis(160);
 
 fn smooth(v: f32) -> f32 {
@@ -17,6 +23,7 @@ fn smooth(v: f32) -> f32 {
 #[derive(Default)]
 struct Timeline {
     last: Option<Duration>,
+    exit: Option<Duration>,
     fade: Option<Duration>,
     progress: f64,
     skipped: bool,
@@ -26,18 +33,38 @@ struct Timeline {
 }
 
 impl Timeline {
+    /// Boot draws without calling this, so the mark never leaves before there is a page under it.
+    /// A page that merely accepts input may still lack its posters. That is not `ready`.
+    fn leave(&mut self, now: Duration, ready: bool) {
+        if self.exit.is_some() || now < EXIT_AT { return }
+        if ready || self.skipped || self.fade.is_some() || now >= LIMIT - REVEAL {
+            // Unless a frame has already shown the mark held, keep to the authored time.
+            let held = self.last.is_none_or(|last| last > EXIT_AT) || now - EXIT_AT > LATE;
+            self.exit = Some(if held { now } else { EXIT_AT });
+        }
+    }
+
     // The path follows real time. Only the fade is rate limited so that a
     // delayed first draw or swap can never turn it into a single hard cut.
     fn opacity(&mut self, now: Duration, ready: bool) -> f32 {
+        self.leave(now, ready);
+        let due = self.exit.map_or(LIMIT, |at| LIMIT.min(at + REVEAL));
+        let elapsed = if let Some(began) = self.fade {
+            now.saturating_sub(self.last.unwrap_or(began)).min(LATE)
+        } else if ready || self.skipped || now >= due {
+            // A due fade starts between frames. One that is overdue starts here.
+            let past = now.saturating_sub(due);
+            let past = if past <= FRAME { past } else { Duration::ZERO };
+            self.fade = Some(now - past);
+            past
+        } else {
+            Duration::ZERO
+        };
         if let Some(began) = self.fade {
             let duration = if self.skipped { SKIP } else {
-                let fraction = began.min(FADE_AT).as_secs_f64() / FADE_AT.as_secs_f64();
-                Duration::from_secs_f64(0.26 + 0.34 * fraction)
+                Duration::from_secs_f64(0.26 + 0.19 * began.min(FADE_AT).as_secs_f64() / FADE_AT.as_secs_f64())
             };
-            let delta = now.saturating_sub(self.last.unwrap_or(began)).min(Duration::from_millis(50));
-            self.progress += delta.as_secs_f64() / duration.as_secs_f64();
-        } else if ready || self.skipped || now >= FADE_AT {
-            self.fade = Some(now);
+            self.progress += elapsed.as_secs_f64() / duration.as_secs_f64();
         }
         self.observe(now);
         1. - smooth(self.progress as f32)
@@ -47,15 +74,16 @@ impl Timeline {
         if let Some(last) = self.last.replace(now) {
             let gap = now.saturating_sub(last);
             self.worst = self.worst.max(gap);
-            self.stalls += u32::from(gap > Duration::from_millis(50));
+            self.stalls += u32::from(gap > LATE);
         }
         self.frames += 1;
     }
 
     fn brand(&self, ms: f32, first_visit: bool) -> f32 {
         if first_visit { return smooth(ms / 220.); }
-        if self.fade.is_some_and(|at| at < Duration::from_millis(1650)) { return 0.; }
-        smooth((ms - 1650.) / 250.)
+        // Only beside a mark that is being held. Once it shows, it stays for the fade.
+        if self.exit.or(self.fade).is_some_and(|at| at < FADE_AT) { return 0.; }
+        smooth((ms - 1200.) / 250.)
     }
 
     fn mark(&self, pages: &mut Option<Box<dyn Pages>>, phase: &'static str) {
@@ -117,8 +145,9 @@ impl Launch {
 
     fn draw(&mut self, now: Duration, opacity: f32) -> bool {
         let ms = now.as_secs_f32() * 1000.;
+        let exit = self.timeline.exit.map_or(f32::INFINITY, |at| at.as_secs_f32() * 1000.);
         let (x, y, w, h) = plx_base::surface::viewport();
-        self.renderer.draw(ms, opacity, self.timeline.brand(ms, self.first_visit), w + 2 * x, h + 2 * y)
+        self.renderer.draw(ms, exit, opacity, self.timeline.brand(ms, self.first_visit), w + 2 * x, h + 2 * y)
     }
 }
 
@@ -142,11 +171,18 @@ impl Spool {
     pub(in crate::app) fn prepare_page(&mut self, platform: &Platform, surface: &dyn Surface) {
         use plx_gfx::{gfx, text};
         let covered = |owner: &Self| owner.launch.as_ref()
-            .is_some_and(|l| !l.timeline.skipped && l.start.elapsed() < FADE_AT);
+            .is_some_and(|l| !l.timeline.skipped && l.start.elapsed() < LIMIT);
         if !covered(self) { return }
         let dark = [0., 0., 0., 1.];
         let pale = [1., 1., 1., 0.5];
-        gfx::draw_grad4(0., 0., 8., 8., dark.as_ptr(), pale.as_ptr(), pale.as_ptr(), pale.as_ptr());
+        // Setup uses a shadowed panel, a tracked heading and a flat caret.
+        // Leave the gradient and rounded poster path for Home.
+        let setup = self.launch.as_ref().is_some_and(|l| l.first_visit);
+        if setup {
+            gfx::draw_shadow(2., 2., 8., 8., 2., 2., 0., -1., pale.as_ptr());
+        } else {
+            gfx::draw_grad4(0., 0., 8., 8., dark.as_ptr(), pale.as_ptr(), pale.as_ptr(), pale.as_ptr());
+        }
         self.progress(platform, surface);
         if !covered(self) { return }
         text::draw_text(
@@ -157,11 +193,22 @@ impl Spool {
         gfx::draw_rrect_sheened(0., 0., 8., 8., 3., 3., dark.as_ptr(), 1., pale.as_ptr(), 0., 1.);
         self.progress(platform, surface);
         if !covered(self) { return }
+        if setup {
+            text::draw_text_tracked(
+                c"LG".as_ptr(), 0., 0., text::fit::face(22, 700), pale.as_ptr(), 0, 0, gfx::Zoom::NONE, 2.,
+            );
+            self.progress(platform, surface);
+            if !covered(self) { return }
+            gfx::draw_rrect(0., 0., 2., 8., 0., 0., pale.as_ptr());
+            self.progress(platform, surface);
+            if !covered(self) { return }
+        }
         // Like posters, use non-power-of-two dimensions. Some drivers choose
         // a different sampling path for a power-of-two texture.
         let tile = gfx::upload_rgba(0, 3, 5, [255u8; 3 * 5 * 4].as_ptr());
         if tile != 0 {
-            for radius in [0., 2.] {
+            let radii: &[f32] = if setup { &[0.] } else { &[0., 2.] };
+            for &radius in radii {
                 if !covered(self) { break }
                 gfx::draw_tex(tile, 0., 0., 8., 8., radius, pale.as_ptr());
                 self.progress(platform, surface);
@@ -237,9 +284,8 @@ pub(in crate::app) fn overlay(app: &mut App) {
         launch.timeline.mark(&mut spool.pages, "cancel");
         return;
     }
+    // The swap or the software pacer times this frame. Waiting here as well would miss refreshes.
     let ready = spool.pages.as_ref().is_some_and(|p| p.launch_ready());
-    let left = launch.delay();
-    if left > Duration::from_millis(1) { std::thread::sleep(left); }
     let now = launch.start.elapsed();
     let entering = launch.timeline.fade.is_none();
     let opacity = launch.timeline.opacity(now, ready);
@@ -307,14 +353,56 @@ mod tests {
         t.opacity(Duration::from_millis(ms), ready)
     }
 
+    fn at(ms: u64) -> Option<Duration> { Some(Duration::from_millis(ms)) }
+
     #[test]
-    fn slow_start_reveals_the_live_wait_page_by_two_and_a_half_seconds() {
+    fn missing_posters_hold_the_mark_and_the_page_until_the_deadline() {
+        // The page accepts input but its posters never arrive. No refresh lands on a deadline.
+        for step in [8, 17, 20] {
+            let mut t = Timeline::default();
+            for ms in (3..=2400).step_by(step) {
+                let shown = 1. - frame(&mut t, ms, false);
+                // The approved exit and 450 ms reveal, 700 ms later than for a ready page.
+                let wanted = smooth((ms as f32 - 1900.) / 450.);
+                assert!((shown - wanted).abs() < if step == 20 { 0.08 } else { 0.001 }, "{step} {ms} {shown} {wanted}");
+                assert_eq!(t.exit.is_some(), ms >= 1625, "{ms}");
+            }
+            assert!(t.exit.unwrap() - Duration::from_millis(1625) <= Duration::from_millis(step as u64));
+            assert_eq!(t.opacity(Duration::from_millis(2420), false), 0.);
+        }
+    }
+
+    #[test]
+    fn a_ready_page_is_fully_shown_within_the_approved_window() {
+        for ready in (40..=1200).step_by(40) {
+            let mut t = Timeline::default();
+            for ms in (0..=1660).step_by(20) {
+                let opacity = frame(&mut t, ms, ms >= ready);
+                if ms <= ready { assert_eq!(opacity, 1.); }
+            }
+            assert_eq!(t.fade, at(ready));
+            assert_eq!(1. - smooth(t.progress as f32), 0., "{ready}");
+            assert_eq!(t.exit, at(ready.max(925)), "{ready}");
+        }
+    }
+
+    #[test]
+    fn a_boot_longer_than_the_animation_shows_the_mark_until_the_first_page() {
         let mut t = Timeline::default();
-        for ms in (0..=1900).step_by(20) { assert_eq!(frame(&mut t, ms, false), 1.0); }
-        for ms in (1920..2200).step_by(20) { assert!(frame(&mut t, ms, false) > 0.5); }
-        assert!((frame(&mut t, 2200, false) - 0.5).abs() < 0.001);
-        for ms in (2220..2500).step_by(20) { assert!(frame(&mut t, ms, false) > 0.0); }
-        assert_eq!(frame(&mut t, 2500, false), 0.0);
+        // Boot only observes. The mark is still held when the first page arrives.
+        for ms in (0..=4000).step_by(20) { t.observe(Duration::from_millis(ms)); }
+        assert!(t.exit.is_none() && t.fade.is_none());
+        assert_eq!(t.brand(4000., false), 1.);
+        assert_eq!(frame(&mut t, 4020, true), 1.0);
+        assert_eq!((t.exit, t.fade), (at(4020), at(4020)));
+        assert!(frame(&mut t, 4040, true) > 0.9);
+        assert_eq!(t.brand(4040., false), 1.);
+
+        // A stall across the exit must not drop the mark out of view.
+        let mut t = Timeline::default();
+        t.observe(Duration::from_millis(600));
+        assert_eq!(frame(&mut t, 2600, false), 1.0);
+        assert_eq!((t.exit, t.fade), (at(2600), at(2600)));
     }
 
     #[test]
@@ -322,7 +410,7 @@ mod tests {
         let mut t = Timeline::default();
         assert_eq!(frame(&mut t, 80, true), 1.0);
         let mut alpha = 1.0;
-        for ms in (100..=420).step_by(20) {
+        for ms in (100..=400).step_by(20) {
             let next = frame(&mut t, ms, false);
             assert!(next <= alpha);
             if ms == 120 { assert!(next < 1.0 && next > 0.0); }
@@ -359,12 +447,19 @@ mod tests {
     }
 
     #[test]
-    fn wordmark_only_for_first_use_or_a_delayed_page() {
+    fn wordmark_only_for_first_use_or_a_held_mark() {
         let mut t = Timeline::default();
         assert!(t.brand(400.0, true) > 0.0);
-        assert_eq!(t.brand(1500.0, false), 0.0);
-        assert!(t.brand(1900.0, false) > 0.0);
+        assert_eq!(t.brand(1200.0, false), 0.0);
+        assert!(t.brand(1450.0, false) == 1.0);
         frame(&mut t, 800, true);
-        assert_eq!(t.brand(1900.0, false), 0.0);
+        assert_eq!(t.brand(1450.0, false), 0.0);
+
+        // Content arriving while it shows must not make it blink out.
+        let mut t = Timeline::default();
+        for ms in (0..=1300).step_by(20) { frame(&mut t, ms, false); }
+        let before = t.brand(1300., false);
+        frame(&mut t, 1320, true);
+        assert!(before > 0. && t.brand(1320., false) > before);
     }
 }
