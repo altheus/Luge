@@ -36,7 +36,7 @@ pub(super) fn output(status: Status, mode: &str) -> String {
         Output::Bluetooth => "Bluetooth".into(),
         Output::Optical => "Optical".into(),
         Output::Other => "Other output".into(),
-        Output::Arc => "HDMI ARC".into(),
+        Output::Arc | Output::ArcPending => "HDMI ARC".into(),
         Output::Earc if !link.pass_through => "eARC · Pass Through off".into(),
         Output::Earc if !status.device => "eARC · unavailable".into(),
         Output::Earc => {
@@ -83,7 +83,7 @@ pub(super) fn formats(status: Status, mode: &str, caps: &Caps, guarded: bool) ->
         else if native { "DTS core · TV" }
         else { decoded };
     let dolby = if status.checking { "Checking…" }
-        else if link.pass_through && matches!(link.output, Output::Arc | Output::Earc | Output::Optical) { "LG Pass Through" }
+        else if link.pass_through && matches!(link.output, Output::Arc | Output::ArcPending | Output::Earc | Output::Optical) { "LG Pass Through" }
         else { "LG sound settings" };
     [
         ("Dolby Digital, DD+ and DD+ Atmos", dolby.into()),

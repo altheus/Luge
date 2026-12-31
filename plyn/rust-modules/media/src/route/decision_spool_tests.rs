@@ -322,7 +322,7 @@ fn play_discards_an_unfinished_menu_query_and_rejects_its_late_reply() {
 }
 
 #[test]
-fn changing_the_arc_alias_or_receiver_retires_the_sessions_evidence() {
+fn changing_the_arc_alias_retires_evidence_even_during_a_soft_loss() {
     let _serial = plx_base::testlock::serial();
     let room = Room::new("external_arc", READY);
     for next in [both(), Link { dts_hd: 6, ..both() }, Link { pass_through: false, ..both() },
@@ -332,15 +332,15 @@ fn changing_the_arc_alias_or_receiver_retires_the_sessions_evidence() {
         assert!(receiver_hbr_admitted(&ps));
         assert!(!receiver_link_changed(&ps, "external_arc"));
         assert!(receiver_link_changed(&ps,"external_arc_bno"));
-        let (send, receive) = sync_channel(1);
-        send.send(next).unwrap();
         let now = Instant::now();
-        k.sound.sample = Some((now + Duration::from_secs(1), receive));
-        k.monitor(now);
-        k.frame();
-        assert_eq!(k.sound.admission.hbr, next == both());
-        assert_eq!(receiver_news(), if next == both() { sound::WatchStatus::Unchanged }
-            else { sound::WatchStatus::Disconnected });
+        for ms in [0, 1000, 3000] {
+            c1_sample(&mut k, &ps, now + Duration::from_millis(ms), Some(next));
+            let confirmed = ms == 3000 && next.output != Output::Unknown && !next.supports("truehd", 6);
+            assert_eq!(k.sound.admission.hbr, !confirmed);
+            assert_eq!(receiver_news(), if confirmed { sound::WatchStatus::Disconnected }
+                else { sound::WatchStatus::Unchanged });
+            if confirmed { break }
+        }
     }
     let mut k = keeper(Passthrough::Auto);
     let _ps = play_on(&k, Caps::assumed(), &order());
@@ -351,18 +351,19 @@ fn changing_the_arc_alias_or_receiver_retires_the_sessions_evidence() {
 }
 
 #[test]
-fn a_stalled_receiver_sample_disables_admission_without_blocking_a_frame() {
+fn a_stalled_receiver_sample_expires_without_blocking_a_frame() {
     let _serial = plx_base::testlock::serial();
     let _room = Room::new("external_arc", READY);
     let mut k = keeper(Passthrough::DtsTrueHd);
+    let ps = play_on(&k, Caps::assumed(), &order());
     let (_send, receive) = sync_channel(1);
     let now = Instant::now();
     k.sound.sample = Some((now + Duration::from_millis(750),receive));
-    k.monitor(now);
+    k.monitor(now, &ps);
     assert!(k.sound.admission.hbr);
-    k.monitor(now + Duration::from_millis(751));
-    assert!(!k.sound.admission.hbr);
-    assert_eq!(k.audio_start(&order(),0),AudioStart::Unavailable);
+    k.monitor(now + Duration::from_millis(751), &ps);
+    assert!(k.sound.admission.hbr && k.sound.sample.is_none());
+    assert_eq!(k.audio_start(&order(),0),AudioStart::Ready);
 }
 
 #[test]
@@ -376,7 +377,8 @@ fn each_order_rechecks_the_current_receiver_and_respects_channel_limits() {
     k.read = || Link { dts_hd: 0, ..both() };
     k.prepare(&dts);
     assert_eq!(k.audio_start(&dts, 0), AudioStart::Probing);
-    assert_eq!(k.audio_start(&dts, 500), AudioStart::Ready);
+    assert_eq!(k.audio_start(&dts, 500), AudioStart::Probing);
+    assert_eq!(k.audio_start(&dts, 3000), AudioStart::Ready);
     assert_eq!(plan(&k, &dts), ReceiverAudioPlan::Standard);
     settle(&mut k);
     assert_eq!(plan(&k, &dts), ReceiverAudioPlan::Standard);
@@ -398,6 +400,11 @@ fn each_order_rechecks_the_current_receiver_and_respects_channel_limits() {
     k.prepare(&dts);
     settle(&mut k);
     assert_eq!(k.audio_start(&dts, 0), AudioStart::Unavailable);
+    six.audio[0].channels = 6;
+    k.prepare(&six);
+    settle(&mut k);
+    assert_eq!(k.audio_start(&six, 0), AudioStart::Probing);
+    assert_eq!(k.audio_start(&six, 3000), AudioStart::Unavailable);
     assert_eq!(k.setting, Some(Passthrough::DtsTrueHd));
 }
 
@@ -922,13 +929,15 @@ fn rc2_enabler_unchanged_hdmi_cannot_hide_a_disabled_driver() {
     room._node = EarcRouteSpyGuard::install(EarcRouteStatus::WrongParams {
         param: "enabled", expected: "1", actual: "0".into(),
     });
-    k.monitor(Instant::now());
+    k.monitor(Instant::now(), &ps);
     for _ in 0..500 {
         if k.sound.sample.is_none() { break }
         std::thread::sleep(Duration::from_millis(1));
-        k.monitor(Instant::now());
+        k.monitor(Instant::now(), &ps);
     }
     assert!(k.sound.sample.is_none());
+    assert!(k.sound.admission.hbr);
+    confirm_device_loss(&mut k, &ps);
     assert!(!k.sound.admission.hbr);
     assert!(!k.sound.hbr_ready);
     assert_eq!(receiver_news(), sound::WatchStatus::Disconnected);
@@ -997,7 +1006,7 @@ fn rc2_enabler_rechecks_on_return_and_play_but_never_upgrades_a_live_film() {
     assert_eq!(k.audio_start(&order(), 501), AudioStart::Ready);
     drop(room._node);
     room._node = EarcRouteSpyGuard::install(READY);
-    k.monitor(Instant::now());
+    k.monitor(Instant::now(), &PlaybackSession::default());
     assert!(!k.sound.admission.hbr);
     receiver::refresh();
     k.follow(Passthrough::Auto);
@@ -1008,7 +1017,8 @@ fn rc2_enabler_rechecks_on_return_and_play_but_never_upgrades_a_live_film() {
     k.prepare(&order());
     settle(&mut k);
     assert!(!k.sound.admission.hbr);
-    assert_eq!(k.audio_start(&order(), 501), AudioStart::Ready);
+    assert_eq!(k.audio_start(&order(), 501), AudioStart::Probing);
+    assert_eq!(k.audio_start(&order(), 3000), AudioStart::Ready);
     assert_eq!(receiver_plan(&play_on(&k, Caps::assumed(), &order())), ReceiverAudioPlan::Standard);
 }
 
@@ -1026,22 +1036,24 @@ fn rc2_enabler_resume_seek_or_foreground_revalidates_unchanged_hdmi_immediately(
         if returning { receiver::refresh() } else { k.recheck_active() }
         drop(room._seam);
         room._seam = KadpSeamSpyGuard::install(false);
-        old.send(both()).unwrap();
-        k.monitor(now);
+        old.send((both(), None)).unwrap();
+        k.monitor(now, &_ps);
         assert!(k.sound.admission.hbr && k.sound.sample_due.is_none());
-        k.monitor(now);
+        k.monitor(now, &_ps);
         assert!(k.sound.sample.is_some());
         for _ in 0..500 {
             if k.sound.sample.is_none() { break }
             std::thread::sleep(Duration::from_millis(1));
-            k.monitor(now);
+            k.monitor(now, &_ps);
         }
-        assert!(k.sound.sample.is_none() && !k.sound.admission.hbr);
+        assert!(k.sound.sample.is_none() && k.sound.admission.hbr);
+        confirm_device_loss(&mut k, &_ps);
+        assert!(!k.sound.admission.hbr);
         assert_eq!(receiver_news(), sound::WatchStatus::Disconnected);
         assert_eq!(k.audio_start(&order(), 0), AudioStart::Unavailable);
         drop(room._seam);
         room._seam = KadpSeamSpyGuard::install(true);
-        k.monitor(now + Duration::from_secs(3));
+        k.monitor(now + Duration::from_secs(3), &_ps);
         assert!(!k.sound.admission.hbr);
         k.prepare(&order());
         settle(&mut k);
@@ -1517,4 +1529,442 @@ fn fixed_hls_keeps_dolby_copy_and_only_encodes_six_channel_aac() {
         assert_eq!(stream_acodec(&ps),codec);
         assert_eq!(stream_surround(&ps),target);
     }
+}
+
+fn c1_sample(k: &mut SoundKeeper, _ps: &PlaybackSession, now: Instant, reply: Option<Link>) {
+    let (send, receive) = sync_channel(1);
+    if let Some(link) = reply { send.send((link, None)).unwrap(); }
+    drop(send);
+    k.sound.sample = Some((now + Duration::from_millis(750), receive));
+    k.monitor(now, &_ps);
+    k.frame();
+}
+
+fn c1_play() -> (SoundKeeper, PlaybackSession) {
+    let mut k = keeper(Passthrough::DtsTrueHd);
+    let mut film = order();
+    film.audio[0].channels = 6;
+    film.selected_audio = Some(film.audio[0].id.clone());
+    k.prepare(&film);
+    settle(&mut k);
+    let ps = play_on(&k, Caps::assumed(), &film);
+    assert_eq!(receiver_plan(&ps), hbr("external_arc"));
+    (k, ps)
+}
+
+#[test]
+fn c1_late_is_unknown() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let (mut k, _ps) = c1_play();
+    let now = Instant::now();
+    let (send, rx) = sync_channel(1);
+    k.sound.sample = Some((now + Duration::from_millis(750), rx));
+    k.monitor(now + Duration::from_millis(751), &_ps);
+    assert!(k.sound.admission.hbr);
+    assert!(send.send((Link::default(), None)).is_err());
+    assert_eq!(receiver_news(), sound::WatchStatus::Unchanged);
+}
+
+#[test]
+fn c1_failed_query_cannot_confirm_loss() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let (mut k, _ps) = c1_play();
+    for reply in [None, None, Some(Link::default()), Some(Link::default())] {
+        c1_sample(&mut k, &_ps, Instant::now(), reply);
+        assert!(k.sound.admission.hbr);
+        assert_eq!(receiver_news(), sound::WatchStatus::Unchanged);
+    }
+}
+
+#[test]
+fn c1_only_consecutive_fresh_losses_count() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let (mut k, _ps) = c1_play();
+    let short = Link { true_hd: 0, ..both() };
+    let now = Instant::now();
+    for (n, reply) in [short, both(), short, Link::default(), short, both(), short, short, short].into_iter().enumerate() {
+        c1_sample(&mut k, &_ps, now + Duration::from_millis(n as u64 * 1500), Some(reply));
+        assert_eq!(k.sound.admission.hbr, n < 8, "reading {n}");
+        assert_eq!(receiver_news(), if n < 8 { sound::WatchStatus::Unchanged }
+            else { sound::WatchStatus::Disconnected });
+    }
+}
+
+#[test]
+fn c1_truehd_survives_an_unrelated_dolby_declaration() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let (mut k, _ps) = c1_play();
+    let settings = serde_json::json!({"returnValue":true,"settings":{
+        "soundOutput":"external_arc","soundOutputDigital":"passThrough"}});
+    let mut arc = serde_json::json!({"returnValue":true,"arcActivation":"eARC",
+        "advancedEarcCapability":[{"audioCodingType":"TrueHD","maxChannelNumber":8},
+            {"audioCodingType":"DTS-HD","maxChannelNumber":8}]});
+    k.sound.link = Link::from_replies(&settings, &arc);
+    arc["advancedEarcCapability"].as_array_mut().unwrap().push(serde_json::json!({"audioCodingType":"AC3","maxChannelNumber":6}));
+    let next = Link::from_replies(&settings, &arc);
+    assert!(next.supports("truehd", 6));
+    for _ in 0..2 {
+        c1_sample(&mut k, &_ps, Instant::now(), Some(next));
+        assert!(k.sound.admission.hbr);
+        assert_eq!(receiver_news(), sound::WatchStatus::Unchanged);
+    }
+}
+
+#[test]
+fn c1_output_change_is_immediate() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let (mut k, _ps) = c1_play();
+    c1_sample(&mut k, &_ps, Instant::now(), Some(Link { output: Output::Speakers, ..Default::default() }));
+    assert!(!k.sound.admission.hbr);
+    assert_eq!(receiver_news(), sound::WatchStatus::Disconnected);
+}
+
+#[test]
+fn c1_failed_arc_service_is_not_a_legacy_arc_receiver() {
+    let _serial = plx_base::testlock::serial();
+    let settings = serde_json::json!({"returnValue":true,"settings":{
+        "soundOutput":"external_arc","soundOutputDigital":"passThrough"}});
+    for arc in [serde_json::Value::Null, serde_json::json!({"returnValue":false}),
+        serde_json::json!({"returnValue":true})] {
+        let link = Link::from_replies(&settings, &arc);
+        assert_eq!(link.output, Output::ArcPending);
+        assert!(!link.ready() && link.dolby_surround());
+    }
+    let arc = serde_json::json!({"returnValue":true,"arcActivation":"ARC"});
+    assert!(Link::from_replies(&settings, &arc).dolby_surround());
+}
+
+#[test]
+fn c1_decode_rechecks_dolby_before_reopening_the_selected_mix() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut k = keeper(Passthrough::DtsTrueHd);
+    let mut film = order();
+    film.selected_audio = Some(film.audio[0].id.clone());
+    film.local_audio = true;
+    let mut caps = Caps::assumed();
+    caps.audio.push_str(",ac3");
+    caps.audio_channels.insert("ac3".into(), 6);
+    for declared in [true, false] {
+        k.read = if declared { || Link { ac3_51: true, true_hd: 0, ..both() } } else { Link::default };
+        k.prepare(&film);
+        assert_eq!(k.audio_start(&film, 0), AudioStart::Probing);
+        assert!(!k.local_decode(&film).sound.link.dolby_surround());
+        settle(&mut k);
+        assert_eq!(k.audio_start(&film, 3000), AudioStart::Ready);
+        let ps = play_on(&k.local_decode(&film), caps.clone(), &film);
+        assert_eq!(stream_surround(&ps), declared.then_some("ac3"));
+        assert!(!receiver_plan(&ps).is_passthrough());
+        assert_eq!(silo::audio_name(&film, cur_audio_sid(&ps)), film.selected_audio);
+    }
+}
+
+#[test]
+fn c1_bad_bad_good_in_one_second_never_reopens() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let (mut k, _ps) = c1_play();
+    let now = Instant::now();
+    for (ms, reply) in [(0, 0), (500, 0), (1000, 6)] {
+        c1_sample(&mut k, &_ps, now + Duration::from_millis(ms), Some(Link { true_hd: reply, ..both() }));
+        assert!(k.sound.admission.hbr);
+        assert_eq!(receiver_news(), sound::WatchStatus::Unchanged);
+    }
+    assert_eq!(k.sound.link.true_hd, 6);
+}
+
+#[test]
+fn c1_play_rechecks_a_previously_ready_receiver() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut k = keeper(Passthrough::DtsTrueHd);
+    let film = order();
+    k.read = || if READS.fetch_add(1, Ordering::SeqCst) < 2 {
+        Link { output: Output::Arc, pass_through: true, ..Default::default() }
+    } else { both() };
+    k.prepare(&film);
+    let start = Instant::now();
+    loop {
+        k.frame();
+        let elapsed = start.elapsed().as_millis() as u32;
+        if k.audio_start(&film, elapsed) != AudioStart::Probing { break }
+        assert!(elapsed < 3100);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(READS.load(Ordering::SeqCst), 3);
+    assert_eq!(receiver_plan(&play_on(&k, Caps::assumed(), &film)), hbr("external_arc"));
+}
+
+#[test]
+fn c1_arc_only_keeps_the_original_start_bound() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut k = SoundKeeper { offer: || ReceiverOffer::DtsCoreAndHbr, read: ||
+        Link { output: Output::Arc, pass_through: true, ..Default::default() }, ..Default::default() };
+    k.follow(Passthrough::Auto);
+    settle(&mut k);
+    k.prepare(&order());
+    settle(&mut k);
+    assert_eq!(k.audio_start(&order(), 0), AudioStart::Ready);
+    assert_eq!(k.audio_start(&order(), 500), AudioStart::Ready);
+}
+
+#[test]
+fn c1_unplug_and_refusal_cancel_pending_samples() {
+    let _serial = plx_base::testlock::serial();
+    for status in [PollMock::Refused, PollMock::Disconnected, PollMock::Active("tv_speaker")] {
+        let room = Room::new("external_arc", READY);
+        let (mut k, _ps) = c1_play();
+        let (tx, rx) = sync_channel(1);
+        k.sound.sample = Some((Instant::now() + Duration::from_millis(750), rx));
+        room.watch.set_poll(status);
+        k.frame();
+        assert!(!k.sound.admission.hbr);
+        assert!(tx.send((both(), None)).is_err());
+        assert_ne!(receiver_news(), sound::WatchStatus::Unchanged);
+    }
+}
+
+#[test]
+fn c1_sustained_loss_moves_once_then_the_next_film_starts_fresh() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    for declared in [true, false] {
+        let (mut k, _ps) = c1_play();
+        c1_sample(&mut k, &_ps, Instant::now(), Some(Link { ac3_51: true, ..both() }));
+        let now = Instant::now();
+        for ms in [0, 1000, 2000, 2999, 3001, 3500] {
+            c1_sample(&mut k, &_ps, now + Duration::from_millis(ms), Some(Link { true_hd: 0, ..both() }));
+            assert_eq!(receiver_news(), if ms == 3001 { sound::WatchStatus::Disconnected }
+                else { sound::WatchStatus::Unchanged });
+        }
+        let mut film = order();
+        film.audio[0].channels = 6;
+        film.selected_audio = Some(film.audio[0].id.clone());
+        film.local_audio = true;
+        k.read = if declared { || Link { ac3_51: true, ..both() } } else { Link::default };
+        k.prepare(&film);
+        settle(&mut k);
+        if !declared { assert_eq!(k.audio_start(&film, 2999), AudioStart::Probing); }
+        assert_eq!(k.audio_start(&film, 3000), AudioStart::Ready);
+        let mut caps = Caps::assumed();
+        caps.audio.push_str(",ac3");
+        caps.audio_channels.insert("ac3".into(), 6);
+        let local = k.local_decode(&film);
+        let ps = play_on(&local, caps, &film);
+        assert!(!receiver_plan(&ps).is_passthrough());
+        assert_eq!(stream_surround(&ps), declared.then_some("ac3"));
+        let words = quality_lost(&ps, &film, &local, true).unwrap();
+        assert!(words.contains(if declared { "Dolby Digital 5.1" } else { "stereo" }));
+        k.read = both;
+        k.prepare(&order());
+        settle(&mut k);
+        assert_eq!(receiver_plan(&play_on(&k, Caps::assumed(), &order())), hbr("external_arc"));
+    }
+}
+
+#[test]
+fn c1_ruling_device_bad_bad_good_keeps_the_original() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let (mut k, ps) = c1_play();
+    let now = Instant::now();
+    for ms in [0, 500] {
+        let (send, rx) = sync_channel(1);
+        send.send((both(), Some("node"))).unwrap();
+        k.sound.sample = Some((now + Duration::from_secs(2), rx));
+        k.monitor(now + Duration::from_millis(ms), &ps);
+        assert!(k.sound.admission.hbr);
+        assert_eq!(receiver_news(), sound::WatchStatus::Unchanged);
+    }
+    c1_sample(&mut k, &ps, now + Duration::from_secs(1), Some(both()));
+    assert!(k.sound.admission.hbr);
+    assert_eq!(receiver_news(), sound::WatchStatus::Unchanged);
+}
+
+#[test]
+fn c1_ruling_unknown_neither_counts_nor_resets_verified_loss() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let (mut k, ps) = c1_play();
+    let start = Instant::now();
+    for (n, bad) in [true, false, true, false, true].into_iter().enumerate() {
+        let reply = if bad { Link { true_hd: 0, ..both() } } else { Link::default() };
+        c1_sample(&mut k, &ps, start + Duration::from_millis(800*n as u64), Some(reply));
+        assert_eq!(k.sound.admission.hbr, n < 4);
+        assert_eq!(receiver_news(), if n == 4 { sound::WatchStatus::Disconnected }
+            else { sound::WatchStatus::Unchanged });
+    }
+}
+
+#[test]
+fn c1_ruling_arc_service_missing_preserves_only_the_known_digital_path() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut k = keeper(Passthrough::DtsTrueHd);
+    let mut film = order();
+    film.selected_audio = Some(film.audio[0].id.clone());
+    film.local_audio = true;
+    let mut caps = Caps::assumed();
+    caps.audio.push_str(",ac3");
+    caps.audio_channels.insert("ac3".into(), 6);
+    for known in [true, false] {
+        let settings = if known { serde_json::json!({"returnValue":true,"settings":{
+            "soundOutput":"external_arc","soundOutputDigital":"passThrough"}}) } else { serde_json::Value::Null };
+        let link = Link::from_replies(&settings, &serde_json::Value::Null);
+        k.sound.apply_probe("external_arc".into(), true, link);
+        assert!(!k.sound.admission.hbr);
+        let local = k.local_decode(&film);
+        let ps = play_on(&local, caps.clone(), &film);
+        assert_eq!(stream_surround(&ps), known.then_some("ac3"));
+        assert!(quality_lost(&ps, &film, &local, true).unwrap()
+            .contains(if known { "Dolby Digital 5.1" } else { "stereo" }));
+    }
+}
+
+fn confirm_device_loss(k: &mut SoundKeeper, ps: &PlaybackSession) {
+    let now = Instant::now();
+    for seconds in [1, 4] {
+        let at = now + Duration::from_secs(seconds);
+        k.monitor(at, ps);
+        for _ in 0..500 {
+            if k.sound.sample.is_none() { break }
+            std::thread::sleep(Duration::from_millis(1));
+            k.monitor(at, ps);
+        }
+        assert!(k.sound.sample.is_none());
+        assert_eq!(k.sound.admission.hbr, seconds == 1);
+    }
+}
+
+#[test]
+fn c1_bad_samples_are_scoped_to_the_current_track_and_width() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut film = with("dts", "ma");
+    film.audio[0].channels = 8;
+    film.selected_audio = Some(film.audio[0].id.clone());
+    let mut k = keeper(Passthrough::Auto);
+    let mut ps = play_on(&k, Caps::assumed(), &film);
+    assert_eq!(receiver_plan(&ps), hbr_dts());
+    let now = Instant::now();
+    for seconds in [0, 2, 4, 6, 8] {
+        if seconds == 4 { ps.cur_audio.as_mut().unwrap().sid += 1; }
+        let short = Link { dts_hd: 6, ..both() };
+        c1_sample(&mut k, &ps, now + Duration::from_secs(seconds), Some(short));
+        assert_eq!(k.sound.admission.hbr, seconds < 8);
+    }
+    assert_eq!(receiver_news(), sound::WatchStatus::Disconnected);
+}
+
+#[test]
+fn c1_decode_waits_for_dolby_evidence_and_never_arms_the_recovered_carrier() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut k = keeper(Passthrough::DtsTrueHd);
+    let mut film = order();
+    film.selected_audio = Some(film.audio[0].id.clone());
+    film.local_audio = true;
+    k.read = || Link { ac3_51: true, ..both() };
+    k.refresh();
+    settle(&mut k);
+    k.read = || Link { output: Output::ArcPending, pass_through: true, ..Default::default() };
+    k.prepare(&film);
+    settle(&mut k);
+    assert_eq!(k.audio_start(&film, 2999), AudioStart::Probing);
+    let deadline = k.start_check.as_ref().unwrap().until;
+    k.check_start(deadline);
+    assert_eq!(k.audio_start(&film, 3000), AudioStart::Ready);
+    assert!(k.local_decode(&film).sound.link.dolby_surround());
+    k.read = Link::default;
+    k.prepare(&film);
+    settle(&mut k);
+    let next = k.start_check.as_ref().unwrap().next.unwrap();
+    k.read = || Link { ac3_51: true, ..both() };
+    k.check_start(next);
+    for _ in 0..500 {
+        k.frame();
+        if k.start_check.is_none() { break }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(k.start_check.is_none() && k.sound.admission.hbr);
+    let local = k.local_decode(&film);
+    assert!(local.sound.link.dolby_surround() && !local.sound.admission.hbr);
+    film.stereo_only = true;
+    k.prepare(&film);
+    assert!(k.start_check.is_none() && !k.local_decode(&film).sound.link.dolby_surround());
+}
+
+#[test]
+fn c1_v2_two_digital_mode_changes_then_good_keeps_truehd() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let (mut k, ps) = c1_play();
+    let now = Instant::now();
+    for ms in [0, 500, 1000] {
+        let link = Link { pass_through: ms == 1000, ..both() };
+        c1_sample(&mut k, &ps, now + Duration::from_millis(ms), Some(link));
+        assert!(k.sound.admission.hbr);
+        assert_eq!(receiver_news(), sound::WatchStatus::Unchanged);
+    }
+    k.follow(Passthrough::Off);
+    assert!(!k.sound.admission.hbr);
+    assert_eq!(receiver_news(), sound::WatchStatus::Disconnected);
+}
+
+fn c1_limited_receiver(mut film: Order) {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut k = SoundKeeper { offer: || ReceiverOffer::DtsCoreAndHbr, read: ||
+        Link { true_hd: 6, dts_hd: 0, ..both() }, ..Default::default() };
+    k.follow(Passthrough::Auto);
+    settle(&mut k);
+    film.selected_audio = Some(film.audio[0].id.clone());
+    k.prepare(&film);
+    assert_eq!(k.audio_start(&film, 500), AudioStart::Ready);
+    settle(&mut k);
+    assert_eq!(k.audio_start(&film, 0), AudioStart::Ready);
+    let local = film.local_audio.then(|| k.local_decode(&film));
+    let ps = play_on(local.as_ref().unwrap_or(&k), Caps::assumed(), &film);
+    assert!(!receiver_plan(&ps).is_passthrough());
+}
+
+#[test]
+fn c1_v2_truehd_only_does_not_delay_dts_hd() {
+    c1_limited_receiver(with("dts", "ma"));
+}
+
+#[test]
+fn c1_v2_six_channels_do_not_delay_eight() {
+    let mut film = order();
+    film.audio[0].channels = 8;
+    c1_limited_receiver(film);
+}
+
+#[test]
+fn c1_v2_never_confirmed_dolby_does_not_extend_decode() {
+    let mut film = order();
+    film.local_audio = true;
+    c1_limited_receiver(film);
+}
+
+#[test]
+fn c1_v2_failed_menu_read_cannot_erase_prior_support() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut k = keeper(Passthrough::Auto);
+    k.read = || Link { pass_through: false, ..both() };
+    k.refresh();
+    settle(&mut k);
+    k.prepare(&order());
+    settle(&mut k);
+    assert_eq!(k.audio_start(&order(), 2999), AudioStart::Probing);
+    assert_eq!(k.audio_start(&order(), 3000), AudioStart::Ready);
 }

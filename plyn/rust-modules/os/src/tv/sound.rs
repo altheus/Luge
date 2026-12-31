@@ -335,23 +335,28 @@ pub fn earc_route_writable() -> bool {
 
 /// Revalidate a live carrier without opening a second device or writing to it.
 /// This is a withdrawal signal only. Each new lease checks its own opened fd.
-pub fn earc_route_still_active() -> bool {
-    if !kadp_feed_available() || !probe_earc_route().is_ready() { return false }
+pub fn route_failure() -> Option<&'static str> {
+    if !kadp_feed_available() { return Some("carrier hook") }
+    match probe_earc_route() {
+        EarcRouteStatus::NodeInvalid(_) => return Some("node"),
+        EarcRouteStatus::WrongParams { param, .. } => return Some(param),
+        EarcRouteStatus::Ready { .. } => {}
+    }
     #[cfg(any(test, feature = "test-support"))]
-    if earc_test_support::try_probe().is_some() { return true }
+    if earc_test_support::try_probe().is_some() { return None }
     #[cfg(target_os = "linux")]
     {
         // SAFETY: the string is a static, nul-terminated Linux device path.
-        unsafe { libc::access(c"/dev/earc_route".as_ptr(), libc::W_OK) == 0 }
+        (unsafe { libc::access(c"/dev/earc_route".as_ptr(), libc::W_OK) } != 0).then_some("access")
     }
     #[cfg(not(target_os = "linux"))]
-    false
+    Some("access")
 }
 
 /// Only playback can take the lease. Dropping this file releases it.
-pub fn hbr_lease() -> std::io::Result<std::fs::File> {
+pub fn hbr_lease(active: impl Fn() -> bool) -> std::io::Result<std::fs::File> {
     use std::io::Write;
-    if !super::receiver::verified_for_load() { return Err(std::io::ErrorKind::PermissionDenied.into()) }
+    if !super::receiver::verified_for_load(&active) || !active() { return Err(std::io::ErrorKind::PermissionDenied.into()) }
     let mut file = open_route()?;
     file.write_all(b"2")?;
     Ok(file)

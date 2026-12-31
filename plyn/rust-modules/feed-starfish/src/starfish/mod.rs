@@ -1572,6 +1572,7 @@ impl PacketSink for StarfishPacketSink {
         let Some(th) = self.load_th.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return false;
         };
+        self.carrier.cancel_pending(self.epoch.load(Ordering::Acquire));
         if !th.is_finished() && may_abandon {
             let ep = self.epoch.load(Ordering::Acquire);
             self.shared.hbr_carrier_epoch.store(0, Ordering::Release);
@@ -4374,6 +4375,35 @@ mod tests {
         sink.join_release_worker();
         let _ = sink.finish_release(&mt);
         FEED_SHARED.reset_session();
+    }
+
+    #[test]
+    fn c1_normal_join_retires_verification_before_waiting_for_the_worker() {
+        let _serial = plx_base::testlock::serial();
+        static TEST_PLANE: PlaneOwner = PlaneOwner::new();
+        let sink = StarfishPacketSink::for_tv(test_sink, &REFUSING_INSTALLED, &FEED_SHARED,
+            OpenHooks::INERT, ReleaseHooks::over(test_sink, &TEST_PLANE));
+        let carrier = sink.carrier;
+        sink.epoch.store(42, Ordering::Release);
+        carrier.request_epoch(42);
+        let (ready, waiting) = std::sync::mpsc::sync_channel(1);
+        let (done, result) = std::sync::mpsc::sync_channel(1);
+        sink.set_open_worker_for_test(std::thread::spawn(move || {
+            let armed = carrier.arm_for_load_with(42, true, || {
+                ready.send(()).unwrap();
+                // Only a deadlock guard. The normal join must cancel before this expires.
+                for _ in 0..500 {
+                    if !carrier.requested(42) { return Err(std::io::ErrorKind::Interrupted.into()) }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                std::fs::File::open("/dev/null")
+            });
+            done.send(matches!(armed, Ok(false))).unwrap();
+        }));
+        waiting.recv().unwrap();
+        assert!(!sink.join_open_worker(false));
+        assert!(result.recv().unwrap());
+        assert!(!carrier.is_armed() && !carrier.has_lease());
     }
 
     #[test]

@@ -183,11 +183,20 @@ pub(super) fn lost_on_source(open: &Value, watch: &Value, file: &Value, source: 
             .and_then(|cut| cut.auto(cap)).unwrap_or(file)
     };
     let mut words = Vec::new();
-    if video["hdr10"] == true && video["hdr10Plus"] != true
+    if video["hdr"] == true && video["hdr10"] == true && video["hdr10Plus"] != true
         && (file["video_tracks"][0]["hdr10_plus"] == true
             || matches!(text(&file["dynamic_range"]), "hdr10_plus" | "hdr10+")
             || matches!(text(&source["dynamic_range"]), "hdr10_plus" | "hdr10+")) {
-        words.push("Playing in HDR10 without HDR10+ scene adjustments.".into());
+        // A Dolby Vision stream can carry HDR10+ metadata on its base.
+        // Resolve the profile and base from the same fields as the play order.
+        let hdr10 = match order::video(&json!({"source":source}), file).dolby_vision {
+            Some(dv) => video["dolbyVision"] != true && matches!((dv.profile, dv.bl_compat_id), (7, 1 | 6) | (8, 1)),
+            None => !matches!(text(&file["dynamic_range"]), "hlg" | "sdr" | "dolby_vision")
+                && !matches!(text(&source["dynamic_range"]), "hlg" | "sdr" | "dolby_vision"),
+        };
+        if hdr10 {
+            words.push("Playing in HDR10 without HDR10+ scene adjustments.".into());
+        }
     }
     let (full, now) = (pick::resolution(best), pick::resolution(file));
     if now > 0 && full > now && full <= cap {
@@ -583,4 +592,75 @@ fn hlg_and_hdr10_plus_have_separate_capability_and_notice_rules() {
     file["dynamic_range"]="hdr10_plus".into();
     open["video"]["hdr10Plus"]=true.into();
     assert_eq!(lost(&open,&Value::Null,&file),None);
+}
+
+#[cfg(test)]
+mod hdr10_plus_output {
+    use super::*;
+
+    const NOTICE: &str = "Playing in HDR10 without HDR10+ scene adjustments.";
+
+    fn output(dv: bool) -> Value {
+        json!({"video":{"detected":true, "hdr":true, "hdr10":true, "hlg":true, "dolbyVision":dv}})
+    }
+
+    #[test]
+    fn p7_fel_with_hdr10_plus_keeps_both_layers_without_an_hdr10_notice() {
+        let file = json!({"file_id":1, "hdr":true, "codec_video":"hevc",
+            "video_tracks":[{"dv_profile":7, "dv_bl_compat_id":6, "dv_enhancement_layer":"fel", "hdr10_plus":true}]});
+        assert_eq!(lost_on_source(&output(true), &Value::Null, &file, &json!({"dynamic_range":"dolby_vision"})), None);
+    }
+
+    #[test]
+    fn only_a_displayed_hdr10_base_reports_lost_scene_adjustments() {
+        for (profile, base, hdr10_base) in [(5,0,false), (7,1,true), (7,6,true), (8,1,true), (8,2,false), (8,4,false)] {
+            for source_only in [false, true] {
+                let mut file = json!({"file_id":1, "hdr":true, "video_tracks":[{}]});
+                let mut source = json!({"dynamic_range":"hdr10_plus"});
+                if source_only {
+                    source["dolby_vision_profile"] = profile.into();
+                    source["dv_bl_compat_id"] = base.into();
+                } else {
+                    file["video_tracks"][0] = json!({"dv_profile":profile, "dv_bl_compat_id":base});
+                }
+                for dv in [true, false] {
+                    let open = output(dv);
+                    let message = lost_on_source(&open, &Value::Null, &file, &source).unwrap_or_default();
+                    assert_eq!(message.contains(NOTICE), !dv && hdr10_base, "{profile}.{base} dv={dv} source_only={source_only}: {message}");
+                    if !dv && hdr10_base && !source_only {
+                        assert!(message.contains("This title has Dolby Vision. You’re watching in HDR10."));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hdr10_plus_on_a_dv_capable_tv_depends_on_the_selected_picture() {
+        let mut open = output(true);
+        let mut file = json!({"file_id":1, "hdr":true, "dynamic_range":"hdr10+"});
+        assert_eq!(lost(&open, &Value::Null, &file).as_deref(), Some(NOTICE));
+        file["dynamic_range"] = "hdr10".into();
+        assert_eq!(lost(&open, &Value::Null, &file), None);
+        file["video_tracks"] = json!([{"hdr10_plus":true}]);
+        assert_eq!(lost(&open, &Value::Null, &file).as_deref(), Some(NOTICE));
+        for other in ["hlg", "sdr"] {
+            file["dynamic_range"] = other.into();
+            assert!(!lost(&open, &Value::Null, &file).unwrap_or_default().contains(NOTICE));
+        }
+        file["dynamic_range"] = "hdr10".into();
+        open["video"]["hdr"] = false.into();
+        assert!(!lost(&open, &Value::Null, &file).unwrap_or_default().contains(NOTICE));
+    }
+}
+
+#[test]
+fn p8_1_with_hdr10_plus_warns_only_when_dolby_vision_is_turned_off() {
+    let file = json!({"file_id":1, "hdr":true, "dynamic_range":"hdr10_plus",
+        "video_tracks":[{"dv_profile":8, "dv_bl_compat_id":1, "hdr10_plus":true}]});
+    let mut open = json!({"video":{"detected":true, "hdr":true, "hdr10":true, "dolbyVision":true}});
+    assert_eq!(lost(&open, &Value::Null, &file), None);
+    open["video"]["dolbyVision"] = false.into();
+    open["video"]["dolbyVisionOff"] = true.into();
+    assert_eq!(lost(&open, &Value::Null, &file).as_deref(), Some("Playing in HDR10 without HDR10+ scene adjustments."));
 }

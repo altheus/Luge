@@ -157,8 +157,9 @@ pub fn run(
 ) {
     let read_started = Instant::now();
     let pcm_lead_ns = resolve_lead(pcm_lead);
+    let armed = port.arm_hbr_if_requested(native_epoch);
     let read_took = read_started.elapsed();
-    match port.arm_hbr_if_requested(native_epoch) {
+    match armed {
         Ok(true) => {}
         Ok(false) => {
             let elapsed_ms = port.mark_load_returned(native_epoch, None).map(|elapsed| {

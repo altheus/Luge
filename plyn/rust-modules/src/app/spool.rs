@@ -861,6 +861,7 @@ impl Spool {
     }
 
     fn show_pages(&mut self) {
+        if self.report.started { plx_os::tv::receiver::picture_event(false); }
         self.order = None;
         self.coming = None;
         self.later.clear();
@@ -941,7 +942,7 @@ impl Spool {
             _ => {}
         }
         if matches!(self.phase, Phase::Playing) && plx_media::route::receiver_hbr_admitted(&app.player.session) {
-            self.sound.monitor(std::time::Instant::now());
+            self.sound.monitor(std::time::Instant::now(), &app.player.session);
         }
         self.sound.frame();
         self.start(app, now);
@@ -1449,6 +1450,7 @@ impl Spool {
             if self.recovery.picture(&self.report.id, reveal) { damage(app); }
         }
         if self.report.started && !was_started {
+            plx_os::tv::receiver::picture_event(true);
             if let Some(message) = self.order.as_mut().filter(|o| !seen.restoring && o.selected_subtitle == chosen && seen.tracks.2.is_none())
                 .and_then(|o| o.subtitle_notice.take()) {
                 plx_media::spool::subtitle_notice(&self.report.id, Some(message));

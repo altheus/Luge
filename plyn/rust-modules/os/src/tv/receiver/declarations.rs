@@ -203,6 +203,19 @@ mod tests {
     }
 
     #[test]
+    fn c1_arc_preflight_requests_state_and_never_grants_hbr_on_error() {
+        let mut asked = false;
+        let report = collect(&Hardware::default(), |uri, _| match uri {
+            SOUND => json!({"returnValue":true,"settings":{
+                "soundOutput":"external_arc","soundOutputDigital":"passThrough"}}),
+            ARC => { asked = true; Value::Null }
+            _ => Value::Null,
+        });
+        assert!(asked && report.link.dolby_surround());
+        assert!(!report.link.ready() && !report.link.supports("truehd", 6));
+    }
+
+    #[test]
     fn advertisements_do_not_grant_an_audio_route_or_imply_objects() {
         let reply=json!({"returnValue":true,"arcActivation":"eARC","advancedEarcCapability":[
             {"audioCodingType":"LPCM","maxChannelNumber":2},

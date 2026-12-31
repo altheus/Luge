@@ -2,6 +2,52 @@
 pub mod declarations;
 use serde_json::Value;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub const WINDOW: Duration = Duration::from_secs(3);
+pub const RECHECK: Duration = Duration::from_millis(250);
+static PICTURE: Mutex<Option<(Instant, &'static str)>> = Mutex::new(None);
+
+pub fn picture_event(started: bool) {
+    *PICTURE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((Instant::now(), if started { "picture start" } else { "film close" }));
+}
+
+#[derive(Default)]
+pub struct Spell {
+    first: Option<Instant>,
+    reason: &'static str,
+    readings: u32,
+}
+
+impl Spell {
+    pub fn note(&mut self, now: Instant, reason: &'static str) {
+        if self.first.is_none() {
+            self.first = Some(now);
+            self.reason = reason;
+        }
+        self.readings += 1;
+    }
+
+    pub fn recovered(&mut self, now: Instant, stage: &str, outcome: &str) {
+        if self.first.is_some() {
+            self.readings += 1;
+            self.finish(now, stage, outcome);
+        }
+    }
+
+    pub fn finish(&mut self, now: Instant, stage: &str, outcome: &str) {
+        let Some(first) = self.first else { return };
+        let reference = PICTURE.lock().unwrap_or_else(|e| e.into_inner())
+            .filter(|(at, _)| *at <= first)
+            .map_or_else(|| "before first picture".into(), |(at, event)|
+                format!("{} ms after {event}", first.duration_since(at).as_millis()));
+        plx_base::eventlog::log(&format!(
+            "sound {stage}: {}, {reference}, {} readings in {} ms, {outcome}",
+            self.reason, self.readings, now.duration_since(first).as_millis()));
+        *self = Self::default();
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Output {
@@ -12,6 +58,8 @@ pub enum Output {
     Bluetooth,
     Other,
     Arc,
+    /// HDMI output and digital mode known, ARC service unavailable.
+    ArcPending,
     Earc,
 }
 
@@ -32,7 +80,13 @@ impl Link {
 
     /// What the TV reports, with the viewer's Always choice applied.
     fn chosen(settings: &Value, arc: &Value, tv: &super::device::Hardware) -> Self {
-        let link = Self::for_tv(settings, arc, tv);
+        let mut link = Self::for_tv(settings, arc, tv);
+        // Keep for_tv(settings, Null) as the declarations preflight. Only a
+        // completed query distinguishes unreadable ARC state from verified ARC.
+        if link.output == Output::Arc && (arc["returnValue"] != true
+            || arc["arcActivation"].as_str().is_none_or(str::is_empty)) {
+            link.output = Output::ArcPending;
+        }
         let forced = link.insist(INSISTED.load(std::sync::atomic::Ordering::Acquire), tv.lm21u);
         ASSUMED.store(forced != link, std::sync::atomic::Ordering::Release);
         forced
@@ -93,9 +147,23 @@ impl Link {
         // eARC descriptor. Never claim these as negotiated HBR capabilities.
         self.pass_through && match self.output {
             Output::Earc => self.ac3_51,
-            Output::Arc | Output::Optical => true,
+            Output::Arc | Output::ArcPending | Output::Optical => true,
             _ => false,
         }
+    }
+
+    pub fn left_arc(self) -> bool {
+        !matches!(self.output, Output::Unknown | Output::Arc | Output::ArcPending | Output::Earc)
+    }
+
+    pub fn reason(self, codec: Option<&str>) -> &'static str {
+        if self.output == Output::Unknown { "unreadable" }
+        else if self.left_arc() { "output changed" }
+        else if !self.pass_through { "pass-through off" }
+        else if self.output == Output::ArcPending { "unreadable" }
+        else if codec == Some("truehd") { "no TrueHD" }
+        else if codec == Some("dts") { "no DTS-HD" }
+        else { "changed field" }
     }
 
     pub fn ready(self) -> bool {
@@ -143,7 +211,7 @@ pub fn inspect() -> Status {
 
 fn inspect_with(read_link: impl Fn() -> Link, settle: impl Fn(), access: impl Fn() -> bool) -> Status {
     let mut link = read_link();
-    if link.output == Output::Arc || (link.output == Output::Earc && link.pass_through && !link.ready()) {
+    if matches!(link.output, Output::Arc | Output::ArcPending) || (link.output == Output::Earc && link.pass_through && !link.ready()) {
         settle();
         link = read_link();
     }
@@ -169,18 +237,71 @@ pub fn menu_status() -> Status {
 }
 
 fn matches_load(before: Status, fresh: Link, after: Status) -> bool {
-    before.device && !before.checking && before.link.ready() && before.link == fresh && before == after
+    // Dolby Digital fallback evidence is independent of the HBR lease.
+    let carrier = |link: Link| (link.output, link.pass_through, link.dts_hd, link.true_hd);
+    before.device && after.device && !before.checking && !after.checking && before.link.ready()
+        && carrier(before.link) == carrier(fresh) && carrier(fresh) == carrier(after.link)
 }
 
-/// Every native Load, including a return to 1x or an audio switch, must
-/// still match the active connection. Only called on the Load worker.
-pub(super) fn verified_for_load() -> bool {
-    let before = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).0;
-    // Other players which never publish Spool evidence retain their own
-    // watch contract. Spool publishes even when no receiver was found.
-    let Some(before) = before else { return true };
-    if !before.device || !before.link.ready() || before.checking { return false }
-    matches_load(before, read(), current())
+/// Called on the Load worker before opening a device. Each attempt takes
+/// a new snapshot on both sides of the read. No lease exists while waiting.
+pub(super) fn verified_for_load(active: impl Fn() -> bool) -> bool {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    // Players without a Spool publisher retain their own watch contract.
+    if CURRENT.lock().unwrap_or_else(|e| e.into_inner()).0.is_none() { return active() }
+    let until = Instant::now() + WINDOW;
+    let within = || Instant::now() < until;
+    let live = || active() && !refused(current());
+    // A bus call may still be in flight when Back retires the epoch. Only
+    // this worker can proceed to open. The reader can only send a Link.
+    let sample = || {
+        let (send, rx) = sync_channel(1);
+        if plx_base::task::spawn_small("load-link", move || { let _ = send.send(read()); }) {
+            while live() && within() {
+                match rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(link) => return link,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+        Link::default()
+    };
+    verify(current, sample, &active, within, || {
+        let next = (Instant::now() + Duration::from_millis(100)).min(until);
+        while live() && Instant::now() < next {
+            std::thread::sleep(next.saturating_duration_since(Instant::now()).min(Duration::from_millis(10)));
+        }
+    })
+}
+
+fn refused(status: Status) -> bool {
+    status.link.left_arc() || !status.device && !status.checking
+}
+
+fn verify(current: impl Fn() -> Status, read: impl Fn() -> Link,
+    active: impl Fn() -> bool, within: impl Fn() -> bool, pause: impl Fn()) -> bool {
+    let mut spell = Spell::default();
+    let outcome = loop {
+        if !active() { break "cancelled" }
+        if !within() { break "timed out" }
+        let before = current();
+        if refused(before) { break "watch or device refused" }
+        let fresh = read();
+        if !active() { break "cancelled" }
+        if !within() { break "timed out" }
+        let after = current();
+        if matches_load(before, fresh, after) {
+            spell.recovered(Instant::now(), "load", "kept original");
+            return active() && matches_load(after, fresh, current())
+        }
+        spell.note(Instant::now(), fresh.reason(None));
+        if fresh.left_arc() || refused(after) { break "watch or device refused" }
+        pause();
+    };
+    if spell.first.is_none() { spell.note(Instant::now(), outcome); }
+    spell.finish(Instant::now(), "load", outcome);
+    false
 }
 
 #[cfg(test)]
@@ -291,4 +412,105 @@ mod tests {
         }
         assert!(!Link::from_replies(&Value::Null,&arc).ready());
     }
+}
+
+#[cfg(test)]
+mod c1_wait {
+    use super::*;
+    use std::cell::Cell;
+    fn status(width: u8) -> Status {
+        Status { device: true, link: Link { output: Output::Earc, pass_through: true,
+            true_hd: width, ..Default::default() }, ..Default::default() }
+    }
+
+    #[test]
+    fn published_width_changes_while_waiting() {
+        let current = Cell::new(status(8));
+        let reads = Cell::new(0);
+        let ok = verify(|| current.get(), || {
+            reads.set(reads.get()+1);
+            current.set(status(6));
+            status(6).link
+        }, || true, || true, || {});
+        assert!(ok);
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn a_soft_publication_can_recover_at_2900_ms() {
+        let ms = Cell::new(0);
+        let published = || status(if ms.get() < 2900 { 0 } else { 8 });
+        let ok = verify(published, || published().link, || true, || ms.get() <= 3000,
+            || ms.set(ms.get()+100));
+        assert!(ok);
+        assert_eq!(ms.get(), 2900);
+    }
+
+    #[test]
+    fn back_during_read_never_authorizes_open() {
+        let live = Cell::new(true);
+        let mut opens = 0;
+        if verify(|| status(8), || { live.set(false); status(8).link },
+            || live.get(), || true, || panic!("cancelled")) { opens += 1; }
+        assert_eq!(opens, 0);
+    }
+
+    #[test]
+    fn a_hard_change_ends_the_wait() {
+        let reads = Cell::new(0);
+        assert!(!verify(|| status(8), || {
+            reads.set(reads.get()+1);
+            if reads.get()==1 { Link::default() } else { Link { output: Output::Speakers, ..Default::default() } }
+        }, || true, || true, || {}));
+        assert_eq!(reads.get(), 2);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn c1_load_ignores_only_unrelated_dolby_evidence() {
+    for declared in [false, true] {
+        let link = Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8, ac3_51: declared };
+        let other = Link { ac3_51: !declared, ..link };
+        let live = Status { device: true, link, ..Default::default() };
+        assert!(verify(|| live, || other, || true, || true, || panic!("must not wait")));
+        assert!(matches_load(live, other, live));
+        assert!(matches_load(live, link, Status { link: other, ..live }));
+        for different in [Link { true_hd: 6, ..other }, Link { dts_hd: 0, ..other },
+            Link { output: Output::Arc, ..other }, Link { pass_through: false, ..other }] {
+            assert!(!matches_load(live, different, live));
+            assert!(!matches_load(live, link, Status { link: different, ..live }));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn c1_v2_always_keeps_truehd_on_earc_in_auto_and_pcm() {
+    let _serial = plx_base::testlock::serial();
+    let arc = serde_json::json!({"returnValue":true,"arcActivation":"eARC"});
+    let tv = super::device::Hardware::default();
+    let results = ["auto", "pcm"].map(|mode| {
+        let settings = serde_json::json!({"returnValue":true,"settings":{
+            "soundOutput":"external_arc","soundOutputDigital":mode}});
+        insist(true, true);
+        let forced = Link::chosen(&settings, &arc, &tv);
+        insist(false, false);
+        let automatic = Link::chosen(&settings, &arc, &tv);
+        (forced.supports("truehd", 8), forced.dolby_surround(), automatic.ready())
+    });
+    assert_eq!(results, [(true, false, false); 2]);
+}
+
+#[cfg(test)]
+#[test]
+fn c1_v2_load_rechecks_digital_mode_without_relaxing_the_lease() {
+    let link = Link { output: Output::Earc, pass_through: true, true_hd: 8, ..Default::default() };
+    let live = Status { device: true, link, ..Default::default() };
+    let count = std::cell::Cell::new(0);
+    assert!(verify(|| live, || {
+        count.set(count.get()+1);
+        Link { pass_through: count.get() > 2, ..link }
+    }, || true, || count.get() < 5, || {}));
+    assert_eq!(count.get(), 3);
 }
