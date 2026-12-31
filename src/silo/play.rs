@@ -208,8 +208,8 @@ pub struct Play {
     pub dress: Value,
     pub extras: Value,
     pub started: bool,
-    // The local rewind is a seek target, not a new viewer position. Until
-    // the first picture, a failed/aborted resume still owns the old bookmark.
+    // Keep the saved position across a resume or an interrupted seek.
+    // The replacement order takes ownership when it shows a picture.
     unplayed_resume: Option<f64>,
     pub state: State,
     at_ms: u64,
@@ -1332,6 +1332,13 @@ impl Play {
                 return self.leave(desk, now, Some(LOST))
             }
             None
+        } else if let Event::Failed { at_ms, retry_at_ms: Some(target), why: Failure::Network, .. } = event {
+            if self.started && self.recovery.is_none() {
+                // A retry can still fail, or the viewer can press Back before
+                // the replacement starts. Only Started commits the new clock.
+                self.unplayed_resume = Some(*at_ms as f64 / 1000.0);
+                Some(*target)
+            } else { at }
         } else { at };
         if let Event::Failed { order_id, why: Failure::Network, renewal_rejected: true, .. } = event {
             // Only a reader rejecting this order's accepted renewal can reuse
@@ -1818,8 +1825,9 @@ impl Play {
         }
     }
     fn tell(&self, desk: &mut Desk, how: &str, at: f64, notice: Option<&str>, count: u64) {
+        let at = self.unplayed_resume.unwrap_or(at);
         let at = match Parts::of(&self.watch, &self.file) {
-            None => self.unplayed_resume.unwrap_or(at),
+            None => at,
             Some(parts) => self.resume.map(|(saved, _)| saved).or_else(|| parts.clock(at).map(|p| p.0))
                 .or_else(|| num(&self.watch["user_data"]["position_seconds"])).unwrap_or_default(),
         };

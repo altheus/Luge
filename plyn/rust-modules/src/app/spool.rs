@@ -482,11 +482,11 @@ impl Report {
         Event::Progress { order_id: self.id.clone(), at_ms: self.at_ms, state }
     }
 
-    fn fail(&mut self, why: Failure, message: String, renewal_rejected: bool, attempted_audio: Option<String>) -> Option<Event> {
+    fn fail(&mut self, why: Failure, message: String, renewal_rejected: bool, attempted_audio: Option<String>, retry_at_ms: Option<u64>) -> Option<Event> {
         if std::mem::replace(&mut self.failed, true) {
             return None;
         }
-        Some(Event::Failed { order_id: self.id.clone(), at_ms: self.at_ms, why, message, renewal_rejected, attempted_audio })
+        Some(Event::Failed { order_id: self.id.clone(), at_ms: self.at_ms, why, message, renewal_rejected, attempted_audio, retry_at_ms })
     }
 
     /// `None` while the same wish still waits for its answer. The viewer's own doesn't wait for one
@@ -516,28 +516,21 @@ impl Report {
         // An unavailable seek never confirms a new clock. Report the last
         // picture and leave without invoking a connection renewal.
         if let Some((Failure::Position, message)) = &seen.failure {
-            out.extend(self.fail(Failure::Position, message.clone(), false, None));
+            out.extend(self.fail(Failure::Position, message.clone(), false, None, None));
             return out;
         }
-        if self.started && seen.unconfirmed_seek && (seen.reopen || seen.failure.is_some()) {
-            if let Some(target) = seen.at_ms {
-                self.at_ms = target;
-                if target == 0 {
-                    // Failed(0) alone cannot distinguish a reset decoder from an explicit
-                    // rewind. Buffering reports the position without changing pause intent.
-                    out.push(self.progress(now, State::Buffering));
-                }
-            }
-        }
+        // A failed range can be retried at the viewer's chosen position.
+        // No picture landed there, so Progress and Closing keep the last one shown.
+        let retry_at_ms = seen.at_ms.filter(|_| self.started && seen.unconfirmed_seek);
         // The accepted replacement could not be spliced into this reader.
-        // Luge owns the new address and reopens it at the last shown position.
+        // Reopen at the pending seek, or the last picture if there was no seek.
         if seen.reopen {
-            out.extend(self.fail(Failure::Network, "The film needs to reopen on the new connection.".into(), true, None));
+            out.extend(self.fail(Failure::Network, "The film needs to reopen on the new connection.".into(), true, None, retry_at_ms));
             return out;
         }
         if let Some((why, message)) = &seen.failure {
             let attempted = if *why == Failure::Passthrough { seen.tracks.0.clone() } else { None };
-            out.extend(self.fail(*why, message.clone(), false, attempted));
+            out.extend(self.fail(*why, message.clone(), false, attempted, retry_at_ms.filter(|_| *why == Failure::Network)));
             return out;
         }
         // Before the first picture the place is the one the order asked for.
@@ -1031,7 +1024,7 @@ impl Spool {
     /// The film can't go on without the link the web app doesn't have.
     fn no_link(&mut self, app: &mut App, message: String) {
         self.stop(app);
-        if let Some(event) = self.report.fail(Failure::Network, message.clone(), false, None) {
+        if let Some(event) = self.report.fail(Failure::Network, message.clone(), false, None, None) {
             self.emit(event);
         }
         self.sentence = Some(Sentence { text: message, last: false });
@@ -1229,7 +1222,7 @@ impl Spool {
 
     fn refuse_passthrough(&mut self, app: &mut App, order: &Order) {
         self.report = Report::new(order);
-        if let Some(event) = self.report.fail(Failure::Passthrough, "eARC passthrough unavailable.".into(), false, order.selected_audio.clone()) {
+        if let Some(event) = self.report.fail(Failure::Passthrough, "eARC passthrough unavailable.".into(), false, order.selected_audio.clone(), None) {
             self.emit(event);
         }
         self.to_pages(app);
@@ -1870,40 +1863,46 @@ mod tests {
     }
 
     #[test]
-    fn only_a_visible_unconfirmed_seek_updates_terminal_progress_once() {
+    fn unconfirmed_seek_is_only_a_retry_target_after_a_picture() {
         for reopen in [false, true] {
-            for (started, pending, position, expected) in [
-                (false, true, Some(415_123), 1_800_000),
-                (true, false, Some(0), 229_000),
-                (true, false, Some(415_123), 229_000),
-                (true, true, None, 229_000),
-                (true, true, Some(415_123), 415_123),
-                (true, true, Some(0), 0),
+            for (started, pending, position, retry) in [
+                (false, true, Some(415_123), None),
+                (true, false, Some(0), None),
+                (true, false, Some(415_123), None),
+                (true, true, None, None),
+                (true, true, Some(415_123), Some(415_123)),
+                (true, true, Some(0), Some(0)),
             ] {
+                let expected = if started { 229_000 } else { 1_800_000 };
                 let mut report = Report::new(&order());
                 if started { report.frame(0, &playing(229_000)); }
                 let failed = Seen {
                     at_ms: position, unconfirmed_seek: pending, reopen,
-                    failure: Some((Failure::Media, "source failed".into())),
+                    failure: Some((Failure::Network, "source failed".into())),
                     ..Seen::default()
                 };
                 assert_eq!(failed.unconfirmed_seek, pending);
                 let events = report.frame(1, &failed);
-                // A bare Failed(0) means unknown to the application. Explicit zero must
-                // arrive as an addressed position first, even on a failed renewal.
-                let events = if started && pending && position == Some(0) {
-                    assert!(matches!(events.first(), Some(Event::Progress { order_id, at_ms: 0,
-                        state: State::Buffering }) if order_id == &report.id));
-                    &events[1..]
-                } else { &events[..] };
-                assert!(matches!(events, [Event::Failed { at_ms, renewal_rejected, .. }]
-                    if *at_ms == expected && *renewal_rejected == reopen),
+                assert!(matches!(&events[..], [Event::Failed { at_ms, renewal_rejected, retry_at_ms, .. }]
+                    if *at_ms == expected && *retry_at_ms == retry && *renewal_rejected == reopen),
                     "started={started} seek={pending} position={position:?} reopen={reopen} saved={}", report.at_ms);
                 assert_eq!(report.at_ms, expected);
                 assert!(report.frame(2, &playing(9_000)).is_empty());
                 assert!(report.frame(3, &failed).is_empty());
                 assert_eq!(report.at_ms, expected);
             }
+        }
+    }
+
+    #[test]
+    fn terminal_errors_keep_the_picture_without_a_reconnect_target() {
+        for why in [Failure::Media, Failure::Decoder, Failure::Position, Failure::Passthrough] {
+            let mut r = Report::new(&order());
+            r.frame(0, &playing(7_000));
+            let seen = Seen { failure: Some((why, "failed".into())),
+                unconfirmed_seek: true, ..playing(99_000) };
+            assert!(matches!(&r.frame(100, &seen)[..],
+                [Event::Failed { at_ms: 7_000, retry_at_ms: None, .. }]));
         }
     }
 

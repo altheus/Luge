@@ -680,6 +680,10 @@ pub enum Event {
         at_ms: u64,
         why: Failure,
         message: String,
+        /// A Feed seek interrupted before its first picture. Retry this target,
+        /// including an explicit zero, but save only the confirmed at_ms.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at_ms: Option<u64>,
         /// A failed carrier may belong to a live switch that never reached
         /// its first picture. Retry identity only, never a track receipt.
         #[serde(default, skip_serializing_if = "Option::is_none")]

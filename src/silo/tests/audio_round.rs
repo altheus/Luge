@@ -94,7 +94,7 @@ fn decoded_retry_follows_the_remapped_caption_not_its_old_number() {
             t.event(Event::Tracks { order_id:t.order().id.clone(), audio:Some("a0".into()),
                 subtitle:(case=="live switch").then(|| "s0".into()), secondary_subtitle:None });
             t.event(Event::Failed { order_id:t.order().id.clone(), at_ms:44_000, why:Failure::Passthrough,
-                attempted_audio:Some("a0".into()), renewal_rejected:false, message:String::new() });
+                attempted_audio:Some("a0".into()), retry_at_ms: None, renewal_rejected:false, message:String::new() });
         } else { t.fails(Failure::Passthrough); }
         let offer=t.over().clone();
         assert_eq!(offer["offerLocalAudio"],"7");

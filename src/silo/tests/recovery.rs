@@ -827,7 +827,7 @@ fn fast_node_reopen_keeps_pause_audio_and_caption_identity_or_off() {
         assert_eq!(t.player.last(), Some(&Command::Pause));
         assert!(t.order().media.url.0.ends_with("main?st=2"));
         t.answer(&req, 200, plan("s1",8,"/duplicate"));
-        t.event(Event::Failed { order_id:old, at_ms:0, why:Failure::Network, attempted_audio:None, renewal_rejected:true, message:String::new() });
+        t.event(Event::Failed { order_id:old, at_ms:0, why:Failure::Network, attempted_audio:None, retry_at_ms: None, renewal_rejected:true, message:String::new() });
         assert!(t.quiet("/replan") && t.quiet("/start") && t.orders() == 2);
     }
 }
@@ -850,7 +850,7 @@ fn fast_node_origin_failure_returns_to_normal_recovery_and_never_blames_it() {
 
 fn rejected(t: &mut Trial) {
     t.event(Event::Failed { order_id:t.order().id.clone(), at_ms:0, why:Failure::Network,
-        attempted_audio:None, renewal_rejected:true, message:String::new() });
+        attempted_audio:None, retry_at_ms: None, renewal_rejected:true, message:String::new() });
 }
 
 #[test]
@@ -867,7 +867,7 @@ fn fast_node_only_the_accepted_order_can_reject_its_renewal_even_after_a_long_pa
     assert_eq!((t.orders(),t.order().start_ms), (2,45_200));
     assert_eq!(t.player.last(), Some(&Command::Pause));
     t.event(Event::Failed { order_id:old, at_ms:99_000, why:Failure::Network,
-        attempted_audio:None, renewal_rejected:true, message:String::new() });
+        attempted_audio:None, retry_at_ms: None, renewal_rejected:true, message:String::new() });
     assert!(t.quiet("/replan") && t.orders() == 2);
 }
 
@@ -1258,4 +1258,129 @@ fn sidecar_fresh_session_follows_only_a_unique_file_pin() {
             assert!(link.url.0.ends_with(&format!("/stream/s2/subtitles/0.vtt?file_id=8&external_subtitle_key={}&st=test","a".repeat(64))));
         }
     }
+}
+
+fn interrupted_seek() -> (Trial, Value) {
+    let mut t = Trial::playing("/original");
+    t.picture();
+    t.progress(7_000, State::Playing);
+    seek(&mut t, 99.0);
+    t.progress(7_000, State::Buffering);
+    let order_id = t.order().id.clone();
+    t.event(Event::Failed { order_id, at_ms: 7_000, retry_at_ms: Some(99_000), why: Failure::Network,
+        attempted_audio: None, renewal_rejected: false, message: String::new() });
+    let request = t.asked("/replan");
+    assert_eq!(request["body"]["position_seconds"], 99.0);
+    (t, request)
+}
+
+#[test]
+fn back_during_seek_reconnect_saves_the_last_picture() {
+    let (mut t, request) = interrupted_seek();
+    t.answer(&request, 0, Value::Null);
+    t.event(Event::Closing { order_id: Some(t.order().id.clone()), at_ms: 7_000, exit_app: false });
+    let stop = t.asked("/playback/s1");
+    assert_eq!(stop["body"]["position"], 7.0);
+    assert_eq!(t.over()["at"], 7.0);
+}
+
+#[test]
+fn failed_seek_retry_preserves_the_last_picture() {
+    let (mut t, request) = interrupted_seek();
+    t.answer(&request, 200, plan("s1", 8, "/continued"));
+    t.dress(1);
+    assert_eq!(t.order().start_ms, 99_000);
+    t.fails(Failure::Position);
+    assert_eq!(t.asked("/playback/s1")["body"]["position"], 7.0);
+    assert_eq!(t.over()["at"], 7.0);
+}
+
+#[test]
+fn successful_seek_retry_commits_the_first_picture() {
+    let (mut t, request) = interrupted_seek();
+    t.answer(&request, 200, plan("s1", 8, "/continued"));
+    t.dress(1);
+    assert_eq!(t.order().start_ms, 99_000);
+    let id = t.order().id.clone();
+    t.event(Event::Started { order_id: id.clone(), at_ms: 98_200, took: Default::default() });
+    t.event(Event::Closing { order_id: Some(id), at_ms: 98_450, exit_app: false });
+    assert_eq!(t.asked("/playback/s1")["body"]["position"], 98.45);
+    assert_eq!(t.over()["at"], 98.45);
+}
+
+#[test]
+fn failed_event_keeps_absent_and_zero_retry_targets_distinct() {
+    let mut failed = Event::Failed { order_id: "one".into(), at_ms: 61_250,
+        retry_at_ms: None, why: Failure::Network, attempted_audio: None,
+        renewal_rejected: false, message: String::new() };
+    for target in [None, Some(0), Some(99_000)] {
+        if let Event::Failed { retry_at_ms, .. } = &mut failed { *retry_at_ms = target; }
+        let body = serde_json::to_value(&failed).unwrap();
+        assert_eq!(body["at_ms"], 61_250);
+        assert_eq!(body.get("retry_at_ms"), target.map(Value::from).as_ref());
+        assert_eq!(serde_json::from_value::<Event>(body).unwrap(), failed);
+    }
+}
+
+#[test]
+fn a_rejected_renewal_reopens_at_the_seek_but_saves_the_confirmed_picture() {
+    let mut t = Trial::playing("https://node.test/f");
+    t.picture();
+    t.progress(45_200, State::Paused);
+    node_lost(&mut t, 45_200);
+    let req = t.asked("/replan");
+    t.answer(&req, 200, plan("s1", 8, "/main?st=2"));
+    seek(&mut t, 80.0);
+    let old = t.order().id.clone();
+    t.event(Event::Failed { order_id: old.clone(), at_ms: 45_200,
+        retry_at_ms: Some(80_000), why: Failure::Network, attempted_audio: None,
+        renewal_rejected: true, message: String::new() });
+    assert_eq!((t.orders(), t.order().start_ms), (2, 80_000));
+    assert_eq!(t.player.last(), Some(&Command::Pause));
+    t.event(Event::Started { order_id: old, at_ms: 80_000, took: Default::default() });
+    t.event(Event::Closing { order_id: Some(t.order().id.clone()), at_ms: 80_000, exit_app: false });
+    assert_eq!(t.asked("/playback/s1")["body"]["position"], 45.2);
+    assert_eq!(t.over()["at"], 45.2);
+}
+
+#[test]
+fn explicit_zero_retry_carries_intent_across_session_loss_without_saving_it() {
+    let mut t = Trial::playing("/original");
+    t.picture();
+    t.progress(61_250, State::Paused);
+    seek(&mut t, 0.0);
+    t.event(Event::Failed { order_id: t.order().id.clone(), at_ms: 61_250,
+        retry_at_ms: Some(0), why: Failure::Network, attempted_audio: None,
+        renewal_rejected: false, message: String::new() });
+    let replan = t.asked("/replan");
+    assert_eq!(replan["body"]["position_seconds"], 0.0);
+    t.answer(&replan, 404, json!({}));
+    let stop = t.asked("/playback/s1");
+    assert_eq!(stop["body"]["position"], 61.25);
+    t.answer(&stop, 404, json!({}));
+    let restart = t.asked("/start");
+    assert_eq!(restart["body"]["start_position"], 0.0);
+    t.answer(&restart, 200, plan("s2", 8, "/continued"));
+    t.dress(1);
+    assert_eq!(t.order().start_ms, 0);
+    assert_eq!(t.player.last(), Some(&Command::Pause));
+    t.event(Event::Closing { order_id: Some(t.order().id.clone()), at_ms: 0, exit_app: false });
+    assert_eq!(t.asked("/playback/s2")["body"]["position"], 61.25);
+    assert_eq!(t.over()["at"], 61.25);
+}
+
+#[test]
+fn exhausted_seek_retry_saves_only_the_last_picture() {
+    let (mut t, request) = interrupted_seek();
+    t.answer(&request, 0, Value::Null);
+    for delay in [1, 2, 4, 8, 15, 15, 15, 15, 15, 15, 15, 15] {
+        t.wait(delay * 1000);
+        let repeated = t.asked("/replan");
+        assert_eq!(repeated["body"], request["body"]);
+        t.answer(&repeated, 0, Value::Null);
+    }
+    assert_eq!(status(&t)["state"], "exhausted");
+    t.event(Event::Closing { order_id: Some(t.order().id.clone()), at_ms: 0, exit_app: false });
+    assert_eq!(t.asked("/playback/s1")["body"]["position"], 7.0);
+    assert_eq!(t.over()["at"], 7.0);
 }
