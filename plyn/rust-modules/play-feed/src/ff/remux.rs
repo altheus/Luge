@@ -447,8 +447,16 @@ impl Limit {
         true
     }
     pub(super) fn captions(start: u64) -> Self {
+        Self::look_behind(start, Duration::from_millis(700))
+    }
+
+    pub(super) fn hevc(start: u64) -> Self {
+        Self::look_behind(start, Duration::from_secs(2))
+    }
+
+    fn look_behind(start: u64, duration: Duration) -> Self {
         Self {
-            until: Instant::now() + Duration::from_millis(700),
+            until: Instant::now() + duration,
             end: start.saturating_add(24 * 1024 * 1024),
             jumps: 32,
             hit: false,

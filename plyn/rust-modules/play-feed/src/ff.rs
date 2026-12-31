@@ -4078,6 +4078,7 @@ enum FileHevcHeaders {
     #[default]
     Empty,
     Fixed { pps: u32, bytes: Vec<u8> },
+    AfterSeek(Vec<u8>),
     Changed,
 }
 
@@ -4118,9 +4119,39 @@ impl FileHevcHeaders {
 
     fn observe(&mut self, prefix: &[u8]) {
         if matches!(self, Self::Changed) { return }
-        let next = Self::read(prefix).unwrap_or(Self::Changed);
-        if matches!(self, Self::Empty) { *self = next; }
-        else if *self != next { *self = Self::Changed; }
+        self.confirm(Self::read(prefix).unwrap_or(Self::Changed));
+    }
+
+    fn confirm(&mut self, next: Self) {
+        match (&*self, &next) {
+            (Self::Empty, _) => *self = next,
+            (Self::AfterSeek(old), Self::Fixed { bytes, .. }) if old == bytes => *self = next,
+            _ if *self == next => {}
+            _ => *self = Self::Changed,
+        }
+    }
+
+    // A splice can redefine PPS 0 as another PPS 0. No pre-seek header
+    // may supply a slice until the media at the new location confirms it.
+    fn seek(&mut self) {
+        if let Self::Fixed { bytes, .. } = self {
+            *self = Self::AfterSeek(std::mem::take(bytes));
+        }
+    }
+
+    fn needs_history(&self, data: &[u8]) -> bool {
+        if !matches!(self, Self::AfterSeek(_)) { return false }
+        // The ordinary parser handles any in-band setup. Only pay for a
+        // look-behind at the first headerless random-access picture.
+        for nal in annexb_nals(data) {
+            if !single_layer_hevc(nal) { return false }
+            match nal[0] >> 1 {
+                16..=21 => return true,
+                0..=34 | 62 | 63 => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn for_irap(&self, nal: &[u8]) -> Option<&[u8]> {
@@ -4134,6 +4165,46 @@ impl FileHevcHeaders {
 
 fn single_layer_hevc(nal: &[u8]) -> bool {
     nal.len() >= 3 && nal[0] & 0x81 == 0 && nal[1] & 0xf8 == 0 && nal[1] & 7 != 0
+}
+
+/// Re-read an uninterrupted span ending at the *same* video packet. Keep
+/// the original AVPacket alive while libavformat uses a separate reference.
+/// A successful read leaves the demuxer immediately after the landing. No
+/// look-behind audio, subtitles or pictures are sent to any consumer.
+/// On failure the cursor is unusable and the caller must stop this open.
+unsafe fn hevc_history(
+    fmt: *mut AVFormatContext, vi: i32, from: i64, target: *const AVPacket,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<FileHevcHeaders> {
+    let pos = (*target).pos;
+    const CORRUPT: c_int = 2; // AV_PKT_FLAG_CORRUPT
+    if pos < 0 || (*target).flags & CORRUPT != 0 || cancelled() { return None }
+    let mut probe = av_packet_alloc();
+    if probe.is_null() { return None }
+    let found = (|| {
+        if av_seek_frame(fmt, vi, from, AVSEEK_FLAG_BACKWARD) < 0 { return None }
+        let mut headers = FileHevcHeaders::Empty;
+        let mut previous = -1;
+        let mut out = Vec::new();
+        while !cancelled() && av_read_frame(fmt, probe) >= 0 {
+            if (*probe).stream_index == vi {
+                let at = (*probe).pos;
+                let data = packet_bytes(probe);
+                if at <= previous || at > pos || (*probe).flags & CORRUPT != 0 { return None }
+                if at == pos {
+                    return (data == packet_bytes(target) && matches!(headers, FileHevcHeaders::Fixed { .. }))
+                        .then_some(headers);
+                }
+                previous = at;
+                annexb_hevc_access_unit(data, Some(&mut headers), &mut out).ok()?;
+                if headers == FileHevcHeaders::Changed { return None }
+            }
+            av_packet_unref(probe);
+        }
+        None
+    })();
+    av_packet_free(&mut probe);
+    found
 }
 
 /// HLS segments must always be independent. No earlier file or segment
@@ -4243,7 +4314,15 @@ fn file_hevc_reuses_only_a_stable_matching_set_and_never_uses_another_segments_h
     let probe = packet(&[&padded(vps), &padded(sps), &padded(pps)]);
     let mut primed = FileHevcHeaders::read(&probe).unwrap();
     assert!(primed == h);
+    primed.seek();
+    primed.seek();
+    assert!(primed.needs_history(&next));
+    assert!(!primed.needs_history(&first));
+    assert!(!primed.needs_history(&packet(&[aud, &[2, 1, 0x80]])));
+    assert!(annexb_hevc_access_unit(&next, Some(&mut primed), &mut out).is_err());
     annexb_hevc_access_unit(&first, Some(&mut primed), &mut out).unwrap();
+    assert!(primed == h);
+    assert!(!primed.needs_history(&next));
     assert!(annexb_hevc_access_unit(&next, Some(&mut primed), &mut out).unwrap().is_key());
     assert_eq!(out, expected);
     assert!(FileHevcHeaders::read(&packet(&[&[64, 1, 0, 0], sps, pps])).is_none());
@@ -4256,6 +4335,11 @@ fn file_hevc_reuses_only_a_stable_matching_set_and_never_uses_another_segments_h
     assert!(FileHevcHeaders::read(&packet(&[vps, sps, pps, &[124, 1, 0x80]])).is_none());
     let mut changed = pps.to_vec();
     changed[3] ^= 1;
+    primed.seek();
+    let other_segment = FileHevcHeaders::read(&packet(&[vps, sps, &changed])).unwrap();
+    primed.confirm(other_segment);
+    assert!(primed == FileHevcHeaders::Changed);
+    assert!(annexb_hevc_access_unit(&next, Some(&mut primed), &mut out).is_err());
     for update in [packet(&[pps]), packet(&[vps, sps, &changed, key])] {
         let mut h = FileHevcHeaders::read(&first).unwrap();
         annexb_hevc_access_unit(&update, Some(&mut h), &mut out).unwrap();
@@ -9212,8 +9296,8 @@ pub fn demux(
                     RpuOnlyScan::NONE
                 };
                 let av1_cfg = if is_av1 { parse_av1c(extradata) } else { Vec::new() };
-                // A resume may skip the only in-band headers. Use this file's
-                // probe before seeking and reject ambiguous or partial updates.
+                // This file's probe is a baseline. A seek suspends reuse
+                // until a matching in-band setup has been observed again.
                 let mut file_headers = if is_hevc && nal_input == NalInput::StartCodes {
                     FileHevcHeaders::read(extradata).unwrap_or_default()
                 } else {
@@ -9485,6 +9569,7 @@ pub fn demux(
                             break;
                         }
                         // What the feed gets from here on is this seek's, and nothing before it was.
+                        file_headers.seek();
                         crate::aq::aq_set_seek(aq_p, seek_ns);
                         crate::aq::aq_set_seek(aqa_p, seek_ns);
                         headroom.restart(aq_p);
@@ -9583,6 +9668,31 @@ pub fn demux(
                         } else if is_vp9 {
                             Keyframe::of(vp9_packet_to_frame(pkt_bytes, (*pkt).flags & AV_PKT_FLAG_KEY != 0, &mut aubuf))
                         } else if nal_input == NalInput::StartCodes && is_hevc {
+                            if file_headers.needs_history(pkt_bytes) {
+                                let limit = remux::Limit::hevc(state.body_bytes);
+                                let until = limit.until;
+                                // Prefer the start for short files. For longer
+                                // ones try a nearby setup within the same cap.
+                                let from = if (*pkt).pos <= 24 * 1024 * 1024 {
+                                    0
+                                } else {
+                                    let ns = pts_ns(pkt, vst).saturating_sub(15_000_000_000).max(0);
+                                    av_rescale_q(ns.saturating_add(origin_ns), NS_TB, stream_time_base(vst))
+                                };
+                                state.seek_limit = Some(limit);
+                                let found = hevc_history(fmt, vi, from, pkt, || {
+                                    crate::aq::aq_is_aborted(aq_p) || std::time::Instant::now() >= until
+                                });
+                                state.seek_limit = None;
+                                if crate::aq::aq_is_aborted(aq_p) || state.io_failed {
+                                    av_packet_unref(pkt);
+                                    if state.io_failed && !crate::aq::aq_is_aborted(aq_p) {
+                                        session.media().publish(DemuxEffect::IoFailed);
+                                    }
+                                    break;
+                                }
+                                file_headers.confirm(found.unwrap_or(FileHevcHeaders::Changed));
+                            }
                             match annexb_hevc_access_unit(pkt_bytes, Some(&mut file_headers), &mut aubuf) {
                                 Ok(key) => {
                                     if key.is_key() {
@@ -10930,6 +11040,11 @@ fn transport_and_surround_real_media() {
                         if file.starts_with("hlg-single") && frames > 0 && key.is_key() {
                             let mut random = vec![];
                             assert!(ts_hevc_access_unit(input, &mut random).is_err());
+                            at_seek.seek();
+                            assert!(at_seek.needs_history(input));
+                            assert!(annexb_hevc_access_unit(input, Some(&mut at_seek), &mut random).is_err());
+                            assert!(hevc_history(fmt, index, 0, pkt, || true).is_none());
+                            at_seek.confirm(hevc_history(fmt, index, 0, pkt, || false).expect("continuous setup"));
                             assert!(annexb_hevc_access_unit(input, Some(&mut at_seek), &mut random).unwrap().is_key());
                             assert_eq!(random, out);
                         }
