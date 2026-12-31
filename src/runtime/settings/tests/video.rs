@@ -603,8 +603,20 @@ fn every_passthrough_format_shows_where_its_sound_goes() {
     use crate::runtime::lossless::formats;
     let link = Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8, ac3_51: true };
     let good = Status { link, device: true, checking: false, dts_core: false };
-    let now = |status, mode| formats(status, mode, false).map(|row| row.1);
-    assert_eq!(formats(good,"dts_truehd",true)[3].1, "DTS Enabler");
+    let caps = plx_os::devcaps::Caps::assumed().with_app_lossy_as_last_resort();
+    let mut restored = caps.clone();
+    restored.audio.push_str(",dts");
+    restored.audio_channels.insert("dts".into(),6);
+    restored.dts_restored = true;
+    let now = |status, mode| formats(status, mode, &caps, false).map(|row| row.1);
+    assert_eq!(formats(good,"dts_truehd",&restored,false)[3].1, "DTS Enabler");
+    let unavailable = Status { device: false, ..good };
+    assert_eq!(formats(unavailable,"dts_truehd",&restored,false)[2].1, "DTS core · TV");
+    assert_eq!(formats(unavailable,"dts_truehd",&restored,false)[3].1, "DTS Enabler");
+    assert_eq!(formats(good,"dts_truehd",&restored,true)[3].1, "Dolby Digital 5.1");
+    let mut limited = caps.clone();
+    limited.audio_channels.insert("ac3".into(),2);
+    assert_eq!(formats(good,"auto",&limited,false)[4].1, "Stereo");
     assert_eq!(now(good,"auto"), ["LG Pass Through","Passthrough · up to 8 ch","Passthrough · up to 8 ch","Dolby Digital 5.1","Dolby Digital 5.1"]);
     assert_eq!(now(good,"dts")[1..3], ["Dolby Digital 5.1","Passthrough · up to 8 ch"]);
     assert_eq!(now(good,"off")[1..], ["Stereo";4]);
@@ -613,8 +625,13 @@ fn every_passthrough_format_shows_where_its_sound_goes() {
         let status = Status { link: Link { output, pass_through: output != Output::Speakers, ..Default::default() }, ..Default::default() };
         let expected = if output == Output::Speakers { "Stereo" } else { "Dolby Digital 5.1" };
         assert_eq!(now(status,"auto")[1..], [expected;4]);
-        assert_eq!(formats(status,"auto",true)[3].1,"DTS Enabler");
+        assert_eq!(formats(status,"auto",&restored,false)[3].1,"DTS Enabler");
+        if output != Output::Speakers {
+            let core = Status { dts_core: true, ..status };
+            assert_eq!(formats(core,"auto",&restored,false)[2].1, "DTS core · 5.1");
+            assert_eq!(formats(core,"auto",&restored,false)[3].1, "Passthrough · 5.1");
+        }
     }
-    let names = formats(good,"auto",false).map(|row| row.0).join(" ");
+    let names = formats(good,"auto",&caps,false).map(|row| row.0).join(" ");
     for name in ["Dolby Digital","DD+","DD+ Atmos","TrueHD","TrueHD Atmos","DTS-HD","DTS:X","FLAC","ALAC","PCM"] { assert!(names.contains(name),"{name}"); }
 }

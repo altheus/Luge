@@ -69,8 +69,7 @@ impl Carrier {
 
     fn route(&self, fallback: &str) -> String {
         if self.channels > 0 { return format!("Pass through up to {} channels",self.channels) }
-        let action = if self.ask { "Decoded instead" } else { fallback };
-        format!("{action} ({})",self.why)
+        format!("{fallback} ({})",self.why)
     }
 
     fn objects(&self) -> &'static str {
@@ -87,12 +86,12 @@ fn tv(caps: &Caps, code: &str, channels: i64, declared: Option<u8>) -> String {
         }
     }
     if let Some(limit) = caps.native_ceiling.get(code) {
-        return format!("TV decoding · limit {limit} ch")
+        return format!("TV handling · limit {limit} ch")
     }
     match declared {
         Some(n) if i64::from(n) >= channels => format!("TV handling · declares {n} ch"),
         Some(n) if n > 0 => format!("TV lists {n} ch · full width unconfirmed"),
-        _ => "TV decoding unconfirmed".into(),
+        _ => "TV handling unconfirmed".into(),
     }
 }
 
@@ -101,24 +100,33 @@ fn parts(caps: &Caps, table: Formats, now: Status, mode: &str, report: Option<Re
     if guarded { status.link.dts_hd = 0; }
     let hd = Carrier::new(status,mode,true,guarded);
     let mat = Carrier::new(status,mode,false,guarded);
-    let dts_native = !guarded && caps.native_audio_track("dts",6,48_000,true);
-    let stereo = caps.app_decodes_lossy_track("dts",6,48_000,true);
+    let dts_native = audio::tv_dts(caps,guarded);
+    let can_decode = caps.app_decodes_lossy_track("dts",6,48_000,true);
+    let surround = audio::surround(caps,status,mode);
+    let decoded = |forced: bool| match (status.checking, surround, forced) {
+        (true, ..) => "Checking output",
+        (_, true, _) => "Dolby Digital 5.1",
+        (_, _, true) => "Decoded instead · stereo",
+        _ => "Decode to stereo",
+    };
     let core = if dts_native && matches!(table.get(Codec::Dts),Some(1..=5)) { "TV lists fewer than 6 ch · full width unconfirmed" }
-        else if dts_native { "TV decode up to 5.1" }
-        else if stereo { "Decode to stereo" }
+        else if dts_native && caps.dts_restored { "TV · DTS Enabler can pass it on" }
+        else if dts_native { "TV handles up to 5.1" }
+        else if can_decode { decoded(false) }
         else { "Requires another track" };
     let pass_core = mode == "auto" && !guarded && !status.checking && status.dts_core;
     let extensions = if pass_core {
-        if dts_native { "Only a valid 48 kHz core can pass · otherwise TV core decode" }
-        else if stereo { "Only a valid 48 kHz core can pass · otherwise stereo" }
+        if dts_native { "Only a valid 48 kHz core can pass · otherwise TV handles DTS" }
+        else if can_decode && surround { "Only a valid 48 kHz core can pass · otherwise Dolby Digital 5.1" }
+        else if can_decode { "Only a valid 48 kHz core can pass · otherwise stereo" }
         else { "Only a valid 48 kHz core can pass · otherwise change tracks" }
-    } else if dts_native { "Use DTS core" } else { core };
+    } else if dts_native { "Use DTS core" } else if can_decode { decoded(hd.ask) } else { core };
     let core = if pass_core {
         format!("Pass through at 48 kHz · Fallback · {core}")
     } else if mode == "auto" && !guarded && !status.checking && matches!(status.link.output,Output::Optical|Output::Arc|Output::Unknown) {
         format!("Passthrough unconfirmed · {core}")
     } else { core.to_string() };
-    let truehd = if caps.app_decodes_lossy_track("truehd",8,48_000,true) { "Decode to stereo" }
+    let truehd = if caps.app_decodes_lossy_track("truehd",8,48_000,true) { decoded(mat.ask) }
         else { "Requires another track" };
     let mut groups = Vec::new();
     let mut section = |name:String,body:String| groups.push([name,body,String::new()]);
@@ -142,14 +150,17 @@ fn parts(caps: &Caps, table: Formats, now: Status, mode: &str, report: Option<Re
         .map_or_else(|| "Unavailable".to_string(),|n| format!("TV path can try up to {n} ch"));
     let aac = caps.native_ceiling.get("aac").map_or_else(|| table.get(Codec::Aac).unwrap_or(0) as u32,|n| *n);
     let aac = tv(caps,"aac",i64::from(aac.max(1)),table.get(Codec::Aac));
-    section("TV decoding up to 48 kHz".into(),format!(
+    section("TV audio up to 48 kHz".into(),format!(
         "Dolby Digital 5.1 · {}\nDolby Digital Plus 7.1 · {}\nAAC · {aac}\nOpus · {opus}",
         tv(caps,"ac3",6,table.get(Codec::Dd)),tv(caps,"eac3",8,table.get(Codec::Ddp))));
     let pcm = |code| if caps.native_audio_track(code,2,48_000,true) {
         "Luge decodes to mono or stereo"
     } else { "Unavailable on this path" };
+    let multi = if status.checking { "Checking output" }
+        else if surround { "Dolby Digital 5.1 for compatible tracks" }
+        else { "Stereo" };
     section("App decoding".into(),format!(
-        "PCM · {} (16, 24 or 32-bit integer)\nFLAC · {}\nALAC · {}\nHigher sample rates are converted to 44.1 or 48 kHz.",
+        "PCM · {} (16, 24 or 32-bit integer)\nFLAC · {}\nALAC · {}\nMultichannel · {multi}\nHigher sample rates are converted to 44.1 or 48 kHz.",
         pcm("pcm"),pcm("flac"),pcm("alac")));
     let inputs = report.map(|r| r.inputs).unwrap_or_default();
     section("What devices advertise".into(),format!(
@@ -169,7 +180,7 @@ fn parts(caps: &Caps, table: Formats, now: Status, mode: &str, report: Option<Re
         "Luge preference · {}\nLuge eARC access · {access}\nDTS Enabler · {restoration}\nFactory declarations · Unknown\nExternal overrides · Unknown{restriction}",
         preference(mode)));
     section("At Play".into(),
-        "Luge checks the output and the selected track again. Auto can choose another compatible track before stereo decoding. DTS-HD needs a 48, 96 or 192 kHz stream. Channel limits describe the signal. Speaker layout depends on your equipment.".into());
+        "Luge checks the output and the selected track again. Auto can choose another compatible track before converting sound. DTS-HD needs a 48, 96 or 192 kHz stream. Channel limits describe the signal. Speaker layout depends on your equipment.".into());
     groups
 }
 

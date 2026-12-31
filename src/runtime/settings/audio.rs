@@ -47,10 +47,12 @@ impl Editor {
     }
 
     pub(super) fn audio_rows(&self, s: &State, rows: &mut Vec<Row>) {
-        rows.push(Row::value("receiver-output", "Sound now", &audio::output(audio::status(), audio::mode(&self.ui)),
+        let status = audio::status();
+        let mode = audio::mode(&self.ui);
+        rows.push(Row::value("receiver-output", "Sound now", &audio::output(status, mode),
             Action::Audio(Choice::Refresh)));
-        rows.extend(audio::formats(audio::status(), audio::mode(&self.ui),
-            plxnative_modules::host::spool_audio_caps().dts_restored).into_iter()
+        rows.extend(audio::formats(status, mode, &plxnative_modules::host::spool_audio_caps(),
+            plx_os::tv::device::device().lm21u).into_iter()
             .map(|(name, now)| Row::fixed(name, &now)));
         if s.primary && self.ui.lossless().primary(&self.ui, &self.who) {
             rows.push(Row::value("dts-enabler", "DTS Enabler", "Homebrew Channel", Action::Audio(Choice::Guide)));
