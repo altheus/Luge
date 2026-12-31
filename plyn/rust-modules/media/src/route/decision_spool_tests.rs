@@ -1378,6 +1378,34 @@ fn local_surround_preserves_original_dolby_vision_and_respects_output() {
 }
 
 #[test]
+fn automatic_recovers_a_refused_lossless_mix_at_the_confirmed_output_width() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut output = keeper(Passthrough::Auto);
+    let mut caps = Caps::assumed();
+    caps.audio.push_str(",ac3");
+    caps.audio_channels.insert("ac3".into(), 6);
+    for (codec, profile) in [("truehd", "Atmos"), ("dts", "dts:x")] {
+        let mut film = with(codec, profile);
+        film.audio[0].channels = 8;
+        film.audio[0].atmos = codec == "truehd";
+        film.selected_audio = Some(film.audio[0].id.clone());
+        film.local_audio = true;
+        for declared in [false, true] {
+            output.sound.link.ac3_51 = declared;
+            let local = output.local_decode(&film);
+            let ps = play_on(&local, caps.clone(), &film);
+            assert!(!receiver_plan(&ps).is_passthrough());
+            assert_eq!(stream_surround(&ps), declared.then_some("ac3"), "{codec}");
+            assert_eq!(silo::audio_name(&film, cur_audio_sid(&ps)), film.selected_audio);
+            assert!(ps.src_dovi.el_present);
+            let words = quality_lost(&ps, &film, &local, true).unwrap();
+            assert!(words.contains(if declared { "Dolby Digital 5.1" } else { "stereo" }), "{words}");
+        }
+    }
+}
+
+#[test]
 fn a_refused_earc_track_keeps_confirmed_dolby_surround_without_trying_hbr_twice() {
     let _serial = plx_base::testlock::serial();
     let _room = Room::new("external_arc", READY);

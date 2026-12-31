@@ -141,6 +141,38 @@ fn copying_a_dolby_vision_base_names_the_loss_even_with_only_file_metadata() {
 }
 
 #[test]
+fn a_failed_surround_retry_keeps_the_same_picture_and_mix_for_one_stereo_attempt() {
+    for moved in [false, true] {
+        for seen in [false, true] {
+            let (mut t, _) = transferred_or_guest(moved, true);
+            let original_video = t.order().video.codec.clone();
+            let failed_sound = |t: &mut Trial| {
+                t.event(Event::Failed { order_id: t.order().id.clone(), at_ms: 0,
+                    why: Failure::Passthrough, attempted_audio: Some("a1".into()),
+                    renewal_rejected: false, retry_at_ms: None, message: String::new() });
+            };
+            if seen { t.picture(); t.progress(47_123, State::Paused); }
+            failed_sound(&mut t);
+            assert_eq!(t.orders(), 2);
+            let position = t.order().start_ms;
+            if seen { t.picture(); t.progress(position, State::Paused); }
+            failed_sound(&mut t);
+            assert_eq!(t.orders(), 3);
+            assert_eq!(t.order().selected_audio.as_deref(), Some("a1"));
+            assert_eq!(t.order().video.codec, original_video);
+            assert_eq!(t.order().delivery, spool_handoff::Delivery::File);
+            assert_eq!(t.order().start_ms, position);
+            assert_eq!(matches!(t.player.last(), Some(Command::Pause)), seen);
+            assert!(t.quiet("/replan") && t.quiet("/start") && t.quiet("/playback/kept"));
+            failed_sound(&mut t);
+            assert_eq!(t.orders(), 3);
+            assert!(t.over().get("offerLocalAudio").is_none());
+            assert!(t.quiet("/replan") && t.quiet("/start"));
+        }
+    }
+}
+
+#[test]
 fn back_while_replacing_delivery_ignores_outgoing_samples_and_late_replies() {
     for moved in [false, true] {
         let (mut t, _) = transferred_or_guest(moved, false);
