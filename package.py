@@ -59,7 +59,7 @@ def build(out, legacy, modern, work, *, icon_style=artwork.DEFAULT_STYLE,
     for name, path in icons.items():
         copy(path, name)
     copy(root / "brand/png/splash.png")
-    (app/"build.txt").write_text(f"v{version}-rc.2.1\n")
+    (app/"build.txt").write_text(f"v{version}-rc.2.2\n")
     (app/"spool-storage.json").write_text(json.dumps({"silo-webos-local-settings":json.dumps({"player.native_player":True})}))
     info = dict(id=APP_ID,version=version,vendor="altheus",type="native",main="plxnative",
         title="Luge",appDescription=CAPTION,icon="icon.png",largeIcon="largeIcon.png",
