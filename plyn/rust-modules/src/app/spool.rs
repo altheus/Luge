@@ -131,14 +131,12 @@ pub fn set_pages(pages: Box<dyn Pages>) {
 struct PagePointer {
     visible: Option<(f32, f32)>,
     anchor: Option<(f32, f32)>,
-    returned_visible: bool,
     last_back: Option<u32>,
     dismissing: bool,
 }
 
 impl PagePointer {
     fn hide(&mut self) {
-        self.returned_visible = false;
         if let Some(position) = self.visible.take() { self.anchor = Some(position); }
     }
 }
@@ -199,8 +197,7 @@ pub(super) fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool 
     }
     let Some(edge) = page_edge(&mut spool.held, sym, state) else { return false };
     let arrow = matches!(key, Key::Up | Key::Down | Key::Left { alt: false } | Key::Right { alt: false });
-    let dismiss = key == Key::Back && edge == Edge::Down && !app.ptr.cur_hidden
-        && (spool.pointer.visible.is_some() || spool.pointer.returned_visible);
+    let dismiss = key == Key::Back && edge == Edge::Down && spool.pointer.visible.is_some();
     if (arrow && edge != Edge::Up) || dismiss {
         if spool.pointer.visible.is_some() || !app.ptr.cur_hidden {
             app.platform.shell.hide_pointer();
@@ -919,10 +916,10 @@ impl Spool {
     /// The film is over and the pages are in front again, as they were left.
     fn to_pages(&mut self, app: &mut App) {
         self.stop(app);
-        self.show_pages(!app.ptr.cur_hidden);
+        self.show_pages();
     }
 
-    fn show_pages(&mut self, returned_visible: bool) {
+    fn show_pages(&mut self) {
         if self.report.started { plx_os::tv::receiver::picture_event(false); }
         self.order = None;
         self.coming = None;
@@ -930,7 +927,7 @@ impl Spool {
         self.sentence = None;
         self.report = Report::default();
         self.phase = Phase::Pages;
-        self.pointer = PagePointer { returned_visible, ..PagePointer::default() };
+        self.pointer = PagePointer::default();
         self.held = None;
         self.recovery = recovery::Overlay::default();
         self.sound.refresh();
@@ -947,7 +944,7 @@ impl Spool {
             self.close(exit_app);
         }
         if self.pages.is_some() && !exit_app {
-            return self.show_pages(!app.ptr.cur_hidden);
+            return self.show_pages();
         }
         let told = Arc::new(AtomicBool::new(self.server.is_none()));
         if let Some(server) = self.server.take() {
@@ -1730,9 +1727,7 @@ mod tests {
         app.spool.as_mut().unwrap().phase = Phase::Playing;
         assert!(!page_key(&mut app, SDLK_ESCAPE, 0, 1));
         assert!(!page_point(&mut app, 800., 400., PointerEdge::Move));
-        app.spool.as_mut().unwrap().show_pages(!app.ptr.cur_hidden);
-        back(&mut app);
-        assert!(keys.lock().unwrap().is_empty());
+        app.spool.as_mut().unwrap().show_pages();
         back(&mut app);
         assert_eq!(keys.lock().unwrap().len(), 2);
     }
@@ -2332,5 +2327,5 @@ mod tests {
 pub(in crate::app) mod rc22_help {
     use super::*;
     pub(in crate::app) fn playing(app: &mut App) { app.spool.as_mut().unwrap().phase = Phase::Playing; }
-    pub(in crate::app) fn film_over(app: &mut App) { app.spool.as_mut().unwrap().show_pages(!app.ptr.cur_hidden); }
+    pub(in crate::app) fn film_over(app: &mut App) { app.spool.as_mut().unwrap().show_pages(); }
 }

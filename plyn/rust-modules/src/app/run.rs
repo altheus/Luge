@@ -7456,14 +7456,23 @@ pub(in crate::app) mod lifecycle_regression_tests {
         assert_eq!(r.backs(&[E22::Repeat, E22::Up]), 2, "the first only hides");
     }
     #[test]
-    fn rc22_fault_first_back_after_a_film_must_hide_the_showing_pointer() {
+    fn rc22_postfilm_one_back_when_no_pointer_was_ever_seen() {
+        let _serial = plx_base::testlock::serial();
+        let mut r = Rc22::new();
+        for _ in 0..2 { r.key(A22::Ok, E22::Down); r.key(A22::Ok, E22::Up); }
+        super::super::spool::rc22_help::playing(&mut r.app);
+        super::super::spool::rc22_help::film_over(&mut r.app);
+        assert_eq!(r.backs(&[E22::Down, E22::Up]), 1);
+    }
+    #[test]
+    fn rc22_postfilm_one_back_after_lg_hid_the_pointer_in_a_film() {
         let _serial = plx_base::testlock::serial();
         let mut r = Rc22::new();
         super::super::spool::rc22_help::playing(&mut r.app);
         r.pt(PointerEdge::Move, 300, 300);
+        r.key(A22::PointerHidden, E22::Down);
         super::super::spool::rc22_help::film_over(&mut r.app);
-        assert!(!r.app.ptr.cur_hidden);
-        assert_eq!(r.backs(&[E22::Down, E22::Up]), 2, "the first only hides");
+        assert_eq!(r.backs(&[E22::Down, E22::Up]), 1);
     }
 
     /// **An idle pointer over the video is hidden through the platform's shell**, once, after more
