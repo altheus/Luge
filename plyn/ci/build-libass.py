@@ -247,7 +247,7 @@ def build_locked(host, darwin, target, prefix, work, sources):
                          (ROOT / 'ci/arm-cc.py').read_bytes() +
                          (ROOT / 'ci/check-link-evidence.py').read_bytes()).hexdigest()
     stamp = prefix / '.dependencies-key'
-    static_names = ['libass.a', 'libunibreak.a', 'libharfbuzz.a', 'libfribidi.a', 'libfreetype.a']
+    static_names = ['libass.a', 'libunibreak.a', 'libharfbuzz.a', 'libfribidi.a', 'libfreetype.a', 'libz.a']
     if not stamp.is_file() or stamp.read_text() != key or not all((prefix / 'lib' / n).is_file() for n in static_names):
         for name in ['source', 'objects']:
             shutil.rmtree(work / name, ignore_errors=True)
@@ -283,10 +283,20 @@ def build_locked(host, darwin, target, prefix, work, sources):
                 run(['make', '-j' + jobs], cwd=directory, env=env)
                 run(['make', 'install'], cwd=directory, env=env)
 
-        # HVF: we render no Apple HVF fonts, and on macOS FreeType 2.15's hvf module
-        # links against an external HVF renderer that does not exist (undefined _HVF_*).
-        cmake_build('freetype', ['-DFT_DISABLE_' + dep + '=ON'
-                               for dep in ['ZLIB', 'BZIP2', 'PNG', 'HARFBUZZ', 'BROTLI', 'HVF']])
+        # FreeType otherwise compiles the older inflate sources in src/gzip.
+        # Keep the new implementation inside the same private facade.
+        cmake_build('zlib', ['-DZLIB_BUILD_SHARED=OFF', '-DZLIB_BUILD_STATIC=ON',
+                             '-DZLIB_BUILD_TESTING=OFF', '-DZLIB_INSTALL=ON'])
+        zlib = prefix / 'lib/libz.a'
+        if not zlib.is_file() or not (prefix / 'include/zlib.h').is_file():
+            raise ValueError('missing private static zlib')
+        # HVF requires an external Apple renderer.
+        cmake_build('freetype', ['-DFT_REQUIRE_ZLIB=ON', '-DZLIB_LIBRARY=' + str(zlib),
+                                 '-DZLIB_INCLUDE_DIR=' + str(prefix / 'include')] +
+                    ['-DFT_DISABLE_' + dep + '=ON' for dep in ['BZIP2', 'PNG', 'HARFBUZZ', 'BROTLI', 'HVF']])
+        config = (prefix / 'include/freetype2/freetype/config/ftoption.h').read_text()
+        if not re.search(r'^#define\s+FT_CONFIG_OPTION_SYSTEM_ZLIB\b', config, re.M):
+            raise ValueError('FreeType did not select the supplied zlib')
         autotools_build('fribidi', [])
         cmake_build('harfbuzz', ['-DHB_HAVE_FREETYPE=ON', '-DFREETYPE_LIBRARY=' + str(prefix / 'lib/libfreetype.a'),
                                 '-DFREETYPE_INCLUDE_DIRS=' + str(prefix / 'include/freetype2'),
