@@ -78,7 +78,6 @@ impl Drift {
 pub(super) struct Player {
     pending: Option<(String, String, bool)>,
     static_seeks: u8,
-    local_load: Option<(String, i64)>,
     drift: Drift,
     // Preserve receive order only within an exact tie. A replay must
     // neither displace a newer intent nor replenish its correction budget.
@@ -173,27 +172,12 @@ impl Player {
         self.mismatch = None;
         let at = position(&s["at"]).ok_or(LOST)?;
         let paused = s["paused"] == true;
-        // Each replacement can spend two 20-second loads before falling
-        // back. Room commands must not renew this viewer's deadline.
-        if s["localRetry"] == true {
-            let order = id(&s["order"]);
-            if self.local_load.as_ref().is_none_or(|(key, _)| *key != order) {
-                self.local_load = Some((order, now));
-                self.stall = None;
-                self.stalled = false;
-            }
-            if self.local_load.as_ref().is_some_and(|(_, since)| now - since >= 45_000) {
-                return Err("The player couldn’t prepare the room position.")
-            }
-            return Ok(())
-        }
-        self.local_load = None;
         if s["ready"] != true {
             let waiting = now - *self.stall.get_or_insert(now);
             // Bound local decoder stalls only. A ready viewer can wait for
             // another member or the host for as long as the room needs.
             if c.state != "playing" && waiting > 30_000 { return Err("The player couldn’t prepare the room position.") }
-            if r["playback_state"] == "playing" && !self.stalled && waiting > 1200 {
+            if s["localRetry"] != true && r["playback_state"] == "playing" && !self.stalled && waiting > 1200 {
                 self.stalled = true;
                 link.send(json!({"type": "buffering", "session_id": session, "position_seconds": at, "is_paused": paused }))
             }
@@ -551,7 +535,7 @@ mod bookmark_stall {
     use super::*;
 
     #[test]
-    fn each_local_order_has_its_own_deadline_and_network_buffering_is_normal() {
+    fn slow_local_load_does_not_buffer_the_group_or_time_out_while_playing() {
         let (ui, play, who) = crate::runtime::play::room_fixture();
         let owner = Owner { mix:None, ui, who, play, viewer:0, visit:0, epoch:0,
             panel:Cell::new(0), run:Cell::new(Some(1)), base:Cell::new(1) };
@@ -560,21 +544,21 @@ mod bookmark_stall {
             key:"play".into(), issued:0, at:1, seconds:10.0, state:"playing".into()
         }), ..Default::default() };
         let room = json!({"selected_file_id":8,"attached_session_id":"mine","playback_state":"playing"});
-        let mut sample = json!({"session":"mine","file":8,"at":10,"ready":false,"localRetry":true,"order":"a"});
-        for (order, start) in [("a", 100), ("b", 42_100)] {
-            sample["order"] = order.into();
-            for now in [start, start + 41_000] {
-                player.drive(&owner, 1, &room, &sample, &mut link, now).unwrap();
-                assert!(!player.stalled);
-            }
+        let mut sample = json!({"session":"mine","file":8,"at":10,"ready":false,"localRetry":true});
+        for now in [100, 98_100] {
+            player.drive(&owner, 1, &room, &sample, &mut link, now).unwrap();
+            assert!(!player.stalled);
         }
-        assert_eq!(player.drive(&owner, 1, &room, &sample, &mut link, 87_101),
-            Err("The player couldn’t prepare the room position."));
         sample["localRetry"] = false.into();
-        sample["order"] = "network".into();
-        player.drive(&owner, 1, &room, &sample, &mut link, 90_000).unwrap();
-        assert!(!player.stalled);
-        player.drive(&owner, 1, &room, &sample, &mut link, 150_000).unwrap();
+        player.drive(&owner, 1, &room, &sample, &mut link, 100_000).unwrap();
         assert!(player.stalled);
+        player.command.as_mut().unwrap().state = "paused".into();
+        let mut paused = room;
+        paused["playback_state"] = "paused".into();
+        sample["localRetry"] = true.into();
+        player.stall = None;
+        player.drive(&owner, 1, &paused, &sample, &mut link, 101_000).unwrap();
+        assert_eq!(player.drive(&owner, 1, &paused, &sample, &mut link, 131_001),
+            Err("The player couldn’t prepare the room position."));
     }
 }

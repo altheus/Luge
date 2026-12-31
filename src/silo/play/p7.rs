@@ -155,7 +155,8 @@ impl Play {
         if self.active.as_ref().is_none_or(|a| a.session() != session) {
             desk.stop_session(&self.who, session, None, now);
         }
-        if !original && !self.local_only() && !self.needs_same_session() && self.local_allowed(desk) && compatible(&self.file, plan)
+        if !original && !self.local_only() && !self.needs_same_session() && self.open["recoveryUsed"] != true
+            && self.local_allowed(desk) && compatible(&self.file, plan)
             && self.open.get("localP81").is_none() && !self.started
             && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First)) {
             let selected = plan["selected_tracks"]["audio"]["index"].as_i64();
@@ -166,14 +167,27 @@ impl Play {
         false
     }
 
+    // The failed layer already had a compatible base. Never reopen that
+    // layer or pick the same sibling again, even before the first picture.
+    pub(super) fn base_after_sibling(&mut self, desk: &mut Desk, now: u64, was: Was) {
+        let sound = self.sound.and_then(|at| pick::exact_sound(&self.file, &was.file, at));
+        if self.sound.is_some() && sound.is_none() {
+            return self.leave(desk, now, Some(super::super::phone::NO_MIX))
+        }
+        self.file = was.file;
+        self.sound = sound.or(was.sound);
+        self.state = State::Buffering;
+        if !self.local_allowed(desk) { return self.leave(desk, now, Some(UNAVAILABLE)) }
+        self.offer_p81(desk, now, self.sound)
+    }
+
     fn offer_p81(&mut self, desk: &mut Desk, now: u64, sound: Option<i64>) {
-        if self.open["recoveryUsed"] == true { return self.leave(desk, now, Some(UNAVAILABLE)) }
         let mix = mix(&self.file, sound);
         if mix.is_null() && (sound.is_some() || !list(&self.file["audio_tracks"]).is_empty()) {
             return self.leave(desk, now, Some(super::super::phone::NO_MIX))
         }
-        let at = self.seconds(now);
-        let recovery_used = self.started;
+        let at = self.pending_seek.as_ref().map_or_else(|| self.seconds(now), |seek| seek.target as f64 / 1000.0);
+        let recovery_used = self.started || self.open["recoveryUsed"] == true;
         let mut offer = json!({"is":"over","n":self.who.n,"how":"back","at":at,
             "recoveryUsed":recovery_used, "offerP81":id(&self.file["file_id"]), "sound":sound,"p81Mix":mix,
             "localAudio":self.open.get("localAudio").is_some()});

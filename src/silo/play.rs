@@ -222,6 +222,8 @@ pub struct Play {
     pub extras: Value,
     pub started: bool,
     pub(super) local_retry_order: Option<String>,
+    // Only the automatic sibling of a failed full layer has this fallback.
+    base_after_copy: Option<Box<Was>>,
     // Keep the saved position across a resume or an interrupted seek.
     // The replacement order takes ownership when it shows a picture.
     unplayed_resume: Option<f64>,
@@ -350,7 +352,7 @@ impl Films {
         let seed = open.as_object_mut().and_then(|o| o.remove("upperPrefs"));
         let upper = seed.as_ref().filter(|_| retain_upper).map(crate::upper::Preferences::from_seed).unwrap_or_default();
         let mut play = Play {
-            upper, retain_upper, stereo_only: false,
+            upper, retain_upper, stereo_only: false, base_after_copy: None,
             who, way: Way { server: text(&message["server"]).into(), ..Way::default() }, open, watch: Value::Null, file: Value::Null, active: None, control: Control::default(), preview: preview::Preview::default(), order_id: name(), order: None, ordered_file: String::new(), ordered_captions: Vec::new(), paired: None, dress: Value::Null, extras: json!({}),
             started: false, local_retry_order: None, unplayed_resume: None, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
             reported: now, reporting: None, report_again: false, node: String::new(), node_renewed: None, failed_meanwhile: None, renewed: None, restarted: None, recovery: None, sign_in: false, over: false,
@@ -1203,7 +1205,8 @@ impl Play {
             Then::Withdraw(_) => self.move_to(self.place(now), now),
             Then::Node(_) => desk.log(format!("the main server answered{}", if order::media(&self.way, &active.plan, self.sign_in).monitor_node { ", with a delivery node" } else { "" })),
             Then::Switch { back, was } => {
-                if !*back && !was.automatic { self.open["choices"]["pinsVersion"] = true.into(); }
+                if was.automatic { self.base_after_copy = Some(was.clone()); }
+                else if !*back { self.open["choices"]["pinsVersion"] = true.into(); }
                 self.sound = wanted.or_else(|| active.sound());
                 self.move_to(self.place(now), now);
             }
@@ -1231,8 +1234,8 @@ impl Play {
         let Some(job) = self.job.take_if(|j| j.dressing) else { return };
         self.dress = message["dress"].clone();
         let first = job.then.opening(self.order.as_ref());
-        let still_playing = matches!(&job.then, Then::Switch { was, back: true } if !was.automatic);
-        if still_playing && self.failed_meanwhile.is_none() && self.same_captions() {
+        let back = matches!(job.then, Then::Switch { back: true, .. });
+        if back && self.failed_meanwhile.is_none() && self.same_captions() {
             // The old film never stopped: it only needs the new session's address.
             self.renew(desk);
             self.refuse(desk, "That version can't play as the original file.");
@@ -1314,6 +1317,7 @@ impl Play {
             }
             Then::Switch { was, back: false } => {
                 desk.log(format!("no other file: {why}"));
+                if was.automatic { return self.base_after_sibling(desk, now, *was) }
                 (self.file, self.sound) = (was.file.clone(), was.sound);
                 self.begin(Ask::Start, Then::Switch { was, back: true }, now)
             }
@@ -1760,6 +1764,11 @@ impl Play {
         if why == Failure::Position {
             return self.leave(desk, now, Some("Couldn’t find that position in this file."))
         }
+        if matches!(why, Failure::Media | Failure::Decoder | Failure::Player) {
+            if let Some(was) = self.base_after_copy.take() {
+                return self.base_after_sibling(desk, now, *was)
+            }
+        }
         let local = self.local_only();
         // Decoder failures have no attempted track ID. A failed layer has
         // its own signal and must never cost the viewer their soundtrack.
@@ -1935,6 +1944,7 @@ impl Play {
             else { pick::same_sound(&self.file, &file, self.sound) };
         if self.sound.is_some() && matched.is_none() { return Err(super::phone::NO_MIX) }
         self.clear_recovery(desk);
+        self.base_after_copy = None;
         // Only a viewer-initiated switch leaves the old player running.
         if automatic { self.state = State::Buffering; }
         else { self.move_to(self.place(now), now); }

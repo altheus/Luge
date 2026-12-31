@@ -21,6 +21,7 @@ fn play(t: &mut Trial, [mut open, watch]: [Value; 2], session: &str, panel: bool
         answer(t, caps, 200, json!({"installation_id":"i","features":[]}));
     }
     let ask = t.asked("/start");
+    assert_eq!(ask["body"]["file_id"], "8");
     let mut reply = plan(session, 8, "/film");
     let p = &mut reply["playback_plan"];
     p["source"]["duration_seconds"] = 6000.into();
@@ -104,7 +105,7 @@ fn retry(routes: &[&str], seen: bool, restart: bool, failed: bool) {
 #[test] fn resume_chain() { retry(&["sound","layer"], false, false, false) }
 #[test] fn restart_chain() { retry(&["sound","layer"], false, true, false) }
 
-fn copy(restore: bool, seek_during: bool, manual: bool) {
+fn copy(seek_during: bool, manual: bool) {
     for paused in [true, false] {
         for delay in [0, 2000, 30_000] {
             let mut page = crate::runtime::bookmark_page(watch(true, true), json!(0), json!({}));
@@ -116,14 +117,10 @@ fn copy(restore: bool, seek_during: bool, manual: bool) {
                 assert!(t.tell(json!({"do":"command","name":"set_quality","value":"file-7"})).is_null());
             } else { fail(&mut t, "layer"); }
             assert_eq!(stop(&mut t, "fel"), 47.123);
-            let mut ask = t.asked("/start");
-            if restore {
-                answer(&mut t, ask, 400, problem("no_playable_file"));
-                ask = t.asked("/start");
-            }
+            let ask = t.asked("/start");
             if seek_during { seek(&mut t, 82.0); }
             t.wait(delay);
-            answer(&mut t, ask, 200, plan("next", if restore { 8 } else { 7 }, "/next"));
+            answer(&mut t, ask, 200, plan("next", 7, "/next"));
             t.dress(1);
             t.wait(1);
             assert_eq!(t.orders(), 2);
@@ -138,8 +135,62 @@ fn copy(restore: bool, seek_during: bool, manual: bool) {
     }
 }
 
-#[test] fn automatic_copy() { copy(false, false, false) }
-#[test] fn automatic_return() { copy(true, false, false) }
-#[test] fn seek_during_copy() { copy(false, true, false) }
-#[test] fn seek_during_return() { copy(true, true, false) }
-#[test] fn viewer_copy() { copy(false, false, true) }
+#[test] fn automatic_copy() { copy(false, false) }
+#[test] fn seek_during_copy() { copy(true, false) }
+#[test] fn viewer_copy() { copy(false, true) }
+
+fn fallback(accepted: bool, seen: bool, paused: bool, seek_during: bool) {
+    for delay in [0, 2000, 30_000] {
+        let mut page = crate::runtime::bookmark_page(watch(true, true), json!(90), json!({}));
+        let mut t = Trial::new();
+        play(&mut t, page(&Value::Null), "fel", true);
+        let state = if paused { State::Paused } else { State::Playing };
+        if seen { t.picture(); t.progress(47_123, state); }
+        else if paused { assert!(t.tell(json!({"do":"command","name":"pause"})).is_null()); }
+        fail(&mut t, "layer");
+        let saved = if seen { 47.123 } else { 90.0 };
+        assert_eq!(stop(&mut t, "fel"), saved);
+        let ask = t.asked("/start");
+        assert_eq!(ask["body"]["file_id"], "7");
+        if seek_during { seek(&mut t, 82.0); }
+        t.wait(delay);
+        if accepted {
+            answer(&mut t, ask, 200, plan("other", 7, "/other"));
+            t.dress(1);
+            assert_eq!(t.orders(), 2);
+            if seen && !seek_during { t.picture(); t.progress(54_321, state); }
+            fail(&mut t, "decoder");
+        } else {
+            answer(&mut t, ask, 400, problem("no_playable_file"));
+        }
+        let at = if accepted && seen && !seek_during { 54.321 } else { saved };
+        assert!(t.quiet("/start"), "must not reopen the failed layer");
+        assert_eq!(t.over()["offerP81"], "8");
+        let launch = page(t.over());
+        if accepted { assert_eq!(stop(&mut t, "other"), at); }
+        play(&mut t, launch, "base", true);
+        assert!(t.order().local_p81);
+        assert_eq!(t.order().selected_audio.as_deref(), Some("a0"));
+        let target = if seek_during { 82_000 } else if !seen { 83_000 } else if accepted { 54_321 } else { 47_123 };
+        assert_eq!(t.order().start_ms, target);
+        assert_eq!(matches!(t.player.last(), Some(Command::Pause)), paused);
+        fail(&mut t, "layer");
+        assert!(t.over().get("offerP81").is_none() && !text(&t.over()["notice"]).is_empty());
+        assert_eq!(page(t.over()), [json!(at), json!(at)]);
+        assert_eq!(stop(&mut t, "base"), at);
+        assert_eq!(t.orders(), if accepted { 3 } else { 2 });
+        // Three starts consumed above (original, sibling, base). No fourth.
+        assert!(t.quiet("/start") && t.quiet("/replan"));
+    }
+}
+
+#[test] fn sibling_refused_open() { fallback(false, false, false, false) }
+#[test] fn sibling_refused_open_paused() { fallback(false, false, true, false) }
+#[test] fn sibling_refused_playing() { fallback(false, true, false, false) }
+#[test] fn sibling_refused_paused() { fallback(false, true, true, false) }
+#[test] fn sibling_refused_seek() { fallback(false, true, false, true) }
+#[test] fn sibling_failed_open() { fallback(true, false, false, false) }
+#[test] fn sibling_failed_open_paused() { fallback(true, false, true, false) }
+#[test] fn sibling_failed_playing() { fallback(true, true, false, false) }
+#[test] fn sibling_failed_paused() { fallback(true, true, true, false) }
+#[test] fn sibling_failed_before_seek_lands() { fallback(true, true, true, true) }

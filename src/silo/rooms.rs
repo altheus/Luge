@@ -6,7 +6,7 @@ impl Play {
 
     pub(super) fn room_sample(&self, now: u64) -> Value {
         json!({"control":self.control.room_id(), "file": id(&self.file["file_id"]), "session": self.active.as_ref().map(|a|a.session()),
-            "order": self.order_id, "localRetry": !self.started && self.local_retry_order.as_ref() == Some(&self.order_id),
+            "localRetry": !self.started && self.local_retry_order.as_ref() == Some(&self.order_id),
             "duration": self.file["duration"], "at": self.seconds(now), "paused": self.sampled_pause(), "ready": self.started && !self.unsettled() && !self.finished() })
     }
 
