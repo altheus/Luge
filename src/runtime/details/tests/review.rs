@@ -1500,19 +1500,20 @@ fn version_menu_keeps_identical_copies_selectable_with_profile_library_names() {
         let libraries = Shared::default();
         libraries.finish(Ok(json!([{"id":7,"name":"Remux"},{"id":8,"name":"4K"}])));
         pages.ui.library(&who).unwrap().bind_libraries(libraries);
-        let request = film_visit(&mut f, &pages, None);
-        if episode {
-            pages.record("film", "m").unwrap().borrow_mut().film.detail =
-                json!({"Id":"m","Type":"Episode","SeriesId":"series","Name":"Title"});
-        }
-        let watch = json!({"content_id":"m","versions":[
+        let (request, page, id, options, start) = if episode {
+            series(&mut f, &pages, false, true);
+            (focus_four(&mut f, &pages), "s", "e4", "seriesOptions", "playEpisode")
+        } else {
+            (film_visit(&mut f, &pages, None), "m", "m", "options", "play")
+        };
+        let watch = json!({"content_id":id,"versions":[
             {"file_id":41,"library_id":7,"resolution":"2160p","hdr":true,"bitrate":25500},
             {"file_id":42,"library_id":"8","resolution":"2160p","hdr":true,"bitrate":25500}
         ]});
         let auto = playback::select_playback_version(&watch, &json!({}), 2160).unwrap()["file_id"].clone();
         assert_eq!(auto, 41);
         reply(&mut f, request, watch);
-        pages.action("options", &[json!("m")]);
+        pages.action(options, &[json!(page)]);
         let panel = last_page(&pages, "panel");
         let matches: Vec<_> = list(&panel["lines"]).iter().enumerate()
             .filter(|(_, row)| row["label"] == "4K · HDR").collect();
@@ -1521,12 +1522,14 @@ fn version_menu_keeps_identical_copies_selectable_with_profile_library_names() {
             assert_eq!(row["value"], "25.5 Mbps");
             assert_eq!(row["under"], name);
         }
-        assert_eq!(pages.film("m").unwrap().choices, json!({}));
         pages.ui.choose(pages.ui.current_panel(), matches[1].0);
         pages.ui.close();
-        pages.action("play", &[json!("m"), json!(false)]);
+        pages.action(start, &[json!(id), json!(false)]);
         f.tasks.drain();
-        let (_, _, choices) = play(&pages);
+        let (item, _, choices, delivered) = ready(&pages);
+        assert_eq!(item["Id"], id);
+        assert_eq!(playback::select_playback_version(&delivered, &choices, 2160).unwrap()["file_id"], 42);
+        assert_eq!(playback::select_playback_version(&delivered, &json!({}), 2160).unwrap()["file_id"], 41);
         assert_eq!(choices["fileId"], 42);
         assert_eq!(choices["pinsVersion"], true);
     }
