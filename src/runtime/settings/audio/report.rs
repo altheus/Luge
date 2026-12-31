@@ -478,6 +478,66 @@ mod tests {
     }
 
     #[test]
+    fn plain_dts_names_the_tv_handoff_without_claiming_the_receiver_decodes_it() {
+        let mut caps=Caps::assumed().with_app_lossy_as_last_resort();
+        caps.audio.push_str(",dts");
+        caps.audio_channels.insert("dts".into(),6);
+        caps.dts_restored=true;
+        assert!(caps.native_audio_track("dts",6,48_000,true));
+        for mode in ["auto","dts","dts_truehd"] {
+            for s in [known(),Status{device:false,..known()}] {
+                let rows=parts(&caps,Formats::default(),s,mode,None,false);
+                let core=rows[1][1].lines().find(|line| line.starts_with("DTS core · ")).unwrap();
+                assert!(core.contains("TV") && core.contains("DTS Enabler"),"{core}");
+                assert!(!core.contains("decode") && !core.contains("Pass through"),"{core}");
+                let guarded=parts(&caps,Formats::default(),s,mode,None,true);
+                assert!(!guarded[1][1].contains("DTS Enabler"));
+                assert!(guarded.iter().any(|r| r[1].contains("DTS on this TV uses app decoding")));
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_hd_route_never_claims_that_plain_dts_must_be_decoded() {
+        let s=known();
+        let limit=Status{link:Link{dts_hd:0,..s.link},..s};
+        for mode in ["dts","dts_truehd"] {
+            assert!(!audio::reason(limit,mode).contains("DTS plays decoded"));
+        }
+    }
+
+    #[test]
+    fn receiver_and_app_details_follow_the_available_surround_output() {
+        let s=known();
+        let caps=Caps::assumed().with_app_lossy_as_last_resort();
+        assert!(caps.native_audio_track("ac3",6,48_000,false));
+        for output in [Output::Earc, Output::Arc, Output::Optical] {
+            let link=Link { output, dts_hd:0, true_hd:0, ac3_51:true, pass_through:true };
+            let current=Status { link, device:false, ..s };
+            for mode in ["auto","dts","dts_truehd"] {
+                let rows=parts(&caps,Formats::default(),current,mode,None,false);
+                for name in ["DTS core","DTS-HD MA","TrueHD","DTS-HD HR"] {
+                    let line=rows[1][1].lines().find(|line| line.starts_with(name)).unwrap();
+                    assert!(line.contains("Dolby Digital 5.1") && !line.contains("stereo"),"{line}");
+                }
+                assert!(rows[4][1].contains("Multichannel") && rows[4][1].contains("Dolby Digital 5.1"));
+            }
+            for (now,mode) in [(current,"off"),(Status{checking:true,..current},"auto"),
+                (Status{link:Link{pass_through:false,..link},..current},"auto")] {
+                let rows=parts(&caps,Formats::default(),now,mode,None,false);
+                for row in [1,4] { assert!(!rows[row][1].contains("Dolby Digital 5.1")); }
+            }
+            let mut narrow=caps.clone();
+            narrow.native_ceiling.insert("ac3".into(),2);
+            narrow.audio_channels.insert("ac3".into(),2);
+            assert!(!narrow.native_audio_track("ac3",6,48_000,false));
+            let rows=parts(&narrow,Formats::default(),current,"auto",None,false);
+            for row in [1,4] { assert!(!rows[row][1].contains("Dolby Digital 5.1")); }
+        }
+        assert!(details(s,"auto",None).contains("Multichannel · Stereo"));
+    }
+
+    #[test]
     fn plain_dts_in_either_always_mode_plays_decoded_without_a_question() {
         for mode in ["dts","dts_truehd"] {
             for s in [known(),Status::default()] {
