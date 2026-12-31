@@ -139,6 +139,38 @@ fn script_rest_waits_from_typing_until_replacement_results_arrive() {
 }
 
 #[test]
+fn profile_language_changes_search_controls_but_never_results_or_selection_ids() {
+    let mut tv = Tv::new();
+    let ui = &tv.app.ui;
+    ui.load_resolution(&ui.session().unwrap());
+    tv.f.tasks.drain();
+    let (id, work) = tv.f.fetch();
+    assert!(matches!(work, Work::Fetch {method:"GET", url,..} if url.ends_with("&keys=ui.app_language")));
+    tv.f.answer(id,200,json!({"items":[{"key":"ui.app_language","value":"de-DE"}]}));
+    tv.show("grid","search");
+    let people = search(&mut tv,"People",true);
+    tv.answer("/catalog?",json!({"items":[{"content_id":"p","title":"People","type":"movie"}]}));
+    tv.f.reply(people,json!({"ok":[{"id":"a","name":"Titles"}]}));
+    let titles = tv.last("grid");
+    assert_eq!(titles["title"],"Suche");
+    assert_eq!(titles["tabs"][0][0]["label"],"Titel  1");
+    assert_eq!(titles["tabs"][0][1]["label"],"Personen  1");
+    assert_eq!(titles["tabs"][0][1]["what"],"people");
+    assert_eq!(titles["cards"][0]["title"],"People");
+    tv.act("gridTab",&[json!("people")]);
+    let rows = tv.last("grid");
+    assert_eq!(rows["note"],"Personen");
+    assert_eq!(rows["cards"][0]["title"],"Titles");
+    assert_eq!(rows["cards"][0]["open"],json!(["grid","person:a"]));
+    let next = search(&mut tv,"Absent",false);
+    tv.answer("/catalog?",json!({"items":[]}));
+    tv.f.reply(next,json!({"ok":[]}));
+    let none = tv.last("grid");
+    assert_eq!(none["empty"],json!(["Keine Ergebnisse","Versuche es mit einem anderen Suchbegriff"]));
+    assert_eq!(none["query"],"Absent");
+}
+
+#[test]
 fn global_search_shows_distinct_ids_before_people_and_preserves_people_ids() {
     let mut tv = Tv::new();
     tv.show("grid","search");
