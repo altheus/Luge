@@ -4,7 +4,6 @@ pub(crate) use crate::core::SETTINGS as LOCAL_SETTINGS_STORAGE;
 use crate::store::Store;
 use serde_json::{json, Map, Value};
 
-#[cfg(test)]
 const DIRECT: &str = "player.direct_play";
 const AUDIO: &str = "player.force_audio_passthrough";
 // Not player.force_dv_profile7: that retired key may still hold an old choice.
@@ -42,7 +41,6 @@ pub(crate) fn update_local<'a>(store: &mut Store, changes: impl IntoIterator<Ite
     }
 }
 
-#[cfg(test)]
 pub(crate) fn local_direct_play(store: &Store) -> &'static str {
     let values = local_values(store);
     match values[DIRECT].as_str() {
