@@ -3193,7 +3193,7 @@ impl RbspBits<'_> {
 
 /// The same SPS prefix identifies its VPS and the PPS's parent for a
 /// continuous transport stream. Keep the bit cursor for VUI parsing.
-fn hevc_sps_ids(r: &mut RbspBits<'_>) -> Option<(u32, u32)> {
+fn hevc_sps_ids(r: &mut RbspBits<'_>) -> Option<(u32, u32, usize)> {
     let vps = r.u(4)?; // sps_video_parameter_set_id
     let max_sub_layers_minus1 = r.u(3)? as usize;
     r.skip(1)?; // sps_temporal_id_nesting_flag
@@ -3209,7 +3209,7 @@ fn hevc_sps_ids(r: &mut RbspBits<'_>) -> Option<(u32, u32)> {
     for &(profile, level) in sub.iter().take(max_sub_layers_minus1) {
         r.skip(if profile { 88 } else { 0 } + if level { 8 } else { 0 })?;
     }
-    Some((vps, r.ue()?))
+    Some((vps, r.ue()?, max_sub_layers_minus1))
 }
 
 /// The VUI `transfer_characteristics` of an HEVC SPS NAL (header included), or `None` for any other
@@ -3222,7 +3222,7 @@ fn hevc_sps_transfer(nal: &[u8]) -> Option<c_int> {
     }
     let rbsp = sei_rbsp(&nal[2..]);
     let r = &mut RbspBits { b: &rbsp, pos: 0 };
-    hevc_sps_ids(r)?;
+    let (_, _, max_sub_layers_minus1) = hevc_sps_ids(r)?;
     if r.ue()? == 3 {
         r.skip(1)?; // separate_colour_plane_flag
     }
@@ -4096,7 +4096,7 @@ impl FileHevcHeaders {
         }
         let [Some(vps), Some(sps), Some(pps)] = sets else { return None };
         let s = sei_rbsp(&sps[2..]);
-        let (vps_id, sps_id) = hevc_sps_ids(&mut RbspBits { b: &s, pos: 0 })?;
+        let (vps_id, sps_id, _) = hevc_sps_ids(&mut RbspBits { b: &s, pos: 0 })?;
         let p = sei_rbsp(&pps[2..]);
         let mut bits = RbspBits { b: &p, pos: 0 };
         let pps_id = bits.ue()?;
