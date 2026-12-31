@@ -354,6 +354,12 @@ impl Films {
             started: false, unplayed_resume: None, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
             reported: now, reporting: None, report_again: false, node: String::new(), node_renewed: None, failed_meanwhile: None, renewed: None, restarted: None, recovery: None, sign_in: false, over: false,
         };
+        // A same-film automatic relaunch can start paused even before the
+        // replacement has a picture. Ordinary starts never inherit Pause.
+        if message["retryPaused"] == true && (message["localAudio"].is_string()
+            || message["localP81"].is_string() || message["convert"] == true) {
+            play.pause_request = Some(true);
+        }
         if let Some(selected) = retry {
             play.pick = selected;
         } else if message.get("captionFrom").is_some() {
@@ -1422,6 +1428,12 @@ impl Play {
             subtitle: self.subtitle, saved: false,
         });
         if let Some(seek) = self.pending_seek.take() {
+            // A seek during a replan changes where the replacement should
+            // start. Back, failure and pre-roll still belong to the last
+            // picture until the new order reports Started.
+            if self.confirmed_pause.is_some() {
+                self.unplayed_resume.get_or_insert(self.at_ms as f64 / 1000.);
+            }
             next.order.start_ms = seek.target.min(next.order.duration_ms.unwrap_or(u64::MAX));
             self.move_to(next.order.start_ms, now);
         }
@@ -1770,7 +1782,7 @@ impl Play {
             let mut offer = json!({"is":"over","n":self.who.n,"how":"back","at":at,
                 "recoveryUsed":self.started, "offerLocalAudio":file,"sound":sound,"audioMix":mix,
                 "localP81":self.open.get("localP81").is_some()});
-            self.retry_captions(desk, &mut offer);
+            self.retry_state(desk, &mut offer);
             self.finish(desk, now, Player::Stops);
             desk.page(offer);
             return
@@ -1806,7 +1818,7 @@ impl Play {
             if let Some(job) = &mut self.job { if let Then::Renew = job.then { job.then = Then::Again } return }
             return self.ask_again(Then::Again, now);
         }
-        if matches!(why, Failure::Media | Failure::Decoder)
+        if matches!(why, Failure::Media | Failure::Decoder | Failure::Player)
             && (!self.started || !self.busy() && !self.switching() && !self.in_room()
                 && self.ordered_file == id(&self.file["file_id"]) && !self.converting()) {
             return self.offer(desk, now, false)
@@ -1910,7 +1922,10 @@ impl Play {
 
     fn converting(&self) -> bool { yes(&self.open["convert"]) }
 
-    fn retry_captions(&self, desk: &mut Desk, offer: &mut Value) {
+    fn retry_state(&self, desk: &mut Desk, offer: &mut Value) {
+        if self.pause_request.unwrap_or_else(|| self.sampled_pause()) {
+            offer["retryPaused"] = true.into();
+        }
         let file = id(&self.file["file_id"]);
         match &self.pick {
             Pick::Selected { file: original, track } if original == &file => {
@@ -1969,7 +1984,7 @@ impl Play {
         let at = self.seconds(now);
         let mut offer = json!({"is":"over","n":self.who.n,"how":if self.in_room() { "local" } else if pick::is_4k(&self.file) { "back" } else { "cannot" },"at":at,
             "autoConvert":true,"offerConversion":id(&self.file["file_id"])});
-        self.retry_captions(desk, &mut offer);
+        self.retry_state(desk, &mut offer);
         if self.explicit_audio || (self.started || self.auto_mix()) && sound.is_some() {
             let identity = p7::mix(&self.file, sound);
             if identity.is_null() { return self.leave(desk,now,Some(super::phone::NO_MIX)) }

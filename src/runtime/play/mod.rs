@@ -70,6 +70,7 @@ impl Run {
 #[derive(Default)]
 struct Launch {
     recovery_used: bool,
+    retry_paused: bool,
     shuffle: Option<super::details::shuffle::Shuffle>,
     room: Option<u64>,
     convert: bool,
@@ -224,6 +225,7 @@ impl Play {
             if let Some(from) = caption { message["captionFrom"] = from.into(); }
         }
         if launch.recovery_used { message["recoveryUsed"] = true.into(); }
+        if launch.retry_paused { message["retryPaused"] = true.into(); }
         if let Some((file, mix)) = launch.local_p81 {
             message["localP81"] = file.into();
             message["p81Mix"] = mix;

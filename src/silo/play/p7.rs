@@ -178,7 +178,7 @@ impl Play {
         let mut offer = json!({"is":"over","n":self.who.n,"how":"back","at":at,
             "recoveryUsed":recovery_used, "offerP81":id(&self.file["file_id"]), "sound":sound,"p81Mix":mix,
             "localAudio":self.open.get("localAudio").is_some()});
-        self.retry_captions(desk, &mut offer);
+        self.retry_state(desk, &mut offer);
         self.finish(desk, now, Player::Stops);
         desk.page(offer);
     }

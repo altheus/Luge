@@ -188,17 +188,18 @@ impl Play {
             }
             let local_audio = audio.map(|file| (file.to_owned(), message["audioMix"].clone(), caption))
                 .or_else(|| local.filter(|_| message["localAudio"] == true).map(|file| (file.to_owned(), message["p81Mix"].clone(), None)));
-            // These keep the original file, so play on. The player names anything
-            // lost (route::quality_lost). Only a server conversion asks first.
+            // Carry Pause only on this run's automatic retry. The player
+            // reports any quality loss on the replacement route.
+            let retry_paused = message["retryPaused"] == true;
             if local.or(audio).is_some() {
                 if viewer != self.ui.viewer() || self.ui.client().check(&who).is_err() { return }
-                self.open(who, item, start, choices, Launch { recovery_used: message["recoveryUsed"] == true, local_p81, local_audio, retry_caption: caption, shuffle, ..Launch::default() });
+                self.open(who, item, start, choices, Launch { recovery_used: message["recoveryUsed"] == true, retry_paused, local_p81, local_audio, retry_caption: caption, shuffle, ..Launch::default() });
                 return
             }
             if message["autoConvert"] == true {
                 if self.count.get() != n || self.active.get().is_some() || viewer != self.ui.viewer()
                     || self.ui.client().check(&who).is_err() { return }
-                self.open(who, item, start, choices, Launch { recovery_used: true, convert: true, conversion_mix, retry_caption: caption, shuffle, ..Launch::default() });
+                self.open(who, item, start, choices, Launch { recovery_used: true, retry_paused, convert: true, conversion_mix, retry_caption: caption, shuffle, ..Launch::default() });
                 return
             }
             let (title, body, accept) = (
