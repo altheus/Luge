@@ -613,7 +613,7 @@ fn episode_menus_open_the_parent_show() {
         }
         let panel = tv.last("panel");
         let choices = list(&panel["lines"]);
-        let index = choices.iter().position(|line| line["label"] == "Go to Show").unwrap();
+        let index = choices.iter().position(|line| line["label"] == "Go to Series").unwrap();
         assert_eq!(choices[index]["more"], true);
         if stale {
             let revision = tv.app.ui.current_panel();
@@ -648,7 +648,7 @@ fn show_links_need_an_episode_and_respect_the_viewer() {
         let panel = tv.last("panel");
         let choices = list(&panel["lines"]);
         assert!(choices.iter().all(|l| l["label"] != "Watch Together" && l["label"] != "Remove from Continue Watching"));
-        let index = choices.iter().position(|l| l["label"] == "Go to Show").unwrap();
+        let index = choices.iter().position(|l| l["label"] == "Go to Series").unwrap();
         if guest { page.who.end_loan(); }
         tv.choose(index);
         if guest { assert!(tv.pages("go").is_empty()); }

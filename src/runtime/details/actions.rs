@@ -278,7 +278,7 @@ impl Page {
             }
         }
         if let Some(id) = titles::parent_show(item) {
-            lines.push(json!({"label":lang.caption(K::LugeGoToShow, "Go to Show"),"more":true}));
+            lines.push(json!({"label":lang.caption(K::DetailGoToSeries, "Go to Series"),"more":true}));
             actions.push(Action::GoToShow(id.into()));
         }
         if let Some(tag) = &title.translation {

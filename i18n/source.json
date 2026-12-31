@@ -357,6 +357,7 @@
     "settings.subtitles.color.yellow",
     "settings.subtitles.position.top",
     "settings.subtitles.position.lowerThird",
-    "settings.subtitles.position.bottom"
+    "settings.subtitles.position.bottom",
+    "detail.goToSeries"
   ]
 }

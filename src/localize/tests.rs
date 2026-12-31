@@ -72,9 +72,9 @@ fn every_shipped_locale_has_working_rules_and_templates() {
     for &(tag, rtl) in &LANGUAGES {
         let language = Language::lookup(tag).unwrap();
         assert_eq!(language.tag(), tag);
-        let show = language.caption(Key::LugeGoToShow, "Go to Show");
+        let show = language.caption(Key::DetailGoToSeries, "Go to Series");
         assert!(!show.trim().is_empty());
-        assert_eq!(show == "Go to Show", tag == "en", "{tag}");
+        assert_eq!(show == "Go to Series", tag == "en", "{tag}");
         assert_eq!(language.rtl(), rtl);
         assert_eq!(language.sign_in("Pod {server}").matches("Pod {server}").count(), 1);
         assert!(language.season(42).contains("42"));

@@ -270,7 +270,8 @@
     "settings.subtitles.color.yellow": "Yellow",
     "settings.subtitles.position.top": "Top",
     "settings.subtitles.position.lowerThird": "Lower Third",
-    "settings.subtitles.position.bottom": "Bottom"
+    "settings.subtitles.position.bottom": "Bottom",
+    "detail.goToSeries": "Go to Series"
   },
   "es": {
     "nav.home": "Inicio",
@@ -543,7 +544,8 @@
     "settings.subtitles.color.yellow": "Amarillo",
     "settings.subtitles.position.top": "Arriba",
     "settings.subtitles.position.lowerThird": "Tercio inferior",
-    "settings.subtitles.position.bottom": "Abajo"
+    "settings.subtitles.position.bottom": "Abajo",
+    "detail.goToSeries": "Ir a la serie"
   },
   "de": {
     "nav.home": "Startseite",
@@ -816,7 +818,8 @@
     "settings.subtitles.color.yellow": "Gelb",
     "settings.subtitles.position.top": "Oben",
     "settings.subtitles.position.lowerThird": "Unteres Drittel",
-    "settings.subtitles.position.bottom": "Unten"
+    "settings.subtitles.position.bottom": "Unten",
+    "detail.goToSeries": "Zur Serie"
   },
   "fr": {
     "nav.home": "Accueil",
@@ -1089,7 +1092,8 @@
     "settings.subtitles.color.yellow": "Jaune",
     "settings.subtitles.position.top": "En haut",
     "settings.subtitles.position.lowerThird": "Tiers inférieur",
-    "settings.subtitles.position.bottom": "En bas"
+    "settings.subtitles.position.bottom": "En bas",
+    "detail.goToSeries": "Aller à la série"
   },
   "pt-BR": {
     "nav.home": "Início",
@@ -1362,7 +1366,8 @@
     "settings.subtitles.color.yellow": "Amarelo",
     "settings.subtitles.position.top": "Superior",
     "settings.subtitles.position.lowerThird": "Terço inferior",
-    "settings.subtitles.position.bottom": "Inferior"
+    "settings.subtitles.position.bottom": "Inferior",
+    "detail.goToSeries": "Ir para a série"
   },
   "nl": {
     "nav.home": "Home",
@@ -1635,7 +1640,8 @@
     "settings.subtitles.color.yellow": "Geel",
     "settings.subtitles.position.top": "Bovenaan",
     "settings.subtitles.position.lowerThird": "Onderste derde",
-    "settings.subtitles.position.bottom": "Onderaan"
+    "settings.subtitles.position.bottom": "Onderaan",
+    "detail.goToSeries": "Naar serie"
   },
   "it": {
     "nav.home": "Home",
@@ -1908,7 +1914,8 @@
     "settings.subtitles.color.yellow": "Giallo",
     "settings.subtitles.position.top": "In alto",
     "settings.subtitles.position.lowerThird": "Terzo inferiore",
-    "settings.subtitles.position.bottom": "In basso"
+    "settings.subtitles.position.bottom": "In basso",
+    "detail.goToSeries": "Vai alla serie"
   },
   "pl": {
     "nav.home": "Główna",
@@ -2181,7 +2188,8 @@
     "settings.subtitles.color.yellow": "Żółty",
     "settings.subtitles.position.top": "Góra",
     "settings.subtitles.position.lowerThird": "Dolna jedna trzecia",
-    "settings.subtitles.position.bottom": "Dół"
+    "settings.subtitles.position.bottom": "Dół",
+    "detail.goToSeries": "Przejdź do serialu"
   },
   "tr": {
     "nav.home": "Ana sayfa",
@@ -2454,7 +2462,8 @@
     "settings.subtitles.color.yellow": "Sarı",
     "settings.subtitles.position.top": "Üst",
     "settings.subtitles.position.lowerThird": "Alt üçte bir",
-    "settings.subtitles.position.bottom": "Alt"
+    "settings.subtitles.position.bottom": "Alt",
+    "detail.goToSeries": "Diziye git"
   },
   "sv": {
     "nav.home": "Hem",
@@ -2727,7 +2736,8 @@
     "settings.subtitles.color.yellow": "Gul",
     "settings.subtitles.position.top": "Överst",
     "settings.subtitles.position.lowerThird": "Nedre tredjedelen",
-    "settings.subtitles.position.bottom": "Nederst"
+    "settings.subtitles.position.bottom": "Nederst",
+    "detail.goToSeries": "Gå till serien"
   },
   "da": {
     "nav.home": "Hjem",
@@ -3000,7 +3010,8 @@
     "settings.subtitles.color.yellow": "Gul",
     "settings.subtitles.position.top": "Øverst",
     "settings.subtitles.position.lowerThird": "Nederste tredjedel",
-    "settings.subtitles.position.bottom": "Nederst"
+    "settings.subtitles.position.bottom": "Nederst",
+    "detail.goToSeries": "Gå til serie"
   },
   "nb": {
     "nav.home": "Hjem",
@@ -3273,7 +3284,8 @@
     "settings.subtitles.color.yellow": "Gul",
     "settings.subtitles.position.top": "Øverst",
     "settings.subtitles.position.lowerThird": "Nedre tredjedel",
-    "settings.subtitles.position.bottom": "Nederst"
+    "settings.subtitles.position.bottom": "Nederst",
+    "detail.goToSeries": "Gå til serien"
   },
   "fi": {
     "nav.home": "Etusivu",
@@ -3546,7 +3558,8 @@
     "settings.subtitles.color.yellow": "Keltainen",
     "settings.subtitles.position.top": "Ylhäällä",
     "settings.subtitles.position.lowerThird": "Alakolmannes",
-    "settings.subtitles.position.bottom": "Alhaalla"
+    "settings.subtitles.position.bottom": "Alhaalla",
+    "detail.goToSeries": "Siirry sarjaan"
   },
   "cs": {
     "nav.home": "Domů",
@@ -3819,7 +3832,8 @@
     "settings.subtitles.color.yellow": "Žlutá",
     "settings.subtitles.position.top": "Nahoře",
     "settings.subtitles.position.lowerThird": "Spodní třetina",
-    "settings.subtitles.position.bottom": "Dole"
+    "settings.subtitles.position.bottom": "Dole",
+    "detail.goToSeries": "Přejít na seriál"
   },
   "hr": {
     "nav.home": "Početna",
@@ -4092,7 +4106,8 @@
     "settings.subtitles.color.yellow": "Žuta",
     "settings.subtitles.position.top": "Vrh",
     "settings.subtitles.position.lowerThird": "Donja trećina",
-    "settings.subtitles.position.bottom": "Dno"
+    "settings.subtitles.position.bottom": "Dno",
+    "detail.goToSeries": "Idi na seriju"
   },
   "ru": {
     "nav.home": "Главная",
@@ -4365,7 +4380,8 @@
     "settings.subtitles.color.yellow": "Жёлтый",
     "settings.subtitles.position.top": "Вверху",
     "settings.subtitles.position.lowerThird": "Нижняя треть",
-    "settings.subtitles.position.bottom": "Внизу"
+    "settings.subtitles.position.bottom": "Внизу",
+    "detail.goToSeries": "Перейти к сериалу"
   },
   "uk": {
     "nav.home": "Головна",
@@ -4638,7 +4654,8 @@
     "settings.subtitles.color.yellow": "Жовтий",
     "settings.subtitles.position.top": "Згори",
     "settings.subtitles.position.lowerThird": "Нижня третина",
-    "settings.subtitles.position.bottom": "Знизу"
+    "settings.subtitles.position.bottom": "Знизу",
+    "detail.goToSeries": "Перейти до серіалу"
   },
   "ja": {
     "nav.home": "ホーム",
@@ -4911,7 +4928,8 @@
     "settings.subtitles.color.yellow": "イエロー",
     "settings.subtitles.position.top": "上",
     "settings.subtitles.position.lowerThird": "下3分の1",
-    "settings.subtitles.position.bottom": "下"
+    "settings.subtitles.position.bottom": "下",
+    "detail.goToSeries": "シリーズへ移動"
   },
   "ko": {
     "nav.home": "홈",
@@ -5184,7 +5202,8 @@
     "settings.subtitles.color.yellow": "노란색",
     "settings.subtitles.position.top": "상단",
     "settings.subtitles.position.lowerThird": "하단 3분의 1",
-    "settings.subtitles.position.bottom": "하단"
+    "settings.subtitles.position.bottom": "하단",
+    "detail.goToSeries": "시리즈로 이동"
   },
   "zh-Hans": {
     "nav.home": "首页",
@@ -5457,7 +5476,8 @@
     "settings.subtitles.color.yellow": "黄色",
     "settings.subtitles.position.top": "顶部",
     "settings.subtitles.position.lowerThird": "下三分之一",
-    "settings.subtitles.position.bottom": "底部"
+    "settings.subtitles.position.bottom": "底部",
+    "detail.goToSeries": "前往剧集"
   },
   "zh-Hant": {
     "nav.home": "首頁",
@@ -5730,7 +5750,8 @@
     "settings.subtitles.color.yellow": "黃色",
     "settings.subtitles.position.top": "頂部",
     "settings.subtitles.position.lowerThird": "下方三分之一",
-    "settings.subtitles.position.bottom": "底部"
+    "settings.subtitles.position.bottom": "底部",
+    "detail.goToSeries": "前往影集"
   },
   "ar": {
     "nav.home": "الرئيسية",
@@ -6003,7 +6024,8 @@
     "settings.subtitles.color.yellow": "أصفر",
     "settings.subtitles.position.top": "الأعلى",
     "settings.subtitles.position.lowerThird": "الثلث السفلي",
-    "settings.subtitles.position.bottom": "الأسفل"
+    "settings.subtitles.position.bottom": "الأسفل",
+    "detail.goToSeries": "الانتقال إلى المسلسل"
   },
   "hu": {
     "nav.home": "Kezdőlap",
@@ -6276,7 +6298,8 @@
     "settings.subtitles.color.yellow": "Sárga",
     "settings.subtitles.position.top": "Fent",
     "settings.subtitles.position.lowerThird": "Alsó harmad",
-    "settings.subtitles.position.bottom": "Lent"
+    "settings.subtitles.position.bottom": "Lent",
+    "detail.goToSeries": "Ugrás a sorozathoz"
   },
   "ro": {
     "nav.home": "Acasă",
@@ -6549,7 +6572,8 @@
     "settings.subtitles.color.yellow": "Galben",
     "settings.subtitles.position.top": "Sus",
     "settings.subtitles.position.lowerThird": "Treimea inferioară",
-    "settings.subtitles.position.bottom": "Jos"
+    "settings.subtitles.position.bottom": "Jos",
+    "detail.goToSeries": "Accesați serialul"
   },
   "sk": {
     "nav.home": "Domov",
@@ -6822,7 +6846,8 @@
     "settings.subtitles.color.yellow": "Žltá",
     "settings.subtitles.position.top": "Hore",
     "settings.subtitles.position.lowerThird": "Dolná tretina",
-    "settings.subtitles.position.bottom": "Dole"
+    "settings.subtitles.position.bottom": "Dole",
+    "detail.goToSeries": "Prejsť na seriál"
   },
   "sl": {
     "nav.home": "Domov",
@@ -7095,7 +7120,8 @@
     "settings.subtitles.color.yellow": "Rumena",
     "settings.subtitles.position.top": "Zgoraj",
     "settings.subtitles.position.lowerThird": "Spodnja tretjina",
-    "settings.subtitles.position.bottom": "Spodaj"
+    "settings.subtitles.position.bottom": "Spodaj",
+    "detail.goToSeries": "Pojdi na serijo"
   },
   "bg": {
     "nav.home": "Начало",
@@ -7368,7 +7394,8 @@
     "settings.subtitles.color.yellow": "Жълт",
     "settings.subtitles.position.top": "Горе",
     "settings.subtitles.position.lowerThird": "Долна трета",
-    "settings.subtitles.position.bottom": "Долу"
+    "settings.subtitles.position.bottom": "Долу",
+    "detail.goToSeries": "Към сериала"
   },
   "el": {
     "nav.home": "Αρχική",
@@ -7641,7 +7668,8 @@
     "settings.subtitles.color.yellow": "Κίτρινο",
     "settings.subtitles.position.top": "Πάνω",
     "settings.subtitles.position.lowerThird": "Κάτω τρίτο",
-    "settings.subtitles.position.bottom": "Κάτω"
+    "settings.subtitles.position.bottom": "Κάτω",
+    "detail.goToSeries": "Μετάβαση στη σειρά"
   },
   "ca": {
     "nav.home": "Inici",
@@ -7914,7 +7942,8 @@
     "settings.subtitles.color.yellow": "Groc",
     "settings.subtitles.position.top": "A dalt",
     "settings.subtitles.position.lowerThird": "Terç inferior",
-    "settings.subtitles.position.bottom": "A baix"
+    "settings.subtitles.position.bottom": "A baix",
+    "detail.goToSeries": "Ves a la sèrie"
   },
   "lt": {
     "nav.home": "Pagrindinis",
@@ -8187,7 +8216,8 @@
     "settings.subtitles.color.yellow": "Geltona",
     "settings.subtitles.position.top": "Viršuje",
     "settings.subtitles.position.lowerThird": "Apatiniame trečdalyje",
-    "settings.subtitles.position.bottom": "Apačioje"
+    "settings.subtitles.position.bottom": "Apačioje",
+    "detail.goToSeries": "Eiti į serialą"
   },
   "lv": {
     "nav.home": "Sākums",
@@ -8460,7 +8490,8 @@
     "settings.subtitles.color.yellow": "Dzeltena",
     "settings.subtitles.position.top": "Augšā",
     "settings.subtitles.position.lowerThird": "Apakšējā trešdaļā",
-    "settings.subtitles.position.bottom": "Apakšā"
+    "settings.subtitles.position.bottom": "Apakšā",
+    "detail.goToSeries": "Atvērt seriālu"
   },
   "et": {
     "nav.home": "Avaleht",
@@ -8733,7 +8764,8 @@
     "settings.subtitles.color.yellow": "Kollane",
     "settings.subtitles.position.top": "Üleval",
     "settings.subtitles.position.lowerThird": "Alumine kolmandik",
-    "settings.subtitles.position.bottom": "All"
+    "settings.subtitles.position.bottom": "All",
+    "detail.goToSeries": "Mine sarja juurde"
   },
   "vi": {
     "nav.home": "Trang chủ",
@@ -9006,7 +9038,8 @@
     "settings.subtitles.color.yellow": "Vàng",
     "settings.subtitles.position.top": "Trên cùng",
     "settings.subtitles.position.lowerThird": "Một phần ba dưới",
-    "settings.subtitles.position.bottom": "Dưới cùng"
+    "settings.subtitles.position.bottom": "Dưới cùng",
+    "detail.goToSeries": "Đi tới phim bộ"
   },
   "pt-PT": {
     "nav.home": "Início",
@@ -9279,7 +9312,8 @@
     "settings.subtitles.color.yellow": "Amarelo",
     "settings.subtitles.position.top": "Superior",
     "settings.subtitles.position.lowerThird": "Terço inferior",
-    "settings.subtitles.position.bottom": "Inferior"
+    "settings.subtitles.position.bottom": "Inferior",
+    "detail.goToSeries": "Ir para a série"
   },
   "id": {
     "nav.home": "Beranda",
@@ -9552,7 +9586,8 @@
     "settings.subtitles.color.yellow": "Kuning",
     "settings.subtitles.position.top": "Atas",
     "settings.subtitles.position.lowerThird": "Sepertiga bawah",
-    "settings.subtitles.position.bottom": "Bawah"
+    "settings.subtitles.position.bottom": "Bawah",
+    "detail.goToSeries": "Buka serial"
   },
   "ms": {
     "nav.home": "Laman Utama",
@@ -9825,7 +9860,8 @@
     "settings.subtitles.color.yellow": "Kuning",
     "settings.subtitles.position.top": "Atas",
     "settings.subtitles.position.lowerThird": "Satu pertiga bawah",
-    "settings.subtitles.position.bottom": "Bawah"
+    "settings.subtitles.position.bottom": "Bawah",
+    "detail.goToSeries": "Pergi ke siri"
   },
   "he": {
     "nav.home": "דף הבית",
@@ -10098,7 +10134,8 @@
     "settings.subtitles.color.yellow": "צהוב",
     "settings.subtitles.position.top": "למעלה",
     "settings.subtitles.position.lowerThird": "שליש תחתון",
-    "settings.subtitles.position.bottom": "למטה"
+    "settings.subtitles.position.bottom": "למטה",
+    "detail.goToSeries": "מעבר לסדרה"
   },
   "hi": {
     "nav.home": "होम",
@@ -10371,7 +10408,8 @@
     "settings.subtitles.color.yellow": "पीला",
     "settings.subtitles.position.top": "ऊपर",
     "settings.subtitles.position.lowerThird": "निचला तिहाई हिस्सा",
-    "settings.subtitles.position.bottom": "नीचे"
+    "settings.subtitles.position.bottom": "नीचे",
+    "detail.goToSeries": "सीरीज़ पर जाएँ"
   },
   "th": {
     "nav.home": "หน้าแรก",
@@ -10644,6 +10682,7 @@
     "settings.subtitles.color.yellow": "สีเหลือง",
     "settings.subtitles.position.top": "ด้านบน",
     "settings.subtitles.position.lowerThird": "หนึ่งในสามด้านล่าง",
-    "settings.subtitles.position.bottom": "ด้านล่าง"
+    "settings.subtitles.position.bottom": "ด้านล่าง",
+    "detail.goToSeries": "ไปที่ซีรีส์"
   }
 }

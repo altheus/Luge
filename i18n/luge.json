@@ -15,8 +15,7 @@
     "luge.backPlayback": "Return to the main playback controls.",
     "luge.whileWatching": "While Watching",
     "luge.afterSkipBack": "Show After Skipping Back",
-    "luge.multichannel": "Multichannel",
-    "luge.goToShow": "Go to Show"
+    "luge.multichannel": "Multichannel"
   },
   "es": {
     "luge.newCode": "Nuevo código",
@@ -34,8 +33,7 @@
     "luge.backPlayback": "Volver a los controles de reproducción.",
     "luge.whileWatching": "Durante la reproducción",
     "luge.afterSkipBack": "Mostrar al retroceder",
-    "luge.multichannel": "Multicanal",
-    "luge.goToShow": "Ir a la serie"
+    "luge.multichannel": "Multicanal"
   },
   "de": {
     "luge.newCode": "Neuer Code",
@@ -53,8 +51,7 @@
     "luge.backPlayback": "Zurück zu den Wiedergabeeinstellungen.",
     "luge.whileWatching": "Bei der Wiedergabe",
     "luge.afterSkipBack": "Nach dem Zurückspringen einblenden",
-    "luge.multichannel": "Mehrkanal",
-    "luge.goToShow": "Zur Serie"
+    "luge.multichannel": "Mehrkanal"
   },
   "fr": {
     "luge.newCode": "Nouveau code",
@@ -72,8 +69,7 @@
     "luge.backPlayback": "Revenir aux commandes de lecture.",
     "luge.whileWatching": "Pendant la lecture",
     "luge.afterSkipBack": "Afficher après un retour en arrière",
-    "luge.multichannel": "Multicanal",
-    "luge.goToShow": "Aller à la série"
+    "luge.multichannel": "Multicanal"
   },
   "pt-BR": {
     "luge.newCode": "Novo código",
@@ -91,8 +87,7 @@
     "luge.backPlayback": "Voltar aos controles de reprodução.",
     "luge.whileWatching": "Durante a reprodução",
     "luge.afterSkipBack": "Mostrar após retroceder",
-    "luge.multichannel": "Multicanal",
-    "luge.goToShow": "Ir para a série"
+    "luge.multichannel": "Multicanal"
   },
   "nl": {
     "luge.newCode": "Nieuwe code",
@@ -110,8 +105,7 @@
     "luge.backPlayback": "Terug naar de afspeelinstellingen.",
     "luge.whileWatching": "Tijdens het afspelen",
     "luge.afterSkipBack": "Tonen na terugspoelen",
-    "luge.multichannel": "Meerkanaals",
-    "luge.goToShow": "Naar serie"
+    "luge.multichannel": "Meerkanaals"
   },
   "it": {
     "luge.newCode": "Nuovo codice",
@@ -129,8 +123,7 @@
     "luge.backPlayback": "Torna ai controlli di riproduzione.",
     "luge.whileWatching": "Durante la riproduzione",
     "luge.afterSkipBack": "Mostra dopo un salto indietro",
-    "luge.multichannel": "Multicanale",
-    "luge.goToShow": "Vai alla serie"
+    "luge.multichannel": "Multicanale"
   },
   "pl": {
     "luge.newCode": "Nowy kod",
@@ -148,8 +141,7 @@
     "luge.backPlayback": "Wróć do ustawień odtwarzania.",
     "luge.whileWatching": "Podczas odtwarzania",
     "luge.afterSkipBack": "Pokaż po cofnięciu",
-    "luge.multichannel": "Wielokanałowy",
-    "luge.goToShow": "Przejdź do serialu"
+    "luge.multichannel": "Wielokanałowy"
   },
   "tr": {
     "luge.newCode": "Yeni kod",
@@ -167,8 +159,7 @@
     "luge.backPlayback": "Oynatma denetimlerine dön.",
     "luge.whileWatching": "Oynatma sırasında",
     "luge.afterSkipBack": "Geri atladıktan sonra göster",
-    "luge.multichannel": "Çok kanallı",
-    "luge.goToShow": "Diziye git"
+    "luge.multichannel": "Çok kanallı"
   },
   "sv": {
     "luge.newCode": "Ny kod",
@@ -186,8 +177,7 @@
     "luge.backPlayback": "Tillbaka till uppspelningskontrollerna.",
     "luge.whileWatching": "Under uppspelning",
     "luge.afterSkipBack": "Visa efter hopp bakåt",
-    "luge.multichannel": "Flerkanalsljud",
-    "luge.goToShow": "Gå till serien"
+    "luge.multichannel": "Flerkanalsljud"
   },
   "da": {
     "luge.newCode": "Ny kode",
@@ -205,8 +195,7 @@
     "luge.backPlayback": "Tilbage til afspilningsindstillingerne.",
     "luge.whileWatching": "Under afspilning",
     "luge.afterSkipBack": "Vis efter hop tilbage",
-    "luge.multichannel": "Flerkanalslyd",
-    "luge.goToShow": "Gå til serien"
+    "luge.multichannel": "Flerkanalslyd"
   },
   "nb": {
     "luge.newCode": "Ny kode",
@@ -224,8 +213,7 @@
     "luge.backPlayback": "Tilbake til avspillingskontrollene.",
     "luge.whileWatching": "Under avspilling",
     "luge.afterSkipBack": "Vis etter hopp tilbake",
-    "luge.multichannel": "Flerkanalslyd",
-    "luge.goToShow": "Gå til serien"
+    "luge.multichannel": "Flerkanalslyd"
   },
   "fi": {
     "luge.newCode": "Uusi koodi",
@@ -243,8 +231,7 @@
     "luge.backPlayback": "Palaa toiston säätimiin.",
     "luge.whileWatching": "Toiston aikana",
     "luge.afterSkipBack": "Näytä taaksepäin hypättäessä",
-    "luge.multichannel": "Monikanavainen",
-    "luge.goToShow": "Siirry sarjaan"
+    "luge.multichannel": "Monikanavainen"
   },
   "cs": {
     "luge.newCode": "Nový kód",
@@ -262,8 +249,7 @@
     "luge.backPlayback": "Zpět k ovládání přehrávání.",
     "luge.whileWatching": "Při přehrávání",
     "luge.afterSkipBack": "Zobrazit po skoku zpět",
-    "luge.multichannel": "Vícekanálový zvuk",
-    "luge.goToShow": "Přejít na seriál"
+    "luge.multichannel": "Vícekanálový zvuk"
   },
   "hr": {
     "luge.newCode": "Novi kod",
@@ -281,8 +267,7 @@
     "luge.backPlayback": "Povratak na kontrole reprodukcije.",
     "luge.whileWatching": "Tijekom reprodukcije",
     "luge.afterSkipBack": "Prikaži nakon skoka unatrag",
-    "luge.multichannel": "Višekanalni zvuk",
-    "luge.goToShow": "Idi na seriju"
+    "luge.multichannel": "Višekanalni zvuk"
   },
   "ru": {
     "luge.newCode": "Новый код",
@@ -300,8 +285,7 @@
     "luge.backPlayback": "Вернуться к настройкам воспроизведения.",
     "luge.whileWatching": "При просмотре",
     "luge.afterSkipBack": "Показывать после перемотки назад",
-    "luge.multichannel": "Многоканальный звук",
-    "luge.goToShow": "Перейти к сериалу"
+    "luge.multichannel": "Многоканальный звук"
   },
   "uk": {
     "luge.newCode": "Новий код",
@@ -319,8 +303,7 @@
     "luge.backPlayback": "Повернутися до налаштувань відтворення.",
     "luge.whileWatching": "Під час перегляду",
     "luge.afterSkipBack": "Показувати після переходу назад",
-    "luge.multichannel": "Багатоканальний звук",
-    "luge.goToShow": "Перейти до серіалу"
+    "luge.multichannel": "Багатоканальний звук"
   },
   "ja": {
     "luge.newCode": "新しいコード",
@@ -338,8 +321,7 @@
     "luge.backPlayback": "再生設定に戻ります。",
     "luge.whileWatching": "視聴中",
     "luge.afterSkipBack": "巻き戻した後に表示",
-    "luge.multichannel": "マルチチャンネル",
-    "luge.goToShow": "シリーズを開く"
+    "luge.multichannel": "マルチチャンネル"
   },
   "ko": {
     "luge.newCode": "새 코드",
@@ -357,8 +339,7 @@
     "luge.backPlayback": "재생 설정으로 돌아갑니다.",
     "luge.whileWatching": "시청 중",
     "luge.afterSkipBack": "뒤로 건너뛴 후 표시",
-    "luge.multichannel": "다채널",
-    "luge.goToShow": "시리즈로 이동"
+    "luge.multichannel": "다채널"
   },
   "zh-Hans": {
     "luge.newCode": "新验证码",
@@ -376,8 +357,7 @@
     "luge.backPlayback": "返回播放设置。",
     "luge.whileWatching": "观看时",
     "luge.afterSkipBack": "快退后显示",
-    "luge.multichannel": "多声道",
-    "luge.goToShow": "前往剧集详情"
+    "luge.multichannel": "多声道"
   },
   "zh-Hant": {
     "luge.newCode": "新驗證碼",
@@ -395,8 +375,7 @@
     "luge.backPlayback": "返回播放設定。",
     "luge.whileWatching": "觀看時",
     "luge.afterSkipBack": "倒轉後顯示",
-    "luge.multichannel": "多聲道",
-    "luge.goToShow": "前往影集頁面"
+    "luge.multichannel": "多聲道"
   },
   "ar": {
     "luge.newCode": "رمز جديد",
@@ -414,8 +393,7 @@
     "luge.backPlayback": "العودة إلى عناصر التحكم في التشغيل.",
     "luge.whileWatching": "أثناء المشاهدة",
     "luge.afterSkipBack": "إظهار الترجمة بعد الرجوع للخلف",
-    "luge.multichannel": "متعدد القنوات",
-    "luge.goToShow": "الانتقال إلى المسلسل"
+    "luge.multichannel": "متعدد القنوات"
   },
   "hu": {
     "luge.newCode": "Új kód",
@@ -433,8 +411,7 @@
     "luge.backPlayback": "Vissza a lejátszás vezérlőihez.",
     "luge.whileWatching": "Lejátszás közben",
     "luge.afterSkipBack": "Megjelenítés visszaugrás után",
-    "luge.multichannel": "Többcsatornás",
-    "luge.goToShow": "Ugrás a sorozathoz"
+    "luge.multichannel": "Többcsatornás"
   },
   "ro": {
     "luge.newCode": "Cod nou",
@@ -452,8 +429,7 @@
     "luge.backPlayback": "Înapoi la comenzile de redare.",
     "luge.whileWatching": "În timpul redării",
     "luge.afterSkipBack": "Afișează după saltul înapoi",
-    "luge.multichannel": "Multicanal",
-    "luge.goToShow": "Mergi la serial"
+    "luge.multichannel": "Multicanal"
   },
   "sk": {
     "luge.newCode": "Nový kód",
@@ -471,8 +447,7 @@
     "luge.backPlayback": "Späť na ovládanie prehrávania.",
     "luge.whileWatching": "Počas prehrávania",
     "luge.afterSkipBack": "Zobraziť po skoku späť",
-    "luge.multichannel": "Viackanálový zvuk",
-    "luge.goToShow": "Prejsť na seriál"
+    "luge.multichannel": "Viackanálový zvuk"
   },
   "sl": {
     "luge.newCode": "Nova koda",
@@ -490,8 +465,7 @@
     "luge.backPlayback": "Nazaj na nastavitve predvajanja.",
     "luge.whileWatching": "Med predvajanjem",
     "luge.afterSkipBack": "Pokaži po skoku nazaj",
-    "luge.multichannel": "Večkanalni zvok",
-    "luge.goToShow": "Pojdi na serijo"
+    "luge.multichannel": "Večkanalni zvok"
   },
   "bg": {
     "luge.newCode": "Нов код",
@@ -509,8 +483,7 @@
     "luge.backPlayback": "Назад към управлението на възпроизвеждането.",
     "luge.whileWatching": "По време на гледане",
     "luge.afterSkipBack": "Показване след връщане назад",
-    "luge.multichannel": "Многоканален звук",
-    "luge.goToShow": "Към сериала"
+    "luge.multichannel": "Многоканален звук"
   },
   "el": {
     "luge.newCode": "Νέος κωδικός",
@@ -528,8 +501,7 @@
     "luge.backPlayback": "Επιστροφή στα στοιχεία ελέγχου αναπαραγωγής.",
     "luge.whileWatching": "Κατά την προβολή",
     "luge.afterSkipBack": "Εμφάνιση μετά από μετάβαση προς τα πίσω",
-    "luge.multichannel": "Πολυκάναλος ήχος",
-    "luge.goToShow": "Μετάβαση στη σειρά"
+    "luge.multichannel": "Πολυκάναλος ήχος"
   },
   "ca": {
     "luge.newCode": "Codi nou",
@@ -547,8 +519,7 @@
     "luge.backPlayback": "Torna als controls de reproducció.",
     "luge.whileWatching": "Durant la reproducció",
     "luge.afterSkipBack": "Mostra en fer un salt enrere",
-    "luge.multichannel": "Multicanal",
-    "luge.goToShow": "Ves a la sèrie"
+    "luge.multichannel": "Multicanal"
   },
   "lt": {
     "luge.newCode": "Naujas kodas",
@@ -566,8 +537,7 @@
     "luge.backPlayback": "Grįžti į atkūrimo valdiklius.",
     "luge.whileWatching": "Peržiūros metu",
     "luge.afterSkipBack": "Rodyti peršokus atgal",
-    "luge.multichannel": "Daugiakanalis garsas",
-    "luge.goToShow": "Eiti į serialą"
+    "luge.multichannel": "Daugiakanalis garsas"
   },
   "lv": {
     "luge.newCode": "Jauns kods",
@@ -585,8 +555,7 @@
     "luge.backPlayback": "Atgriezties pie atskaņošanas vadīklām.",
     "luge.whileWatching": "Skatīšanās laikā",
     "luge.afterSkipBack": "Rādīt pēc pārlēkšanas atpakaļ",
-    "luge.multichannel": "Daudzkanālu skaņa",
-    "luge.goToShow": "Doties uz seriālu"
+    "luge.multichannel": "Daudzkanālu skaņa"
   },
   "et": {
     "luge.newCode": "Uus kood",
@@ -604,8 +573,7 @@
     "luge.backPlayback": "Tagasi taasesituse juhtelementide juurde.",
     "luge.whileWatching": "Vaatamise ajal",
     "luge.afterSkipBack": "Näita pärast tagasi hüppamist",
-    "luge.multichannel": "Mitmekanaliline heli",
-    "luge.goToShow": "Ava sari"
+    "luge.multichannel": "Mitmekanaliline heli"
   },
   "vi": {
     "luge.newCode": "Mã mới",
@@ -623,8 +591,7 @@
     "luge.backPlayback": "Quay lại phần điều khiển phát.",
     "luge.whileWatching": "Trong khi xem",
     "luge.afterSkipBack": "Hiển thị sau khi tua lùi",
-    "luge.multichannel": "Đa kênh",
-    "luge.goToShow": "Đến trang phim bộ"
+    "luge.multichannel": "Đa kênh"
   },
   "pt-PT": {
     "luge.newCode": "Novo código",
@@ -642,8 +609,7 @@
     "luge.backPlayback": "Voltar aos controlos de reprodução.",
     "luge.whileWatching": "Durante a reprodução",
     "luge.afterSkipBack": "Mostrar depois de recuar",
-    "luge.multichannel": "Multicanal",
-    "luge.goToShow": "Ir para a série"
+    "luge.multichannel": "Multicanal"
   },
   "id": {
     "luge.newCode": "Kode baru",
@@ -661,8 +627,7 @@
     "luge.backPlayback": "Kembali ke kontrol pemutaran.",
     "luge.whileWatching": "Saat menonton",
     "luge.afterSkipBack": "Tampilkan setelah melompat mundur",
-    "luge.multichannel": "Multisaluran",
-    "luge.goToShow": "Buka serial"
+    "luge.multichannel": "Multisaluran"
   },
   "ms": {
     "luge.newCode": "Kod baharu",
@@ -680,8 +645,7 @@
     "luge.backPlayback": "Kembali ke kawalan main balik.",
     "luge.whileWatching": "Semasa menonton",
     "luge.afterSkipBack": "Tunjukkan selepas melangkau ke belakang",
-    "luge.multichannel": "Berbilang saluran",
-    "luge.goToShow": "Pergi ke siri"
+    "luge.multichannel": "Berbilang saluran"
   },
   "he": {
     "luge.newCode": "קוד חדש",
@@ -699,8 +663,7 @@
     "luge.backPlayback": "חזרה לפקדי ההפעלה.",
     "luge.whileWatching": "בזמן הצפייה",
     "luge.afterSkipBack": "הצגה אחרי דילוג לאחור",
-    "luge.multichannel": "רב־ערוצי",
-    "luge.goToShow": "מעבר לסדרה"
+    "luge.multichannel": "רב־ערוצי"
   },
   "hi": {
     "luge.newCode": "नया कोड",
@@ -718,8 +681,7 @@
     "luge.backPlayback": "प्लेबैक नियंत्रणों पर वापस जाएँ।",
     "luge.whileWatching": "देखते समय",
     "luge.afterSkipBack": "पीछे जाने के बाद दिखाएँ",
-    "luge.multichannel": "मल्टीचैनल",
-    "luge.goToShow": "सीरीज़ पर जाएँ"
+    "luge.multichannel": "मल्टीचैनल"
   },
   "th": {
     "luge.newCode": "รหัสใหม่",
@@ -737,7 +699,6 @@
     "luge.backPlayback": "กลับไปที่ส่วนควบคุมการเล่น",
     "luge.whileWatching": "ขณะรับชม",
     "luge.afterSkipBack": "แสดงหลังจากข้ามย้อนกลับ",
-    "luge.multichannel": "หลายช่องสัญญาณ",
-    "luge.goToShow": "ไปที่ซีรีส์"
+    "luge.multichannel": "หลายช่องสัญญาณ"
   }
 }

@@ -84,7 +84,7 @@ impl Browse {
             actions.push(Choice::Together);
         }
         if let Some(id) = titles::parent_show(item) {
-            lines.push(json!({"label":lang.caption(K::LugeGoToShow, "Go to Show"),"more":true}));
+            lines.push(json!({"label":lang.caption(K::DetailGoToSeries, "Go to Series"),"more":true}));
             actions.push(Choice::GoToShow(id.into()));
         }
         let (this,p,item) = (self.clone(),p.clone(),item.clone());
