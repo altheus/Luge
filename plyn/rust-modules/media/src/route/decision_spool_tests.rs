@@ -1378,6 +1378,43 @@ fn local_surround_preserves_original_dolby_vision_and_respects_output() {
 }
 
 #[test]
+fn a_refused_earc_track_keeps_confirmed_dolby_surround_without_trying_hbr_twice() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut output = keeper(Passthrough::DtsTrueHd);
+    let mut caps = Caps::assumed();
+    caps.audio.push_str(",ac3");
+    caps.audio_channels.insert("ac3".into(), 6);
+    for (codec, profile) in [("truehd", "Atmos"), ("dts", "dts:x"), ("pcm_s24le", "")] {
+        for declared in [true, false] {
+            output.sound.link.ac3_51 = declared;
+            let mut film = with(codec, profile);
+            film.audio[0].channels = 8;
+            film.audio[0].atmos = codec == "truehd";
+            film.selected_audio = Some(film.audio[0].id.clone());
+            film.start_ms = 87_123;
+            film.local_audio = true;
+            assert_eq!(output.audio_start(&film, 0), AudioStart::Ready);
+            let local = SoundKeeper::default();
+            let ps = play_on(&local, caps.clone(), &film);
+            assert!(!receiver_plan(&ps).is_passthrough());
+            assert_eq!(silo::audio_name(&film, cur_audio_sid(&ps)), film.selected_audio);
+            assert!(ps.src_dovi.profile == 7 && ps.src_dovi.el_present);
+            // A failed PCM encoder is already the 5.1 attempt. Never repeat it.
+            if declared && codec != "pcm_s24le" {
+                assert_eq!(stream_surround(&ps), Some("ac3"), "{codec}");
+                let words = quality_lost(&ps, &film, &local, true).unwrap();
+                assert!(words.contains("Dolby Digital 5.1") && words.contains("7.1"), "{words}");
+                assert!(words.contains(if codec == "truehd" { "without Atmos" } else { "without DTS:X" }));
+            } else {
+                assert_eq!(stream_surround(&ps), None);
+                assert!(matches!(stream_pcm(&ps), Some(Ok(_))));
+            }
+        }
+    }
+}
+
+#[test]
 fn surround_load_is_selected_per_mix_and_only_at_normal_speed() {
     use crate::player::test_support::capture_session_open;
     use plx_playback_contract::packet_sink::RouteAudioKind;
