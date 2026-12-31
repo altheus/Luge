@@ -131,11 +131,14 @@ pub fn set_pages(pages: Box<dyn Pages>) {
 struct PagePointer {
     visible: Option<(f32, f32)>,
     anchor: Option<(f32, f32)>,
+    returned_visible: bool,
+    last_back: Option<u32>,
     dismissing: bool,
 }
 
 impl PagePointer {
     fn hide(&mut self) {
+        self.returned_visible = false;
         if let Some(position) = self.visible.take() { self.anchor = Some(position); }
     }
 }
@@ -179,14 +182,25 @@ pub(super) fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool 
     if let Some(launch) = spool.launch.as_mut().filter(|_| state & 0xff == 1 && key != Key::PointerHidden) {
         launch.skip();
     }
-    if key == Key::Back && spool.pointer.dismissing {
-        // A new physical press can arrive without a release from the driver.
-        spool.pointer.dismissing = state & 0x1ff == 0x101;
-        if state & 0x1ff != 1 { return true }
+    if key == Key::Back {
+        // LG starts repeating after about 500 ms, then every 50 ms (appkit/held_key).
+        // Allow the same 700 ms restart gap as the player, renewed by each repeat.
+        let now = super::clock::now();
+        let pointer = &mut spool.pointer;
+        let expired = pointer.last_back.is_some_and(|last|
+            now.wrapping_sub(last) > plx_appkit::player_hud::SCRUB_REPEAT_RESTART_MS);
+        pointer.last_back = (state & 0xff == 1).then_some(now);
+        if expired && spool.held == Some(sym) { spool.held = None; }
+        if pointer.dismissing {
+            if state & 0x1ff == 0x101 && !expired { return true }
+            pointer.dismissing = false;
+            if state & 0xff != 1 { return true }
+        }
     }
     let Some(edge) = page_edge(&mut spool.held, sym, state) else { return false };
     let arrow = matches!(key, Key::Up | Key::Down | Key::Left { alt: false } | Key::Right { alt: false });
-    let dismiss = key == Key::Back && edge == Edge::Down && spool.pointer.visible.is_some();
+    let dismiss = key == Key::Back && edge == Edge::Down && !app.ptr.cur_hidden
+        && (spool.pointer.visible.is_some() || spool.pointer.returned_visible);
     if (arrow && edge != Edge::Up) || dismiss {
         if spool.pointer.visible.is_some() || !app.ptr.cur_hidden {
             app.platform.shell.hide_pointer();
@@ -905,10 +919,10 @@ impl Spool {
     /// The film is over and the pages are in front again, as they were left.
     fn to_pages(&mut self, app: &mut App) {
         self.stop(app);
-        self.show_pages();
+        self.show_pages(!app.ptr.cur_hidden);
     }
 
-    fn show_pages(&mut self) {
+    fn show_pages(&mut self, returned_visible: bool) {
         if self.report.started { plx_os::tv::receiver::picture_event(false); }
         self.order = None;
         self.coming = None;
@@ -916,7 +930,7 @@ impl Spool {
         self.sentence = None;
         self.report = Report::default();
         self.phase = Phase::Pages;
-        self.pointer = PagePointer::default();
+        self.pointer = PagePointer { returned_visible, ..PagePointer::default() };
         self.held = None;
         self.recovery = recovery::Overlay::default();
         self.sound.refresh();
@@ -933,7 +947,7 @@ impl Spool {
             self.close(exit_app);
         }
         if self.pages.is_some() && !exit_app {
-            return self.show_pages();
+            return self.show_pages(!app.ptr.cur_hidden);
         }
         let told = Arc::new(AtomicBool::new(self.server.is_none()));
         if let Some(server) = self.server.take() {
@@ -1716,7 +1730,9 @@ mod tests {
         app.spool.as_mut().unwrap().phase = Phase::Playing;
         assert!(!page_key(&mut app, SDLK_ESCAPE, 0, 1));
         assert!(!page_point(&mut app, 800., 400., PointerEdge::Move));
-        app.spool.as_mut().unwrap().show_pages();
+        app.spool.as_mut().unwrap().show_pages(!app.ptr.cur_hidden);
+        back(&mut app);
+        assert!(keys.lock().unwrap().is_empty());
         back(&mut app);
         assert_eq!(keys.lock().unwrap().len(), 2);
     }
@@ -2310,4 +2326,11 @@ mod tests {
         assert_eq!(file_peer::commands(r#"[{"do":"pause"},{"do":"stop"}]"#), Some(vec![Command::Pause, Command::Stop]));
         assert_eq!(file_peer::commands("[1]"), None);
     }
+}
+
+#[cfg(all(test, feature = "sim", feature = "play-feed"))]
+pub(in crate::app) mod rc22_help {
+    use super::*;
+    pub(in crate::app) fn playing(app: &mut App) { app.spool.as_mut().unwrap().phase = Phase::Playing; }
+    pub(in crate::app) fn film_over(app: &mut App) { app.spool.as_mut().unwrap().show_pages(!app.ptr.cur_hidden); }
 }
