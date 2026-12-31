@@ -8,21 +8,36 @@
 <h1 align="center">Your Silo library on LG webOS</h1>
 
 <p align="center">
-  <a href="https://github.com/altheus/Luge/releases"><strong>Download Luge</strong></a> ·
+  <a href="https://github.com/altheus/Luge/releases/download/v0.1.8-rc.2.1/io.github.altheus.luge_0.1.8_arm.ipk"><strong>Download Luge</strong></a> ·
   <a href="#recommended-setup">Install on your TV</a> ·
   <a href="#how-luge-differs-from-hopper-and-other-webos-apps">Compare with Hopper</a> ·
   <a href="#do-i-need-dts-enabler">Lossless audio</a>
 </p>
 
-I built Luge to play my 4K Blu-ray remuxes straight from [Silo](https://siloserver.org/) on my LG TV. It pairs a native Rust interface drawn on the GPU with [Płyń](https://github.com/plyn-tv/plyn)’s player and the TV’s hardware decoder. **Ordinary playback works without root.**
+I built Luge to play my 4K Blu-ray remuxes straight from [Silo](https://siloserver.org/) on my LG TV. It pairs a native Rust interface drawn on the GPU with [Płyń](https://github.com/plyn-tv/plyn)’s player and the TV’s hardware decoder. My goal is to keep the original picture and sound whenever your TV and receiver can handle them. **Ordinary playback works without root.**
+
+[SHA-256 checksum](https://github.com/altheus/Luge/releases/download/v0.1.8-rc.2.1/io.github.altheus.luge_0.1.8_arm.ipk.sha256) · [Full release notes](https://github.com/altheus/Luge/releases/tag/v0.1.8-rc.2.1) · **Upgrading?** Check the [C1 audio steps](#do-i-need-dts-enabler) or [CX/GX sign-in steps](#recommended-setup) first.
 
 [![Luge Home with Beacon Sound selected and a Continue Watching row showing five films](docs/screenshots/home.png)](docs/screenshots/home.png)
 
 ## From the sofa
 
 - **Pick up where you left off.** Switch Silo profiles, resume a series from Continue Watching or browse your collections. Your progress syncs back to Silo.
-- **Choose the cut and soundtrack.** Select the edition, file and audio mix before you press Play. Luge tries the original first. If it needs a lower-quality version, it tells you what changed.
-- **Watch with two subtitle tracks.** Show a second language at the top of the screen and adjust its timing. Luge can also draw Blu-ray PGS subtitles locally without a server-side video transcode.
+- **Choose the cut and soundtrack.** Select the edition, file and audio mix before you press Play. Luge tries the original first and tells you if playback loses quality.
+- **Watch with two subtitle tracks.** With compatible text tracks, show a second language at the top of the screen and adjust its timing. Luge also supports styled ASS/SSA and draws embedded Blu-ray PGS subtitles locally.
+
+### Picture, sound and streaming
+
+- **Choose a copy automatically.** Luge looks for the highest playable resolution of the same cut within your limit, then favours the higher bitrate between equally suitable copies. Your own selection wins.
+- **HDR and Dolby Vision.** Luge can use both layers of a Profile 7 film on a compatible TV. A recognised minimal layer plays as Dolby Vision 8.1.
+- **Keep the 4K picture.** On a supported rooted TV with [DTS Enabler and compatible eARC](#do-i-need-dts-enabler), send Dolby TrueHD with Atmos or DTS-HD including DTS:X to your receiver. Luge can also convert just the audio to Dolby Digital 5.1 or stereo on the TV.
+- **Buffering and seeking.** Luge can read ahead over several connections on compatible streams. It limits extra reads during index lookups and can seek in large MKVs with sparse indexes.
+
+### Browsing and watching together
+
+- **Browse your library.** Home focuses on nearby posters and skips loading backdrops as you move quickly across a row. Search and filters skip unused catalogue counts.
+- **Set up each viewer.** Choose a Silo profile, protect it with a PIN and use one of 39 interface languages, including English.
+- **Watch together.** Approve your phone as a remote. With a signed-in adult profile, create a room or join with a code to watch in sync.
 
 | Browse and filter your movies | Choose a version, audio and subtitles |
 | --- | --- |
@@ -42,27 +57,21 @@ When an original won’t play, Luge can ask Silo automatically to repackage the 
 
 ## How Luge differs from Hopper and other webOS apps
 
-[Hopper](https://github.com/wjbeckett/hopper-webos#features) can direct play compatible files too. The difference is what happens when the TV’s web player can’t handle a track.
+Luge and [Hopper](https://github.com/wjbeckett/hopper-webos#features) both play compatible files directly from Silo. The differences matter when you choose a soundtrack or turn on image subtitles.
 
 | | Luge | Hopper |
 | --- | --- | --- |
-| Interface | Native Rust interface drawn on the GPU | Web interface running in the TV’s browser engine |
-| Playback | Płyń feeds the TV’s hardware decoder directly | The webOS video player handles playback |
-| When a file won’t play directly | Can adapt the sound on the TV or ask Silo for a compatible stream | Silo can repackage or convert the stream for HLS playback |
-| TrueHD and Blu-ray image subtitles | Can pass TrueHD Atmos to a compatible receiver on the configured C1 and render PGS locally | Hopper documents HLS playback for TrueHD or image subtitles |
-| Libraries | Movies and series | Movies, series, music and audiobooks |
-
-Luge controls how the file opens, which tracks reach the decoder and receiver, and how subtitles appear.
+| Dolby TrueHD | Uses DTS Enabler’s driver on a supported rooted TV with a compatible eARC receiver | Supports direct passthrough to an eARC soundbar that advertises TrueHD with LG output set to Auto or Pass Through |
+| Image subtitles | Draws embedded Blu-ray PGS on the TV | Uses HLS for image subtitles |
+| When audio can’t play directly | Can convert audio locally while preserving the original video | Can use a compatible stream from Silo over HLS |
 
 ## Silo feature coverage
 
-RC2.1 adds automatic picture and sound selection to Silo’s core movie and series features on webOS.
-
 - **Sign in and switch viewers.** Scan a QR code, enter a sign-in code or enter your username or email and password. Switch between saved accounts and servers, choose a household profile and use profile PINs and child restrictions.
-- **Use your preferred language.** Luge uses your Silo profile language for supported menus and controls. If Silo doesn’t send a supported language, Luge checks the TV language. Some controls are still in English.
+- **Use your preferred language.** Luge supports 39 interface languages, including English, and follows your Silo profile. If Silo doesn’t send a supported language, Luge checks the TV language. Missing translations use English. Arabic and Hebrew keep the same layout as English.
 - **Make Home your own.** Choose which rows appear on Home and in each library and rearrange them. Change poster badges in **Poster Badges**. If your profile and server leave the layout open, Luge starts with 75% Custom Square badges.
 - **Browse movies and series.** Search across your library, sort and filter titles, manage collections, browse seasons and episodes, and check the release calendar.
-- **Find something to watch.** Browse For You, open Favorites and Watchlist, or use Pick Something for Us. Request missing titles and follow requests where your server allows it.
+- **Find something to watch.** Browse For You, open Favorites and Watchlist, or use Pick Something for Us. Shuffle a library or collection. Where your server allows requests, ask for missing titles or just one season.
 - **Keep your place.** Resume from Continue Watching, review your history, mark titles watched or unwatched and sync progress with Silo.
 - **Choose what plays.** Pick an edition or file version, audio track and subtitles. **Playback Options → Version** shows a library name when Silo identifies the file’s library and your profile can see it. Jump to chapters, skip intros, recaps and credits, and choose when the next episode prompt appears.
 - **Use subtitles without burning them in.** Choose embedded or external tracks, including SRT, WebVTT and styled ASS/SSA. Embedded image formats include Blu-ray PGS, DVD and DVB subtitles. Save preferences by profile and search for downloadable subtitles where your server offers them.
@@ -83,7 +92,7 @@ You can watch with Luge without root or DTS Enabler. For DTS-HD or Dolby TrueHD 
 
 If you already use [DTS Restore Plus (DTS Enabler)](https://repo.webosbrew.org/apps/io.github.josippapez.dtsenabler/), keep your setup. Use DTS Enabler to install, activate, update, repair or remove its driver. Luge checks the active audio path and leaves your TV settings alone.
 
-**Upgrading from Luge’s experimental C1 audio setup?** If you used that setup, the update leaves the old permission and cached files in place. To remove them, open **Settings → Playback → Advanced → Remove Luge audio access** in the old version before updating. A shared driver can remain active until the TV restarts.
+**Upgrading from Luge’s experimental C1 audio setup?** If you used that setup, the update leaves the old permission and cached files in place. To remove them, open **Settings → Playback → Advanced → Remove Luge audio access** in the old version **before updating**. This option is unavailable afterwards. A shared driver can remain active until the TV restarts.
 
 Luge no longer loads or repairs the driver after a restart. Use DTS Enabler on a supported TV, then check **Sound now** in Luge.
 
@@ -111,13 +120,17 @@ During playback, open **More → Signal Information**. Compare the original fram
 
 **Upgrading an LG OLED CX or GX on webOS 5**
 
-Install the same Luge package as on other TVs. Install 0.1.8 over the existing app to keep a valid sign-in and PIN from 0.1.6 or 0.1.7.
+Install the same Luge package as on other TVs. If you’re on 0.1.6 RC1 or later, install 0.1.8 over the existing app to keep a valid sign-in and PIN. Sign in again if prompted.
 
-If you’re coming from 0.1.5 or earlier, revoke this TV’s old sessions in Silo before signing in again. Set up your server and preferences again and approve your phone when prompted. Luge leaves the old files in place and skips their credentials. Avoid downgrading, as older versions could read those files.
+If you’re coming from 0.1.5 RC1 or earlier, revoke this TV’s old sessions in Silo before signing in again. Set up your server and preferences again and approve your phone when prompted. Luge skips the old credentials but leaves their files in place. **Do not downgrade.** Older versions could read those files.
 
-If Luge asks for your previous children’s PIN, enter it after signing in. Otherwise, set a new PIN before children use the TV. Silo’s profile restrictions still apply.
+After signing in, enter your previous children’s PIN if asked. If no PIN is in place, set a new PIN before children use the TV. Silo’s profile restrictions still apply.
 
-Luge asks webOS to encrypt a new sign-in. If the TV’s key manager is unavailable, the TV stores the sign-in and PIN verifier unencrypted in its database. webOS limits access to Luge’s storage service. Anyone with privileged access to the database could read your session. On a shared TV you don’t trust, choose **Close Luge** before signing in.
+Luge asks webOS to encrypt a new sign-in. If the TV’s key manager is unavailable, the TV stores the sign-in and PIN verifier **unencrypted** in its database. webOS limits access to Luge’s storage service. Anyone with privileged access to the database could read your session. On a shared TV you don’t trust, choose **Close Luge** before signing in.
+
+**Other models, including C1**
+
+From 0.1.5 RC1 or earlier, install over the existing app and sign in if prompted.
 
 **Installing Luge**
 
@@ -140,9 +153,9 @@ Use the bug report form for playback and interface issues. Remove identifying de
 
 ### Source and credits
 
-Luge is a modified version of Plyn. Thank you to Plyn's developers for the player, and to josippapez for DTS Restore Plus. The [source and build instructions](BUILD.md) for this release candidate are linked from the release.
+Luge is a modified version of [Płyń](https://github.com/plyn-tv/plyn). Thank you to Płyń’s developers for the player, to Silo and its translation contributors for the interface translations, and to josippapez for DTS Restore Plus. See the [source and build instructions](BUILD.md) for the TV package.
 
-Luge is independent of Plyn, Silo, LG, Dolby and DTS.
+Luge is independent of Płyń, Silo, LG, Dolby and DTS.
 
 ### Artwork credits
 
