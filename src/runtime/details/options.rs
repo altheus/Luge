@@ -32,10 +32,38 @@ impl Menu {
         self.picks.push(None);
     }
 
-    fn add(&mut self, label: &str, value: &str, on: bool, choices: Value, save: Option<Save>) {
+    fn add(&mut self, label: &str, value: &str, on: bool, choices: Value, save: Option<Save>) -> &mut Value {
         self.lines.push(json!({"label":label,"value":value,"on":on,"round":true}));
         self.picks.push(Some(Pick { choices, save }));
+        self.lines.last_mut().unwrap()
     }
+}
+
+// Watch can describe copies outside the viewer's visible navigation. Only
+// the current profile's filtered library list can supply a display name.
+fn source_library<'a>(file: &Value, visible: &'a [Value]) -> Option<&'a str> {
+    let raw = &file["library_id"];
+    let id = raw.as_u64().or_else(|| {
+        let digits = raw.as_str()?.trim();
+        if !digits.bytes().all(|b| b.is_ascii_digit()) { return None }
+        digits.parse().ok()
+    })?;
+    if id == 0 { return None }
+    let mut matching = visible.iter().filter(|row| row["id"].as_u64() == Some(id));
+    let row = matching.next()?;
+    if matching.next().is_some() || row["unnamed"] == true { return None }
+    let name = row["name"].as_str()?.trim();
+    (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
+}
+
+#[cfg(test)]
+#[test]
+fn library_names_require_a_valid_matching_id_and_an_actual_name() {
+    let rows = json!([{"id":7,"name":"Library"},{"id":8,"name":"Library","unnamed":true}]);
+    for raw in [json!(null), json!(""), json!(0), json!(-1), json!(7.5), json!("+7"), json!("7/8"), json!(8)] {
+        assert_eq!(source_library(&json!({"library_id":raw,"library_name":"ignored"}), list(&rows)), None);
+    }
+    assert_eq!(source_library(&json!({"library_id":"7"}), list(&rows)), Some("Library"));
 }
 
 fn update(now: &Value, key: &str, value: Option<Value>) -> Value {
@@ -100,6 +128,8 @@ fn menu(page: &Page, watch: &Value, now: &Value, cap: u32, series: bool, state: 
         editions.iter().flat_map(|e| list(&e["versions"])).collect()
     };
     if files.len() > 1 || now["pinsVersion"] == true {
+        let visible = page.ui().library(&page.who).ok().and_then(|library|
+            library.viewer_libraries()?.ready()?.ok());
         menu.section("VERSION");
         menu.add("Auto", "Choose for this TV", now["fileId"].is_null(), unpin, None);
         for file in files {
@@ -107,7 +137,10 @@ fn menu(page: &Page, watch: &Value, now: &Value, cap: u32, series: bool, state: 
                 .map(|kbps| format!("{:.1} Mbps", kbps / 1_000.0)).unwrap_or_default();
             let mut next = tracks::change_version(now, Some(&file["file_id"]));
             next["pinsVersion"] = true.into();
-            menu.add(&labels::version_short_label(file), &rate, file["file_id"] == now["fileId"], next, None);
+            let line = menu.add(&labels::version_short_label(file), &rate, file["file_id"] == now["fileId"], next, None);
+            if let Some(name) = visible.as_ref().and_then(|rows| source_library(file, list(rows))) {
+                line["under"] = name.into();
+            }
         }
     }
 

@@ -34,7 +34,11 @@ fn action_title(name: &str, fit: impl Fn(&str) -> String) -> Vec<String> {
 }
 
 pub struct Panel { data: List, title: Vec<String>, action_entry: Option<u64>, on: usize, slide: Move, /** The pointer chose the line: nothing moves under it. */ pointed: bool }
-fn under(line: &Line) -> Vec<String> { if line.under.is_empty() { vec![] } else { wrap(&line.under, 420.0, face(22, 400), 2) } }
+fn under(line: &Line) -> Vec<String> {
+    if line.under.is_empty() { return vec![] }
+    let room = if line.tick > 0 { 384.0 } else { 420.0 };
+    wrap(&line.under, room, face(22, 400), 2)
+}
 fn tall(line: &Line) -> f32 { if line.heading { 50.0 } else { 48.0 + under(line).len() as f32 * 26.0 } }
 impl Panel {
     pub fn new(data: List) -> Panel {

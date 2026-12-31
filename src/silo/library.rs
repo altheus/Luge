@@ -127,6 +127,9 @@ impl Client<'_> {
         let assignable = matches!(access, Access::Account(_));
         let mut rows: Vec<_> = items.iter().filter_map(|item| {
             let mut row = library(item)?;
+            // The navigation bar still needs a fallback for an unnamed library.
+            // Playback Options must not present that fallback as the file's origin.
+            if !assignable && !item["name"].is_string() { row["unnamed"] = true.into(); }
             if !assignable && item["box_sets_enabled"] == true { row["boxSetsEnabled"] = true.into(); }
             if assignable { row["sortOrder"] = json!(item["sort_order"].as_i64().unwrap_or_default()); }
             Some(row)
@@ -174,7 +177,7 @@ mod tests {
             let super::super::Operation::Library(request) = serde_json::from_value(command).unwrap() else { panic!("wrong client") };
             client.library(request).ok().unwrap()
         };
-        assert_eq!(get("libraries"), json!([{"id":7,"name":"Film","type":"movies","boxSetsEnabled":true},{"id":9,"name":"Library","type":"series"}]));
+        assert_eq!(get("libraries"), json!([{"id":7,"name":"Film","type":"movies","boxSetsEnabled":true},{"id":9,"name":"Library","type":"series","unnamed":true}]));
         assert_eq!(get("collections"), json!([{"id":"42","name":"Stories","kind":"regular","itemCount":0}]));
     }
 
