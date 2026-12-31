@@ -710,6 +710,7 @@ impl Play {
             }
         }
         if !self.converting() && (order::needs_another(&self.open, &self.file)
+            || picture::needs_delivery_change(&self.open, &self.file)
             || self.auto_mix() && !pick::main_available(&self.file)) {
             return self.offer(desk, now, true)
         }

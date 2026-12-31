@@ -10641,11 +10641,12 @@ fn transport_and_surround_real_media() {
         std::fs::write(root.join("six.aac.es"),packets.into_iter().flat_map(|p| p.data).collect::<Vec<_>>()).unwrap();
     }
     let mut files=vec!["hlg.ts", "hlg.m2ts", "six.mkv", "eight.mov", "pcm.mov"];
-    for extra in ["truehd.mkv","dts.mkv","pcm51.mkv","pcm71.mkv","pcm71.mov"] {
+    for extra in ["truehd.mkv","dts.mkv","pcm51.mkv","pcm71.mkv","pcm71.mov","vp9.webm","av1.webm"] {
         if root.join(extra).exists() { files.push(extra) }
     }
     for file in files {
-        let video = file.starts_with("hlg");
+        let webm = file.ends_with(".webm");
+        let video = file.starts_with("hlg") || webm;
         let damage = matches!(file,"truehd.mkv" | "dts.mkv");
         let path = CString::new(root.join(file).to_str().unwrap()).unwrap();
         let mut bytes = vec![];
@@ -10658,6 +10659,20 @@ fn transport_and_surround_real_media() {
             let index = av_find_best_stream(fmt,kind,-1,-1,std::ptr::null_mut(),0);
             assert!(index >= 0);
             let par = stream_codecpar(*(*fmt).streams.add(index as usize));
+            let mut opus = Vec::new();
+            let mut access_points = Vec::new();
+            let av1 = if webm {
+                let expected = file.split('.').next().unwrap();
+                assert_eq!(std::ffi::CStr::from_ptr(avcodec_get_name((*par).codec_id)).to_str().unwrap(), expected);
+                assert_eq!(((*par).width, (*par).height), (320,180));
+                let audio = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, std::ptr::null_mut(), 0);
+                assert_eq!((index, audio), (0, 1));
+                let acp = stream_codecpar(*(*fmt).streams.add(audio as usize));
+                assert_eq!(std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id)).to_bytes(), b"opus");
+                if expected == "av1" && !(*par).extradata.is_null() && (*par).extradata_size > 0 {
+                    parse_av1c(std::slice::from_raw_parts((*par).extradata, (*par).extradata_size as usize))
+                } else { Vec::new() }
+            } else { Vec::new() };
             let mut encoder = (!video).then(|| crate::surround::Encoder::new(par).unwrap());
             if damage {
                 // Seek replaces both contexts. No packets, or only TrueHD
@@ -10727,6 +10742,19 @@ fn transport_and_surround_real_media() {
                             stamps.push(pts);
                             bytes.extend(data);
                         }
+                    } else if webm {
+                        let input = packet_bytes(pkt);
+                        let key = (*pkt).flags & AV_PKT_FLAG_KEY != 0;
+                        let mut out = vec![];
+                        let got = if file == "vp9.webm" {
+                            vp9_packet_to_frame(input, key, &mut out)
+                        } else {
+                            av1_packet_to_tu(input, key, &av1, Av1Framing::DEFAULT, &mut out)
+                        };
+                        if got { access_points.push(frames); }
+                        assert!(!out.is_empty());
+                        bytes.extend_from_slice(&(out.len() as u32).to_le_bytes());
+                        bytes.extend(out);
                     } else {
                         // TS has no container colour record. Require transfer 18
                         // on every emitted random access point, with no MDCV.
@@ -10740,8 +10768,15 @@ fn transport_and_surround_real_media() {
                         bytes.extend(out);
                     }
                     frames += 1;
+                } else if webm && (*pkt).stream_index == 1 {
+                    opus.extend_from_slice(packet_bytes(pkt));
                 }
                 av_packet_unref(pkt);
+            }
+            if webm {
+                assert_eq!(access_points.first(), Some(&0));
+                assert!(access_points.len() >= 2 && !opus.is_empty());
+                std::fs::write(root.join(format!("{file}.audio")), opus).unwrap();
             }
             if let Some(enc) = encoder.as_mut() {
                 for (pts, data) in enc.push(std::ptr::null(),0).unwrap() {

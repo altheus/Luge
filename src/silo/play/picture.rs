@@ -7,6 +7,34 @@ pub(in crate::silo) fn codec(file: &Value) -> &str {
     if stream.is_empty() { text(&file["codec_video"]) } else { stream }
 }
 
+/// WebM uses our Matroska reader, but the panel must take this picture.
+/// Don't advertise every codec a different WebM file might contain.
+fn native_webm(open: &Value, file: &Value) -> bool {
+    let video = &open["video"];
+    if video["detected"] != true || !text(&file["container"]).eq_ignore_ascii_case("webm") { return false }
+    let track = &file["video_tracks"][0];
+    let depth = track["bit_depth"].as_u64().unwrap_or(8);
+    if !matches!(depth, 8 | 10) { return false }
+    let name = codec(file).to_ascii_lowercase();
+    let raster = &video["raster"][&name];
+    if ["width", "height"].iter().enumerate().any(|(i, &key)| {
+        raster[i].as_u64().is_some_and(|limit| limit > 0 && track[key].as_u64().is_some_and(|n| n > limit))
+    }) { return false }
+    match name.as_str() {
+        "vp9" => video["vp9"] == true && depth <= video["vp9Bits"].as_u64().unwrap_or(8),
+        "av1" => video["av1"] == true,
+        _ => false,
+    }
+}
+
+/// The release reader has no AVI demuxer. Its raw H.264 probe can find a
+/// picture inside the file but not its audio stream or presentation clock.
+pub(super) fn needs_delivery_change(open: &Value, file: &Value) -> bool {
+    let container = text(&file["container"]);
+    container.eq_ignore_ascii_case("avi")
+        || container.eq_ignore_ascii_case("webm") && !native_webm(open, file)
+}
+
 /// Dolby Vision needs verified configuration beyond transport framing.
 fn unframed(file: &Value) -> bool {
     (num(&file["video_tracks"][0]["dv_profile"]).is_some_and(|p| p > 0.0) || file["dynamic_range"] == "dolby_vision")
@@ -185,6 +213,13 @@ pub(super) fn lost_on_source(open: &Value, watch: &Value, file: &Value, source: 
 pub(super) fn capabilities(open: &Value, file: &Value, body: &mut Value) {
     let video = &open["video"];
     if video["detected"] != true || yes(&open["convert"]) { return }
+    if native_webm(open, file) {
+        for path in ["/client_capabilities/containers", "/client_playback_context/deliveries/original_http/containers"] {
+            if let Some(items) = body.pointer_mut(path).and_then(Value::as_array_mut) {
+                if !items.iter().any(|v| v == "webm") { items.push("webm".into()); }
+            }
+        }
+    }
     for path in ["/client_capabilities/codecs_video",
         "/client_playback_context/deliveries/original_http/video_codecs"] {
         if let Some(items) = body.pointer_mut(path).and_then(Value::as_array_mut) {

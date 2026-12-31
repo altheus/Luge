@@ -409,6 +409,11 @@ fn p7load_renewal_declares_only_the_approved_compatible_layer() {
 pub fn plan(order: &Order, tv: &Television) -> Plan {
     let item = item(order);
     let hls = order.delivery == Delivery::Hls;
+    // Older servers can return AVI against the declared container list.
+    // The raw H.264 probe would otherwise report an empty film as finished.
+    if !hls && order.container.eq_ignore_ascii_case("avi") {
+        return refused(item, PlayVerdict::Forced(ForcedFailure::Video));
+    }
     if hls && (!matches!(order.video.codec.as_str(),"h264"|"hevc")
         || order.video.hdr && order.video.codec != "hevc" || order.video.dolby_vision.is_some()
         || order.audio.len() != 1 || !matches!(order.audio[0].codec.as_str(),"aac"|"ac3"|"eac3")

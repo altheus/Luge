@@ -55,6 +55,7 @@ pub(super) fn selection(saved: VideoSettings) -> Value {
         let caps = plx_os::devcaps::caps();
         video["av1"] = caps.av1.into();
         video["vp9"] = caps.vp9.into();
+        video["vp9Bits"] = caps.vp9_bit_depth.into();
         video["hevc"] = caps.hevc.into();
         let hlg = saved.hdr && caps.hevc && c1(&plx_os::tv::device::device().model);
         video["hlg"] = hlg.into();
