@@ -786,6 +786,23 @@ mod tests {
     fn row(key: &str, kind: Kind) -> Setting { Setting { key: key.into(), kind, label: key.into(), ..Default::default() } }
     fn lead(key: &str, to: &str) -> Setting { Setting { leads: Some(to.into()), ..row(key, Kind::Value) } }
     #[test]
+    fn playback_status_and_caption_names_are_local_controls() {
+        let lang = Language::resolve_for_test("de");
+        for (key, label, name) in [
+            ("picture-output", "Picture now", "Aktuelles Bild"),
+            ("receiver-output", "Sound now", "Aktueller Ton"),
+            ("playback.subtitle_language", "Language", "Sprache"),
+            ("subtitle-appearance-fontSize", "Font Size", "Schriftgröße"),
+        ] {
+            let mut r = row(key, Kind::Value);
+            r.label = label.into();
+            assert_eq!(control_text(lang, &r), name);
+            assert_eq!(control_text(Language::resolve_for_test("en"), &r), label);
+            r.key = "other-control".into();
+            assert_eq!(control_text(lang, &r), label);
+        }
+    }
+    #[test]
     fn picture_and_sound_is_named_the_same_way_in_playback_and_its_entry() {
         let mut link = lead("playback-advanced", "advanced");
         link.label = "Picture & Sound".into();

@@ -65,6 +65,16 @@ fn library_names_require_a_valid_matching_id_and_an_actual_name() {
         assert_eq!(source_library(&json!({"library_id":raw,"library_name":"ignored"}), list(&rows)), None);
     }
     assert_eq!(source_library(&json!({"library_id":"7"}), list(&rows)), Some("Library"));
+    let file = json!({"library_id":7});
+    for mark in ['\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
+                 '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{0007}', '\u{2028}', '\u{2029}'] {
+        let rows = json!([{"id":7,"name":format!("Film{mark} 4K")}]);
+        assert_eq!(source_library(&file, list(&rows)), None, "{mark:?}");
+    }
+    for name in ["أفلام 4K", "סרטים", "فیلم‌ها", "🎞️ Cinema"] {
+        let rows = json!([{"id":7,"name":name}]);
+        assert_eq!(source_library(&file, list(&rows)), Some(name));
+    }
 }
 
 fn update(now: &Value, key: &str, value: Option<Value>) -> Value {
