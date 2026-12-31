@@ -245,6 +245,89 @@ fn unsupported_picture_asks_once_for_compatible_delivery_before_a_guest_or_trans
     }
 }
 
+fn restricted_start(moved: bool, before_start: bool, choose: bool) -> (Trial, Value) {
+    let mut t = Trial::new();
+    let mut open = json!({"start":32.25,"explicit":true,"choices":{"fileId":"8","pinsVersion":true},
+        "video":{"detected":true,"hdr":false,"hevc":true}});
+    if choose { open["choices"]["audioIndex"] = 1.into(); }
+    if moved { open["remote"] = json!({"attempt":"11111111-2222-4333-8444-555555555555"}); }
+    else { open["temporary"] = true.into(); }
+    let mut f = file(8, "2160p");
+    f["audio_tracks"][1]["default"] = true.into();
+    if before_start { f["dynamic_range"] = "hdr10".into(); }
+    t.open(1, open);
+    t.server();
+    t.tell(json!({"do":"watch","n":1,"watch":{"versions":[f]}}));
+    let start = t.asked("/start");
+    (t, start)
+}
+
+#[test]
+fn a_transferred_film_can_bind_the_unambiguous_default_when_conversion_precedes_start() {
+    let (mut t, start) = restricted_start(true, true, false);
+    assert_eq!(start["body"]["audio_track_id"], "file:8:audio:1");
+    t.answer(&start, 200, replacement_hls());
+    t.dress(1);
+    t.extras(1, json!({}));
+    assert_eq!(t.order().delivery, spool_handoff::Delivery::Hls);
+}
+
+#[test]
+fn a_guest_or_transfer_renegotiates_encoded_hevc_once_inside_the_original_session() {
+    for moved in [true, false] {
+        for before in [true, false] {
+            for refused in [false, true] {
+                let (mut t, start) = restricted_start(moved, before, true);
+                let request = if before { start.clone() } else {
+                    let mut original = plan("kept", 8, "/film");
+                    original["playback_plan"]["selected_tracks"]["audio"]["index"] = 1.into();
+                    t.answer(&start, 200, original);
+                    t.dress(1);
+                    t.extras(1, json!({}));
+                    t.picture();
+                    t.progress(47_123, State::Paused);
+                    t.fails(Failure::Decoder);
+                    t.asked("/playback/kept/replan")
+                };
+                let mut encoded = replacement_hls();
+                let recipe = &mut encoded["playback_plan"]["effective_recipe"];
+                recipe["video_codec"] = "hevc".into();
+                recipe["segment_container"] = "fmp4".into();
+                t.answer(&request, 200, encoded.clone());
+                assert!(t.quiet("/start") && t.quiet("/playback/kept"));
+                assert_eq!(t.orders(), if before { 0 } else { 1 });
+                let retry = t.asked("/playback/kept/replan");
+                let body = &retry["body"];
+                assert_eq!(body["client_capabilities"]["codecs_video"], json!(["h264"]));
+                assert_eq!(body["operation"], "failure_recovery");
+                assert_eq!(body["playback_attempt_id"], start["body"]["playback_attempt_id"]);
+                assert_eq!(body["failed_plan_id"], "other");
+                assert_eq!(body["attempted_plan_keys"], if before { json!(["changed"]) } else { json!(["k","changed"]) });
+                assert_eq!(body["selected_tracks"]["audio"]["id"], "file:8:audio:1");
+                let position = if before {
+                    (start["body"]["start_position"].as_f64().unwrap() * 1000.).round() as u64
+                } else { 47_123 };
+                assert_eq!(body["position_seconds"], position as f64 / 1000.);
+                let mut next = if refused { encoded } else { replacement_hls() };
+                next["playback_plan"]["plan_id"] = "last".into();
+                next["playback_plan"]["plan_attempt_key"] = "final".into();
+                t.answer(&retry, 200, next);
+                assert!(t.quiet("/replan") && t.quiet("/start"));
+                if refused {
+                    assert_eq!(t.orders(), if before { 0 } else { 1 });
+                    assert!(t.over().get("offerConversion").is_none());
+                } else {
+                    t.dress(1);
+                    if before { t.extras(1, json!({})); }
+                    assert_eq!(t.order().delivery, spool_handoff::Delivery::Hls);
+                    assert_eq!(t.order().start_ms, position);
+                    assert_eq!(matches!(t.player.last(), Some(Command::Pause)), !before);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn retry_after_first_picture_keeps_the_confirmed_clock_and_mix() {
     let mut t = Trial::playing("/film");
