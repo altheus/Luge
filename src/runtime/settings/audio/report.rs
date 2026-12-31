@@ -600,7 +600,7 @@ mod tests {
                 return json!({"returnValue":true,"arcActivation":"eARC","advancedEarcCapability":[
                     {"audioCodingType":"TrueHD","maxChannelNumber":6},{"audioCodingType":"DTS-HD","maxChannelNumber":6}]})
             }
-            Value::Null
+            serde_json::Value::Null
         });
         let auto = details(Status {link:r.link,..known()}, "auto", Some(r));
         assert!(auto.contains("TrueHD · Pass through up to 6 channels") && !auto.contains("try 7.1"));
