@@ -16,8 +16,8 @@ pub(super) fn launch(ui: &Ui) -> (Launch, &'static str, &'static str) {
 
 const PASSTHROUGH: [(&str, &str, &str); 4] = [
     ("auto", "Automatic", "Dolby Digital, DD+, TrueHD, Atmos, DTS-HD and DTS:X, whenever your receiver supports them."),
-    ("dts_truehd", "Always, All Formats", "Send TrueHD, Atmos, DTS-HD and DTS:X even if the receiver hasn’t confirmed them."),
-    ("dts", "Always DTS-HD and DTS:X", "Send these even if the receiver hasn’t confirmed them. Decode TrueHD."),
+    ("dts_truehd", "Always, All Formats", "Try TrueHD, Atmos, DTS-HD and DTS:X up to 7.1, even if the receiver reports less."),
+    ("dts", "Always DTS-HD and DTS:X", "Try DTS-HD and DTS:X up to 7.1, even if the receiver reports less. Decode TrueHD."),
     ("off", "Decode on TV", "Lower quality. TrueHD and DTS-HD lose surround, Atmos or DTS:X. Dolby Digital, DD+ and DTS still go to the TV."),
 ];
 

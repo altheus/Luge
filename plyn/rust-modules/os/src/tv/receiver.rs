@@ -38,13 +38,13 @@ impl Link {
         forced
     }
 
-    /// The viewer said to send it. An eARC link that reports neither Pass Through
-    /// nor the format is unconfirmed, not impossible. Anything but eARC cannot
-    /// carry the format, and a TV that cannot carry DTS safely never gets it.
+    /// Always can try the full track on eARC even if the receiver's reply
+    /// omits the format or lists fewer channels. The device, codec and
+    /// transport checks still apply. The report retains the original widths.
     fn insist(mut self, formats: u8, lm21u: bool) -> Self {
         if formats == 0 || self.output != Output::Earc { return self }
-        if self.dts_hd == 0 && !lm21u { self.dts_hd = 8; }
-        if formats > 1 && self.true_hd == 0 { self.true_hd = 8; }
+        if !lm21u { self.dts_hd = 8; }
+        if formats > 1 { self.true_hd = 8; }
         self.pass_through |= self.dts_hd > 0 || self.true_hd > 0;
         self
     }

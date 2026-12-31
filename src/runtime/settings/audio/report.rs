@@ -67,7 +67,13 @@ impl Carrier {
         Self { channels: if why.is_empty() { width } else { 0 }, why, ask: forced }
     }
 
-    fn route(&self, fallback: &str) -> String {
+    fn route(&self, fallback: &str, reported: Option<u8>) -> String {
+        if self.ask && self.channels == 8 {
+            if let Some(n @ 1..=7) = reported {
+                let limit = if n == 6 { "5.1".into() } else { format!("{n} ch") };
+                return format!("Always · try 7.1 (receiver reports {limit})")
+            }
+        }
         if self.channels > 0 { return format!("Pass through up to {} channels",self.channels) }
         format!("{fallback} ({})",self.why)
     }
@@ -136,7 +142,9 @@ fn parts(caps: &Caps, table: Formats, now: Status, mode: &str, report: Option<Re
     section(audio::output(status,mode),format!("{advice}\nOriginal speed · Scroll for TV and receiver details"));
     section("Receiver formats".into(),format!(
         "TrueHD · {}\nDTS-HD MA · {}\nDTS-HD HR · {}\nDTS core · {}",
-        mat.route(truehd),hd.route(extensions),hd.route(extensions),core));
+        mat.route(truehd, receiver.get(Codec::TrueHd)),
+        hd.route(extensions, receiver.get(Codec::DtsHd)),
+        hd.route(extensions, receiver.get(Codec::DtsHd)),core));
     let atmos_dd = if caps.native_audio_track("eac3",8,48_000,true) {
         match table.get(Codec::Ddp) {
             Some(1..=7) => "TV lists fewer than 8 ch · object rendering unknown",

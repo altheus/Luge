@@ -93,7 +93,7 @@ Open **Settings → Playback → Picture & Sound**. Start with **Picture now** t
 
 Leave **Passthrough** on **Automatic** to check the receiver, format, channel count and driver access when you press Play. Open **Sound now** to see the audio report for your current setup. The receiver decides how to render Atmos or DTS:X.
 
-If the receiver’s capabilities are unclear, **Always, All Formats** tries lossless passthrough for both Dolby TrueHD and DTS-HD. **Always DTS-HD and DTS:X** tries it for DTS-HD and DTS:X only. Both need a working eARC connection and driver. **Decode on TV** can lose surround or object audio. If playback needs a fallback, your saved choice stays the same.
+**Always, All Formats** tries lossless passthrough for Dolby TrueHD and DTS-HD. **Always DTS-HD and DTS:X** tries it for DTS-HD and DTS:X only. Both need a working eARC connection and driver. Always tries a 7.1 track even when the receiver reports 5.1. On a reported failure, Luge continues with compatible sound and tells you what changed. If the receiver stays silent without reporting a failure, switch to **Automatic**. **Decode on TV** can lose surround or object audio. A playback fallback leaves your saved choice intact.
 
 ### Dolby Vision Profile 7 FEL
 

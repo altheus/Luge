@@ -115,7 +115,9 @@ pub(super) fn reason(status: Status, mode: &str) -> &'static str {
             _ => "Luge can’t reach the TV’s eARC driver. Check that DTS Enabler is on, then restart the TV.",
         }
     }
-    if receiver::assumed() { return "Your receiver hasn’t confirmed this format. Luge sends it because you chose Always." }
+    if matches!(mode, "dts" | "dts_truehd") && receiver::assumed() {
+        return "Always tries up to 7.1 even if the receiver reports fewer channels or hasn’t confirmed the format."
+    }
     match mode {
         "dts" if status.link.dts_hd == 0 => "DTS-HD passthrough is unavailable on this connection.",
         "dts" => "Luge sends DTS-HD to the receiver and uses compatible audio for other tracks.",
