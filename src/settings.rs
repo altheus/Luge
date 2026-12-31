@@ -40,9 +40,11 @@ fn heading_text<'a>(lang: Language, section: &str, title: &'a str) -> &'a str {
         ("playback", "Video quality") => Text::SettingsPlaybackVideoQualitySection,
         ("playback", "Connection") => Text::SettingsSectionConnection,
         ("playback", "Audio & episodes") => Text::SettingsPlaybackAudioEpisodesSection,
-        ("playback" | "advanced", "Advanced") => Text::SettingsPlaybackAdvanced,
+        ("playback", "Picture & sound") => Text::LugePictureSound,
+        ("advanced", "Audio") => Text::DetailAudio,
+        ("advanced", "Details") => Text::DetailDetails,
         ("playback", "Reset") => Text::SettingsSectionReset,
-        ("playback", "Video") => Text::SettingsSectionVideo,
+        ("playback" | "advanced", "Video") => Text::SettingsSectionVideo,
         ("playback", "Audiobooks") => Text::SettingsSectionAudiobooks,
         ("subtitles", "Appearance") => Text::SettingsCategoryAppearance,
         _ => return title,
@@ -79,7 +81,7 @@ fn control_text(lang: Language, row: &Setting) -> &str {
         "playback-advanced-back" => Text::SettingsCategoryPlayback,
         "playback.show_forced_subtitles" => Text::SettingsControlForced,
         "catalog.metadata_language" => Text::SettingsControlMetadataLanguage,
-        "playback-advanced" => Text::SettingsPlaybackAdvanced,
+        "playback-advanced" => Text::LugePictureSound,
         _ => return &row.label,
     };
     lang.caption(key, &row.label)

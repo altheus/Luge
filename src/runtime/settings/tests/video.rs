@@ -140,6 +140,23 @@ fn rc2_enabler_only_the_current_primary_adult_can_open_homebrew_and_back_does_no
 }
 
 #[test]
+fn passthrough_heading_and_row_share_the_viewer_language_and_keep_the_same_key() {
+    let (mut f, app, _) = ready();
+    app.ui.load_resolution(&app.ui.session().unwrap());
+    f.tasks.drain();
+    let (id, work) = f.fetch();
+    assert!(matches!(work, Work::Fetch { method: "GET", url, .. } if url.ends_with("&keys=ui.app_language")));
+    f.answer(id, 200, json!({"items":[{"key":"ui.app_language","value":"ja"}]}));
+    app.editor().unwrap().draw();
+    let key = "force-audio-passthrough";
+    assert_eq!(row(&page(&app), key)["label"], "パススルー");
+    ok(&app, key);
+    assert_eq!(page(&app)["over"]["title"], "パススルー");
+    app.action("settingsClose", &[]);
+    assert!(f.io.take().is_none());
+}
+
+#[test]
 fn advanced_offers_only_supported_choices_and_never_acts_on_retired_keys() {
     let (mut f, app, _) = ready();
     f.saved.store.borrow_mut().set(local::LOCAL_SETTINGS_STORAGE.into(), OLD.into());

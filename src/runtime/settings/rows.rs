@@ -26,9 +26,13 @@ fn passthrough_name(mode: &str) -> &'static str {
 }
 
 impl Editor {
+    fn passthrough_label(&self) -> &'static str {
+        self.ui.language().caption(crate::localize::Key::PlayerHudAudioPassthrough, "Passthrough")
+    }
+
     pub(super) fn choose_passthrough(&self) {
         let mode = local::local_force_audio_passthrough(&self.ui.saved().store.borrow());
-        self.pick("Passthrough", PASSTHROUGH.into_iter().map(|(value, label, words)|
+        self.pick(self.passthrough_label(), PASSTHROUGH.into_iter().map(|(value, label, words)|
             (Choice::new(label, value).detail(words), value == mode, Action::Local("force-audio-passthrough", json!(value)))).collect());
     }
 
@@ -224,7 +228,7 @@ impl Editor {
             crate::runtime::picture::label(self.ui.video_settings(&self.who)), Action::Picture));
         let mode = local::local_force_audio_passthrough(&self.ui.saved().store.borrow());
         #[cfg_attr(not(feature = "player"), allow(unused_mut))]
-        let mut audio = vec![Row::value("force-audio-passthrough", "Passthrough", passthrough_name(mode), Action::Passthrough)];
+        let mut audio = vec![Row::value("force-audio-passthrough", self.passthrough_label(), passthrough_name(mode), Action::Passthrough)];
         #[cfg(feature = "player")]
         self.audio_rows(s, &mut audio);
         #[cfg_attr(not(feature = "player"), allow(unused_mut))]

@@ -267,7 +267,7 @@
     "settings.playback.videoQualitySection",
     "settings.section.connection",
     "settings.playback.audioEpisodesSection",
-    "settings.playback.advanced",
+    "player.hud.audioPassthrough",
     "settings.section.reset",
     "settings.section.video",
     "settings.section.audiobooks",
