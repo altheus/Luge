@@ -52,6 +52,37 @@ pub(super) fn drops(f: VideoSignal, now: Instant) -> String {
     }
 }
 
+// Compare clocks only. Even an exact multiple cannot establish panel
+// timing, the TV's motion processing or the number of frames repeated.
+fn osd_cadence(f: VideoSignal, stream: SignalRate, displayed: &Reading,
+               (hz, error): (f64, f64)) -> Option<String> {
+    let (n, d) = f.declared?;
+    if n == 0 || d == 0 { return None }
+    let (num, den) = match stream {
+        SignalRate::Ratio(a, b) if a > 0 && b > 0 => (u128::from(a), u128::from(b)),
+        SignalRate::Decimal { units, places } if places <= 18 => (u128::from(units), 10u128.pow(places.into())),
+        _ => return None,
+    };
+    // Never round a decimal report to the nearest standard film rate.
+    if num * u128::from(d) != den * u128::from(n) { return None }
+    let fps = f64::from(n) / f64::from(d);
+    if f.decoder_milli? != (fps * 1000.0).round() as i64 { return None }
+    let expected = fps * displayed.interval.as_secs_f64();
+    if (displayed.frames as f64 - expected).abs() > 2.0 { return None }
+    if f.drops > 0 && f.last?.checked_duration_since(f.last_drop?)? <= displayed.interval {
+        return None;
+    }
+    // Require enough precision to separate 120 from 120000/1001
+    // (and equivalent pairs) before reporting an integer match.
+    if hz <= 0.0 || error * 2.0 >= (hz / 1001.0).min(fps) { return None }
+    let multiple = (hz / fps).round();
+    if multiple >= 1.0 && (hz - multiple * fps).abs() <= error {
+        Some(format!("{multiple:.0}:{multiple:.0} compatible"))
+    } else {
+        Some("No integer match".into())
+    }
+}
+
 pub(super) struct Reading {
     pub(super) frames: u64,
     pub(super) interval: Duration,
@@ -245,8 +276,11 @@ impl Panel {
         let report = active.and_then(|f| f.decoder_milli)
             .map(|milli| format!("{}.{:03} fps", milli / 1000, milli % 1000))
             .unwrap_or_else(|| UNKNOWN.into());
-        let shown = active.and_then(|f| self.window.observe(f, now))
-            .map(|v| v.text()).unwrap_or_else(|| UNKNOWN.into());
+        let reading = active.and_then(|f| self.window.observe(f, now));
+        let cadence = active.filter(|_| self.speed == Some(1000)).and_then(|f| {
+            osd_cadence(f, src?.stream?, reading.as_ref()?, self.osd.sample(now)?)
+        });
+        let shown = reading.map(|v| v.text()).unwrap_or_else(|| UNKNOWN.into());
         let lost = active.map(|v| drops(v, now)).unwrap_or_else(|| UNKNOWN.into());
         let matched = active.and_then(|f| self.picture(key(f), now)).filter(|p| {
             (d.video_w <= 0 || p.width == d.video_w as u32) &&
@@ -273,6 +307,8 @@ impl Panel {
             picture,
             vec![("OSD timing (est.)", active.and_then(|_| self.osd.label(now))
                         .unwrap_or_else(|| UNKNOWN.into())),
+                 ("Cadence at OSD", cadence.unwrap_or_else(|| UNKNOWN.into())),
+                 ("Actual repeats", "Unverified".into()),
                  ("Panel refresh", UNKNOWN.into())],
         ]
     }
@@ -435,5 +471,85 @@ mod tests {
         panel.observe(Ok(Some(f)), Some(1000), false);
         panel.observe(Ok(None), Some(1000), false);
         assert!(panel.feed.is_none());
+    }
+
+    fn measured_rows(n: u32, d: u32, ticks: u64, step: u64, samples: u64,
+                     change: &str) -> Vec<Vec<Row>> {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(130);
+        let mut panel = Panel::default();
+        let mut about = About::default();
+        let rate = SignalRate::Ratio(n, d);
+        let stream = match change {
+            "missing" => None,
+            "variable" => Some(SignalRate::Variable),
+            "different" => Some(SignalRate::Ratio(30000, 1001)),
+            "decimal" => Some(SignalRate::Decimal { units: 23976, places: 3 }),
+            "exact decimal" => Some(SignalRate::Decimal { units: 24000, places: 3 }),
+            _ => Some(rate),
+        };
+        about.words.signal = Some(plx_media::spool::SourceSignal {
+            source: Some(SignalRate::Ratio(30, 1)), stream,
+            delivery: SignalDelivery::Transcode, width: 1920, height: 1080,
+        });
+        let mut f = VideoSignal { epoch: 5, revision: 1, bound: true,
+            declared: Some((n, d)), decoder_milli: Some((i64::from(n) * 1000 + i64::from(d) / 2) / i64::from(d)),
+            ..VideoSignal::default() };
+        match change {
+            "decoder" => f.decoder_milli = Some(25_000),
+            "no decoder" => f.decoder_milli = None,
+            "no declaration" => f.declared = None,
+            "drops" => { f.drop_events = 1; f.drops = 3; f.last_drop = Some(now - Duration::from_secs(3)); }
+            _ => {}
+        }
+        let speed = if change == "speed" { Some(1500) } else { Some(1000) };
+        let mut frame = None;
+        for i in 0..=4 {
+            let at = now - Duration::from_secs(4 - i);
+            f.batches = 1 + i;
+            f.shown = 1 + if change == "slow" { i * 18 } else { i * u64::from(n) / u64::from(d) };
+            f.last = Some(at);
+            frame = panel.observe(Ok(Some(f)), speed, false);
+            if i < 4 { panel.rows_at(Some(&about), frame, &Diag::default(), at); }
+        }
+        let at = if change == "stale" { now - Duration::from_secs(3) } else { now };
+        panel.osd = osd::clock_fixture(at, ticks, step, samples);
+        if change == "busy" { frame = panel.observe(Err(SignalBusy), speed, false); }
+        if change == "seek" { frame = panel.observe(Ok(Some(f)), speed, true); }
+        if change == "revision" { f.revision += 1; frame = panel.observe(Ok(Some(f)), speed, false); }
+        panel.rows_at(Some(&about), frame, &Diag::default(), now)
+    }
+
+    fn assert_timing(rows: Vec<Vec<Row>>, expected: &str) {
+        let read = |key| rows.iter().flatten().find(|r| r.0 == key).map(|r| r.1.as_str());
+        assert_eq!(read("Cadence at OSD"), Some(expected));
+        assert_eq!(read("Actual repeats"), Some("Unverified"));
+        assert_eq!(read("Panel refresh"), Some(UNKNOWN));
+    }
+
+    #[test]
+    fn video_signal_clock_ratio_uses_the_delivered_stream_and_never_promises_panel_repeats() {
+        for (n, d, ticks, step, expected) in [
+            (24_000, 1001, 120, 1001, "5:5 compatible"),
+            (24, 1, 120, 1000, "5:5 compatible"),
+            (25, 1, 100, 1000, "4:4 compatible"),
+            (50, 1, 100, 1000, "2:2 compatible"),
+            (60_000, 1001, 120, 1001, "2:2 compatible"),
+            (24, 1, 60, 1000, "No integer match"),
+            (24, 1, 120, 1001, "No integer match"),
+            (24_000, 1001, 120, 1000, "No integer match"),
+        ] {
+            assert_timing(measured_rows(n, d, ticks, step, 100, ""), expected);
+        }
+        assert_timing(measured_rows(24, 1, 120, 1000, 100, "exact decimal"), "5:5 compatible");
+    }
+
+    #[test]
+    fn video_signal_clock_ratio_requires_fresh_unambiguous_normal_playback() {
+        assert_timing(measured_rows(24, 1, 120, 1000, 4, ""), UNKNOWN);
+        for case in ["missing", "variable", "different", "decoder", "no decoder", "no declaration",
+                     "speed", "stale", "busy", "seek", "revision", "slow", "drops", "decimal"] {
+            assert_timing(measured_rows(24_000, 1001, 120, 1001, 100, case), UNKNOWN);
+        }
     }
 }

@@ -185,9 +185,13 @@ impl Series {
         self.last = Some(p);
     }
 
-    fn label(&self, now: Instant) -> Option<String> {
+    fn sample(&self, now: Instant) -> Option<(f64, f64)> {
         if now.checked_duration_since(self.last.as_ref()?.at)? >= MAX_GAP { return None }
-        let (hz, error) = self.estimate?;
+        self.estimate
+    }
+
+    fn label(&self, now: Instant) -> Option<String> {
+        let (hz, error) = self.sample(now)?;
         let places = if error < 0.1 { 2 } else { 1 };
         let scale = if places == 2 { 100.0 } else { 10.0 };
         let bound = (error * scale).ceil() / scale;
@@ -258,6 +262,8 @@ impl Timing {
     }
 
     pub(super) fn label(&self, now: Instant) -> Option<String> { self.series.label(now) }
+
+    pub(super) fn sample(&self, now: Instant) -> Option<(f64, f64)> { self.series.sample(now) }
 
     pub(super) fn poll(&mut self, now: Instant) -> bool {
         let mut changed = false;
@@ -570,6 +576,17 @@ pub(super) fn fixture(at: Instant) -> Timing {
         let count = parse(&format!("CPU0\n52: {} osd_irq\n",i*100)).unwrap();
         let at=at-Duration::from_secs(6-i);
         meter.series.observe(Some(Point{at,count, read:Duration::ZERO}),at);
+    }
+    meter
+}
+
+#[cfg(test)]
+pub(super) fn clock_fixture(at: Instant, ticks: u64, step: u64, samples: u64) -> Timing {
+    let mut meter = Timing::default();
+    for i in 0..=samples {
+        let count = parse(&format!("CPU0\n52: {} osd_irq\n", i * ticks)).unwrap();
+        let at = at - Duration::from_millis((samples - i) * step);
+        meter.series.observe(Some(Point { at, count, read: Duration::ZERO }), at);
     }
     meter
 }
