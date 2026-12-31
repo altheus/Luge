@@ -2852,8 +2852,8 @@ pub fn dovi_converts_to_p81(d: &AVDOVIDecoderConfigurationRecord) -> bool {
 
 // Use the checked order on every feed open. A native Load can clear the
 // previous failure, even while the viewer's 8.1 choice is still active.
-fn parser_for_open(choice: Option<(bool, bool)>, admitted: bool, kept: bool) -> bool {
-    kept && !(admitted && choice == Some((true, true)))
+fn parser_for_open(choice: Option<(bool, bool)>, admitted: bool, kept: impl FnOnce() -> bool) -> bool {
+    !(admitted && choice == Some((true, true))) && kept()
 }
 
 /// None refuses the stream. Some(false) preserves both layers.
@@ -8863,7 +8863,7 @@ pub fn demux(
                 let dv_p7 = if p7 {
                     let Some(convert) = conf.and_then(|d| p7_conversion(&d, is_hevc,
                         transport.p7_choice, transport.p7_load,
-                        parser_for_open(transport.p7_choice, transport.p7_granted_at_open, plx_base::fel::kept()))) else {
+                        parser_for_open(transport.p7_choice, transport.p7_granted_at_open, plx_base::fel::kept))) else {
                         session.media().record("ff: Profile 7 needs a matching original Load or explicit local 8.1 permission");
                         session.media().publish(DemuxEffect::FailFault(DemuxFault::NoUsableVideo));
                         avformat_close_input(&mut fmt);

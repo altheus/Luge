@@ -21,8 +21,8 @@ fn names(set: Formats) -> String {
 
 fn preference(mode: &str) -> &'static str {
     match mode {
-        "auto" => "Auto", "dts" => "Force DTS", "dts_truehd" => "Force DTS + TrueHD",
-        _ => "Off",
+        "auto" => "Automatic", "dts" => "Always DTS-HD and DTS:X", "dts_truehd" => "Always, All Formats",
+        _ => "Decode on TV",
     }
 }
 
@@ -69,7 +69,7 @@ impl Carrier {
 
     fn route(&self, fallback: &str) -> String {
         if self.channels > 0 { return format!("Pass through up to {} channels",self.channels) }
-        let action = if self.ask { "Ask before decoding" } else { fallback };
+        let action = if self.ask { "Decoded instead" } else { fallback };
         format!("{action} ({})",self.why)
     }
 
@@ -113,9 +113,7 @@ fn parts(caps: &Caps, table: Formats, now: Status, mode: &str, report: Option<Re
         else if stereo { "Only a valid 48 kHz core can pass · otherwise stereo" }
         else { "Only a valid 48 kHz core can pass · otherwise change tracks" }
     } else if dts_native { "Use DTS core" } else { core };
-    let core = if matches!(mode,"dts" | "dts_truehd") {
-        format!("Ask before decoding\nAfter consent · {core}")
-    } else if pass_core {
+    let core = if pass_core {
         format!("Pass through at 48 kHz · Fallback · {core}")
     } else if mode == "auto" && !guarded && !status.checking && matches!(status.link.output,Output::Optical|Output::Arc|Output::Unknown) {
         format!("Passthrough unconfirmed · {core}")
@@ -386,9 +384,9 @@ mod tests {
         let disabled=details(s,"off",None);
         assert!(!disabled.contains("· Pass through"));
         let unavailable=details(Status{device:false,..s},"dts_truehd",None);
-        assert!(unavailable.contains("Ask before decoding"));
+        assert!(unavailable.contains("Decoded instead"));
         assert!(!unavailable.contains("· Pass through"));
-        assert!(unavailable.contains("Luge preference · Force DTS + TrueHD"));
+        assert!(unavailable.contains("Luge preference · Always, All Formats"));
         let mut caps=Caps::assumed();
         caps.dts_restored=true;
         caps.native_ceiling.insert("eac3".into(),6);
@@ -480,12 +478,12 @@ mod tests {
     }
 
     #[test]
-    fn plain_dts_in_either_force_mode_requires_consent_before_any_decode() {
+    fn plain_dts_in_either_always_mode_plays_decoded_without_a_question() {
         for mode in ["dts","dts_truehd"] {
             for s in [known(),Status::default()] {
                 let body=details(s,mode,None);
-                assert!(body.contains("DTS core · Ask before decoding"),"{body}");
-                assert!(body.contains("After consent"),"{body}");
+                assert!(body.contains("DTS core · Decode"),"{body}");
+                assert!(!body.contains("Ask before") && !body.contains("After consent"),"{body}");
             }
         }
     }
@@ -503,7 +501,7 @@ mod tests {
             for mode in ["off","dts","dts_truehd"] {
                 let inactive=details(s,mode,None);
                 assert!(!inactive.contains("48 kHz core can pass"));
-                if mode!="off" { assert!(inactive.contains(&format!("{prefix}Ask before decoding"))); }
+                if mode!="off" { assert!(inactive.contains(&format!("{prefix}Decoded instead"))); }
             }
         }
         assert!(body.contains("Fallback · Decode to stereo"),"{body}");

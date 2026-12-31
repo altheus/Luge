@@ -50,9 +50,9 @@ impl Play {
             || active.plan["source"]["dynamic_range"] != plan["source"]["dynamic_range"]
             || text(&plan["stream"]["url"]).is_empty() || self.sound != saved.audio
         { return None }
-        if self.p7() || super::p7::known(&self.file, &plan["source"]) {
+        if self.p7() || super::p7::source7(&self.file, &plan["source"]) {
             let order = self.order.as_ref()?;
-            if !super::p7::compatible(&self.file, plan) || order.local_p81 == super::p7::kept()
+            if !super::p7::compatible(&self.file, plan) || !super::p7::minimal(&self.file, &plan["source"]) && order.local_p81 == super::p7::kept()
                 || order.video.dolby_vision != order::video(plan, &self.file).dolby_vision
                 || !order.local_p81 && plan["transformations"].as_array().is_some_and(|r| !r.is_empty()) {
                 return None

@@ -24,7 +24,13 @@ static int status(void) { return __atomic_load_n(&pipeline, __ATOMIC_ACQUIRE); }
 static void set_status(int s) { __atomic_store_n(&pipeline, s, __ATOMIC_RELEASE); }
 int plx_fel_failed(void) { return status() == FAILED; }
 
+/* What the last Profile 7 film used: 0 unknown, 1 both layers,
+ * 2 no full enhancement layer. */
+static int outcome;
+int plx_fel_outcome(void) { return __atomic_load_n(&outcome, __ATOMIC_ACQUIRE); }
+
 static void refuse(const char *why) {
+    if (plx_fel_failed()) return; /* keep the first reason */
     set_status(FAILED);
     if (elogf) {
         fprintf(elogf, "fel: Profile 7 refused (%s)\n", why);
@@ -136,24 +142,35 @@ static int detect(void) {
 }
 
 /* The .46 C1/G1 build reads this on first use and otherwise assumes two.
+ * The path is fixed in the plugin and /tmp is shared, so another Luge app ID,
+ * running as another user, may own the file. Its owner makes it readable. Anyone
+ * else accepts only the exact count, in a file nobody but its owner can change.
  * Never overwrite a foreign or conflicting file in shared temporary storage. */
 static int spare_count(void) {
-    if (mkdir(FEL_DIR, 0700) && errno != EEXIST) return 0;
+    if (mkdir(FEL_DIR, 0755) && errno != EEXIST) return 0;
     struct stat st;
-    if (lstat(FEL_DIR, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
-        (st.st_mode & 0022)) return 0;
-    int fd = open(FEL_DIR "/fel", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (lstat(FEL_DIR, &st) || !S_ISDIR(st.st_mode) || (st.st_mode & 0022)) return 0;
+    int fd;
+    if (st.st_uid == geteuid() && (st.st_mode & 0055) != 0055) {
+        /* An older build made it private. */
+        fd = open(FEL_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (fd < 0) return 0;
+        int shared = !fchmod(fd, 0755);
+        close(fd);
+        if (!shared) return 0;
+    }
+    fd = open(FEL_DIR "/fel", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
     if (fd >= 0) {
-        int ok = write(fd, "4\n", 2) == 2;
+        int ok = write(fd, "4\n", 2) == 2 && !fchmod(fd, 0644);
         return !close(fd) && ok;
     }
-    if (errno != EEXIST) return 0;
+    if (errno != EEXIST && errno != EACCES) return 0;
     fd = open(FEL_DIR "/fel", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return 0;
     char buf[3];
-    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) &&
              !(st.st_mode & 0022) && st.st_nlink == 1 && read(fd, buf, sizeof buf) == 2 &&
-             !memcmp(buf, "4\n", 2);
+             !memcmp(buf, "4\n", 2) && (st.st_uid != geteuid() || !fchmod(fd, 0644));
     close(fd);
     return ok;
 }
@@ -332,6 +349,9 @@ static void *linked_lx(void *src) {
     return NULL;
 }
 
+/* Profile 8 here is both layers in one stream. Profile 7 means the plugin found no
+ * full enhancement layer (a minimal one, for example). The app then plays the
+ * film as 8.1, which carries its dynamic metadata over. */
 static int negotiated(void *event) {
     void *caps = NULL;
     parse_caps(event, &caps);
@@ -339,8 +359,10 @@ static int negotiated(void *event) {
     int profile = 0;
     const char *format = s ? get_string(s, "stream-format") : NULL;
     const char *alignment = s ? get_string(s, "alignment") : NULL;
-    return format && !strcmp(format, "byte-stream") && alignment && !strcmp(alignment, "au")
-        && get_int(s, "dolby-vision-profile", &profile) && profile == 8;
+    if (!format || strcmp(format, "byte-stream") || !alignment || strcmp(alignment, "au")
+        || !get_int(s, "dolby-vision-profile", &profile)) return 0;
+    if (profile == 7) __atomic_store_n(&outcome, 2, __ATOMIC_RELEASE);
+    return profile == 8;
 }
 
 static void *converter(void *src) {
@@ -423,7 +445,7 @@ static int observe_event(void *src, void *info, void *token) {
     pthread_mutex_lock(&observation);
     /* Never obstruct native teardown after a refusal or retirement. */
     if (!live(token)) valid = name && (!strcmp(name, "flush-start") || !strcmp(name, "flush-stop"));
-    else if (!valid) set_status(FAILED);
+    else if (!valid) refuse(plx_fel_outcome() == 2 ? "no full enhancement layer" : "output format");
     else if (!strcmp(name, "flush-start")) {
         reset_window();
         requested = 0;
@@ -446,7 +468,7 @@ static int observe_event(void *src, void *info, void *token) {
         segment = 1;
     } else if (!strcmp(name, "eos")) {
         if (!segment || !caps_ok || !paired) {
-            set_status(FAILED);
+            refuse("ended without a picture");
             valid = 0;
         } else drained = 1;
     }
@@ -463,7 +485,7 @@ static int observe_input_event(void *sink, void *info, void *token) {
     int ok = name && (strcmp(name, "caps") || (marker_clear() && detect() == build));
     pthread_mutex_lock(&observation);
     if (!live(token)) ok = name && strcmp(name, "caps");
-    else if (!ok) set_status(FAILED);
+    else if (!ok) refuse("decoder changed");
     pthread_mutex_unlock(&observation);
     return ok ? PASS_BUFFER : DROP_BUFFER;
 }
@@ -476,7 +498,7 @@ static int observe_input(void *sink, void *info, void *token) {
     pthread_mutex_lock(&observation);
     int ok = live(token) && !awaiting_flush;
     if (ok && ++inputs > INPUT_LIMIT) {
-        set_status(FAILED);
+        refuse("no output");
         ok = 0;
     }
     pthread_mutex_unlock(&observation);
@@ -487,7 +509,7 @@ static int observe_output(void *src, void *info, void *token) {
     pthread_mutex_lock(&observation);
     uintptr_t started = window;
     int ok = live(token) && !awaiting_flush && segment && caps_ok && !drained;
-    if (!ok && live(token) && !awaiting_flush && segment) set_status(FAILED);
+    if (!ok && live(token) && !awaiting_flush && segment) refuse("output order");
     pthread_mutex_unlock(&observation);
     if (!ok) return DROP_BUFFER;
 
@@ -508,7 +530,7 @@ static int observe_output(void *src, void *info, void *token) {
     pthread_mutex_lock(&observation);
     if (!live(token) || started != window) ok = 0;
     else if (!ok || (kind != PAIR && ++outputs > OUTPUT_LIMIT)) {
-        set_status(FAILED);
+        refuse(kind == INVALID ? "picture framing" : ok ? "no layer pair" : "decoder layers");
         ok = 0;
     } else if (kind == PAIR) {
         old = verified_decoder;
@@ -517,6 +539,7 @@ static int observe_output(void *src, void *info, void *token) {
         verified_window = started;
         paired = 1;
         inputs = outputs = 0;
+        __atomic_store_n(&outcome, 1, __ATOMIC_RELEASE);
     } else if (kind == COPY) paired = 0;
     pthread_mutex_unlock(&observation);
     if (old) unref(old);
@@ -572,7 +595,7 @@ int plx_fel_progress(int video, char result, int eos) {
     (void)video;
     pthread_mutex_lock(&observation);
     if (status() == INSTALLED) {
-        if (result == 'e') set_status(FAILED);
+        if (result == 'e') refuse("decoder rejected data");
         else if (eos) requested = 1; /* downstream EOS may already have arrived */
     }
     int ok = !plx_fel_failed();
@@ -604,22 +627,32 @@ static int belongs_to_bundle(const char *actual, void *plugin, void *source) {
     return actual && !strcmp(actual, path) && plugin && source == plugin;
 }
 
+/* Only fixed stage names. A failed preflight is not a pipeline failure
+ * and must not set or reset the load latch. */
+static int unavailable(const char *stage) {
+    if (elogf) {
+        fprintf(elogf, "fel: Profile 7 preflight unavailable (%s)\n", stage);
+        fflush(elogf);
+    }
+    return 0;
+}
+
 static void prepare(void) {
     int target = detect();
-    if (!target) return;
+    if (!target) { unavailable("hardware or firmware"); return; }
     ssize_t n = readlink("/proc/self/exe", path, sizeof path);
-    if (n <= 0 || (size_t)n >= sizeof path) return;
+    if (n <= 0 || (size_t)n >= sizeof path) { unavailable("executable"); return; }
     path[n] = 0;
     char *base = strrchr(path, '/');
-    if (!base) return;
+    if (!base) { unavailable("bundle directory"); return; }
     ++base;
     const char *file = target == 1 ? FEL_PLUGIN : "fel/gst124/" FEL_PLUGIN;
-    if (strlen(file) >= sizeof path - (size_t)(base-path)) return;
+    if (strlen(file) >= sizeof path - (size_t)(base-path)) { unavailable("bundle path"); return; }
     strcpy(base, file);
     char *resolved = realpath(path, NULL);
     int exact = resolved && !strcmp(resolved, path);
     free(resolved);
-    if (!exact || lstat(path, &packaged) || !S_ISREG(packaged.st_mode) || !packaged.st_size) return;
+    if (!exact || lstat(path, &packaged) || !S_ISREG(packaged.st_mode) || !packaged.st_size) { unavailable("bundle file"); return; }
 
     int (*init)(int *, char ***, void **) = dlsym(RTLD_NEXT, "gst_init_check");
     void *(*load)(const char *, void **) = dlsym(RTLD_NEXT, "gst_plugin_load_file");
@@ -630,9 +663,11 @@ static void prepare(void) {
     pad = dlsym(RTLD_NEXT, "gst_element_get_static_pad");
     unref = dlsym(RTLD_NEXT, "gst_object_unref");
     if (!init || !load || !filename || !find || !owner || !create || !pad || !unref ||
-        !init(NULL, NULL, NULL) || !bind_observer() || (target == 1 && !spare_count())) return;
+        !init(NULL, NULL, NULL)) { unavailable("GStreamer runtime"); return; }
+    if (!bind_observer()) { unavailable("observer"); return; }
+    if (target == 1 && !spare_count()) { unavailable("spare count"); return; }
     void *plugin = load(path, NULL);
-    if (!plugin) return;
+    if (!plugin) { unavailable("plugin load"); return; }
     const char *actual = filename(plugin);
     factory = find("dovifelparse");
     void *source = factory ? owner(factory) : NULL;
@@ -641,25 +676,39 @@ static void prepare(void) {
         if (probe) {
             unref(probe);
             build = target;
-        }
-    }
+        } else unavailable("parser pads");
+    } else unavailable("plugin ownership or factory");
     if (source) unref(source);
     if (!build && factory) { unref(factory); factory = NULL; }
     unref(plugin);
 }
 
 int plx_fel_ready(void) {
-    if (plx_fel_failed() || !marker_clear() || pthread_once(&once, prepare)) return 0;
+    if (plx_fel_failed()) return 0;
+    if (!marker_clear()) return unavailable("conflicting decoder marker");
+    if (pthread_once(&once, prepare)) return unavailable("initialization");
     if (build && !same_file()) {
         if (status() != OFF) refuse("bundled file changed");
-        return 0;
+        return unavailable("bundle identity");
     }
     if (build && !plx_fel_failed()) __atomic_store_n(&preflight, 1, __ATOMIC_RELEASE);
     return plx_fel_failed() ? 0 : build;
 }
 
-/* sf_load serializes sessions. A failed P7 stays failed until a new
- * non-P7 Load (e.g. a separately approved fallback) or process restart. */
+/* A failure belongs to the film that had it. The app calls this when the viewer
+ * starts another title, never for a retry of the same play. A stale parser is
+ * already retired by its generation, so clearing the latch cannot revive it. */
+void plx_fel_rearm(void) {
+    pthread_mutex_lock(&observation);
+    __atomic_store_n(&outcome, 0, __ATOMIC_RELEASE);
+    int expected = FAILED;
+    if (__atomic_compare_exchange_n(&pipeline, &expected, OFF, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) ++generation;
+    pthread_mutex_unlock(&observation);
+}
+
+/* sf_load serializes sessions. A failed P7 stays failed until the viewer starts
+ * another title, a new non-P7 Load or process restart. */
 static int profile7(const char *payload) {
     return payload && strstr(payload, "\"profileId\":7}") != NULL;
 }
@@ -699,7 +748,7 @@ int plx_fel_poll(unsigned int epoch, int expired) {
          * missing. No input is admitted there, so the input count alone
          * cannot catch it. Use the same bounded wait as downstream EOS. */
         if (status() == INSTALLED && (awaiting_flush || (requested && !drained))) {
-            if (expired) set_status(FAILED);
+            if (expired) refuse("drain timed out");
             else result = 1;
         } else if (status() == INSTALLED && paired && segment && caps_ok && !awaiting_flush && !drained) {
             result = 2;

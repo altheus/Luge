@@ -400,7 +400,19 @@ pub fn plan(order: &Order, tv: &Television) -> Plan {
         return Plan { playing: Some(item), ..message("Unsupported HLS stream.") };
     }
     let vcodec = order.video.codec.to_ascii_lowercase();
-    let mut dv = frozen_dv_decision(tv.dolby_vision_mode, tv.dolby_vision, item.dovi, &vcodec);
+    // The demuxer still needs the encoded source profile and compatibility ID.
+    // Plan the single-layer presentation without querying the dual-layer parser.
+    let presentation = if order.local_p81 {
+        Dovi { profile: 8, el_present: false, bl_compat: 1, ..item.dovi }
+    } else { item.dovi };
+    let force = order.try_fel && tv.dolby_vision == DvCapability::Unknown
+        && order.delivery == Delivery::File && vcodec == "hevc"
+        && order.settings.as_ref().is_some_and(|s| s.dolby_vision)
+        && order.video.dolby_vision.is_some_and(|d| d.profile == 7 && d.enhancement_layer
+            && d.layer == Some(spool_handoff::Layer::Fel) && matches!(d.bl_compat_id, 1 | 6));
+    let mut dv = frozen_dv_decision(tv.dolby_vision_mode,
+        if force { DvCapability::Supported } else { tv.dolby_vision }, presentation, &vcodec);
+    dv.capability = tv.dolby_vision;
     if order.local_p81 && (order.delivery != Delivery::File || order.id.is_empty() || vcodec != "hevc"
         || order.settings.as_ref().is_some_and(|s| !s.dolby_vision)
         || !local_p81_declaration(item.dovi, &mut dv.presentation)) {

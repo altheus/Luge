@@ -36,7 +36,7 @@ mod memory;
 mod spool;
 #[cfg(test)]
 pub use spool::set_receiver_news_for_test;
-pub use spool::{await_order, not_taken, play_order, receiver_news, show_refusal, AudioStart, Passthrough, SoundKeeper};
+pub use spool::{await_order, play_order, quality_lost, receiver_news, show_refusal, AudioStart, Passthrough, SoundKeeper};
 pub use memory::{remember_version_that_played, version_on_trial_pending};
 pub use memory::{attempt_media, attempt_version, begin_recovery, commit_preplay_pick, failed_pick, hold_pick_for_retry, PreplayItem};
 pub use memory::{
@@ -9068,7 +9068,10 @@ pub(super) fn carrier_required(ps: &PlaybackSession, codec: &str) -> bool {
 
 pub(super) fn carrier_allows_pick(ps: &PlaybackSession, codec: &str, channels: i64,
     sample_rate: i64, dts_extension: bool) -> bool {
-    !carrier_required(ps, codec) || (1..=8).contains(&channels)
+    // Plain DTS never had an eARC carrier here, so a required one cannot refuse it.
+    let plain_dts = !dts_extension && plx_os::devcaps::audio_codec_id(codec) == "dts"
+        && !ps.receiver.requires("ac3");
+    plain_dts || !carrier_required(ps, codec) || (1..=8).contains(&channels)
         && receiver_for_track(ps, codec, channels, sample_rate, dts_extension)
             .is_some_and(|p| p.declares_hbr_carrier())
 }

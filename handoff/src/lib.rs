@@ -235,6 +235,13 @@ pub struct Order {
     /// over the first picture, even when loading was too brief to read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_notice: Option<String>,
+    /// What this copy, or this television, leaves out of the picture. The
+    /// player says it once, with any loss of sound it finds itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_notice: Option<String>,
+    /// Try the selected FEL original when the TV has not answered yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub try_fel: bool,
 }
 
 /// How long a start took in the player, in ms since the order came. 0: not known.

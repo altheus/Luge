@@ -11,6 +11,8 @@ mod native {
     extern "C" {
         fn plx_fel_ready() -> std::ffi::c_int;
         fn plx_fel_failed() -> std::ffi::c_int;
+        fn plx_fel_rearm();
+        fn plx_fel_outcome() -> std::ffi::c_int;
         fn plx_fel_poll(epoch: u32, expired: std::ffi::c_int) -> std::ffi::c_int;
     }
 
@@ -42,6 +44,20 @@ mod native {
         // SAFETY: argument-free atomic read in the linked Feed adapter.
         unsafe { plx_fel_failed() != 0 }
     }
+
+    pub fn rearm() {
+        // SAFETY: argument-free. The adapter takes its own lock.
+        unsafe { plx_fel_rearm() }
+    }
+
+    pub fn outcome() -> super::Outcome {
+        // SAFETY: argument-free atomic read in the linked Feed adapter.
+        match unsafe { plx_fel_outcome() } {
+            1 => super::Outcome::BothLayers,
+            2 => super::Outcome::NoFullLayer,
+            _ => super::Outcome::Unknown,
+        }
+    }
 }
 
 #[cfg(not(all(
@@ -61,12 +77,22 @@ mod native {
     pub fn failed() -> bool {
         false
     }
+
+    pub fn rearm() {}
+
+    pub fn outcome() -> super::Outcome {
+        super::Outcome::Unknown
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Progress { Ready, Paired, Draining, Failed }
 
-pub use native::{failed, progress};
+/// What the last Profile 7 film was seen to use.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Outcome { Unknown, BothLayers, NoFullLayer }
+
+pub use native::{failed, outcome, progress, rearm};
 
 use std::sync::atomic::{AtomicU8, Ordering};
 static OBSERVATION: AtomicU8 = AtomicU8::new(0);

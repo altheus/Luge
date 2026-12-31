@@ -649,7 +649,6 @@ fn decoded_retry_drops_the_old_copy_number_and_returns_only_the_play_reference()
     let n=host.last("open")["n"].clone();
     play.event(&json!({"is":"over","n":n,"how":"back","at":53.5,"offerLocalAudio":"7",
         "sound":6,"audioMix":["dts"],"captionFrom":n}));
-    play.ui.choose(play.ui.current_panel(),1);
     let again=host.last("open");
     assert_eq!(again["captionFrom"],n);
     assert_eq!(again["choices"]["fileId"],"7");
@@ -658,21 +657,20 @@ fn decoded_retry_drops_the_old_copy_number_and_returns_only_the_play_reference()
 }
 
 #[test]
-fn passthrough_refusal_offers_back_or_one_local_play_without_changing_settings() {
-    for accept in [false, true] {
+fn passthrough_refusal_plays_on_decoded_without_changing_settings() {
+    for p81 in [false, true] {
         let (f, play, host, who) = setup();
         super::local::set_local_force_audio_passthrough(&mut f.saved.store.borrow_mut(), "dts");
         play.ui.begin_page("film", "m");
         play.start_ready(who.clone(), movie(), json!(0), json!({"fileId":"8","subtitleIndex":2}), watch());
         let n = host.last("open")["n"].clone();
-        play.event(&json!({"is":"over","n":n,"how":"back","at":53.5,"offerLocalAudio":"8","sound":6,"audioMix":["dts"]}));
-        assert!(play.on().is_none());
-        assert_eq!(host.all("open").len(), 1);
-        play.ui.choose(play.ui.current_panel(), usize::from(accept));
-        assert_eq!(host.all("open").len(), 1 + usize::from(accept));
-        if accept {
+        play.event(&json!({"is":"over","n":n,"how":"back","at":53.5,"offerLocalAudio":"8","sound":6,"audioMix":["dts"],"localP81":p81,"recoveryUsed":true}));
+        assert_eq!(host.all("open").len(), 2, "no question first");
+        {
             let again = host.last("open");
-            assert!(again.get("convert").is_none() && again.get("localP81").is_none());
+            assert!(again.get("convert").is_none());
+            assert_eq!(again.get("localP81").is_some(), p81);
+            assert_eq!(again["recoveryUsed"], true);
             assert_eq!(again["localAudio"], "8");
             assert_eq!(again["audioMix"], json!(["dts"]));
             assert_eq!(again["start"], 53.5);
@@ -793,17 +791,15 @@ fn next_up_requires_known_settings_except_on_a_proven_legacy_server() {
 }
 
 #[test]
-fn live_off_replaces_opening_choices_and_consent_cannot_follow_a_viewer() {
+fn live_off_replaces_opening_choices_and_a_retry_cannot_follow_a_viewer() {
     for leave in [false,true] {
         let (_f,play,host,who)=setup();
         play.ui.begin_page("film","m");
         play.start_ready(who,movie(),json!(0),json!({"subtitleIndex":0,"storedSubtitle":{"fileId":"7"}}),watch());
         let n=host.last("open")["n"].clone();
+        if leave { play.ui.forget(); }
         play.event(&json!({"is":"over","n":n,"how":"back","at":53.5,"offerLocalAudio":"7",
             "sound":6,"audioMix":["dts"],"captionOff":true}));
-        let panel=play.ui.current_panel();
-        if leave { play.ui.forget(); }
-        play.ui.choose(panel,1);
         assert_eq!(host.all("open").len(),if leave {1} else {2});
         if !leave {
             let again=host.last("open");

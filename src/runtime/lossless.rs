@@ -50,6 +50,31 @@ pub(super) fn output(status: Status, mode: &str) -> String {
     }
 }
 
+/// Each family of formats and where its sound goes now. Dolby Digital and DD+
+/// go to the TV untouched, and LG's own Pass Through setting decides from there.
+/// Plain DTS goes to the TV too. DTS Enabler's decoder can pass it on as DTS
+/// (dts_restore_plus #112), which Luge can't confirm, so name the owner instead.
+pub(super) fn formats(status: Status, mode: &str, restored: bool) -> [(&'static str, String); 4] {
+    let link = status.link;
+    let route = |width: u8, wanted: bool| {
+        if !wanted { "Decoded".into() }
+        else if status.checking { "Checking…".into() }
+        else if link.ready() && status.device && width > 0 { format!("Passthrough · up to {width} ch") }
+        else { "Decoded".to_owned() }
+    };
+    let dolby = if status.checking { "Checking…" }
+        else if link.pass_through && matches!(link.output, Output::Arc | Output::Earc | Output::Optical) { "LG Pass Through" }
+        else { "LG sound settings" };
+    [
+        ("Dolby Digital, DD+ and DD+ Atmos", dolby.into()),
+        ("TrueHD and TrueHD Atmos", route(link.true_hd, matches!(mode, "auto" | "dts_truehd"))),
+        ("DTS-HD and DTS:X", route(link.dts_hd, mode != "off")),
+        ("DTS", if status.checking { "Checking…" }
+            else if mode == "auto" && status.dts_core { "Passthrough · 5.1" }
+            else if restored { "DTS Enabler" } else { "Decoded" }.into()),
+    ]
+}
+
 pub(super) fn reason(status: Status, mode: &str) -> &'static str {
     if mode == "off" { return "Passthrough is off. Luge will play a compatible track or decode the sound." }
     if status.checking { return "Checking the audio output and receiver…" }
@@ -62,14 +87,18 @@ pub(super) fn reason(status: Status, mode: &str) -> &'static str {
     if !status.link.pass_through { return "Set Digital Sound Output to Pass Through in LG Sound settings." }
     if !status.link.ready() { return "The receiver hasn’t confirmed a supported lossless format. Auto uses compatible audio." }
     if !status.device {
-        return "In DTS Enabler, check DTS-HD and Full-rate where available. Luge also needs eARC access on this TV."
+        return match plx_os::tv::sound::route_problem() {
+            plx_os::tv::sound::RouteProblem::Settings => "The TV’s eARC driver has a setting that lossless audio can’t use. Turn DTS Enabler off and on again.",
+            _ => "Luge can’t reach the TV’s eARC driver. Check that DTS Enabler is on, then restart the TV.",
+        }
     }
+    if receiver::assumed() { return "Your receiver hasn’t confirmed this format. Luge sends it because you chose Always." }
     match mode {
-        "dts" if status.link.dts_hd == 0 => "This connection doesn’t offer DTS-HD. Choose Auto to use compatible audio.",
-        "dts" => "DTS passthrough is required. Other formats will use compatible audio.",
-        "dts_truehd" if status.link.dts_hd == 0 => "This connection offers TrueHD only. Choose Auto for compatible DTS audio.",
-        "dts_truehd" if status.link.true_hd == 0 => "This connection offers DTS-HD only. Choose Auto for compatible TrueHD audio.",
-        "dts_truehd" => "DTS and TrueHD passthrough are required. Luge will ask before decoding instead.",
+        "dts" if status.link.dts_hd == 0 => "This connection doesn’t offer DTS-HD. DTS plays decoded.",
+        "dts" => "Luge sends DTS-HD to the receiver and uses compatible audio for other tracks.",
+        "dts_truehd" if status.link.dts_hd == 0 => "This connection offers TrueHD only. DTS plays decoded.",
+        "dts_truehd" if status.link.true_hd == 0 => "This connection offers DTS-HD only. TrueHD plays decoded.",
+        "dts_truehd" => "Luge sends DTS-HD and TrueHD to the receiver.",
         _ => "Auto sends each supported mix to the receiver and uses compatible audio for other tracks.",
     }
 }

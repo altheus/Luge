@@ -21,7 +21,7 @@ impl Editor {
                 "This profile shares the title artwork choice across devices."
             } else { "This TV has its own title artwork choice." },
             QUALITY => return Some(resolution_words(&s.value(QUALITY))),
-            "fel-availability" => "See whether Luge can use the full enhancement layer on compatible remuxes.",
+            "fel-availability" => "See what Luge found the last time it played a Profile 7 film.",
             "signal-info" => "Find the source frame rate, decoder readings and motion settings during playback.",
             "picture-output" => "See which formats the TV reports and how your HDR and Dolby Vision choices affect playback.",
             #[cfg(feature = "player")]
@@ -32,11 +32,14 @@ impl Editor {
             #[cfg(feature = "player")]
             "dts-enabler" => "Find DTS Enabler in Homebrew Channel on a supported rooted TV. Turn it on separately in DTS Enabler.",
             "force-audio-passthrough" => match local::local_force_audio_passthrough(&self.ui.saved().store.borrow()) {
-                "off" => "Decode DTS and TrueHD on the TV or in the player.",
-                "dts" => "Require a compatible receiver for DTS. If it’s unavailable, choose decoded audio or go back.",
-                "dts_truehd" => "Require passthrough for DTS and TrueHD. If unavailable, choose decoded audio or go back.",
-                _ => "Check what the TV and amplifier support before sending DTS-HD or TrueHD unchanged.",
+                "off" => "Luge won’t send TrueHD or DTS-HD to the receiver. The TV still handles Dolby Digital, DD+ and DTS.",
+                "dts" => "Luge always sends DTS-HD and DTS:X over eARC. If they can’t be sent, the film plays with decoded sound.",
+                "dts_truehd" => "Luge always sends TrueHD, Atmos, DTS-HD and DTS:X over eARC. If one can’t be sent, the film plays with decoded sound.",
+                _ => "Luge sends every format your receiver supports and decodes the rest.",
             },
+            "dolby-vision-profile7" => if local::profile7_always(&self.ui.saved().store.borrow()) {
+                "Luge tries both layers of the selected FEL film even if TV support is unconfirmed. This doesn’t change which version plays."
+            } else { "Luge uses the full enhancement layer when a film has one. Other Profile 7 films play in Dolby Vision 8.1." },
             META => "Choose the language Silo should look for when filling in title details and artwork.",
             BOOKS => "Include audiobook libraries in this TV’s navigation.",
             LANGUAGE => "Choose the language to look for when subtitles start automatically.",
@@ -64,7 +67,7 @@ impl Editor {
             HDR => crate::runtime::picture::hdr_help(self.ui.video_settings(&self.who)),
             VISION => crate::runtime::picture::dv_help(self.ui.video_settings(&self.who)),
             "reset-playback" => "Remove playback overrides for this TV. Keep subtitle and hardware choices.",
-            "playback-advanced" => "Adjust picture formats and amplifier output.",
+            "playback-advanced" => "HDR, Dolby Vision and receiver passthrough.",
             "playback-advanced-back" => "Return to the main playback controls.",
             "acknowledgements" => return Some(format!("The services whose data {} shows, and {}'s license.", app(), app())),
             "source-code" => "Matching source and build instructions",

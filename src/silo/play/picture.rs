@@ -7,8 +7,15 @@ pub(super) fn codec(file: &Value) -> &str {
     if stream.is_empty() { text(&file["codec_video"]) } else { stream }
 }
 
+/// The player reads HEVC from MKV and MP4. It has no framing for HEVC in a
+/// transport stream, so another copy of the same cut always comes first.
+fn unframed(file: &Value) -> bool {
+    codec(file).eq_ignore_ascii_case("hevc")
+        && matches!(text(&file["container"]).to_ascii_lowercase().as_str(), "ts" | "mpegts" | "m2ts" | "mts")
+}
+
 fn playable(open: &Value, file: &Value) -> bool {
-    if order::needs_another(open, file) { return false }
+    if order::needs_another(open, file) || unframed(file) { return false }
     let track = &file["video_tracks"][0];
     let name = codec(file).to_ascii_lowercase();
     let bounds = &open["video"]["raster"][&name];
@@ -23,7 +30,7 @@ fn playable(open: &Value, file: &Value) -> bool {
         "" if list(&file["audio_tracks"]).is_empty() => {}
         _ => return false,
     }
-    num(&track["dv_profile"]) != Some(7.0) || p7::plausible(file) && p7::kept() && !p7::failed()
+    !p7::known(file, &Value::Null) || p7::plausible(file) && !p7::failed() && p7::kept()
 }
 
 // Retain the selected mix and captions exactly or decline the switch.
@@ -57,18 +64,92 @@ pub(crate) fn version<'a>(open: &Value, watch: &'a Value, choices: &mut Value) -
     let Some(mut cut) = pick::editions(watch).into_iter()
         .find(|cut| cut.files.iter().any(|f| id(&f["file_id"]) == key)) else { return Some(first) };
     let usable = |f: &Value| playable(open,f) && (!choices["audioIndex"].is_null() || pick::main_available(f));
-    if usable(first) { return Some(first) }
+    let keep = usable(first);
+    if keep && (range(first) != 1 || open["video"]["hdr"] != true) { return Some(first) }
     cut.files.retain(|file| {
         let name = id(&file["file_id"]);
         !name.is_empty() && name != key && Parts::of(watch, file).is_none()
             && usable(file) && remap(first, file, choices).is_some()
     });
-    let Some(best) = cut.auto(cap) else {
-        // Leave the original for the existing conversion or P7 prompt.
-        return Some(first)
-    };
+    let candidate = if keep { first } else if let Some(best) = cut.auto(cap) { best } else { return Some(first) };
+    let best = prefer_hdr(open, &mut cut, candidate, cap);
+    if id(&best["file_id"]) == key { return Some(first) }
     *choices = remap(first, best, choices)?;
     Some(best)
+}
+
+// Only break an SDR choice at the same resolution. Among intact HDR
+// formats the ordinary bitrate order still decides.
+fn prefer_hdr<'a>(open: &Value, cut: &mut pick::Edition<'a>, candidate: &'a Value, cap: u32) -> &'a Value {
+    let height = pick::resolution(candidate);
+    let video = &open["video"];
+    if height == 0 || height > cap || range(candidate) != 1 || video["hdr"] != true { return candidate }
+    cut.files.retain(|f| pick::resolution(f) == height && match range(f) {
+        2 => video["hdr10"] == true,
+        3 => video["dolbyVision"] == true,
+        _ => false,
+    });
+    cut.auto(cap).unwrap_or(candidate)
+}
+
+pub(super) fn try_fel(open: &mut Value, file: &Value) {
+    let v = &mut open["video"];
+    if v["always7"] == true && v["dvUnconfirmed"] == true && v["hevc"] != false
+        && v["hdrOff"] != true && v["dolbyVisionOff"] != true
+        && p7::known(file, &Value::Null) && p7::plausible(file)
+        && text(&file["video_tracks"][0]["dv_enhancement_layer"]).eq_ignore_ascii_case("fel") {
+        v["hdr"] = true.into();
+        v["dolbyVision"] = true.into();
+    }
+}
+
+// A failed FEL must not cost detail if another intact copy at this size exists.
+pub(super) fn intact_sibling(open: &Value, watch: &Value, file: &Value, sound: Option<i64>) -> Option<Value> {
+    let choices = &open["choices"];
+    if open["video"]["detected"] != true || yes(&choices["pinsVersion"]) || choices.get("storedSubtitle").is_some()
+        || !choices["subtitleIndex"].is_null() || yes(&open["shuffle"]) { return None }
+    let key = id(&file["file_id"]);
+    let height = pick::resolution(file);
+    if height == 0 || height > num(&open["cap"]).unwrap_or(2160.0) as u32 { return None }
+    let mut cut = pick::editions(watch).into_iter().find(|c| c.files.iter().any(|f| id(&f["file_id"]) == key))?;
+    cut.files.retain(|f| {
+        let other = id(&f["file_id"]);
+        !other.is_empty() && other != key && pick::resolution(f) == height
+            && !p7::known(f, &Value::Null) && playable(open, f) && Parts::of(watch, f).is_none()
+            && sound.map_or_else(|| pick::main_available(f), |n| pick::exact_sound(file, f, n).is_some())
+    });
+    let best = cut.auto(height)?;
+    Some(prefer_hdr(open, &mut cut, best, height).clone())
+}
+
+fn range(file: &Value) -> u8 {
+    if num(&file["video_tracks"][0]["dv_profile"]).is_some_and(|n| n > 0.0) { 3 } else if yes(&file["hdr"]) { 2 } else { 1 }
+}
+
+/// What the viewer misses from the best copy of this cut: its resolution, or
+/// its range. Settings they turned off, and a copy they picked, are no surprise.
+pub(super) fn lost(open: &Value, watch: &Value, file: &Value) -> Option<String> {
+    let video = &open["video"];
+    if video["detected"] != true || yes(&open["convert"]) { return None }
+    let key = id(&file["file_id"]);
+    let cap = num(&open["cap"]).map_or(2160, |n| n as u32);
+    let best = if yes(&open["choices"]["pinsVersion"]) { file } else {
+        pick::editions(watch).into_iter().find(|cut| cut.files.iter().any(|f| id(&f["file_id"]) == key))
+            .and_then(|cut| cut.auto(cap)).unwrap_or(file)
+    };
+    let name = |lines: u32| match lines { 4320 => "8K".into(), 2160 => "4K".into(), n => format!("{n}p") };
+    let mut words = Vec::new();
+    let (full, now) = (pick::resolution(best), pick::resolution(file));
+    if now > 0 && full > now && full <= cap {
+        words.push(format!("The {} version can’t play on this TV. You’re watching {}.", name(full), name(now)));
+    }
+    let wanted = range(best).min(if video["hdrOff"] == true { 1 } else if video["dolbyVisionOff"] == true { 2 } else { 3 });
+    let shown = range(file).min(if video["hdr"] == true && video["dolbyVision"] == true { 3 } else if video["hdr10"] == true { 2 } else { 1 });
+    if wanted > shown {
+        let name = |range| match range { 3 => "Dolby Vision", 2 => "HDR", _ => "SDR" };
+        words.push(format!("This title has {}. You’re watching in {}.", name(wanted), if shown == 2 { "HDR10" } else { name(shown) }));
+    }
+    (!words.is_empty()).then(|| words.join("\n"))
 }
 
 /// The legacy field and both v3 representations must agree. Never decorate
@@ -90,7 +171,7 @@ pub(super) fn capabilities(open: &Value, file: &Value, body: &mut Value) {
     let mut profiles = Vec::new();
     if dv {
         profiles.push(5);
-        if p7::known(file, &Value::Null) && p7::plausible(file) && (p7::kept() && !p7::failed()
+        if p7::known(file, &Value::Null) && p7::plausible(file) && (!p7::failed() && p7::kept()
             || open["localP81"].as_str().is_some_and(|s| !s.is_empty() && s == id(&file["file_id"]))) {
             profiles.push(7);
         }
@@ -144,6 +225,103 @@ mod tests {
             let mut open = panel(false,false);
             open[key] = if key == "remote" { json!({}) } else { true.into() };
             assert_eq!(selected(open, json!({})), 1, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_lesser_picture_is_named_unless_the_viewer_chose_it() {
+        let watch = film();
+        let copy = |n: usize| &watch["versions"][n];
+        assert_eq!(lost(&panel(true, true), &watch, copy(0)), None);
+        assert_eq!(lost(&panel(true, true), &watch, copy(3)), None);
+        let hdr10 = Some("This title has Dolby Vision. You’re watching in HDR10.".to_owned());
+        assert_eq!(lost(&panel(true, false), &watch, copy(1)), hdr10);
+        assert_eq!(lost(&panel(true, false), &watch, copy(3)), hdr10, "the base picture of the same file");
+        assert_eq!(lost(&panel(false, false), &watch, copy(2)).unwrap(),
+            "The 4K version can’t play on this TV. You’re watching 1080p.\nThis title has Dolby Vision. You’re watching in SDR.");
+        let mut open = panel(true, false);
+        open["video"]["dolbyVisionOff"] = true.into();
+        assert_eq!(lost(&open, &watch, copy(1)), None, "Dolby Vision is off in Settings");
+        let mut open = panel(true, true);
+        open["cap"] = 1080.into();
+        assert_eq!(lost(&open, &watch, copy(2)), None, "the viewer limited the resolution");
+        let mut open = panel(true, true);
+        open["choices"] = json!({"pinsVersion":true});
+        assert_eq!(lost(&open, &watch, copy(2)), None, "the viewer picked this copy");
+        open = panel(false, false);
+        open["convert"] = true.into();
+        assert_eq!(lost(&open, &watch, copy(2)), None, "conversion asks first");
+    }
+
+    #[test]
+    fn both_modes_choose_the_best_intact_copy_and_honour_a_pin() {
+        for always in [false, true] {
+            let mut open = panel(true, true);
+            open["video"]["always7"] = always.into();
+            let chosen = |watch: &Value, mut choices: Value| version(&open, watch, &mut choices).unwrap()["file_id"].clone();
+            for layer in ["MEL", "FEL"] {
+                let mut watch = film();
+                watch["versions"][3]["video_tracks"][0]["dv_enhancement_layer"] = layer.into();
+                watch["versions"][0]["bitrate"] = 90000.into();
+                watch["versions"][3]["bitrate"] = 70000.into();
+                assert_eq!(chosen(&watch, json!({})), 1);
+                watch["versions"][3]["bitrate"] = 95000.into();
+                assert_eq!(chosen(&watch, json!({})), 4);
+                assert_eq!(chosen(&watch, json!({"pinsVersion":true,"fileId":1})), 1);
+                p7::TEST_FAILED.with(|p| p.set(true));
+                assert_eq!(chosen(&watch, json!({})), if layer == "FEL" { 1 } else { 4 });
+                assert_eq!(chosen(&watch, json!({"pinsVersion":true,"fileId":4})), 4);
+                p7::TEST_FAILED.with(|p| p.set(false));
+            }
+        }
+    }
+
+    #[test]
+    fn intact_hdr_beats_sdr_at_equal_resolution_but_bitrate_still_ranks_hdr_against_dv() {
+        for hdr in [false, true] {
+            let mut watch = film();
+            watch["versions"][0]["bitrate"] = 70000.into();
+            watch["versions"][1]["bitrate"] = 90000.into();
+            watch["versions"][1]["hdr"] = hdr.into();
+            let chosen = |open, mut choices| version(&open, &watch, &mut choices).unwrap()["file_id"].clone();
+            assert_eq!(chosen(panel(true,true), json!({})), if hdr { 2 } else { 1 });
+            assert_eq!(chosen(panel(true,true), json!({"pinsVersion":true,"fileId":2})), 2);
+            if !hdr {
+                assert_eq!(chosen(panel(false,false), json!({})), 2);
+                assert_eq!(chosen(panel(true,false), json!({})), 2, "DV base is not intact HDR");
+                watch["versions"][0]["video_tracks"] = json!([]);
+                assert_eq!(version(&panel(true,false), &watch, &mut json!({})).unwrap()["file_id"], 1);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_chosen_fel_can_override_an_unconfirmed_display() {
+        for (always, unknown, layer, result) in [(true,true,"FEL",true), (false,true,"FEL",false),
+            (true,false,"FEL",false), (true,true,"MEL",false)] {
+            let mut open = panel(true,false);
+            open["video"]["dvUnconfirmed"] = unknown.into();
+            open["video"]["always7"] = always.into();
+            let mut file = film()["versions"][3].clone();
+            file["video_tracks"][0]["dv_enhancement_layer"] = layer.into();
+            try_fel(&mut open, &file);
+            assert_eq!(open["video"]["dolbyVision"], result);
+        }
+    }
+
+    #[test]
+    fn both_modes_skip_hevc_transport_streams_unless_pinned() {
+        let mut watch = film();
+        for (n, rate, kind) in [(0, 93991, "mpegts"), (1, 60000, "mkv"), (3, 89410, "mkv")] {
+            watch["versions"][n]["bitrate"] = rate.into();
+            watch["versions"][n]["container"] = kind.into();
+        }
+        for always in [false, true] {
+            let mut open = panel(true, true);
+            open["video"]["always7"] = always.into();
+            let chosen = |mut choices: Value| version(&open, &watch, &mut choices).unwrap()["file_id"].clone();
+            assert_eq!(chosen(json!({})), 4);
+            assert_eq!(chosen(json!({"pinsVersion":true,"fileId":1})), 1);
         }
     }
 

@@ -162,7 +162,7 @@ pub fn collect(tv: &Hardware, mut get: impl FnMut(&str,&str) -> Value) -> Report
     let arc = if Link::for_tv(&settings,&Value::Null,tv).output == Output::Arc {
         get(ARC,"{}")
     } else { Value::Null };
-    let link = Link::for_tv(&settings,&arc,tv);
+    let link = Link::chosen(&settings,&arc,tv);
     let receiver = if link.output == Output::Earc { Formats::receiver(&arc) } else { Formats::default() };
     let config = get(CONFIG,r#"{"configNames":["tv.model.hdmiSwitchType"]}"#);
     // HAWK2 requires another source. Never replace missing port data with

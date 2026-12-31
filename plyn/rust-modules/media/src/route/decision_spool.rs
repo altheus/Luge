@@ -430,7 +430,8 @@ impl SoundKeeper {
         match plx_os::devcaps::audio_codec_id(codec).as_ref() {
             _ if !matches!(self.setting, Some(Passthrough::Dts | Passthrough::DtsTrueHd)) => None,
             "dts" if dts_extension => Some("DTS-HD"),
-            "dts" => Some("DTS"),
+            // Plain DTS has no eARC carrier here. It goes to the TV, where DTS Enabler
+            // can pass it on (dts_restore_plus #112), so it is never refused.
             "truehd" if self.setting == Some(Passthrough::DtsTrueHd) => Some("TrueHD"),
             _ => None,
         }
@@ -474,19 +475,76 @@ impl SoundKeeper {
     }
 }
 
-/// What to say when a sound the viewer forces isn't sent as it is after all. `start`: the film has just
-/// begun, so a track other than the order's is not the viewer's choice.
-pub fn not_taken(ps: &PlaybackSession, order: &spool_handoff::Order, keeper: &SoundKeeper, start: bool) -> Option<String> {
-    if order.local_audio { return None }
-    let playing = ps.cur_audio.as_ref()?;
-    if let Some(name) = keeper.forces(&playing.codec, playing.dts_extension) {
-        // At another speed the player decodes it, and that is no refusal.
-        let refused = !ps.receiver.plan().is_passthrough() && stream_pcm_is_lossy(ps);
-        return refused.then(|| format!("Your TV didn't take {name}. You hear it in stereo."));
+fn sound_name(track: &spool_handoff::Audio) -> String {
+    let profile = track.profile.to_ascii_uppercase();
+    match plx_os::devcaps::audio_codec_id(&track.codec).as_ref() {
+        "truehd" if track.atmos => "TrueHD Atmos".into(),
+        "truehd" => "TrueHD".into(),
+        "dts" if profile.contains("DTS:X") => "DTS:X".into(),
+        "dts" if !profile.is_empty() && profile != "DTS" => "DTS-HD".into(),
+        "dts" => "DTS".into(),
+        "eac3" if track.atmos => "Dolby Digital Plus Atmos".into(),
+        "eac3" => "Dolby Digital Plus".into(),
+        "ac3" => "Dolby Digital".into(),
+        other => other.to_ascii_uppercase(),
     }
-    let wanted = super::super::silo::ordered_sound(order).filter(|wanted| start && wanted.id != playing.sid)?;
-    let name = keeper.forces(&wanted.codec, wanted.has_dts_extension())?;
-    Some(format!("Your TV didn't take {name}. Another sound track plays."))
+}
+
+fn layout(channels: u32) -> String {
+    match channels { 1 => "mono".into(), 2 => "stereo".into(), 6 => "5.1".into(), 7 => "6.1".into(), 8 => "7.1".into(), n => format!("{n} channels") }
+}
+
+fn whole(track: &spool_handoff::Audio) -> bool {
+    matches!(plx_os::devcaps::audio_codec_id(&track.codec).as_ref(), "truehd" | "flac" | "alac" | "pcm")
+        || matches!(sound_name(track).as_str(), "DTS-HD" | "DTS:X")
+}
+
+/// What this play loses against its own file, in the viewer's words. A change
+/// that loses nothing says nothing: a minimal layer in 8.1, or FLAC as PCM.
+/// `start`: the film has just begun, so a track other than the order's is not
+/// the viewer's choice.
+pub fn quality_lost(ps: &PlaybackSession, order: &spool_handoff::Order, keeper: &SoundKeeper, start: bool) -> Option<String> {
+    let lost = [order.picture_notice.clone(), picture_lost(order), sound_lost(ps, order, keeper, start)];
+    let words = lost.into_iter().flatten().collect::<Vec<_>>().join("\n");
+    (!words.is_empty()).then_some(words)
+}
+
+fn picture_lost(order: &spool_handoff::Order) -> Option<String> {
+    use spool_handoff::Layer;
+    if !order.local_p81 { return None }
+    let layer = order.video.dolby_vision.as_ref().and_then(|d| d.layer);
+    let nothing = layer == Some(Layer::Mel)
+        || layer.is_none() && plx_base::fel::outcome() == plx_base::fel::Outcome::NoFullLayer;
+    (!nothing).then(|| "Playing in Dolby Vision 8.1, without the full enhancement layer’s extra detail.".into())
+}
+
+fn sound_lost(ps: &PlaybackSession, order: &spool_handoff::Order, keeper: &SoundKeeper, start: bool) -> Option<String> {
+    let playing = ps.cur_audio.as_ref()?;
+    let track = |sid| order.audio.iter().find(|t| super::super::silo::audio_name(order, sid).as_deref() == Some(t.id.as_str()));
+    let now = track(playing.sid)?;
+    if start && !order.local_audio {
+        if let Some(asked) = super::super::silo::ordered_sound(order).filter(|t| t.id != playing.sid).and_then(|t| track(t.id)) {
+            if whole(asked) && !whole(now) || now.channels < asked.channels {
+                return Some(format!("{} can’t play on this setup. You’re hearing {} in {}.", sound_name(asked), sound_name(now), layout(now.channels)))
+            }
+        }
+    }
+    if ps.receiver.plan().declares_hbr_carrier() { return None }
+    let id = plx_os::devcaps::audio_codec_id(&now.codec);
+    // "Decode on TV" is the viewer's own choice, and the menu says what it costs.
+    if keeper.setting == Some(Passthrough::Off) && matches!(id.as_ref(), "truehd" | "dts") { return None }
+    let core = || (id == "dts" && whole(now)).then(|| format!("{} is playing as standard DTS.", sound_name(now)));
+    if ps.receiver.plan().is_passthrough() { return core() }
+    match stream_pcm(ps) {
+        Some(Ok(pcm)) if now.channels > pcm.channels =>
+            Some(format!("{} is playing in {}, not {}.", sound_name(now), layout(pcm.channels), layout(now.channels))),
+        Some(Ok(pcm)) if now.sample_rate > pcm.sample_rate =>
+            Some(format!("{} is playing at {} kHz, not {} kHz.", sound_name(now), f64::from(pcm.sample_rate) / 1000.0, f64::from(now.sample_rate) / 1000.0)),
+        // Lossless in every channel, but the height objects have no PCM form.
+        Some(Ok(pcm)) if now.atmos => Some(format!("{} is playing as {} without Atmos.", sound_name(now), layout(pcm.channels))),
+        Some(_) => None,
+        None => core(),
+    }
 }
 
 fn begin_resolve(resume_ns: Option<i64>) -> u32 {

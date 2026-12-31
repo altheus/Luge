@@ -1,7 +1,7 @@
 //! A compatible original can lose its enhancement layer only for this play.
 use super::*;
 
-const UNAVAILABLE: &str = "This TV can’t play this Dolby Vision Profile 7 version. Choose another version.";
+const UNAVAILABLE: &str = "Luge couldn’t play this Dolby Vision Profile 7 version. Choose another version.";
 
 #[cfg(test)]
 std::thread_local! {
@@ -26,9 +26,27 @@ pub(super) fn kept() -> bool {
     { plx_base::fel::kept() }
 }
 
+/// A new title starts clean. A retry of this play keeps its own failure.
+pub(super) fn rearm() {
+    #[cfg(not(test))]
+    plx_base::fel::rearm()
+}
+
 pub(super) fn known(file: &Value, source: &Value) -> bool {
+    source7(file, source) && !minimal(file, source)
+}
+
+// Retain the encoded profile for demux framing, independently of presentation.
+pub(super) fn source7(file: &Value, source: &Value) -> bool {
     num(&file["video_tracks"][0]["dv_profile"]) == Some(7.0)
         || num(&source["dolby_vision_profile"]) == Some(7.0)
+}
+
+/// A minimal enhancement layer holds no picture detail, and its dynamic metadata
+/// carries over to 8.1. Such a film plays as 8.1, never through the parser.
+pub(crate) fn minimal(file: &Value, source: &Value) -> bool {
+    let layer = text(&file["video_tracks"][0]["dv_enhancement_layer"]);
+    (if layer.is_empty() { text(&source["dv_enhancement_layer"]) } else { layer }).eq_ignore_ascii_case("mel")
 }
 
 // Silo also lists client-side recipes on original_http. Advertise only
@@ -80,6 +98,7 @@ pub(super) fn mix(file: &Value, at: Option<i64>) -> Value {
 
 impl Play {
     pub(super) fn p7(&self) -> bool {
+        if minimal(&self.file, self.active.as_ref().map_or(&Value::Null, |a| &a.plan["source"])) { return false }
         known(&self.file, self.active.as_ref().map_or(&Value::Null, |a| &a.plan["source"]))
             || self.ordered_file == id(&self.file["file_id"])
                 && self.order.as_ref().and_then(|o| o.video.dolby_vision).is_some_and(|d| d.profile == 7)
@@ -94,9 +113,12 @@ impl Play {
             && transcode::allowed(&self.file, &desk.kept)
     }
 
-    // Only the explicit, file-pinned re-entry can arm the demuxer. No grant
-    // survives a copy change or a server-converted run.
+    // A MEL original needs the demuxer's 8.1 framing on its very first open.
+    // A lossy FEL retry remains bound to one file.
     pub(super) fn local_p81(&self, desk: &Desk, plan: &Value) -> bool {
+        if !self.converting() && minimal(&self.file, &plan["source"]) && compatible(&self.file, plan) {
+            return self.open["video"]["dolbyVision"] != false && self.open["video"]["hdr"] != false
+        }
         self.open.get("localP81").is_some() && self.pinned() && self.local_allowed(desk) && compatible(&self.file, plan)
             && self.open["localP81"].as_str() == Some(id(&self.file["file_id"]).as_str())
             && id(&self.open["choices"]["fileId"]) == id(&self.file["file_id"])
@@ -109,7 +131,7 @@ impl Play {
             return self.open.get("localP81").is_none()
         }
         let local = self.local_p81(desk, plan);
-        let original = kept();
+        let original = !failed() && kept();
         // Loading the approved stream may restore native capability. A link
         // renewal still belongs to the existing order and its chosen route.
         let continuing = self.ordered_file == id(&self.file["file_id"])
@@ -135,20 +157,29 @@ impl Play {
     }
 
     fn offer_p81(&mut self, desk: &mut Desk, now: u64, sound: Option<i64>) {
+        if self.open["recoveryUsed"] == true { return self.leave(desk, now, Some(UNAVAILABLE)) }
         let mix = mix(&self.file, sound);
         if mix.is_null() && (sound.is_some() || !list(&self.file["audio_tracks"]).is_empty()) {
             return self.leave(desk, now, Some(super::super::phone::NO_MIX))
         }
         let at = self.seconds(now);
+        let recovery_used = self.started;
         self.finish(desk, now, Player::Stops);
         desk.page(json!({"is":"over","n":self.who.n,"how":"back","at":at,
-            "offerP81":id(&self.file["file_id"]), "sound":sound,"p81Mix":mix}));
+            "recoveryUsed":recovery_used, "offerP81":id(&self.file["file_id"]), "sound":sound,"p81Mix":mix,
+            "localAudio":self.open.get("localAudio").is_some()}));
     }
 
     pub(super) fn p7_failed(&mut self, desk: &mut Desk, now: u64) {
-        if !self.started && !kept() && self.open.get("localP81").is_none()
+        // The parser can refuse after the first picture was reported.
+        if self.open["recoveryUsed"] != true && (failed() || !kept()) && self.open.get("localP81").is_none()
             && self.local_allowed(desk)
             && self.active.as_ref().is_some_and(|a| compatible(&self.file, &a.plan)) {
+            if plx_base::fel::outcome() != plx_base::fel::Outcome::NoFullLayer {
+                if let Some(file) = picture::intact_sibling(&self.open, &self.watch, &self.file, self.sound) {
+                    if self.switch_copy(desk, now, file, true).is_ok() { return }
+                }
+            }
             return self.offer_p81(desk, now, self.sound.or_else(|| self.active.as_ref().and_then(Active::sound)))
         }
         self.leave(desk, now, Some(UNAVAILABLE))

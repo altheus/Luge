@@ -69,6 +69,7 @@ impl Run {
 
 #[derive(Default)]
 struct Launch {
+    recovery_used: bool,
     shuffle: Option<super::details::shuffle::Shuffle>,
     room: Option<u64>,
     convert: bool,
@@ -200,7 +201,8 @@ impl Play {
         let fields = run.who.fields();
         let explicit = start.is_object();
         let reduced = local::motion_reduced(&self.ui.saved().store.borrow());
-        let video = super::picture::selection(self.ui.video_settings(&run.who));
+        let mut video = super::picture::selection(self.ui.video_settings(&run.who));
+        if local::profile7_always(&self.ui.saved().store.borrow()) { video["always7"] = true.into(); }
         let mut message = json!({
             "video":video,
             "do":"open", "n":n, "item":run.id(), "kind":run.item["Type"], "user":fields["userId"],
@@ -219,6 +221,7 @@ impl Play {
             message["audioMix"] = mix;
             if let Some(from) = caption { message["captionFrom"] = from.into(); }
         }
+        if launch.recovery_used { message["recoveryUsed"] = true.into(); }
         if let Some((file, mix)) = launch.local_p81 {
             message["localP81"] = file.into();
             message["p81Mix"] = mix;

@@ -7,6 +7,8 @@ use serde_json::{json, Map, Value};
 #[cfg(test)]
 const DIRECT: &str = "player.direct_play";
 const AUDIO: &str = "player.force_audio_passthrough";
+// Not player.force_dv_profile7: that retired key may still hold an old choice.
+const PROFILE7: &str = "player.dolby_vision_profile7";
 const REPLAY: &str = "player.subtitles_after_skip_back";
 const MOTION: &str = "luge-reduce-motion-v1";
 
@@ -59,6 +61,14 @@ pub(crate) fn local_force_audio_passthrough(store: &Store) -> &'static str {
         None | Some("" | "auto") => "auto",
         _ => "off",
     }
+}
+
+pub(crate) fn profile7_always(store: &Store) -> bool {
+    read_local_setting(store, PROFILE7) == Some(json!("always"))
+}
+
+pub(crate) fn set_profile7_always(store: &mut Store, on: bool) {
+    update_local(store, [(PROFILE7, on.then(|| json!("always")))]);
 }
 
 pub(crate) fn local_subtitles_after_skip_back(store: &Store) -> bool {

@@ -25,7 +25,26 @@ pub struct Link {
 
 impl Link {
     pub fn from_replies(settings: &Value, arc: &Value) -> Self {
-        Self::for_tv(settings, arc, super::device::device())
+        Self::chosen(settings, arc, super::device::device())
+    }
+
+    /// What the TV reports, with the viewer's Always choice applied.
+    fn chosen(settings: &Value, arc: &Value, tv: &super::device::Hardware) -> Self {
+        let link = Self::for_tv(settings, arc, tv);
+        let forced = link.insist(INSISTED.load(std::sync::atomic::Ordering::Acquire), tv.lm21u);
+        ASSUMED.store(forced != link, std::sync::atomic::Ordering::Release);
+        forced
+    }
+
+    /// The viewer said to send it. An eARC link that reports neither Pass Through
+    /// nor the format is unconfirmed, not impossible. Anything but eARC cannot
+    /// carry the format, and a TV that cannot carry DTS safely never gets it.
+    fn insist(mut self, formats: u8, lm21u: bool) -> Self {
+        if formats == 0 || self.output != Output::Earc { return self }
+        if self.dts_hd == 0 && !lm21u { self.dts_hd = 8; }
+        if formats > 1 && self.true_hd == 0 { self.true_hd = 8; }
+        self.pass_through |= self.dts_hd > 0 || self.true_hd > 0;
+        self
     }
 
     fn for_tv(settings: &Value, arc: &Value, tv: &super::device::Hardware) -> Self {
@@ -78,6 +97,15 @@ impl Link {
         channels <= i64::from(limit)
     }
 }
+
+static INSISTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static ASSUMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Follow the viewer's Always choice: none, DTS-HD, or DTS-HD and TrueHD.
+pub fn insist(dts: bool, true_hd: bool) {
+    INSISTED.store(if true_hd { 2 } else { u8::from(dts) }, std::sync::atomic::Ordering::Release);
+}
+/// Whether the last reading relies on that choice instead of the receiver's report.
+pub fn assumed() -> bool { ASSUMED.load(std::sync::atomic::Ordering::Acquire) }
 
 pub fn read() -> Link { (super::services().sound.receiver_info)() }
 
@@ -174,6 +202,24 @@ mod tests {
         }
         assert!(inspect_with(|| ready, || panic!("already ready"), || true).device);
         assert!(!inspect_with(|| Link::default(), || panic!("not HDMI"), || panic!("no access check")).device);
+    }
+
+    #[test]
+    fn an_always_choice_overrides_only_what_an_earc_link_leaves_unconfirmed() {
+        let quiet = Link { output: Output::Earc, ..Link::default() };
+        assert_eq!(quiet.insist(0, false), quiet);
+        let dts = quiet.insist(1, false);
+        assert!(dts.supports("dts", 8) && !dts.supports("truehd", 6));
+        let both = quiet.insist(2, false);
+        assert!(both.supports("dts", 8) && both.supports("truehd", 8));
+        assert!(!quiet.insist(1, true).ready());
+        assert!(!quiet.insist(2, true).supports("dts", 6));
+        let known = Link { true_hd: 6, pass_through: true, ..quiet };
+        assert!(!known.insist(2, false).supports("truehd", 8), "keep a reported limit");
+        for output in [Output::Arc, Output::Optical, Output::Speakers, Output::Unknown] {
+            let other = Link { output, ..Link::default() };
+            assert_eq!(other.insist(2, false), other);
+        }
     }
 
     #[test]

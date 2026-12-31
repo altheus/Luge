@@ -719,7 +719,7 @@ pub fn order(p: Parts) -> Order {
         selected_subtitle: p.subtitle.map(subtitle_id).and_then(known),
         secondary_candidates: Vec::new(), embedded_primaries: Vec::new(), embedded_secondaries: Vec::new(),
         secondary_subtitle: None, secondary_settings: None, caption_tools: None,
-        subtitle_notice: None,
+        subtitle_notice: None, picture_notice: None, try_fel: p.opening["video"]["always7"] == true,
         chapters: list(&file["chapters"]).iter().enumerate().map(|(n, c)| Chapter {
             start_ms: ms(&c["start_seconds"]), title: if text(&c["title"]).is_empty() { format!("Chapter {}", n + 1) } else { text(&c["title"]).into() }, image: p.way.maybe(&c["thumbnail_url"]),
         }).collect(),

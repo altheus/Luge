@@ -186,6 +186,8 @@ pub fn rows(f: &Facts<'_>) -> Vec<Vec<Row>> {
     });
     let vision = match (f.vision, dv) {
         (Vision::BothLayers, _) => "Plays with its enhancement layer".to_owned(),
+        (Vision::WithoutEnhancement, Some(d)) if d.layer == Some(Layer::Mel) =>
+            "Plays as Dolby Vision Profile 8.1 · no picture detail lost".to_owned(),
         (Vision::WithoutEnhancement, _) => "Plays as Dolby Vision Profile 8.1 · enhancement layer not used".to_owned(),
         (Vision::BaseOnly, Some(d)) => match base_layer(d.bl_compat_id) {
             "" => "Plays without Dolby Vision".to_owned(),

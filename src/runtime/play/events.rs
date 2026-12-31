@@ -173,7 +173,9 @@ impl Play {
             choices["fileId"] = file.into();
             choices["pinsVersion"] = true.into();
             let start = json!({"seek":message["at"]});
-            let local_p81 = local.map(|file| (file.to_owned(), message["p81Mix"].clone()));
+            // One local change can follow the other in the same play. Keep both.
+            let local_p81 = local.map(|file| (file.to_owned(), message["p81Mix"].clone()))
+                .or_else(|| audio.filter(|_| message["localP81"] == true).map(|file| (file.to_owned(), message["audioMix"].clone())));
             let caption = message["captionFrom"].as_u64().filter(|&from| from == n);
             if audio.is_some() && (caption.is_some() || message["captionOff"] == true) {
                 // A copy chosen automatically can have a different track at
@@ -184,23 +186,25 @@ impl Play {
                     fields.insert("subtitleOff".into(), true.into());
                 }
             }
-            let local_audio = audio.map(|file| (file.to_owned(), message["audioMix"].clone(), caption));
-            let (title, body, accept) = if local_audio.is_some() {
-                ("Audio passthrough unavailable", "Luge can’t use eARC. Play with decoded audio this time? Your settings will stay the same.", "Play with decoded audio")
-            } else if local_p81.is_some() {
-                ("Play in Dolby Vision 8.1?", "This TV can’t play Profile 7. For this play only, the TV can drop the enhancement layer and keep the original sound.", "Play in 8.1")
-            } else {
-                ("Try a compatible stream?", "Conversion can reduce picture quality and won’t preserve lossless audio.", "Ask Silo to convert")
-            };
+            let local_audio = audio.map(|file| (file.to_owned(), message["audioMix"].clone(), caption))
+                .or_else(|| local.filter(|_| message["localAudio"] == true).map(|file| (file.to_owned(), message["p81Mix"].clone(), None)));
+            // These keep the original file, so play on. The player names anything
+            // lost (route::quality_lost). Only a server conversion asks first.
+            if local.or(audio).is_some() {
+                if viewer != self.ui.viewer() || self.ui.client().check(&who).is_err() { return }
+                self.open(who, item, start, choices, Launch { recovery_used: message["recoveryUsed"] == true, local_p81, local_audio, shuffle, ..Launch::default() });
+                return
+            }
+            let (title, body, accept) = (
+                "Try a compatible stream?", "Conversion can reduce picture quality and won’t preserve lossless audio.", "Ask Silo to convert");
             self.ui.ask(title, body, accept, move || {
                     let Some(play) = play.upgrade() else { return };
                     if play.count.get() != n || play.active.get().is_some() || viewer != play.ui.viewer()
                         || play.ui.client().check(&who).is_err() { return }
                     play.open(who.clone(), item.clone(), start.clone(), choices.clone(),
-                        Launch { convert: local_p81.is_none() && local_audio.is_none(), local_p81: local_p81.clone(),
-                            conversion_mix: conversion_mix.clone(), local_audio: local_audio.clone(),
+                        Launch { convert: true, conversion_mix: conversion_mix.clone(),
                             shuffle: shuffle.clone(), ..Launch::default() });
-                }, if audio.is_some() { "Back" } else { "Cancel" }, false);
+                }, "Cancel", false);
             return
         }
         if how == "cannot" {

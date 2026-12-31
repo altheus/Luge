@@ -328,7 +328,7 @@ pub fn still() -> Option<Still> {
 /// An order with nothing to play: what is known of a title while the server is asked for it.
 pub fn announced(id: String, title: Title, loading: Vec<String>) -> Order {
     Order {
-        id, title, loading, local_p81: false, local_audio: false, keep_audio: false, auto_audio: Vec::new(), subtitle_notice: None, media: Link::default(), delivery: Delivery::File, container: String::new(), bitrate_kbps: 0, duration_ms: None, start_ms: 0,
+        id, title, loading, local_p81: false, local_audio: false, keep_audio: false, auto_audio: Vec::new(), subtitle_notice: None, picture_notice: None, try_fel: false, media: Link::default(), delivery: Delivery::File, container: String::new(), bitrate_kbps: 0, duration_ms: None, start_ms: 0,
         video: Video::default(), audio: Vec::new(), selected_audio: None, subtitles: Vec::new(), selected_subtitle: None, secondary_candidates: Vec::new(), embedded_primaries: Vec::new(), embedded_secondaries: Vec::new(), secondary_subtitle: None, secondary_settings: None, caption_tools: None, chapters: Vec::new(),
         markers: Vec::new(), previous: None, next: None, up_next: None, settings: None, words: Words::default(),
     }

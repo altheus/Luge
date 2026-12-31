@@ -136,6 +136,8 @@ enum Action {
     BadgeSelect(&'static str, String, &'static str),
     Exceptions(Option<String>),
     Picture,
+    Passthrough,
+    Profile7,
     Signal,
     Close,
     #[cfg(feature = "player")]
@@ -349,14 +351,10 @@ impl Editor {
                         "reduce-motion" => local::set_reduce_motion(&mut store, value == true),
                         "missing-episodes" => catalog::set_show_missing_episodes(&mut store, value == true),
                         "force-audio-passthrough" => local::set_local_force_audio_passthrough(&mut store, text(&value)),
+                        "dolby-vision-profile7" => local::set_profile7_always(&mut store, value == true),
                         "subtitles-after-skip-back" => local::set_local_subtitles_after_skip_back(&mut store, value == true),
                         _ => return,
                     }
-                }
-                #[cfg(feature = "player")]
-                if key == "force-audio-passthrough" && value == "auto" {
-                    self.show_audio_report();
-                    return
                 }
                 self.draw();
             }
@@ -384,6 +382,8 @@ impl Editor {
             Report(details, at) => self.report(details, at),
             Privacy => self.privacy(),
             Picture => self.picture_output(),
+            Passthrough => self.choose_passthrough(),
+            Profile7 => self.choose_profile7(),
             Signal => self.signal_information(),
             Source => self.source(),
             Thanks(at) => self.thanks(at),

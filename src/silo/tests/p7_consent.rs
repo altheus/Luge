@@ -131,7 +131,8 @@ fn late_parser_failure_does_not_replan_an_original_as_a_network_retry() {
         TEST_PARSER.with(|p| p.set(true));
         assert_eq!(t.orders(), 1);
         assert!(t.quiet("/replan"));
-        assert_eq!(t.over().get("offerP81").is_some(), !picture);
+        assert_eq!(t.over()["offerP81"], "8", "after a first picture too: {picture}");
+        assert_eq!(t.over()["recoveryUsed"], picture);
         assert!(t.over().get("offerConversion").is_none());
         assert_eq!(t.asked("/playback/old")["method"], "DELETE");
     }
@@ -164,4 +165,88 @@ fn p7load_an_approved_conversion_survives_same_file_renewal_but_never_a_new_play
     later.dress(1);
     later.extras(1,json!({}));
     assert!(!later.order().local_p81);
+}
+
+#[test]
+fn a_recovered_play_cannot_start_another_local_recovery() {
+    for why in [Failure::Passthrough, Failure::Decoder] {
+        let (mut t, ask) = start(json!({"recoveryUsed":true}), 6);
+        t.answer(&ask, 200, plan("recovered", 8, "/film"));
+        t.dress(1);
+        t.extras(1, json!({}));
+        TEST_PARSER.with(|p| p.set(false));
+        t.fails(why);
+        TEST_PARSER.with(|p| p.set(true));
+        assert!(t.over().get("offerP81").is_none());
+        assert!(t.over().get("offerLocalAudio").is_none());
+        assert!(t.quiet("/start"));
+    }
+}
+
+#[test]
+fn a_late_fel_refusal_uses_an_intact_sibling_before_dropping_the_layer() {
+    use super::super::play::p7::TEST_FAILED;
+    let mut t = Trial::new();
+    let mut film = file(8, "2160p");
+    film["audio_tracks"] = json!([{"index":0,"language":"en","codec":"ac3","channels":6}]);
+    let mut other = film.clone();
+    other["file_id"] = "7".into();
+    other["bitrate"] = 70000.into();
+    other["video_tracks"] = json!([{"dv_profile":8,"dv_bl_compat_id":1}]);
+    film["bitrate"] = 90000.into();
+    film["video_tracks"] = json!([{"dv_profile":7,"dv_bl_compat_id":6,"dv_el_present":true,"dv_enhancement_layer":"FEL"}]);
+    t.open(1, json!({"video":{"detected":true,"hdr":true,"hdr10":true,"dolbyVision":true,"always7":true}}));
+    t.server();
+    t.tell(json!({"do":"watch","n":1,"watch":{"versions":[film,other]}}));
+    let ask = t.asked("/start");
+    t.answer(&ask, 200, plan("fel", 8, "/film"));
+    t.dress(1);
+    t.extras(1, json!({}));
+    t.picture();
+    TEST_FAILED.with(|p| p.set(true));
+    t.fails(Failure::Decoder);
+    TEST_FAILED.with(|p| p.set(false));
+    let stop = t.asked("/playback/fel");
+    t.answer(&stop, 200, json!({}));
+    let next = t.asked("/start");
+    t.answer(&next, 200, plan("intact", 7, "/other"));
+    assert!(t.pages.iter().all(|p| p.get("offerP81").is_none()));
+    t.dress(1);
+    t.wait(1);
+    assert_eq!(t.order().video.dolby_vision.unwrap().profile, 8);
+}
+
+#[test]
+fn mel_starts_as_8_1_without_a_retry_even_if_the_parser_failed() {
+    use super::super::play::p7::TEST_FAILED;
+    for (available, failed) in [(true, false), (false, false), (false, true)] {
+        TEST_PARSER.with(|p| p.set(available));
+        TEST_FAILED.with(|p| p.set(failed));
+        for delayed in [false, true] {
+            let mut t = Trial::new();
+            let mut movie = file(8, "2160p");
+            movie["video_tracks"] = json!([{"dv_profile":7,"dv_bl_compat_id":6,"dv_el_present":true}]);
+            if !delayed { movie["video_tracks"][0]["dv_enhancement_layer"] = "MEL".into(); }
+            movie["audio_tracks"] = json!([{"index":0,"codec":"truehd","channels":8}]);
+            movie["bitrate"] = 90000.into();
+            let mut versions = vec![movie];
+            if !delayed { versions.push(file(7, "2160p")); }
+            t.open(1, json!({"video":{"detected":true,"hdr":true,"hdr10":true,"dolbyVision":true}}));
+            t.server();
+            t.tell(json!({"do":"watch","n":1,"watch":{"versions":versions}}));
+            let ask = t.asked("/start");
+            let mut answer = plan("mel", 8, "/film");
+            if delayed { answer["playback_plan"]["source"]["dv_enhancement_layer"] = "MEL".into(); }
+            t.answer(&ask, 200, answer);
+            t.dress(1);
+            t.extras(1, json!({}));
+            assert_eq!(t.orders(), 1);
+            assert!(t.order().local_p81);
+            assert_eq!(t.order().picture_notice, None);
+            assert_eq!(t.order().video.dolby_vision.unwrap().layer, Some(spool_handoff::Layer::Mel));
+            assert_eq!(t.order().audio[0].codec, "truehd");
+        }
+    }
+    TEST_PARSER.with(|p| p.set(true));
+    TEST_FAILED.with(|p| p.set(false));
 }

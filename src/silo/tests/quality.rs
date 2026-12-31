@@ -110,7 +110,7 @@ fn quality_auto_stays_in_the_intended_language_and_excludes_alternate_roles() {
 }
 
 #[test]
-fn quality_auto_orders_sdr_and_hdr_by_rate_within_a_playable_resolution() {
+fn quality_auto_prefers_intact_hdr_to_sdr_at_equal_resolution_in_either_order() {
     use crate::silo::automatic_version;
     let mut w=versions();
     let mut open=json!({"video":{"detected":true,"hdr":true,"hdr10":true,"dolbyVision":true}});
@@ -120,7 +120,13 @@ fn quality_auto_orders_sdr_and_hdr_by_rate_within_a_playable_resolution() {
     for ordered in [true,false] {
         if !ordered { w["playback_variants"]=Value::Null; }
         w["versions"][0]["bitrate"]=75419.into();
-        assert_eq!(chosen(&open,&w),"8");
+        assert_eq!(chosen(&open,&w),"7","intact Dolby Vision beats higher-rate SDR");
+        let mut hdr10 = w.clone();
+        hdr10["versions"][0]["video_tracks"] = json!([{"width":3840,"height":2160}]);
+        assert_eq!(chosen(&open,&hdr10),"7","intact HDR10 beats higher-rate SDR");
+        let mut both_sdr = hdr10.clone();
+        both_sdr["versions"][0]["hdr"] = false.into();
+        assert_eq!(chosen(&open,&both_sdr),"8","bitrate decides between two SDR copies");
         w["versions"][0]["bitrate"]=75422.into();
         assert_eq!(chosen(&open,&w),"7");
     }

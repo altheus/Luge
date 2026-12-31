@@ -402,29 +402,97 @@ fn each_order_rechecks_the_current_receiver_and_respects_channel_limits() {
 }
 
 #[test]
-fn a_forced_format_that_is_refused_is_named() {
+fn mel_declares_a_single_layer_and_only_fel_can_override_an_unknown_panel() {
+    use plx_os::devcaps::dv::DvCapability::{Supported, Unknown, Unsupported};
+    use spool_handoff::Layer;
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let sound = keeper(Passthrough::Auto);
+    let caps = sound.caps(&Caps::assumed());
+    let plan = |film: &Order, dolby_vision| silo::plan(film, &silo::Television {
+        caps: &caps, dolby_vision, dolby_vision_mode: Default::default(),
+    }).dv_decision;
+    let mut film = order();
+    film.try_fel = true;
+    film.local_p81 = true;
+    film.video.dolby_vision.as_mut().unwrap().layer = Some(Layer::Mel);
+    let declared = plan(&film, Supported).presentation.declared().unwrap();
+    assert_eq!(declared.profile_id, 8);
+    assert_eq!(declared.track_type, "single");
+    assert_eq!(picture_lost(&film), None);
+    assert!(plan(&film, Unknown).presentation.declared().is_none());
+    film.video.dolby_vision.as_mut().unwrap().layer = Some(Layer::Fel);
+    film.local_p81 = false;
+    let attempted = plan(&film, Unknown);
+    assert_eq!(attempted.capability, Unknown);
+    assert!(attempted.presentation.declared().is_some());
+    assert!(plan(&film, Unsupported).presentation.declared().is_none());
+    film.try_fel = false;
+    assert!(plan(&film, Unknown).presentation.declared().is_none());
+}
+
+#[test]
+fn every_loss_is_named_and_a_change_that_loses_nothing_is_silent() {
     let _serial = plx_base::testlock::serial();
     let _room = Room::new("external_arc", READY);
     let said = |setting, order: &Order, refused: bool| {
         let keeper = keeper(setting);
-        let mut ps = play_on(&keeper, Caps::assumed(), order);
-        if refused {
-            withdraw_receiver(&mut ps, "HBR earc_route lease refused");
+        // A read codec table admits PCM. The unread-table baseline refuses
+        // FLAC before playback, which cannot exercise a quality notice.
+        let mut caps = Caps::assumed();
+        caps.audio.push_str(",flac,alac");
+        for codec in ["flac", "alac"] {
+            caps.audio_channels.insert(codec.into(), plx_os::devcaps::PCM_MAX_CHANNELS);
         }
-        not_taken(&ps, order, &keeper, true)
+        let mut ps = play_on(&keeper, caps, order);
+        if matches!(order.audio[0].codec.as_str(), "flac" | "alac") {
+            let pcm = stream_pcm(&ps).expect("PCM selected").expect("valid PCM");
+            assert_eq!(pcm.source_rate, order.audio[0].sample_rate);
+            assert_eq!((pcm.channels, pcm.sample_rate, pcm.bits), (2, 48_000, 32));
+        }
+        if refused { withdraw_receiver(&mut ps, "HBR earc_route lease refused"); }
+        quality_lost(&ps, order, &keeper, true)
     };
-    let alone = |mut order: Order| {
-        order.audio.truncate(1);
-        order
+    let alone = |mut order: Order| { order.audio.truncate(1); order };
+    let hd = alone(with("dts", "ma"));
+    let width = layout(hd.audio[0].channels);
+    for setting in [Passthrough::Auto, Passthrough::Dts, Passthrough::DtsTrueHd] {
+        assert_eq!(said(setting, &hd, false), None, "sent whole");
+        assert_eq!(said(setting, &hd, true), Some(format!("DTS-HD is playing in stereo, not {width}.")), "{setting:?}");
+        let words = said(setting, &order(), setting != Passthrough::Dts).expect("another track is a loss on every setting");
+        assert!(words.starts_with("TrueHD") && words.contains("can’t play on this setup. You’re hearing Dolby Digital"), "{words}");
+    }
+    assert_eq!(said(Passthrough::Off, &hd, false), None, "the viewer chose it");
+
+    let flac = |channels, rate| {
+        let mut film = alone(with("flac", ""));
+        film.audio[0].atmos = false; // The example starts as TrueHD Atmos.
+        (film.audio[0].channels, film.audio[0].sample_rate) = (channels, rate);
+        film
     };
-    let (hd, plain) = (alone(with("dts", "ma")), alone(with("dts", "")));
-    assert_eq!(said(Passthrough::Dts, &hd, false), None);
-    assert_eq!(said(Passthrough::Dts, &hd, true).as_deref(), Some("Your TV didn't take DTS-HD. You hear it in stereo."));
-    assert_eq!(said(Passthrough::Dts, &plain, false).as_deref(), Some("Your TV didn't take DTS. You hear it in stereo."));
-    assert_eq!(said(Passthrough::DtsTrueHd, &order(), true).as_deref(), Some("Your TV didn't take TrueHD. Another sound track plays."));
-    assert_eq!(said(Passthrough::Dts, &order(), false), None, "TrueHD isn't forced");
-    assert_eq!(said(Passthrough::Auto, &hd, true), None);
-    assert_eq!(said(Passthrough::Off, &hd, false), None);
+    assert_eq!(said(Passthrough::Auto, &flac(2, 48_000), false), None, "FLAC to PCM is exact");
+    let mut alac = flac(2, 48_000);
+    alac.audio[0].codec = "alac".into();
+    assert_eq!(said(Passthrough::Auto, &alac, false), None, "ALAC to PCM is exact");
+    let hires = said(Passthrough::Auto, &flac(2, 96_000), false).expect("a lower rate is a loss");
+    assert_eq!(hires, "FLAC is playing at 48 kHz, not 96 kHz.");
+
+    let mut atmos = alone(order());
+    atmos.audio[0].channels = 2;
+    assert_eq!(said(Passthrough::Dts, &atmos, false).as_deref(),
+        Some("TrueHD Atmos is playing as stereo without Atmos."), "object loss even at unchanged width and rate");
+
+    let mut lesser = flac(2, 48_000);
+    lesser.picture_notice = Some("This title has Dolby Vision. You’re watching in HDR10.".into());
+    assert_eq!(said(Passthrough::Off, &lesser, false), lesser.picture_notice);
+
+    use spool_handoff::Layer;
+    let mut film = order();
+    film.local_p81 = true;
+    for (layer, loses) in [(Some(Layer::Mel), false), (Some(Layer::Fel), true), (None, true)] {
+        film.video.dolby_vision.as_mut().unwrap().layer = layer;
+        assert_eq!(picture_lost(&film).is_some(), loses, "{layer:?}");
+    }
 }
 
 #[test]
@@ -539,7 +607,9 @@ fn forced_live_picks_require_the_exact_carrier_before_track_memory_changes() {
             pick.sample_rate = 48_000;
             pick.channels = 6;
             pick.dts_extension = false;
-            assert!(!carrier_allows_pick(&ps,"dts",6,48_000,false));
+            assert!(carrier_allows_pick(&ps,"dts",6,48_000,false), "plain DTS plays without a carrier");
+            pick.dts_extension = true;
+            pick.sample_rate = 44_100;
             assert!(!commit_audio_selection(&mut ps,pick));
             assert_eq!(ps.cur_audio.as_ref(),Some(&before));
             assert!(!carrier_allows_pick(&ps,"dts",6,44_100,true));
@@ -721,7 +791,8 @@ fn forcing_dts_cannot_override_missing_earc_access() {
     let _room = Room::new("external_arc", EarcRouteStatus::NodeInvalid("missing".into()));
     let keeper = keeper(Passthrough::Dts);
     assert!(!keeper.sound.admission.hbr);
-    for mut movie in [with("dts", "ma"), with("dts", "")] {
+    assert_eq!(keeper.audio_start(&with("dts", ""), 0), AudioStart::Ready, "plain DTS has no carrier to miss");
+    for mut movie in [with("dts", "ma")] {
         assert_eq!(keeper.audio_start(&movie, 0), AudioStart::Unavailable);
         movie.start_ms = 80_000;
         assert_eq!(keeper.audio_start(&movie, 0), AudioStart::Unavailable);
@@ -765,7 +836,7 @@ fn forced_start_requires_the_exact_requested_high_bitrate_carrier() {
         let tv = silo::Television { caps: &caps, dolby_vision: plx_os::devcaps::dv::DvCapability::Supported,
             dolby_vision_mode: Default::default() };
         for sibling in [true,false] {
-            for (profile, rate) in [("",48000), ("ma",0), ("ma",44100)] {
+            for (profile, rate) in [("ma",0), ("ma",44100)] {
                 let mut movie = with("dts",profile);
                 movie.audio[0].sample_rate = rate;
                 if !sibling { movie.audio.truncate(1) }
@@ -847,10 +918,21 @@ fn rc2_enabler_unchanged_hdmi_cannot_hide_a_disabled_driver() {
 }
 
 #[test]
-fn rc2_enabler_uncertain_or_inaccessible_providers_stay_off() {
+fn settings_hidden_by_the_app_sandbox_do_not_block_a_working_route() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", EarcRouteStatus::Ready { params_verified: false });
+    for setting in [Passthrough::Auto, Passthrough::DtsTrueHd] {
+        let k = keeper(setting);
+        assert!(k.sound.admission.hbr);
+        assert_eq!(k.audio_start(&order(), 0), AudioStart::Ready);
+        assert!(receiver_plan(&play_on(&k, Caps::assumed(), &order())).declares_hbr_carrier());
+    }
+}
+
+#[test]
+fn rc2_enabler_inaccessible_or_wrong_providers_stay_off() {
     let _serial = plx_base::testlock::serial();
     for state in [EarcRouteStatus::NodeInvalid("not accessible".into()),
-        EarcRouteStatus::Ready { params_verified: false },
         EarcRouteStatus::WrongParams { param: "es_ch", expected: "8", actual: "2".into() }] {
         let _room = Room::new("external_arc", state);
         for setting in [Passthrough::Auto, Passthrough::Dts, Passthrough::DtsTrueHd] {
@@ -890,7 +972,7 @@ fn rc2_enabler_legacy_optical_is_independent_of_an_hdmi_driver() {
 #[test]
 fn rc2_enabler_rechecks_on_return_and_play_but_never_upgrades_a_live_film() {
     let _serial = plx_base::testlock::serial();
-    let mut room = Room::new("external_arc", EarcRouteStatus::Ready { params_verified: false });
+    let mut room = Room::new("external_arc", EarcRouteStatus::NodeInvalid("not mounted yet".into()));
     let mut k = SoundKeeper { offer: || ReceiverOffer::None, read: both, ..SoundKeeper::default() };
     k.follow(Passthrough::Auto);
     settle(&mut k);
@@ -1206,7 +1288,7 @@ fn report_core_and_force_match_the_gate_before_planning_with_or_without_a_siblin
             for mode in [Passthrough::Dts,Passthrough::DtsTrueHd] {
                 let k=keeper(mode);
                 assert!(k.sound.admission.hbr);
-                assert_eq!(k.audio_start(&order,500),AudioStart::Unavailable);
+                assert_eq!(k.audio_start(&order,500),AudioStart::Ready);
                 assert!(!receiver::menu_status().dts_core);
             }
         }

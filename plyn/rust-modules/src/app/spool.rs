@@ -628,6 +628,7 @@ pub(crate) struct Spool {
     sound: SoundKeeper,
     /// The viewer knows that this film's sound isn't sent as they want.
     sound_told: bool,
+    sound_track: Option<i64>,
     /// When the last order came.
     came: u32,
     order: Option<Box<Order>>,
@@ -698,6 +699,7 @@ impl Start {
             retiring: plx_media::spool::Retirement::default(),
             sound: SoundKeeper::default(),
             sound_told: false,
+            sound_track: None,
             came: 0,
             order: None,
             later: Vec::new(),
@@ -1360,7 +1362,10 @@ impl Spool {
             None => {}
         }
         let chosen = seen.tracks.1.clone();
-        let sound = if self.sound_told || !seen.picture { None } else { plx_media::route::not_taken(ps, order, &self.sound, !self.report.started) };
+        // A newly chosen track can lose something the last one didn't.
+        let playing = plx_media::route::cur_audio_sid(ps);
+        if self.sound_track.replace(playing) != Some(playing) { self.sound_told = false; }
+        let sound = if self.sound_told || !seen.picture { None } else { plx_media::route::quality_lost(ps, order, &self.sound, !self.report.started) };
         let secondary_failed = plx_media::player::secondary::take_failure(&order.id, primary);
         if secondary_failed {
             seen.restoring = false;

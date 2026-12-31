@@ -36,7 +36,12 @@ fn detected(saved: VideoSettings, display: Display) -> Value {
 pub(super) fn selection(saved: VideoSettings) -> Value {
     #[cfg(feature = "tv")]
     {
-        let mut video = detected(saved, display());
+        let panel = display();
+        let mut video = detected(saved, panel);
+        video["dvUnconfirmed"] = (saved.hdr && saved.dolby_vision && panel.dv.is_none()).into();
+        // The viewer's own choice is no surprise. Anything else is named at Play.
+        video["hdrOff"] = (!saved.hdr).into();
+        video["dolbyVisionOff"] = (!saved.hdr || !saved.dolby_vision).into();
         let caps = plx_os::devcaps::caps();
         video["av1"] = caps.av1.into();
         video["vp9"] = caps.vp9.into();

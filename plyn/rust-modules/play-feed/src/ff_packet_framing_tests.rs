@@ -1590,7 +1590,8 @@ fn p7load_explicit_fallback_survives_the_native_latch_reset_for_that_open_only()
     let p7 = parse_dovi_conf(&dovi_bytes(7, 6, 1, 1, 1, 6)).unwrap();
     let local = Some((true,true));
     let convert = |choice, before, profile| p7_conversion(&p7, true, choice, Some((6,profile)),
-        parser_for_open(choice, before, true));
+        parser_for_open(choice, before, || true));
+    assert!(!parser_for_open(local, true, || panic!("8.1 needs no parser")));
     assert_eq!(convert(local, true, Some(8)), Some(true));
     assert_eq!(convert(local, false, Some(8)), None);
     assert_eq!(convert(local, true, None), None);

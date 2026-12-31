@@ -150,12 +150,15 @@ fn advanced_offers_only_supported_choices_and_never_acts_on_retired_keys() {
     let doc = page(&app);
     let advanced = list(&doc["sections"]).iter().find(|s| s["id"] == "advanced").unwrap();
     let keys: Vec<_> = list(&advanced["groups"]).iter().flat_map(|g| list(&g["rows"]))
-        .map(|r| text(&r["key"])).collect();
-    let mut expected = vec!["playback-advanced-back", HDR_KEY, DV_KEY, "force-audio-passthrough"];
+        .map(|r| text(&r["key"])).filter(|k| !k.is_empty()).collect();
+    let mut expected = vec!["playback-advanced-back", HDR_KEY, DV_KEY];
+    #[cfg(feature = "player")]
+    expected.push("dolby-vision-profile7");
+    expected.push("picture-output");
+    expected.push("force-audio-passthrough");
     #[cfg(feature = "player")]
     expected.push("receiver-output");
     expected.push("signal-info");
-    expected.push("picture-output");
     #[cfg(feature = "player")]
     expected.push("fel-availability");
     assert_eq!(keys, expected);
@@ -173,6 +176,7 @@ fn advanced_offers_only_supported_choices_and_never_acts_on_retired_keys() {
     assert_eq!(active(&app), (true, false));
     assert_eq!(f.saved.store.borrow().get(local::LOCAL_SETTINGS_STORAGE).as_deref(), Some(OLD));
     ok(&app, "force-audio-passthrough");
+    choose(&app, "Always DTS-HD and DTS:X");
     let stored = local::local_values(&f.saved.store.borrow());
     assert_eq!(stored["player.force_audio_passthrough"], "dts");
     assert_eq!(stored["player.dv_profile7_hdr10_fallback"], true);
@@ -511,19 +515,24 @@ fn signal_information_explains_live_measurements_without_profile_or_tv_changes()
 
 #[cfg(feature = "player")]
 #[test]
-fn auto_immediately_opens_the_read_only_audio_breakdown_and_back_retires_it() {
+fn passthrough_is_one_dropdown_and_sound_now_opens_the_breakdown() {
     let _guard = OUTPUT_CHECK.lock().unwrap_or_else(|e| e.into_inner());
     use plx_os::tv::receiver::{self,Status};
     let (mut f,app,_) = ready();
     local::set_local_force_audio_passthrough(&mut f.saved.store.borrow_mut(),"off");
     app.editor().unwrap().draw();
-    assert_eq!(row(&page(&app),"force-audio-passthrough")["at"],0);
-    ok(&app,"force-audio-passthrough");
+    assert_eq!(row(&page(&app),"force-audio-passthrough")["value"],"Decode on TV");
+    for (label, saved) in [("Always, All Formats","dts_truehd"),("Always DTS-HD and DTS:X","dts"),("Automatic","auto")] {
+        ok(&app,"force-audio-passthrough");
+        choose(&app,label);
+        assert_eq!(row(&page(&app),"force-audio-passthrough")["value"],label);
+        assert_eq!(local::local_force_audio_passthrough(&f.saved.store.borrow()),saved);
+    }
+    ok(&app,"receiver-output");
     let doc = page(&app);
-    assert_eq!(row(&doc,"force-audio-passthrough")["at"],1);
     let over = &doc["over"];
     assert_eq!(over["kind"],"read");
-    assert_eq!(over["title"],"Audio output · Auto");
+    assert_eq!(over["title"],"Audio output · Automatic");
     let detail = over["parts"].to_string();
     for format in ["PCM","AAC","FLAC","ALAC","Opus","Dolby Digital 5.1","Dolby Digital Plus 7.1",
         "Atmos over DD+","TrueHD","Atmos over TrueHD","DTS core","DTS-HD HR","DTS-HD MA","DTS:X",
@@ -550,16 +559,56 @@ fn fel_row_is_informational_and_never_arms_the_parser_or_changes_preferences() {
     let before=active(&app);
     let doc=page(&app);
     let field=row(&doc,"fel-availability");
-    assert_eq!(field["label"],"Dolby Vision Profile 7 FEL");
+    assert_eq!(field["label"],"Profile 7 Details");
     assert_eq!(field["kind"],"value");
-    assert!(text(&field["value"]).contains("Unknown"));
+    assert_eq!(field["value"],"Not checked yet");
     ok(&app,"fel-availability");
     let doc=page(&app);
     let detail=doc["over"]["parts"].to_string();
-    for label in ["Auto","Parser","Unknown","processing","output"] { assert!(detail.contains(label),"{label}") }
+    for label in ["FEL","MEL","no picture detail lost","Parser","Unknown"] { assert!(detail.contains(label),"{label}") }
     assert!(app.action("settingsClose",&[]));
     assert!(page(&app)["over"].is_null());
     assert_eq!(active(&app),before);
     f.tasks.drain();
     assert!(f.io.take().is_none());
+}
+
+#[cfg(feature = "player")]
+#[test]
+fn profile_7_follows_dolby_vision_and_keeps_its_own_choice() {
+    let (f, app, _) = ready();
+    f.saved.store.borrow_mut().set(local::LOCAL_SETTINGS_STORAGE.into(), OLD.into());
+    app.editor().unwrap().draw();
+    assert_eq!(row(&page(&app),"dolby-vision-profile7")["value"],"Automatic", "a retired key is not a choice");
+    ok(&app,"dolby-vision-profile7");
+    choose(&app,"Always");
+    assert_eq!(row(&page(&app),"dolby-vision-profile7")["value"],"Always");
+    assert!(local::profile7_always(&f.saved.store.borrow()));
+    ok(&app,DV_KEY);
+    let doc = page(&app);
+    assert_eq!(row(&doc,"dolby-vision-profile7")["dim"],true);
+    ok(&app,"dolby-vision-profile7");
+    while let Some(effect) = app.ui.take() {
+        if let Effect::Page(_, _, doc) = effect { assert!(doc["over"].is_null(), "a dimmed row opens nothing"); }
+    }
+    ok(&app,HDR_KEY);
+    assert_eq!(row(&page(&app),DV_KEY)["dim"],true);
+    assert!(local::profile7_always(&f.saved.store.borrow()), "kept while Dolby Vision is off");
+}
+
+#[cfg(feature = "player")]
+#[test]
+fn every_passthrough_format_shows_where_its_sound_goes() {
+    use plx_os::tv::receiver::{Link, Output, Status};
+    use crate::runtime::lossless::formats;
+    let link = Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8 };
+    let good = Status { link, device: true, checking: false, dts_core: false };
+    let now = |status, mode| formats(status, mode, false).map(|row| row.1);
+    assert_eq!(formats(good,"dts_truehd",true)[3].1, "DTS Enabler");
+    assert_eq!(now(good,"auto"), ["LG Pass Through","Passthrough · up to 8 ch","Passthrough · up to 8 ch","Decoded"]);
+    assert_eq!(now(good,"dts")[1..3], ["Decoded","Passthrough · up to 8 ch"]);
+    assert_eq!(now(good,"off")[1..], ["Decoded","Decoded","Decoded"]);
+    assert_eq!(now(Status { device: false, ..good },"dts_truehd")[1..3], ["Decoded","Decoded"]);
+    let names = formats(good,"auto",false).map(|row| row.0).join(" ");
+    for name in ["Dolby Digital","DD+","DD+ Atmos","TrueHD","TrueHD Atmos","DTS-HD","DTS:X"] { assert!(names.contains(name),"{name}"); }
 }

@@ -292,6 +292,7 @@ fn local_controls_and_custom_shortcuts_survive_a_fresh_editor() {
     ok(&app, "subtitles-after-skip-back");
     assert!(!app.state.borrow().runs.contains_key("direct-play"));
     ok(&app, "force-audio-passthrough");
+    choose(&app, "Always DTS-HD and DTS:X");
     app.forget();
     let store = f.saved.store.borrow();
     assert_eq!(Launch::read(&store), Launch::AfterHour);
