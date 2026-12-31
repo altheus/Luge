@@ -866,6 +866,36 @@ mod tests {
     }
 
     #[test]
+    fn back_from_show_keeps_the_episode_card_or_detail_button_focused() {
+        let now = Instant::now();
+        for detail in [false, true] {
+            let mut app = App::new(Core::fixture());
+            app.take(Message::Start(Step { kind: Kind::None, ..Default::default() }), now);
+            let cards = ["a","e"].map(|id| json!({"id":id,"open":["film",id],
+                "title":id,"meta":"","progress":0,"watched":false}));
+            let home = json!({"rows":[{"title":"Continue Watching","wide":true,"cards":cards}]});
+            app.take(Message::read("rails", "home".into(), &home.to_string()).unwrap(), now);
+            assert!(app.key(Key::Right, now));
+            if detail {
+                app.take(Message::Go(("film".into(),"e".into())), now);
+                let film = json!({"id":"e","title":"Episode","chip":"","parts":[],"tagline":"",
+                    "overview":"","rating":0,"credit":"","choices":[],"resume":false,"listed":false,
+                    "options":false,"cast":[],"trailers":[],"facts":[]});
+                app.take(Message::read("film","e".into(),&film.to_string()).unwrap(), now);
+                assert!(app.key(Key::Right, now)); // Watchlist
+                assert!(app.key(Key::Right, now)); // More
+            }
+            let source = app.stack.last().unwrap().open.clone();
+            app.take(Message::Go(("series".into(),"s".into())), now);
+            app.take(series_frame(&["e"]), now);
+            assert!(app.key(Key::Back, now));
+            assert_eq!(app.stack.last().unwrap().open, source);
+            assert!(!app.key(Key::Right, now));
+            assert!(app.key(Key::Left, now));
+        }
+    }
+
+    #[test]
     fn series_read_failure_after_first_paint_shows_a_notice_and_preserves_focus_and_back() {
         let now = Instant::now();
         for ids in [&[][..], &[""][..]] {

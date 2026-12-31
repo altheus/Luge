@@ -289,6 +289,7 @@ pub(crate) enum Key {
     LugeWhileWatching,
     LugeAfterSkipBack,
     LugeMultichannel,
+    LugeGoToShow,
 }
 
 pub(super) const LANGUAGES: [(&str, bool); 39] = [
@@ -333,7 +334,7 @@ pub(super) const LANGUAGES: [(&str, bool); 39] = [
     ("th", false),
 ];
 
-pub(super) static WORDS: [[&str; 286]; 39] = [
+pub(super) static WORDS: [[&str; 287]; 39] = [
     [ // en
         "Home",
         "Browse",
@@ -621,6 +622,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "While Watching",
         "Show After Skipping Back",
         "Multichannel",
+        "Go to Show",
     ],
     [ // es
         "Inicio",
@@ -909,6 +911,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Durante la reproducción",
         "Mostrar al retroceder",
         "Multicanal",
+        "Ir a la serie",
     ],
     [ // de
         "Startseite",
@@ -1197,6 +1200,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Bei der Wiedergabe",
         "Nach dem Zurückspringen einblenden",
         "Mehrkanal",
+        "Zur Serie",
     ],
     [ // fr
         "Accueil",
@@ -1485,6 +1489,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Pendant la lecture",
         "Afficher après un retour en arrière",
         "Multicanal",
+        "Aller à la série",
     ],
     [ // pt-BR
         "Início",
@@ -1773,6 +1778,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Durante a reprodução",
         "Mostrar após retroceder",
         "Multicanal",
+        "Ir para a série",
     ],
     [ // nl
         "Home",
@@ -2061,6 +2067,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Tijdens het afspelen",
         "Tonen na terugspoelen",
         "Meerkanaals",
+        "Naar serie",
     ],
     [ // it
         "Home",
@@ -2349,6 +2356,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Durante la riproduzione",
         "Mostra dopo un salto indietro",
         "Multicanale",
+        "Vai alla serie",
     ],
     [ // pl
         "Główna",
@@ -2637,6 +2645,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Podczas odtwarzania",
         "Pokaż po cofnięciu",
         "Wielokanałowy",
+        "Przejdź do serialu",
     ],
     [ // tr
         "Ana sayfa",
@@ -2925,6 +2934,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Oynatma sırasında",
         "Geri atladıktan sonra göster",
         "Çok kanallı",
+        "Diziye git",
     ],
     [ // sv
         "Hem",
@@ -3213,6 +3223,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Under uppspelning",
         "Visa efter hopp bakåt",
         "Flerkanalsljud",
+        "Gå till serien",
     ],
     [ // da
         "Hjem",
@@ -3501,6 +3512,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Under afspilning",
         "Vis efter hop tilbage",
         "Flerkanalslyd",
+        "Gå til serien",
     ],
     [ // nb
         "Hjem",
@@ -3789,6 +3801,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Under avspilling",
         "Vis etter hopp tilbake",
         "Flerkanalslyd",
+        "Gå til serien",
     ],
     [ // fi
         "Etusivu",
@@ -4077,6 +4090,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Toiston aikana",
         "Näytä taaksepäin hypättäessä",
         "Monikanavainen",
+        "Siirry sarjaan",
     ],
     [ // cs
         "Domů",
@@ -4365,6 +4379,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Při přehrávání",
         "Zobrazit po skoku zpět",
         "Vícekanálový zvuk",
+        "Přejít na seriál",
     ],
     [ // hr
         "Početna",
@@ -4653,6 +4668,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Tijekom reprodukcije",
         "Prikaži nakon skoka unatrag",
         "Višekanalni zvuk",
+        "Idi na seriju",
     ],
     [ // ru
         "Главная",
@@ -4941,6 +4957,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "При просмотре",
         "Показывать после перемотки назад",
         "Многоканальный звук",
+        "Перейти к сериалу",
     ],
     [ // uk
         "Головна",
@@ -5229,6 +5246,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Під час перегляду",
         "Показувати після переходу назад",
         "Багатоканальний звук",
+        "Перейти до серіалу",
     ],
     [ // ja
         "ホーム",
@@ -5517,6 +5535,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "視聴中",
         "巻き戻した後に表示",
         "マルチチャンネル",
+        "シリーズを開く",
     ],
     [ // ko
         "홈",
@@ -5805,6 +5824,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "시청 중",
         "뒤로 건너뛴 후 표시",
         "다채널",
+        "시리즈로 이동",
     ],
     [ // zh-Hans
         "首页",
@@ -6093,6 +6113,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "观看时",
         "快退后显示",
         "多声道",
+        "前往剧集详情",
     ],
     [ // zh-Hant
         "首頁",
@@ -6381,6 +6402,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "觀看時",
         "倒轉後顯示",
         "多聲道",
+        "前往影集頁面",
     ],
     [ // ar
         "الرئيسية",
@@ -6669,6 +6691,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "أثناء المشاهدة",
         "إظهار الترجمة بعد الرجوع للخلف",
         "متعدد القنوات",
+        "الانتقال إلى المسلسل",
     ],
     [ // hu
         "Kezdőlap",
@@ -6957,6 +6980,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Lejátszás közben",
         "Megjelenítés visszaugrás után",
         "Többcsatornás",
+        "Ugrás a sorozathoz",
     ],
     [ // ro
         "Acasă",
@@ -7245,6 +7269,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "În timpul redării",
         "Afișează după saltul înapoi",
         "Multicanal",
+        "Mergi la serial",
     ],
     [ // sk
         "Domov",
@@ -7533,6 +7558,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Počas prehrávania",
         "Zobraziť po skoku späť",
         "Viackanálový zvuk",
+        "Prejsť na seriál",
     ],
     [ // sl
         "Domov",
@@ -7821,6 +7847,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Med predvajanjem",
         "Pokaži po skoku nazaj",
         "Večkanalni zvok",
+        "Pojdi na serijo",
     ],
     [ // bg
         "Начало",
@@ -8109,6 +8136,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "По време на гледане",
         "Показване след връщане назад",
         "Многоканален звук",
+        "Към сериала",
     ],
     [ // el
         "Αρχική",
@@ -8397,6 +8425,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Κατά την προβολή",
         "Εμφάνιση μετά από μετάβαση προς τα πίσω",
         "Πολυκάναλος ήχος",
+        "Μετάβαση στη σειρά",
     ],
     [ // ca
         "Inici",
@@ -8685,6 +8714,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Durant la reproducció",
         "Mostra en fer un salt enrere",
         "Multicanal",
+        "Ves a la sèrie",
     ],
     [ // lt
         "Pagrindinis",
@@ -8973,6 +9003,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Peržiūros metu",
         "Rodyti peršokus atgal",
         "Daugiakanalis garsas",
+        "Eiti į serialą",
     ],
     [ // lv
         "Sākums",
@@ -9261,6 +9292,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Skatīšanās laikā",
         "Rādīt pēc pārlēkšanas atpakaļ",
         "Daudzkanālu skaņa",
+        "Doties uz seriālu",
     ],
     [ // et
         "Avaleht",
@@ -9549,6 +9581,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Vaatamise ajal",
         "Näita pärast tagasi hüppamist",
         "Mitmekanaliline heli",
+        "Ava sari",
     ],
     [ // vi
         "Trang chủ",
@@ -9837,6 +9870,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Trong khi xem",
         "Hiển thị sau khi tua lùi",
         "Đa kênh",
+        "Đến trang phim bộ",
     ],
     [ // pt-PT
         "Início",
@@ -10125,6 +10159,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Durante a reprodução",
         "Mostrar depois de recuar",
         "Multicanal",
+        "Ir para a série",
     ],
     [ // id
         "Beranda",
@@ -10413,6 +10448,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Saat menonton",
         "Tampilkan setelah melompat mundur",
         "Multisaluran",
+        "Buka serial",
     ],
     [ // ms
         "Laman Utama",
@@ -10701,6 +10737,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "Semasa menonton",
         "Tunjukkan selepas melangkau ke belakang",
         "Berbilang saluran",
+        "Pergi ke siri",
     ],
     [ // he
         "דף הבית",
@@ -10989,6 +11026,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "בזמן הצפייה",
         "הצגה אחרי דילוג לאחור",
         "רב־ערוצי",
+        "מעבר לסדרה",
     ],
     [ // hi
         "होम",
@@ -11277,6 +11315,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "देखते समय",
         "पीछे जाने के बाद दिखाएँ",
         "मल्टीचैनल",
+        "सीरीज़ पर जाएँ",
     ],
     [ // th
         "หน้าแรก",
@@ -11565,6 +11604,7 @@ pub(super) static WORDS: [[&str; 286]; 39] = [
         "ขณะรับชม",
         "แสดงหลังจากข้ามย้อนกลับ",
         "หลายช่องสัญญาณ",
+        "ไปที่ซีรีส์",
     ],
 ];
 

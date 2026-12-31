@@ -15,7 +15,9 @@ impl Change {
     }
 }
 
-enum Choice { Together, Remove(String), History(String), Launch(Rc<dyn Fn()>), Change(Change) }
+enum Choice {
+    Together, Remove(String), History(String), Launch(Rc<dyn Fn()>), Change(Change), GoToShow(String),
+}
 
 impl Browse {
     pub(super) fn title_menu(&self, id: &str) {
@@ -81,10 +83,18 @@ impl Browse {
             lines.push(json!({"label":lang.caption(K::WatchPartyPickerWatchTogether, "Watch Together"),"more":true}));
             actions.push(Choice::Together);
         }
+        if let Some(id) = titles::parent_show(item) {
+            lines.push(json!({"label":lang.caption(K::LugeGoToShow, "Go to Show"),"more":true}));
+            actions.push(Choice::GoToShow(id.into()));
+        }
         let (this,p,item) = (self.clone(),p.clone(),item.clone());
         self.ui.panel(json!({"action_menu":true,"title":item["Name"],"text":meta(lang,&item,false),"lines":lines}), move |n| {
             if !this.current(&p) { return }
             match actions.get(n) {
+                Some(Choice::GoToShow(id)) => {
+                    this.ui.close();
+                    this.ui.page("go", "", json!(["series", id]));
+                }
                 Some(Choice::Together) => crate::runtime::rooms::menu(&this.ui, item.clone(), json!({})),
                 Some(Choice::Launch(run)) => run(),
                 Some(Choice::Remove(title)) => { this.ui.close(); this.remove(&p, &item, title); }

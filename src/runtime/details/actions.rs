@@ -53,6 +53,7 @@ impl Title {
 }
 
 enum Action {
+    GoToShow(String),
     Translate,
     Shuffle(super::shuffle::Step),
     Together(String),
@@ -276,6 +277,10 @@ impl Page {
                 actions.push(Action::Shuffle(step));
             }
         }
+        if let Some(id) = titles::parent_show(item) {
+            lines.push(json!({"label":lang.caption(K::LugeGoToShow, "Go to Show"),"more":true}));
+            actions.push(Action::GoToShow(id.into()));
+        }
         if let Some(tag) = &title.translation {
             let language = crate::runtime::prefs::language::language_name(tag);
             lines.push(json!({"label":format!("Translate description to {language}")}));
@@ -293,6 +298,10 @@ impl Page {
                     page.translate();
                 }
                 Some(Action::Shuffle(step)) => page.shuffle(step.clone()),
+                Some(Action::GoToShow(id)) => {
+                    page.ui().close();
+                    page.ui().page("go", "", json!(["series", id]));
+                }
                 Some(Action::Together(id)) => if let Some((item, choices)) = page.target(id) {
                     let mix = page.title.borrow().room_mix();
                     crate::runtime::rooms::menu_with_mix(page.ui(), item, choices, mix);
