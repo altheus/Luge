@@ -510,9 +510,15 @@ impl Play {
         self.who.temporary || self.open["remote"].is_object()
     }
 
+    // A room owns its shared version. A split title uses a file-relative
+    // clock here, whereas a new page launch would use the whole title.
+    fn local_only(&self) -> bool {
+        self.in_room() || Parts::of(&self.watch, &self.file).is_some()
+    }
+
     fn mounted_original(&self) -> bool {
         let file = id(&self.file["file_id"]);
-        !self.busy() && !self.ended && !self.advancing && !self.in_room()
+        !self.busy() && !self.ended && !self.advancing
             && !file.is_empty() && self.ordered_file == file
             && self.order.as_ref().is_some_and(|o| o.delivery == spool_handoff::Delivery::File)
             && self.active.as_ref().is_some_and(|a| a.file() == file && a.plan["delivery"] == "original_http")
@@ -525,7 +531,8 @@ impl Play {
 
     fn bind_local(&mut self, route: LocalRetry) {
         let file = id(&self.file["file_id"]);
-        self.pin_current_file();
+        // Keep automatic selection for the next part of this cut.
+        if !self.local_only() { self.pin_current_file(); }
         match route {
             LocalRetry::Decode(at) | LocalRetry::Stereo(at) => {
                 self.sound = Some(at);
@@ -544,7 +551,7 @@ impl Play {
         };
         if exhausted || !self.mounted_original() { return false }
         self.bind_local(route);
-        if self.started { self.open["recoveryUsed"] = true.into(); }
+        if self.started && !self.local_only() { self.open["recoveryUsed"] = true.into(); }
         // send_order keeps the same server session and uses a fresh player
         // ID, so late progress or Back from the failed order cannot commit.
         self.send_order(desk, now);
@@ -630,7 +637,7 @@ impl Play {
                 return self.leave(desk, now, Some(super::phone::NO_MIX))
             }
         }
-        if self.open.get("localP81").is_some() && (self.needs_same_session() || self.converting() || !self.pinned()
+        if self.open.get("localP81").is_some() && (self.needs_same_session() || Parts::of(watch, &file).is_some() || self.converting() || !self.pinned()
             || self.open["localP81"].as_str() != Some(id(&file["file_id"]).as_str())) {
             return self.cannot(desk, now)
         }
@@ -753,6 +760,12 @@ impl Play {
                     Pick::Off
                 }
             };
+        }
+        // The layer belongs to the old file. Keep the existing sound step
+        // for the matched track without trying a refused route again.
+        if let Some(fields) = self.open.as_object_mut() {
+            fields.remove("localP81");
+            if let Some(audio) = fields.get_mut("localAudio") { *audio = id(&file["file_id"]).into(); }
         }
         self.file = file;
         true
@@ -1744,6 +1757,16 @@ impl Play {
         if why == Failure::Position {
             return self.leave(desk, now, Some("Couldn’t find that position in this file."))
         }
+        let local = self.local_only();
+        // Decoder failures have no attempted track ID. A failed layer has
+        // its own signal and must never cost the viewer their soundtrack.
+        if local && why == Failure::Decoder && !(self.p7() && (p7::failed() || !p7::kept())) {
+            let sound = self.sound.or_else(|| self.active.as_ref()?.sound());
+            if !self.converting() && self.open.get("localAudio").is_none()
+                && !p7::mix(&self.file, sound).is_null()
+                && sound.is_some_and(|at| self.retry_in_place(desk, now, LocalRetry::Decode(at))) { return }
+            return self.leave(desk, now, Some("Luge couldn’t play this version. Choose another version."))
+        }
         // Receiver loss says nothing about the video, server or delivery node.
         // The retry must belong to this exact file and attempted mix.
         if matches!(why, Failure::Passthrough | Failure::Surround) {
@@ -1766,15 +1789,14 @@ impl Play {
                 && self.order.as_ref().is_some_and(|o| o.local_audio);
             if file.is_empty() || self.ordered_file != file || self.order.is_none() || self.busy()
                 || mix.is_null() || self.converting() || self.stereo_only
-                || !encoder && (self.open.get("localAudio").is_some() || self.open["recoveryUsed"] == true)
-                || self.in_room() || Parts::of(&self.watch, &self.file).is_some() {
+                || !encoder && (self.open.get("localAudio").is_some() || self.open["recoveryUsed"] == true) {
                 return self.leave(desk, now, Some("Audio passthrough unavailable. Check eARC access or turn off forced passthrough."))
             }
             if encoder {
                 if sound.is_some_and(|at| self.retry_in_place(desk, now, LocalRetry::Stereo(at))) { return }
                 return self.leave(desk, now, Some("The selected soundtrack could not be decoded."))
             }
-            if self.needs_same_session() {
+            if local || self.needs_same_session() {
                 if sound.is_some_and(|at| self.retry_in_place(desk, now, LocalRetry::Decode(at))) { return }
                 return self.leave(desk, now, Some("Audio passthrough unavailable. Check eARC access or turn off forced passthrough."))
             }

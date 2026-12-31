@@ -876,3 +876,18 @@ fn automatic_conversion_opens_once_and_cannot_replay_a_stale_event() {
     assert_eq!(next["choices"]["audioIndex"],9);
     assert_eq!(next["conversionMix"],msg["conversionMix"]);
 }
+
+/// Exercise the same launch, track preference and transport paths as the page.
+pub(crate) fn recovery_launch(room: bool, paused: bool, detail: Value) -> [Value; 3] {
+    let (mut f, play, host, who) = setup();
+    let choices = json!({"fileId":detail["versions"][0]["file_id"],"pinsVersion":true,"audioIndex":1});
+    if room {
+        let n = play.room_start(who, movie(), choices, detail, 4, 23.5).unwrap();
+        play.room_command(n, if paused { "pause" } else { "play" }, 0.0);
+    } else {
+        play.start_ready(who, movie(), json!({"seek":143.5}), choices, detail);
+        play.command(&json!({"name":if paused { "pause" } else { "play" }})).unwrap();
+    }
+    f.tasks.drain();
+    [host.last("open"), host.last("watch"), host.last(if room { "roomApply" } else { "command" })]
+}

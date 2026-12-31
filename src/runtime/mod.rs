@@ -55,3 +55,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) use play::recovery_launch;

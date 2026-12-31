@@ -107,10 +107,9 @@ impl Play {
 
     fn local_allowed(&self, desk: &Desk) -> bool {
         !self.converting()
-            && self.open["room"].is_null() && self.open["video"]["hdr"] != false
+            && self.open["video"]["hdr"] != false
             && self.open["video"]["dolbyVision"] != false
-            && Parts::of(&self.watch, &self.file).is_none()
-            && transcode::allowed(&self.file, &desk.kept)
+            && (self.local_only() || transcode::allowed(&self.file, &desk.kept))
     }
 
     // A MEL original needs the demuxer's 8.1 framing on its very first open.
@@ -119,9 +118,9 @@ impl Play {
         if !self.converting() && minimal(&self.file, &plan["source"]) && compatible(&self.file, plan) {
             return self.open["video"]["dolbyVision"] != false && self.open["video"]["hdr"] != false
         }
-        self.open.get("localP81").is_some() && self.pinned() && self.local_allowed(desk) && compatible(&self.file, plan)
+        self.open.get("localP81").is_some() && (self.local_only() || self.pinned()) && self.local_allowed(desk) && compatible(&self.file, plan)
             && self.open["localP81"].as_str() == Some(id(&self.file["file_id"]).as_str())
-            && id(&self.open["choices"]["fileId"]) == id(&self.file["file_id"])
+            && (self.local_only() || id(&self.open["choices"]["fileId"]) == id(&self.file["file_id"]))
             && id(&plan["effective_media_file_id"]) == id(&self.file["file_id"])
     }
 
@@ -143,7 +142,7 @@ impl Play {
         }
         // The server already supplied this original. A guest or a transfer
         // cannot open another login or replay the move to obtain it again.
-        if !original && self.needs_same_session() && self.local_allowed(desk)
+        if !original && (self.local_only() || self.needs_same_session()) && self.local_allowed(desk)
             && self.open.get("localP81").is_none() && self.open["recoveryUsed"] != true
             && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First))
             && self.order.is_none() && plan["delivery"] == "original_http"
@@ -156,7 +155,7 @@ impl Play {
         if self.active.as_ref().is_none_or(|a| a.session() != session) {
             desk.stop_session(&self.who, session, None, now);
         }
-        if !original && !self.needs_same_session() && self.local_allowed(desk) && compatible(&self.file, plan)
+        if !original && !self.local_only() && !self.needs_same_session() && self.local_allowed(desk) && compatible(&self.file, plan)
             && self.open.get("localP81").is_none() && !self.started
             && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First)) {
             let selected = plan["selected_tracks"]["audio"]["index"].as_i64();
@@ -188,7 +187,7 @@ impl Play {
         if self.open["recoveryUsed"] != true && (failed() || !kept()) && self.open.get("localP81").is_none()
             && self.local_allowed(desk)
             && self.active.as_ref().is_some_and(|a| compatible(&self.file, &a.plan)) {
-            if self.needs_same_session() {
+            if self.local_only() || self.needs_same_session() {
                 if !self.retry_in_place(desk, now, LocalRetry::BaseLayer) {
                     self.leave(desk, now, Some(UNAVAILABLE));
                 }

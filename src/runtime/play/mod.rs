@@ -327,3 +327,6 @@ impl Play {
         self.drop_play(false);
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::recovery_launch;

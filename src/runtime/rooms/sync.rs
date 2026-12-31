@@ -177,7 +177,7 @@ impl Player {
             // Bound local decoder stalls only. A ready viewer can wait for
             // another member or the host for as long as the room needs.
             if c.state != "playing" && waiting > 30_000 { return Err("The player couldn’t prepare the room position.") }
-            if r["playback_state"] == "playing" && !self.stalled && waiting > 1200 {
+            if s["localRetry"] != true && r["playback_state"] == "playing" && !self.stalled && waiting > 1200 {
                 self.stalled = true;
                 link.send(json!({"type": "buffering", "session_id": session, "position_seconds": at, "is_paused": paused }))
             }
