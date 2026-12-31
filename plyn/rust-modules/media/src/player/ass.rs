@@ -1318,6 +1318,7 @@ struct Native {
     shared: Vec<Arc<[u8]>>,
     /// The typeface picks whose faces this renderer was handed ([`Native::choose`]).
     chosen: Vec<SubtitleFont>,
+    alias_wave: Option<bool>,
 }
 
 #[cfg(test)]
@@ -1357,6 +1358,39 @@ impl Drop for Native {
     fn drop(&mut self) {
         unsafe { plx_ass_destroy(self.ptr) };
     }
+}
+
+// Matroska packets have eight fields before Text, standard ASS lines nine.
+// Keep names, styling overrides and binary attachments byte-for-byte intact.
+fn wave_dialogue(data: &[u8], chunk: bool) -> std::borrow::Cow<'_, [u8]> {
+    let mut result = std::borrow::Cow::Borrowed(data);
+    let mut offset = 0;
+    let mut fields = if chunk { 8 } else { 9 };
+    for line in data.split_inclusive(|&b| b == b'\n') {
+        let start = offset;
+        offset += line.len();
+        if !chunk {
+            let row = line.trim_ascii_start();
+            if row.get(..7).is_some_and(|s| s.eq_ignore_ascii_case(b"Format:")) {
+                if let Some(n) = row[7..].split(|&b| b == b',').position(|f| f.trim_ascii().eq_ignore_ascii_case(b"Text")) {
+                    fields = n;
+                }
+            }
+            if !row.get(..9).is_some_and(|s| s.eq_ignore_ascii_case(b"Dialogue:")) { continue; }
+        }
+        let mut commas = fields;
+        let mut tag = false;
+        for (i, &b) in line.iter().enumerate() {
+            if commas > 0 {
+                if b == b',' { commas -= 1; }
+            } else if b == b'{' || b == b'}' {
+                tag = b == b'{';
+            } else if !tag && b == 0xe3 && line[i..].starts_with("〜".as_bytes()) {
+                result.to_mut()[start + i..start + i + 3].copy_from_slice("～".as_bytes());
+            }
+        }
+    }
+    result
 }
 
 impl Native {
@@ -1407,6 +1441,8 @@ impl Native {
             bundled_bytes: 0,
             shared: Vec::new(),
             chosen: Vec::new(),
+            // Inline ASS fonts are decoded privately by libass, outside our cmap reader.
+            alias_wave: (named.contains(&b'[') && named.windows(7).any(|s| s.eq_ignore_ascii_case(b"[Fonts]"))).then_some(false),
         };
         native.configure()?;
         // Inter, Inter Bold, then the per-script Noto faces (`fonts.rs`: the order is load-bearing,
@@ -1430,6 +1466,7 @@ impl Native {
         if let Some(font) = font {
             native.choose(font);
         }
+        let data = native.wave_text(data, false);
         if unsafe { plx_ass_load(native.ptr, data.as_ptr(), data.len(), script) } < 0 {
             return Err(Fault::Unreadable);
         }
@@ -1505,6 +1542,7 @@ impl Native {
     /// face. Only for a track whose `[Fonts]` section is the first one's (a window of the same
     /// script, or a header without one): the new track's fonts are not extracted.
     fn replace_track(&mut self, data: &[u8], script: i32) -> Result<(), Fault> {
+        let data = self.wave_text(data, false);
         if unsafe { plx_ass_replace_track(self.ptr, data.as_ptr(), data.len(), script) } < 0 {
             return Err(Fault::Unreadable);
         }
@@ -1554,7 +1592,30 @@ impl Native {
             return Err(Fault::TrackFonts);
         }
         self.shared.push(Arc::clone(bytes));
+        if self.alias_wave == Some(true) { self.alias_wave = None; }
         Ok(())
+    }
+
+    // Read only the cmap, and only on the first wave dash. An attached face
+    // we cannot inspect may still work in FreeType, so leave its text alone.
+    fn wave_text<'a>(&mut self, data: &'a [u8], chunk: bool) -> std::borrow::Cow<'a, [u8]> {
+        use plx_base::fontcov;
+        if !data.contains(&0xe3) || !data.windows(3).any(|w| w == "〜".as_bytes()) {
+            return data.into();
+        }
+        let alias = self.alias_wave.get_or_insert_with(|| {
+            static NEEDS_ALIAS: OnceLock<bool> = OnceLock::new();
+            *NEEDS_ALIAS.get_or_init(|| {
+                !asset_dir().join("appfont-cjk.ttf").is_file()
+                    && fontcov::of_file(plx_base::paths::system_cjk_font())
+                        .is_ok_and(|c| !c.contains(0x301C) && c.contains(0xFF5E))
+            }) && self.shared.iter().all(|bytes| {
+                fontcov::of_reader(&mut std::io::Cursor::new(bytes.as_ref()))
+                    .is_ok_and(|c| !c.contains(0x301C))
+            })
+        });
+        if !*alias { return data.into(); }
+        wave_dialogue(data, chunk)
     }
 
     /// Append the events from sequence number `from_seq` on. An event that overrides the font (`\fn`) with a face the renderer
@@ -1569,11 +1630,12 @@ impl Native {
                     self.admit(fonts, &wanted);
                     self.log_fonts(fonts.len());
                 }
+                let payload = self.wave_text(&event.payload, true);
                 if unsafe {
                     plx_ass_chunk(
                         self.ptr,
-                        event.payload.as_ptr(),
-                        event.payload.len(),
+                        payload.as_ptr(),
+                        payload.len(),
                         event.start_ms,
                         event.duration_ms,
                     )

@@ -220,7 +220,7 @@ copyright statement declares **no Reserved Font Name**, so OFL §3 imposes no re
 family name "Inter" is retained. The fonts also carry the upstream trademark statement
 "Inter UI and Inter is a trademark of rsms."
 
-**Noto Sans CJK KR** — `appfont-cjk.ttf`
+**Noto Sans CJK KR** — `appfont-cjk.ttf` (international Luge package only)
 Copyright © 2014-2021 Adobe (https://www.adobe.com/), per the font's own name table. Version
 2.004, from `github.com/notofonts/noto-cjk` release `Sans2.004`, asset
 `Sans/Variable/TTF/NotoSansCJKkr-VF.ttf`.

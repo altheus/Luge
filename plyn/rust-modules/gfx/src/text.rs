@@ -1311,7 +1311,9 @@ fn link_covers(link: Link, cp: u32) -> bool {
         // characters must stay boxes (this module's header), so the link covers nothing. Asked
         // only after the cmap says yes, so a string with no Arabic or Hebrew never loads it.
         Some(c) if link.shaped() => c.contains(cp) && crate::rtl::available(),
-        Some(c) => c.contains(cp),
+        // Sys is the last link. Only alias a missing wave dash after all earlier
+        // faces declined it. Keep the original text for cache keys and offsets.
+        Some(c) => c.contains(cp) || (link == Link::Sys && cp == 0x301C && c.contains(0xFF5E)),
         None => link == Link::Base,
     }
 }
@@ -1569,6 +1571,12 @@ fn is_emoji_joiner(cp: u32) -> bool {
 
 /// [`run_text`] against the emoji face's own cmap.
 fn run_text_live(link: Link, s: &str) -> std::borrow::Cow<'_, str> {
+    if link == Link::Sys && s.contains('〜')
+        && COV[link as usize].get().and_then(Option::as_ref)
+            .is_some_and(|c| !c.contains(0x301C) && c.contains(0xFF5E))
+    {
+        return s.replace('〜', "～").into();
+    }
     // Reads the table only if `split_runs` already loaded it: an emoji run exists only because
     // `link_covers` asked the emoji face about a codepoint.
     run_text(link, s, |cp| {

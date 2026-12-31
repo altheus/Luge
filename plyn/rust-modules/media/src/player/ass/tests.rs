@@ -2583,3 +2583,13 @@ fn a_render_at_a_new_size_is_cold_and_no_sample_and_each_frame_is_labelled_with_
     assert!(empty_full.rects.is_empty() && empty_half.rects.is_empty());
     assert_eq!((empty_full.scale, empty_half.scale), (RenderScale::Full, RenderScale::Half));
 }
+
+#[test]
+fn wave_alias_only_changes_visible_dialogue_in_scripts_and_packets() {
+    let line = r"0,0,Default,〜,0,0,0,,{\fn〜}東京〜京都～";
+    let expected = r"0,0,Default,〜,0,0,0,,{\fn〜}東京～京都～";
+    assert_eq!(&*wave_dialogue(line.as_bytes(), true), expected.as_bytes());
+    let script = "Title: 〜\nFormat: Start, End, Text\nDialogue: 0,1,東京〜京都\n";
+    assert_eq!(&*wave_dialogue(script.as_bytes(), false), script.replace("東京〜", "東京～").as_bytes());
+    assert!(matches!(wave_dialogue(b"0,0,Default,,0,0,0,,Hello", true), std::borrow::Cow::Borrowed(_)));
+}
