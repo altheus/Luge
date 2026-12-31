@@ -1,5 +1,5 @@
 //! What we tell Silo about the player, what we ask, and what its answers mean. Original delivery is the default.
-//! Only a separate, viewer-approved play can replace that request.
+//! Compatible delivery can be requested for the same file after a failure.
 use super::{id, list, low, num, text};
 use serde_json::{json, Map, Value};
 
@@ -172,8 +172,9 @@ impl Active {
         body["attempt_count"] = self.tried.len().clamp(1, MOST_COUNTED).into();
         (body, self.tried.clone())
     }
-    /// Unlike a delivery node failure, a withdrawal rules out the route itself.
-    pub fn withdraw(&self, server: &Server, app: &App, request_id: &str, file: &Value, sound: Option<i64>, at: f64, reason: &str) -> (Value, Vec<String>) {
+    /// Unlike a delivery node failure, a withdrawal or failed decoder rules
+    /// out this route. Keep the failed keys in the same playback attempt.
+    pub fn failed_route(&self, server: &Server, app: &App, request_id: &str, file: &Value, sound: Option<i64>, at: f64, failure: (&str, &str)) -> (Value, Vec<String>) {
         let (mut body, _) = self.replan(server, app, request_id, file, sound, at, None);
         let key = id(&self.plan["plan_attempt_key"]);
         let mut tried = self.tried.clone();
@@ -181,7 +182,7 @@ impl Active {
         tried.push(key);
         tried.drain(..tried.len().saturating_sub(MOST_TRIED));
         body["operation"] = "failure_recovery".into();
-        body["failure"] = json!({ "classification": reason, "message": "The server invalidated this plan." });
+        body["failure"] = json!({ "classification": failure.0, "message": failure.1 });
         body["attempted_plan_keys"] = json!(tried);
         body["attempt_count"] = tried.len().min(MOST_COUNTED).into();
         (body, tried)

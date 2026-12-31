@@ -141,6 +141,55 @@ fn copying_a_dolby_vision_base_names_the_loss_even_with_only_file_metadata() {
 }
 
 #[test]
+fn back_while_replacing_delivery_ignores_outgoing_samples_and_late_replies() {
+    for moved in [false, true] {
+        let (mut t, _) = transferred_or_guest(moved, false);
+        let id = t.order().id.clone();
+        t.picture();
+        t.progress(47_123, State::Playing);
+        t.fails(Failure::Decoder);
+        let request = t.asked("/playback/kept/replan");
+        t.progress(99_000, State::Playing);
+        t.fails(Failure::Decoder);
+        t.wait(400);
+        t.event(Event::Closing { order_id: Some(id), at_ms: 99_000, exit_app: false });
+        assert_eq!(t.over()["at"], 47.123);
+        let stop = t.asked("/playback/kept");
+        assert_eq!(stop["method"], "DELETE");
+        t.answer(&request, 200, replacement_hls());
+        assert!(t.quiet("/replan") && t.quiet("/start") && t.quiet("/playback/kept"));
+        assert_eq!(t.orders(), 1);
+    }
+}
+
+#[test]
+fn unsupported_picture_asks_once_for_compatible_delivery_before_a_guest_or_transferred_start() {
+    for moved in [false, true] {
+        let mut t = Trial::new();
+        let mut open = json!({"start":12.5,"choices":{"fileId":"8","pinsVersion":true,"audioIndex":1},
+            "video":{"detected":true,"hdr":false,"hevc":true}});
+        if moved { open["remote"] = json!({"attempt":"11111111-2222-4333-8444-555555555555"}); }
+        else { open["temporary"] = true.into(); }
+        let mut f = file(8, "2160p");
+        f["dynamic_range"] = "hdr10".into();
+        t.open(1, open.clone());
+        t.server();
+        t.tell(json!({"do":"watch","n":1,"watch":{"versions":[f]}}));
+        let request = t.asked("/start");
+        let body = &request["body"];
+        assert_eq!(body["client_playback_context"]["deliveries"]["hls"]["enabled"], true);
+        assert_eq!(body["allow_alternate_versions"], false);
+        assert_eq!(body["audio_track_id"], "file:8:audio:1");
+        if moved { assert_eq!(body["playback_attempt_id"], open["remote"]["attempt"]); }
+        t.answer(&request, 200, replacement_hls());
+        t.dress(1);
+        t.extras(1, json!({}));
+        assert_eq!(t.order().delivery, spool_handoff::Delivery::Hls);
+        assert!(t.quiet("/replan") && t.quiet("/start"));
+    }
+}
+
+#[test]
 fn retry_after_first_picture_keeps_the_confirmed_clock_and_mix() {
     let mut t = Trial::playing("/film");
     t.picture();

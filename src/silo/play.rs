@@ -80,6 +80,8 @@ enum Then {
     Node(Failure),
     /// A server command rules out this particular route, in this session.
     Withdraw(String),
+    /// Keep a guest login or a one-use transfer and replace only its delivery.
+    Convert,
     /// Another file of the title; `back`: that one won't do, so the old one again.
     Switch { was: Box<Was>, back: bool },
 }
@@ -492,10 +494,22 @@ impl Play {
         self.who.temporary || self.open["remote"].is_object()
     }
 
+    fn mounted_original(&self) -> bool {
+        let file = id(&self.file["file_id"]);
+        !self.busy() && !self.ended && !self.advancing && !self.in_room()
+            && !file.is_empty() && self.ordered_file == file
+            && self.order.as_ref().is_some_and(|o| o.delivery == spool_handoff::Delivery::File)
+            && self.active.as_ref().is_some_and(|a| a.file() == file && a.plan["delivery"] == "original_http")
+    }
+
+    fn pin_current_file(&mut self) {
+        self.open["choices"]["fileId"] = id(&self.file["file_id"]).into();
+        self.open["choices"]["pinsVersion"] = true.into();
+    }
+
     fn bind_local(&mut self, route: LocalRetry) {
         let file = id(&self.file["file_id"]);
-        self.open["choices"]["fileId"] = file.clone().into();
-        self.open["choices"]["pinsVersion"] = true.into();
+        self.pin_current_file();
         match route {
             LocalRetry::Decode(at) => {
                 self.sound = Some(at);
@@ -507,13 +521,7 @@ impl Play {
     }
 
     fn retry_in_place(&mut self, desk: &mut Desk, now: u64, route: LocalRetry) -> bool {
-        let file = id(&self.file["file_id"]);
-        if self.busy() || self.ended || self.advancing || self.in_room()
-            || self.open["recoveryUsed"] == true || file.is_empty() || self.ordered_file != file
-            || self.order.as_ref().is_none_or(|o| o.delivery != spool_handoff::Delivery::File)
-            || self.active.as_ref().is_none_or(|a| a.file() != file || a.plan["delivery"] != "original_http") {
-            return false
-        }
+        if self.open["recoveryUsed"] == true || !self.mounted_original() { return false }
         self.bind_local(route);
         if self.started { self.open["recoveryUsed"] = true.into(); }
         // send_order keeps the same server session and uses a fresh player
@@ -696,7 +704,7 @@ impl Play {
         }
         if !self.converting() && (order::needs_another(&self.open, &self.file)
             || self.auto_mix() && !pick::main_available(&self.file)) {
-            return self.offer(desk, now)
+            return self.offer(desk, now, true)
         }
         self.begin(Ask::Start, Then::First, now);
     }
@@ -834,7 +842,10 @@ impl Play {
                 (Ask::Replan(node), Some(active)) => {
                     let request = format!("replan:{}", name());
                     let (body, tried) = match &job.then {
-                        Then::Withdraw(reason) => active.withdraw(&server, &desk.app, &request, &self.file, sound, at, reason),
+                        Then::Withdraw(reason) => active.failed_route(&server, &desk.app, &request, &self.file, sound, at,
+                            (reason, "The server invalidated this plan.")),
+                        Then::Convert => active.failed_route(&server, &desk.app, &request, &self.file, sound, at,
+                            ("direct_play_failed", "The player could not play the original file.")),
                         Then::Again if self.recovery.is_some() && node.is_none() =>
                             active.reconnect(&server, &desk.app, &request, &self.file, sound, at),
                         _ => active.replan(&server, &desk.app, &request, &self.file, sound, at, *node),
@@ -907,7 +918,7 @@ impl Play {
                 return self.anew(desk, now)
             }
             _ if matches!(job.then, Then::NodeLost) && self.recovery.is_none() => return self.no_plan(desk, now, said),
-            _ if matches!(job.then, Then::Withdraw(_)) => return self.no_plan(desk, now, said),
+            _ if matches!(job.then, Then::Withdraw(_) | Then::Convert) => return self.no_plan(desk, now, said),
             Answer::Moved => { desk.forget(&self.who); if job.fresh { return self.anew(desk, now) } }
             // This session can't go on, though a new one can.
             Answer::Gone | Answer::Conflict | Answer::No { again: true, .. } if !starts => return self.anew(desk, now),
@@ -955,7 +966,8 @@ impl Play {
                 self.open["h264Only"] = true.into();
                 return self.begin(Ask::Start,Then::First,now)
             }
-            if wrong_mix || !transcode::accepts_for(&plan, &self.file, num(&self.open["cap"]).unwrap_or(2160.0) as u32, &self.open)
+            if wrong_mix || !transcode::allowed(&self.file, &desk.kept)
+                || !transcode::accepts_for(&plan, &self.file, num(&self.open["cap"]).unwrap_or(2160.0) as u32, &self.open)
                 || !transcode::valid_url(&order::media(&self.way, &plan, false).url.0) {
                 return self.reject_file(desk, now, &plan)
             }
@@ -1044,14 +1056,17 @@ impl Play {
             || order::needs_another_source(&self.open, selected.unwrap_or(&self.file), &plan["source"])) {
             return self.reject_file(desk, now, &plan)
         }
-        if let Some(job) = self.job.as_ref().filter(|j| matches!(j.then, Then::Withdraw(_))) {
+        if let Some(job) = self.job.as_ref().filter(|j| matches!(j.then, Then::Withdraw(_) | Then::Convert)) {
             let key = id(&plan["plan_attempt_key"]);
             let valid = self.active.as_ref().is_some_and(|a| a.session() == id(&plan["session_id"]) &&
                 !id(&plan["plan_id"]).is_empty() && id(&plan["plan_id"]) != id(&a.plan["plan_id"]))
                 && !key.is_empty() && job.sent.as_ref().is_some_and(|(_, _, tried)| !tried.contains(&key))
                 && !text(&plan["stream"]["url"]).is_empty()
                 && selected.is_some();
-            if !valid { return self.leave(desk, now, Some(control::WITHDRAWN)) }
+            if !valid {
+                if matches!(job.then, Then::Convert) { return self.reject_file(desk, now, &plan) }
+                return self.leave(desk, now, Some(control::WITHDRAWN))
+            }
         }
         if let Some(parts) = parts {
             let resolved = parts.includes(&effective, self.resume.is_some()) && selected.is_some();
@@ -1132,6 +1147,7 @@ impl Play {
                 self.move_to(self.place(now), now);
             }
             Then::Again => self.renewed = Some(now),
+            Then::Convert => {} // The failed player stopped at the confirmed sample.
             Then::Withdraw(_) => self.move_to(self.place(now), now),
             Then::Node(_) => desk.log(format!("the main server answered{}", if order::media(&self.way, &active.plan, self.sign_in).monitor_node { ", with a delivery node" } else { "" })),
             Then::Switch { back, was } => {
@@ -1222,7 +1238,7 @@ impl Play {
     fn no_plan(&mut self, desk: &mut Desk, now: u64, said: Answer) {
         let Some(job) = self.job.take() else { return };
         if matches!(job.then, Then::First) && matches!(&said, Answer::No { reason, .. } if matches!(reason.as_str(), "no_playable_file" | "adaptation_exhausted" | "adaptation_unavailable" | "client_hls_unsupported" | "no_alternate_version" | "bitrate_policy_unavailable")) {
-            return self.offer(desk, now)
+            return self.offer(desk, now, false)
         }
         let away = matches!(said, Answer::Away(_) | Answer::Fault(_) | Answer::Moved | Answer::Gone);
         let why = match said { Answer::No { reason, .. } => reason, Answer::Fault(code) => code, Answer::Converted(_) => "not the original".into(), Answer::Away(_) => "no answer".into(), other => format!("{other:?}") };
@@ -1249,6 +1265,7 @@ impl Play {
                 self.begin(Ask::Start, Then::Switch { was, back: true }, now)
             }
             Then::Withdraw(_) => self.leave(desk, now, Some(control::WITHDRAWN)),
+            Then::Convert => self.cannot(desk, now),
             Then::Switch { .. } => self.leave(desk, now, Some(FAILED)),
         }
     }
@@ -1282,7 +1299,7 @@ impl Play {
                 }
             }
         }
-        order.local_audio = self.open["localAudio"].as_str().is_some_and(|file| {
+        order.local_audio = !self.converting() && self.open["localAudio"].as_str().is_some_and(|file| {
             !file.is_empty() && file == id(&self.file["file_id"]) && file == id(&target.active.plan["effective_media_file_id"])
         });
         if Parts::of(&self.watch, &self.file).is_some_and(|p| !p.last()) {
@@ -1401,6 +1418,12 @@ impl Play {
         };
         // Something the last film still had to say.
         if order.is_some_and(|o| *o != self.order_id) { return }
+        // While Silo replaces a failed route, old samples and duplicate
+        // errors cannot move its bookmark. Back must still work immediately.
+        if self.job.as_ref().is_some_and(|job| matches!(job.then, Then::Convert)) {
+            if matches!(event, Event::Closing { .. }) { self.leave(desk, now, None); }
+            return
+        }
         // A pre-roll sample (even a non-zero one) must not move either the
         // bookmark or the target of an origin retry. A stale order was
         // discarded above, so only this film's Started can take ownership.
@@ -1743,7 +1766,7 @@ impl Play {
         if matches!(why, Failure::Media | Failure::Decoder)
             && (!self.started || !self.busy() && !self.switching() && !self.in_room()
                 && self.ordered_file == id(&self.file["file_id"]) && !self.converting()) {
-            return self.offer(desk, now)
+            return self.offer(desk, now, false)
         }
         if pick::is_4k(&self.file) { self.leave(desk, now, Some(UNPLAYABLE)) } else { self.cannot(desk, now) }
     }
@@ -1859,16 +1882,12 @@ impl Play {
         }
     }
 
-    fn offer(&mut self, desk: &mut Desk, now: u64) {
+    fn offer(&mut self, desk: &mut Desk, now: u64, before_start: bool) {
         if self.open["recoveryUsed"] == true { return self.cannot(desk, now) }
         if self.p7() { return self.p7_failed(desk, now) }
-        if self.converting() || self.who.temporary || self.open["remote"].is_object()
-            || !transcode::allowed(&self.file, &desk.kept) || Parts::of(&self.watch, &self.file).is_some() {
+        if self.converting() || !transcode::allowed(&self.file, &desk.kept) || Parts::of(&self.watch, &self.file).is_some() {
             return self.cannot(desk, now)
         }
-        let at = self.seconds(now);
-        let mut offer = json!({"is":"over","n":self.who.n,"how":if self.in_room() { "local" } else if pick::is_4k(&self.file) { "back" } else { "cannot" },"at":at,
-            "autoConvert":true,"offerConversion":id(&self.file["file_id"])});
         // Only this confirmed file may carry a resolved choice into the
         // automatic retry. Validate its identity again on the next Watch.
         let sound = if self.started {
@@ -1882,6 +1901,31 @@ impl Play {
         if self.started && sound.is_none() && !list(&self.file["audio_tracks"]).is_empty() {
             return self.leave(desk,now,Some(super::phone::NO_MIX))
         }
+        if self.needs_same_session() {
+            // Never reopen a temporary profile or reuse a remote start ID.
+            // Before the first request we can ask for HLS directly. After
+            // that only the session already playing this file may replan.
+            if self.in_room() || !before_start && !self.mounted_original() {
+                return self.cannot(desk, now)
+            }
+            let sound = sound.or_else(|| self.active.as_ref().and_then(Active::sound));
+            if (sound.is_some() || !list(&self.file["audio_tracks"]).is_empty()) && p7::mix(&self.file, sound).is_null() {
+                return self.leave(desk, now, Some(super::phone::NO_MIX))
+            }
+            self.sound = sound;
+            self.pin_current_file();
+            self.open["convert"] = true.into();
+            if before_start {
+                self.begin(Ask::Start, Then::First, now);
+            } else {
+                self.state = State::Buffering;
+                self.begin(Ask::Replan(None), Then::Convert, now);
+            }
+            return
+        }
+        let at = self.seconds(now);
+        let mut offer = json!({"is":"over","n":self.who.n,"how":if self.in_room() { "local" } else if pick::is_4k(&self.file) { "back" } else { "cannot" },"at":at,
+            "autoConvert":true,"offerConversion":id(&self.file["file_id"])});
         self.retry_captions(desk, &mut offer);
         if self.explicit_audio || (self.started || self.auto_mix()) && sound.is_some() {
             let identity = p7::mix(&self.file, sound);
