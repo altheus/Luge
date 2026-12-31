@@ -4,7 +4,7 @@ Use Docker on an ARM64 machine, Python 3 and the matching source for v0.1.8-rc.2
 
 The same IPK covers all supported models. It includes the native storage service `io.github.altheus.luge.storage` for LG OLED CX and GX TVs running webOS 5. The build compiles `plxnative-storage` alongside the player and checks the service descriptor during packaging. Other models keep their existing storage path.
 
-Run these commands from the extracted source directory. The first build downloads the compiler and dependencies.
+Run these commands from the extracted source directory. The first build downloads the compiler and dependencies. The build verifies the pinned zlib archive, builds it with the font stack and links it privately into the subtitle renderer and FFmpeg. It leaves the TV’s system libraries in place.
 
 ```sh
 docker build --platform linux/arm64 -t luge-build .
