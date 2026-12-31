@@ -1241,8 +1241,8 @@ impl Spool {
             AudioStart::Unavailable => return self.refuse_passthrough(app, &order),
             AudioStart::Ready => {}
         }
-        let local = SoundKeeper::default();
-        let sound = if order.local_audio { &local } else { &self.sound };
+        let local = order.local_audio.then(|| self.sound.local_decode(&order));
+        let sound = local.as_ref().unwrap_or(&self.sound);
         let App { player, adapters, pages, runtime, bridge: retained, .. } = &mut *app;
         let (ps, pa) = (&mut player.session, &mut adapters.player);
         playback::close_player_overlays(pages);

@@ -1395,7 +1395,7 @@ fn a_refused_earc_track_keeps_confirmed_dolby_surround_without_trying_hbr_twice(
             film.start_ms = 87_123;
             film.local_audio = true;
             assert_eq!(output.audio_start(&film, 0), AudioStart::Ready);
-            let local = SoundKeeper::default();
+            let local = output.local_decode(&film);
             let ps = play_on(&local, caps.clone(), &film);
             assert!(!receiver_plan(&ps).is_passthrough());
             assert_eq!(silo::audio_name(&film, cur_audio_sid(&ps)), film.selected_audio);

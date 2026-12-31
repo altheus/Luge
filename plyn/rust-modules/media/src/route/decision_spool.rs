@@ -438,6 +438,23 @@ impl SoundKeeper {
         }
     }
 
+    /// Retry the selected mix without any passthrough admission. After an
+    /// Always refusal, retain only the evidence needed to encode Dolby 5.1.
+    /// A failed encoder also requests local audio, but it must go to stereo.
+    pub fn local_decode(&self, order: &spool_handoff::Order) -> Self {
+        let mut local = Self::default();
+        let link = self.sound.link;
+        if order.local_audio && link.dolby_surround()
+            && super::super::silo::ordered_sound(order)
+                .is_some_and(|t| self.forces(&t.codec, t.has_dts_extension()).is_some()) {
+            local.sound.link = Link {
+                output: link.output, pass_through: link.pass_through,
+                ac3_51: link.ac3_51, ..Link::default()
+            };
+        }
+        local
+    }
+
     /// A working device alone cannot make core DTS a high-bitrate carrier.
     /// Even with a ready receiver, never start a substitute or decoded mix
     /// in place of a track whose passthrough the viewer required.
