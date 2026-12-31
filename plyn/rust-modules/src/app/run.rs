@@ -1700,6 +1700,7 @@ unsafe fn ingest_key(app: &mut App, press: KeyPress) {
     // LG can report its own pointer hide as a key-shaped SDL event. It is
     // a notification, so it must not wake the HUD or spend Back's exit latch.
     if key == Key::PointerHidden {
+        super::spool::page_pointer_hidden(app);
         app.ptr.edge.stop();
         return;
     }
@@ -2947,6 +2948,7 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         {
             app.platform.shell.hide_pointer();
             app.ptr.cur_hidden = true;
+            super::spool::page_pointer_hidden(app);
         }
         // re-pause the foreground restore's paused load the INSTANT its resume frame is on screen
         // (a seek armed under a viewer Pause is closed by the pump itself, `pump::settle_paused_seek`).
