@@ -14,6 +14,78 @@ fn start(open: Value, compat: u8) -> (Trial, Value) {
     (t, ask)
 }
 
+fn same_session_starts() -> [Value; 2] {
+    let choices = json!({"fileId":"8","pinsVersion":true,"audioIndex":0});
+    [
+        json!({"temporary":true,"start":25,"choices":choices}),
+        json!({"start":12.5,"remote":{"attempt":"11111111-2222-4333-8444-555555555555"},"choices":choices}),
+    ]
+}
+
+#[test]
+fn guest_and_moved_originals_use_the_compatible_base_when_the_parser_is_absent() {
+    for open in same_session_starts() {
+        TEST_PARSER.with(|p| p.set(false));
+        let (mut t, ask) = start(open.clone(), 6);
+        t.answer(&ask, 200, plan("one", 8, "/film"));
+        TEST_PARSER.with(|p| p.set(true));
+        t.dress(1);
+        t.extras(1, json!({}));
+        assert!(t.order().local_p81);
+        assert!(!t.order().local_audio);
+        assert_eq!(t.order().start_ms, if open["temporary"] == true { 18_000 } else { 12_500 });
+        assert!(t.quiet("/start") && t.quiet("/playback/one"));
+        assert_eq!(t.films.play.as_ref().unwrap().open["remote"], open["remote"]);
+    }
+}
+
+#[test]
+fn guest_and_moved_failures_retry_the_same_file_and_session_once() {
+    use super::super::play::p7::TEST_FAILED;
+    for open in same_session_starts() {
+        for audio in [false, true] {
+            for seen in [false, true] {
+                let (mut t, ask) = start(open.clone(), 6);
+                t.answer(&ask, 200, plan("one", 8, "/film"));
+                t.dress(1);
+                t.extras(1, json!({}));
+                let old = t.order().id.clone();
+                let at = if seen { t.picture(); t.progress(47_123, State::Paused); 47_123 } else { t.order().start_ms };
+                let fail = |t: &mut Trial| {
+                    if audio {
+                        t.event(serde_json::from_value(json!({"is":"failed","order_id":t.order().id,"at_ms":0,
+                            "why":"passthrough","attempted_audio":"a0","message":"unavailable"})).unwrap());
+                    } else {
+                        TEST_FAILED.with(|p| p.set(true));
+                        t.fails(Failure::Decoder);
+                        TEST_FAILED.with(|p| p.set(false));
+                    }
+                };
+                fail(&mut t);
+                assert_eq!(t.orders(), 2, "{open} audio={audio} seen={seen}");
+                assert_ne!(t.order().id, old);
+                assert_eq!((t.order().local_audio, t.order().local_p81), (audio, !audio));
+                assert_eq!(t.order().selected_audio.as_deref(), Some("a0"));
+                assert_eq!(t.order().start_ms, at);
+                assert_eq!(t.order().audio[0].codec, "truehd");
+                assert_eq!(t.order().video.dolby_vision.unwrap().profile, 7);
+                assert!(t.quiet("/start") && t.quiet("/replan") && t.quiet("/playback/one"));
+                assert!(!t.pages.iter().any(|page| page["is"] == "over" || page["is"] == "sound"));
+                if seen { assert!(matches!(t.player.last(), Some(Command::Pause))); }
+                let play = t.films.play.as_ref().unwrap();
+                assert_eq!(play.who.temporary, open["temporary"] == true);
+                assert_eq!(play.open["remote"], open["remote"]);
+                t.event(Event::Closing { order_id: Some(old), at_ms: 99_000, exit_app: false });
+                assert!(t.quiet("/playback/one"));
+                t.picture();
+                fail(&mut t);
+                assert_eq!(t.orders(), 2);
+                assert!(t.over().get("offerP81").is_none() && t.over().get("offerLocalAudio").is_none());
+            }
+        }
+    }
+}
+
 #[test]
 fn missing_parser_requires_a_fresh_local_decision() {
     TEST_PARSER.with(|p| p.set(false));
