@@ -784,6 +784,28 @@ mod tests {
     fn row(key: &str, kind: Kind) -> Setting { Setting { key: key.into(), kind, label: key.into(), ..Default::default() } }
     fn lead(key: &str, to: &str) -> Setting { Setting { leads: Some(to.into()), ..row(key, Kind::Value) } }
     #[test]
+    fn picture_and_sound_is_named_the_same_way_in_playback_and_its_entry() {
+        let mut link = lead("playback-advanced", "advanced");
+        link.label = "Picture & Sound".into();
+        let de = Language::resolve_for_test("de");
+        assert_eq!(control_text(de, &link), "Bild und Ton");
+        assert_eq!(heading_text(de, "playback", "Picture & sound"), "Bild und Ton");
+        assert_eq!(control_text(Language::resolve_for_test("en"), &link), "Picture & Sound");
+        let ja = Language::resolve_for_test("ja");
+        assert_eq!(heading_text(ja, "advanced", "Video"), "ビデオ");
+        assert_eq!(heading_text(ja, "advanced", "Audio"), "音声");
+        assert_eq!(heading_text(ja, "advanced", "Details"), "詳細");
+        for lang in crate::localize::available_for_test() {
+            if lang.tag() != "en" {
+                assert_eq!(control_text(lang, &link), heading_text(lang, "playback", "Picture & sound"));
+            }
+        }
+        link.key = "switch-account:44".into();
+        assert_eq!(control_text(de, &link), "Picture & Sound");
+        assert_eq!(heading_text(ja, "account", "Audio"), "Audio");
+    }
+
+    #[test]
     fn only_settings_controls_and_known_categories_are_localized() {
         let lang = Language::resolve_for_test("de");
         let s = data();
