@@ -311,6 +311,67 @@ fn fallback_is_bound_to_the_actual_panel_mix_limits_and_segment_reader() {
 }
 
 #[test]
+fn avi_requests_compatible_delivery_and_cannot_end_as_an_empty_original() {
+    let mut f = file(8, "1080p");
+    f["container"] = "AVI".into();
+    f["codec_video"] = "h264".into();
+    for only in [false, true] {
+        let mut t = Trial::new();
+        if only { t.settings["player.direct_play"] = "only".into(); }
+        t.open(1, json!({"choices":{"fileId":"8","pinsVersion":true,"audioIndex":1}}));
+        t.server();
+        t.tell(json!({"do":"watch","n":1,"watch":{"versions":[f]}}));
+        assert!(t.quiet("/start"));
+        assert_eq!(t.orders(), 0);
+        if only {
+            assert!(t.over().get("offerConversion").is_none());
+        } else {
+            assert_eq!(t.over()["offerConversion"], "8");
+            assert_eq!(t.over()["autoConvert"], true);
+            assert_eq!(t.over()["sound"], 1);
+        }
+    }
+}
+
+#[test]
+fn webm_is_declared_only_for_a_confirmed_picture_decoder_and_the_selected_file() {
+    for (codec, depth, available, direct) in [
+        ("vp9", 8, true, true), ("vp9", 10, true, false), ("vp9", 8, false, false),
+        ("av1", 8, true, true), ("av1", 8, false, false), ("vp8", 8, true, false),
+    ] {
+        let mut f = file(8, "720p");
+        f["container"] = "webm".into();
+        f["codec_video"] = codec.into();
+        f["video_tracks"] = json!([{"codec":codec,"bit_depth":depth,"height":720,"width":1280}]);
+        f["audio_tracks"] = json!([{"index":0,"codec":"opus","channels":2,"sample_rate":48000}]);
+        let mut t = Trial::new();
+        t.open(1, json!({"choices":{"fileId":"8","pinsVersion":true,"audioIndex":0},
+            "video":{"detected":true,"vp9":available,"av1":available,"vp9Bits":8}}));
+        t.server();
+        t.tell(json!({"do":"watch","n":1,"watch":{"versions":[f]}}));
+        if !direct {
+            assert!(t.quiet("/start"), "{codec} {depth} {available}");
+            assert_eq!(t.over()["offerConversion"], "8");
+            continue
+        }
+        let request = t.asked("/start");
+        let body = &request["body"];
+        for key in ["/client_capabilities/containers", "/client_playback_context/deliveries/original_http/containers"] {
+            let containers = body.pointer(key).unwrap().as_array().unwrap();
+            assert_eq!(containers.iter().filter(|v| **v == "webm").count(), 1);
+            assert!(!containers.iter().any(|v| v == "avi"));
+        }
+        t.answer(&request, 200, plan("one", 8, "/film.webm"));
+        t.dress(1);
+        t.extras(1, json!({}));
+        assert_eq!(t.order().container, "webm");
+        assert_eq!(t.order().video.codec, codec);
+        assert_eq!(t.order().audio[0].codec, "opus");
+        assert!(t.order().picture_notice.is_none());
+    }
+}
+
+#[test]
 fn transport_claim_is_file_specific_and_excludes_unverified_dolby_vision() {
     let server = protocol::Server::read(&json!({"installation_id":"test"})).unwrap();
     for (container,dv,accepted) in [("ts",0,true),("m2ts",0,true),("mpegts",7,false),("avi",0,false)] {

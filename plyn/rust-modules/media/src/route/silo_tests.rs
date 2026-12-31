@@ -22,6 +22,20 @@ fn planned(order: &Order) -> Plan {
 }
 
 #[test]
+fn a_declared_avi_file_cannot_reach_the_elementary_stream_probe() {
+    let mut film = order();
+    film.video.dolby_vision = None;
+    film.video.hdr = false;
+    film.video.codec = "h264".into();
+    for name in ["avi", "AVI"] {
+        film.container = name.into();
+        assert!(planned(&film).url.is_empty());
+    }
+    film.container = "mkv".into();
+    assert!(!planned(&film).url.is_empty(), "legacy VFW in Matroska is a separate format");
+}
+
+#[test]
 fn an_order_is_the_original_file_and_its_address_stays_out_of_the_plan() {
     let order = order();
     let p = planned(&order);
