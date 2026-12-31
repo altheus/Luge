@@ -1313,11 +1313,12 @@ struct Native {
     given_bytes: usize,
     /// The bytes of the bundled faces it was given at open (`fonts::bundled`): libass copies those.
     bundled_bytes: usize,
-    /// The attached fonts libass was handed by reference. Never read: it holds the buffers alive
+    /// The attached fonts libass was handed by reference. Keep the buffers alive
     /// until after `plx_ass_destroy`.
     shared: Vec<Arc<[u8]>>,
     /// The typeface picks whose faces this renderer was handed ([`Native::choose`]).
     chosen: Vec<SubtitleFont>,
+    wave_probe: Option<super::ass_source::WaveProbe>,
     alias_wave: Option<bool>,
 }
 
@@ -1441,6 +1442,7 @@ impl Native {
             bundled_bytes: 0,
             shared: Vec::new(),
             chosen: Vec::new(),
+            wave_probe: if fonts.is_empty() { Some(Default::default()) } else { super::ass_source::wave_probe(fonts) },
             // Inline ASS fonts are decoded privately by libass, outside our cmap reader.
             alias_wave: (named.contains(&b'[') && named.windows(7).any(|s| s.eq_ignore_ascii_case(b"[Fonts]"))).then_some(false),
         };
@@ -1609,10 +1611,11 @@ impl Native {
                 !asset_dir().join("appfont-cjk.ttf").is_file()
                     && fontcov::of_file(plx_base::paths::system_cjk_font())
                         .is_ok_and(|c| !c.contains(0x301C) && c.contains(0xFF5E))
-            }) && self.shared.iter().all(|bytes| {
-                fontcov::of_reader(&mut std::io::Cursor::new(bytes.as_ref()))
-                    .is_ok_and(|c| !c.contains(0x301C))
-            })
+            }) && (self.shared.is_empty() || self.wave_probe.as_ref().is_some_and(|budget| {
+                budget.try_lock().is_ok_and(|mut probe| {
+                    self.shared.iter().all(|bytes| probe.maps(bytes, 0x301C) == Some(false))
+                })
+            }))
         });
         if !*alias { return data.into(); }
         wave_dialogue(data, chunk)
