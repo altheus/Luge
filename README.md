@@ -56,7 +56,7 @@ Luge controls how the file opens, which tracks reach the decoder and receiver, a
 
 ## Silo feature coverage
 
-RC2.1 adds automatic picture and sound selection to Silo’s core movie and series features on webOS.
+RC2.2 includes automatic picture and sound selection to Silo’s core movie and series features on webOS.
 
 - **Sign in and switch viewers.** Scan a QR code, enter a sign-in code or enter your username or email and password. Switch between saved accounts and servers, choose a household profile and use profile PINs and child restrictions.
 - **Use your preferred language.** Luge uses your Silo profile language for supported menus and controls. If Silo doesn’t send a supported language, Luge checks the TV language. Some controls are still in English.
@@ -111,7 +111,7 @@ During playback, open **More → Signal Information**. Compare the original fram
 
 **Upgrading an LG OLED CX or GX on webOS 5**
 
-Install the same Luge package as on other TVs. Install 0.1.8 over the existing app to keep a valid sign-in and PIN from 0.1.6 or 0.1.7.
+Install the same Luge package as on other TVs. Install 0.1.9 over the existing app to keep a valid sign-in and PIN from 0.1.6, 0.1.7 or 0.1.8.
 
 If you’re coming from 0.1.5 or earlier, revoke this TV’s old sessions in Silo before signing in again. Set up your server and preferences again and approve your phone when prompted. Luge leaves the old files in place and skips their credentials. Avoid downgrading, as older versions could read those files.
 
