@@ -422,9 +422,11 @@ fn rc2_enabler_lists_only_formats_the_player_can_send() {
     assert!(!output(state,"dts").contains("DTS-HD"));
     assert!(!output(state,"auto").contains("DTS-HD"));
     assert!(output(state,"auto").contains("TrueHD"));
-    assert!(crate::runtime::lossless::reason(state,"dts_truehd").contains("TrueHD only"));
+    assert_eq!(crate::runtime::lossless::reason(state,"dts_truehd"),
+        "Luge can send TrueHD. DTS-HD passthrough is unavailable.");
     let dts = Status { link: Link { true_hd: 0, dts_hd: 8, ..state.link }, ..state };
-    assert!(crate::runtime::lossless::reason(dts,"dts_truehd").contains("DTS-HD only"));
+    assert_eq!(crate::runtime::lossless::reason(dts,"dts_truehd"),
+        "Luge can send DTS-HD. TrueHD passthrough is unavailable.");
     state.link.pass_through = false;
     assert!(!output(state,"auto").contains("TrueHD"));
 }
