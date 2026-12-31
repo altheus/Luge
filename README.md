@@ -82,6 +82,10 @@ You can watch with Luge without root or DTS Enabler. For DTS-HD or Dolby TrueHD 
 
 If you already use [DTS Restore Plus (DTS Enabler)](https://repo.webosbrew.org/apps/io.github.josippapez.dtsenabler/), keep your setup. Use DTS Enabler to install, activate, update, repair or remove its driver. Luge checks the active audio path and leaves your TV settings alone.
 
+**Upgrading from Luge’s experimental C1 audio setup?** If you used that setup, the update leaves the old permission and cached files in place. To remove them, open **Settings → Playback → Advanced → Remove Luge audio access** in the old version before updating. A shared driver can remain active until the TV restarts.
+
+Luge no longer loads or repairs the driver after a restart. For DTS-HD or Dolby TrueHD passthrough, use DTS Enabler on a supported TV and check **Audio output** in Luge.
+
 ### Enabling advanced playback
 
 Open **Settings → Playback → Advanced** in Luge. **Picture output** explains the display capabilities and your HDR and Dolby Vision settings. Auto chooses the highest playable resolution of the same cut within your quality limit. When resolutions match, it prefers the higher bitrate. For audio, Auto prefers the highest known compatible bitrate for your language and track type. A saved or manual choice takes priority. Selecting a specific version keeps your choice.
@@ -98,7 +102,7 @@ Luge bundles two builds of the [**Full Enhancement Layer (FEL)** parser](FEL-NOT
 
 ### Checking video and motion
 
-During playback, open **More → Signal Information**. Compare the original frame rate with the stream and the rate sent to LG. When available, the panel also shows decoder readings, displayed frames, drops and the TV’s current motion settings. **Unknown** means there’s no current reading. **OSD timing (est.)** estimates the timing of the on-screen display when the TV provides a steady reading. Neither this estimate nor displayed frame counts establish the panel refresh rate. Open the same menu to hide the panel.
+During playback, open **More → Signal Information**. Compare the original frame rate with the stream and the rate sent to LG. When available, the panel also shows decoder readings, displayed frames, drops and the TV’s current motion settings. **Unknown** means there’s no current reading. **OSD timing (est.)** estimates the timing of the on-screen display when the TV provides a steady reading. **Cadence at OSD** compares this estimate with the delivered video rate. For example, **5:5 compatible** means the graphics clock allows five ticks per video frame. Luge leaves this comparison **Unknown** if the readings are too uncertain or disagree. These readings cannot verify physical panel refresh or actual frame repetition. Open the same menu to hide the panel.
 
 ### Recommended setup
 
