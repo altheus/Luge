@@ -551,7 +551,8 @@ fn passthrough_is_one_dropdown_and_sound_now_opens_the_breakdown() {
         let off = lines.iter().find(|line| line["label"] == "Decode on TV").unwrap();
         assert!(off["detail"].as_str().unwrap().contains("TV handles Dolby Digital, DD+ and DTS"));
         assert!(off["detail"].as_str().unwrap().contains("channels, Atmos or DTS:X"));
-        choose(&app,label);
+        // The fixture drains the displayed page. Select from that same list.
+        pick(&app, lines.iter().position(|line| line["label"] == label).unwrap());
         assert_eq!(row(&page(&app),"force-audio-passthrough")["value"],label);
         assert_eq!(local::local_force_audio_passthrough(&f.saved.store.borrow()),saved);
     }
