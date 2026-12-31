@@ -1,5 +1,6 @@
 //! Home, a library's Recommended and For You: the hero of the card that has the focus, and the rows. Places are the web app's (`web/home*.json`).
 use crate::draw::*;
+use crate::localize::{label as tr, Key as K};
 use crate::pictures::Fit;
 use crate::pages::{Did, Screen};
 use crate::view::{Data, Rails, Row};
@@ -310,7 +311,7 @@ impl Page {
                         let (cx, cy) = ((x + w / 2.0).round(), (top + h / 2.0 - 18.0).round());
                         fill(cx - 22.0, cy - 22.0, 44.0, 44.0, 22.0, white(if on { 0.24 } else { 0.14 }));
                         ui.icon(Icon::Arrow, cx - 12.0, cy - 12.0, 24, 24, white(1.0));
-                        centred("Explore all", cx, cy + 32.0, face(22, 600), white(1.0));
+                        control_centre(tr(K::RowsExploreAll, "Explore all"), cx, cy + 32.0, w - 12.0, 22, 600, white(1.0));
                         continue;
                     };
                     crate::draw::card(ui, (r as u8, n), card, x, top, (w, h), grow, on);

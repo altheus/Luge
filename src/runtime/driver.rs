@@ -151,7 +151,9 @@ impl Driver {
             Effect::Play(who, item, start, choices) => c.play.start(who, item, start, choices),
             Effect::PlayReady(who, item, start, choices, watch) => c.play.start_ready(who, item, start, choices, watch),
             Effect::ShuffleReady(who, pick, watch, count) => c.play.start_shuffle(who, pick, watch, count),
+            Effect::Language(choice) => { let _ = self.out.send(Message::Language(choice)); }
             Effect::Forget => {
+                let _ = self.out.send(Message::Language(None));
                 self.ui.cancel_room();
                 c.entry.forget();
                 c.phone.forget();

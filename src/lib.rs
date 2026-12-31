@@ -7,6 +7,7 @@
 /// The app's name; it and every picture of it are in brand/ (brand/make.sh).
 pub const APP: &str = include_str!("../brand/name");
 mod action;
+mod localize;
 mod arrange;
 mod bar;
 mod calendar;

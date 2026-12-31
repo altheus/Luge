@@ -175,7 +175,7 @@ pub struct App {
     retire_art: bool,
 }
 impl App {
-    pub fn new(core: Core) -> App { App { core, group: None, #[cfg(feature = "player")] recovery: None, start: None, bar: Bar::new(), up: false, panel: None, overlay: crate::panel::Overlay::new(), section_reveal: SectionReveal::new(), stack: vec![], asked: None, notice: None, leave: false, focus_change: FocusChange::Keep, pointer: None, came: WAKES, on: None, depressed: false, hold: None, spent: false, drawing_rails: false, retire_art: false } }
+    pub fn new(core: Core) -> App { crate::localize::set_viewer(None); App { core, group: None, #[cfg(feature = "player")] recovery: None, start: None, bar: Bar::new(), up: false, panel: None, overlay: crate::panel::Overlay::new(), section_reveal: SectionReveal::new(), stack: vec![], asked: None, notice: None, leave: false, focus_change: FocusChange::Keep, pointer: None, came: WAKES, on: None, depressed: false, hold: None, spent: false, drawing_rails: false, retire_art: false } }
     fn top(&self) -> Option<&dyn Screen> { self.stack.last()?.screen.as_deref() }
     fn barred(&self) -> bool { self.top().map_or(self.stack.len() < 2, |s| s.barred()) }
     pub fn still(&self) -> Option<&str> { self.top()?.still() }
@@ -453,6 +453,7 @@ impl App {
 
     pub fn take(&mut self, message: Message, now: Instant) {
         match message {
+            Message::Language(choice) => crate::localize::set_viewer(choice),
             Message::Start(step) if step.kind == start::Kind::None => { self.start = None; if self.stack.is_empty() { self.stack.push(Level::new(first())) } }
             Message::Start(step) => {
                 self.retire_art = true;

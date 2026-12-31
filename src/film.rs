@@ -4,6 +4,7 @@ mod motion;
 use motion::{Lifts, Title};
 use crate::action::Action;
 use crate::draw::*;
+use crate::localize::{label as tr, Key as K};
 use crate::pages::{Did, Screen};
 use crate::pictures::Fit;
 use crate::view::{Data, Episode, Film, Left, Part};
@@ -221,12 +222,12 @@ impl Page {
     }
     fn buttons(&self) -> Vec<(Button, Icon, &str)> {
         let d = &self.data;
-        let (words, resume) = self.on().filter(|e| !e.play.is_empty()).map_or((if d.resume { "Resume" } else { "Play" }, d.resume), |e| (&e.play, e.resume));
+        let (words, resume) = self.on().filter(|e| !e.play.is_empty()).map_or((if d.resume { tr(K::DetailResume,"Resume") } else { tr(K::CommonPlay,"Play") }, d.resume), |e| (&e.play, e.resume));
         let mut all = vec![(Button::Play, Icon::Play, words)];
-        if resume { all.push((Button::Restart, Icon::Restart, "Start Over")) }
-        all.push(if d.listed { (Button::List, Icon::Bookmarked, "In Watchlist") } else { (Button::List, Icon::Bookmark, "Watchlist") });
-        if d.options { all.push((Button::Options, Icon::Gear, "Options")) }
-        all.push((Button::More, Icon::More, "More"));
+        if resume { all.push((Button::Restart, Icon::Restart, tr(K::DetailStartOver,"Start Over"))) }
+        all.push(if d.listed { (Button::List, Icon::Bookmarked, tr(K::LugeInWatchlist,"In Watchlist")) } else { (Button::List, Icon::Bookmark, tr(K::DetailWatchlist,"Watchlist")) });
+        if d.options { all.push((Button::Options, Icon::Gear, tr(K::FiltersOptions,"Options"))) }
+        all.push((Button::More, Icon::More, tr(K::DetailMore,"More")));
         all
     }
     fn zones(&self) -> Vec<Zone> {
@@ -552,7 +553,7 @@ impl Page {
                 ui.icon(Icon::Star, x, y, 24, 24, rgb(245, 200, 76));
                 if part < 1.0 { plx_gfx::gfx::clip_clear() }
             }
-            put(if d.rating > 0.0 { "Rated" } else { "Rate" }, 280.0, p.stars + 7.0 - up, face(22, 500), GREY);
+            put(if d.rating > 0.0 { tr(K::DetailFactsRated, "Rated") } else { tr(K::DetailRatingRate, "Rate") }, 280.0, p.stars + 7.0 - up, face(22, 500), GREY);
         }
         put(&d.credit, LEFT, p.credit - 1.0 - up, face(22, 500), white(0.62));
         let mut x = LEFT;
@@ -609,7 +610,7 @@ impl Page {
 
     fn cast(&self, ui: &mut Ui, y: f32) {
         if self.data.cast.is_empty() || !(-420.0..1080.0).contains(&y) { return }
-        put("Cast & Crew", LEFT, y - 2.0, face(36, 600), TEXT);
+        put(&cut(tr(K::DetailCast, "Cast & Crew"), 1630.0, face(36, 600)), LEFT, y - 2.0, face(36, 600), TEXT);
         let from = LEFT - self.slides[0].sample(ui.now, self.zone == Zone::Cast).round();
         for (n, who) in self.data.cast.iter().enumerate() {
             let x = from + n as f32 * 244.0;
@@ -631,7 +632,7 @@ impl Page {
 
     fn trailers(&self, ui: &mut Ui, y: f32) {
         if self.data.trailers.is_empty() || !(-420.0..1080.0).contains(&y) { return }
-        put("Trailers & More", LEFT, y - 2.0, face(36, 600), TEXT);
+        put(&cut(tr(K::DetailTrailers, "Trailers & More"), 1630.0, face(36, 600)), LEFT, y - 2.0, face(36, 600), TEXT);
         let from = LEFT - self.slides[1].sample(ui.now, self.zone == Zone::Trailers).round();
         for (n, t) in self.data.trailers.iter().enumerate() {
             let (x, top) = (from + n as f32 * 512.0, y + 55.0);
@@ -664,7 +665,7 @@ impl Page {
 
     fn details(&self, y: f32) {
         if self.data.facts.is_empty() || y > 1080.0 { return }
-        put("Details", LEFT, y - 2.0, face(36, 600), TEXT);
+        put(&cut(tr(K::DetailDetails, "Details"), 1630.0, face(36, 600)), LEFT, y - 2.0, face(36, 600), TEXT);
         for (n, (label, value)) in self.data.facts.iter().enumerate() {
             let top = y + 45.0 + n as f32 * 77.0;
             if n > 0 { fill(LEFT, top, 1400.0, 2.0, 0.0, white(0.08)) }

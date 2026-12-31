@@ -330,7 +330,7 @@ pub struct Setting {
 #[derive(Deserialize, Clone, Debug)]
 pub struct Group { pub title: String, pub rows: Vec<Setting> }
 #[derive(Deserialize, Clone, Debug)]
-pub struct Section { pub label: String, pub blurb: String, pub groups: Vec<Group> }
+pub struct Section { #[serde(default)] pub id: String, pub label: String, pub blurb: String, pub groups: Vec<Group> }
 #[derive(Deserialize, Clone, Debug)]
 pub struct Account { pub name: String, pub under: String, #[serde(default)] pub image: Option<String>, pub initial: String }
 #[derive(Deserialize, Clone, Debug)]
@@ -390,6 +390,7 @@ pub enum Data {
 }
 #[derive(Debug)]
 pub enum Message {
+    Language(Option<crate::localize::Language>),
     Group(Option<String>),
     #[cfg(feature = "player")]
     Recovery(serde_json::Value),

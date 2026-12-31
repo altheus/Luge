@@ -1,0 +1,314 @@
+{
+  "en": {
+    "luge.newCode": "New code",
+    "luge.forgotPin": "Forgot PIN?",
+    "luge.space": "Space",
+    "luge.approveTv": "Approve this LG TV from an authenticated Silo app or browser.",
+    "luge.inWatchlist": "In Watchlist",
+    "luge.scan": "Scan with your phone. You can also visit the address below and type the sign-in code."
+  },
+  "es": {
+    "luge.newCode": "Nuevo código",
+    "luge.forgotPin": "¿Olvidaste el PIN?",
+    "luge.space": "Espacio",
+    "luge.approveTv": "Autoriza este televisor LG desde una app o un navegador donde hayas iniciado sesión en Silo.",
+    "luge.inWatchlist": "En mi lista",
+    "luge.scan": "Escanea con el móvil o abre la dirección de abajo e introduce el código."
+  },
+  "de": {
+    "luge.newCode": "Neuer Code",
+    "luge.forgotPin": "PIN vergessen?",
+    "luge.space": "Leertaste",
+    "luge.approveTv": "Bestätige diesen LG Fernseher in der App oder im Browser, wo du bei Silo angemeldet bist.",
+    "luge.inWatchlist": "Auf der Merkliste",
+    "luge.scan": "Mit dem Handy scannen oder die Adresse unten öffnen und den Anmeldecode eingeben."
+  },
+  "fr": {
+    "luge.newCode": "Nouveau code",
+    "luge.forgotPin": "Code PIN oublié ?",
+    "luge.space": "Espace",
+    "luge.approveTv": "Autorisez ce téléviseur LG depuis une application ou un navigateur connecté à Silo.",
+    "luge.inWatchlist": "Dans ma liste",
+    "luge.scan": "Scannez avec votre téléphone ou ouvrez le lien ci-dessous et saisissez le code."
+  },
+  "pt-BR": {
+    "luge.newCode": "Novo código",
+    "luge.forgotPin": "Esqueceu o PIN?",
+    "luge.space": "Espaço",
+    "luge.approveTv": "Autorize esta TV LG em um aplicativo ou navegador com sessão aberta no Silo.",
+    "luge.inWatchlist": "Na minha lista",
+    "luge.scan": "Escaneie com o celular ou acesse o endereço abaixo e digite o código."
+  },
+  "nl": {
+    "luge.newCode": "Nieuwe code",
+    "luge.forgotPin": "Pincode vergeten?",
+    "luge.space": "Spatie",
+    "luge.approveTv": "Keur deze LG-tv goed in een app of browser waarin je bij Silo bent aangemeld.",
+    "luge.inWatchlist": "Op kijklijst",
+    "luge.scan": "Scan met je telefoon of open het adres hieronder en voer de aanmeldcode in."
+  },
+  "it": {
+    "luge.newCode": "Nuovo codice",
+    "luge.forgotPin": "PIN dimenticato?",
+    "luge.space": "Spazio",
+    "luge.approveTv": "Autorizza questa TV LG da un’app o un browser in cui hai effettuato l’accesso a Silo.",
+    "luge.inWatchlist": "Nella mia lista",
+    "luge.scan": "Scansiona con il telefono o apri l’indirizzo qui sotto e inserisci il codice."
+  },
+  "pl": {
+    "luge.newCode": "Nowy kod",
+    "luge.forgotPin": "Nie pamiętasz PIN-u?",
+    "luge.space": "Spacja",
+    "luge.approveTv": "Zatwierdź ten telewizor LG w aplikacji lub przeglądarce po zalogowaniu się do Silo.",
+    "luge.inWatchlist": "Na liście",
+    "luge.scan": "Zeskanuj telefonem lub wejdź na adres poniżej i wpisz kod logowania."
+  },
+  "tr": {
+    "luge.newCode": "Yeni kod",
+    "luge.forgotPin": "PIN’i unuttun mu?",
+    "luge.space": "Boşluk",
+    "luge.approveTv": "Bu LG TV’yi Silo oturumu açık bir uygulamadan veya tarayıcıdan onaylayın.",
+    "luge.inWatchlist": "İzleme listesinde",
+    "luge.scan": "Telefonunuzla tarayın veya aşağıdaki adrese gidip giriş kodunu yazın."
+  },
+  "sv": {
+    "luge.newCode": "Ny kod",
+    "luge.forgotPin": "Glömt PIN-koden?",
+    "luge.space": "Mellanslag",
+    "luge.approveTv": "Godkänn den här LG-tv:n i en app eller webbläsare där du är inloggad på Silo.",
+    "luge.inWatchlist": "I min lista",
+    "luge.scan": "Skanna med mobilen eller öppna adressen nedan och ange inloggningskoden."
+  },
+  "da": {
+    "luge.newCode": "Ny kode",
+    "luge.forgotPin": "Glemt PIN-kode?",
+    "luge.space": "Mellemrum",
+    "luge.approveTv": "Godkend dette LG-tv i en app eller browser, hvor du er logget ind på Silo.",
+    "luge.inWatchlist": "På min liste",
+    "luge.scan": "Scan med telefonen, eller åbn adressen nedenfor og indtast koden."
+  },
+  "nb": {
+    "luge.newCode": "Ny kode",
+    "luge.forgotPin": "Glemt PIN-koden?",
+    "luge.space": "Mellomrom",
+    "luge.approveTv": "Godkjenn denne LG-TV-en i en app eller nettleser der du er logget på Silo.",
+    "luge.inWatchlist": "På listen min",
+    "luge.scan": "Skann med mobilen eller åpne adressen nedenfor og skriv inn koden."
+  },
+  "fi": {
+    "luge.newCode": "Uusi koodi",
+    "luge.forgotPin": "Unohditko PIN-koodin?",
+    "luge.space": "Välilyönti",
+    "luge.approveTv": "Hyväksy tämä LG-televisio sovelluksessa tai selaimessa, jossa olet kirjautunut Siloon.",
+    "luge.inWatchlist": "Katselulistalla",
+    "luge.scan": "Skannaa puhelimella tai avaa alla oleva osoite ja anna koodi."
+  },
+  "cs": {
+    "luge.newCode": "Nový kód",
+    "luge.forgotPin": "Zapomenutý PIN?",
+    "luge.space": "Mezerník",
+    "luge.approveTv": "Schvalte tento televizor LG v aplikaci nebo prohlížeči, kde jste přihlášeni k Silo.",
+    "luge.inWatchlist": "Na seznamu",
+    "luge.scan": "Naskenujte telefonem nebo otevřete adresu níže a zadejte kód."
+  },
+  "hr": {
+    "luge.newCode": "Novi kod",
+    "luge.forgotPin": "Zaboravljen PIN?",
+    "luge.space": "Razmak",
+    "luge.approveTv": "Odobrite ovaj LG TV u aplikaciji ili pregledniku u kojem ste prijavljeni u Silo.",
+    "luge.inWatchlist": "Na popisu",
+    "luge.scan": "Skenirajte telefonom ili otvorite adresu u nastavku i unesite kod."
+  },
+  "ru": {
+    "luge.newCode": "Новый код",
+    "luge.forgotPin": "Забыли ПИН-код?",
+    "luge.space": "Пробел",
+    "luge.approveTv": "Подтвердите этот телевизор LG в приложении или браузере, где вы вошли в Silo.",
+    "luge.inWatchlist": "В списке",
+    "luge.scan": "Отсканируйте телефоном или откройте адрес ниже и введите код входа."
+  },
+  "uk": {
+    "luge.newCode": "Новий код",
+    "luge.forgotPin": "Забули ПІН-код?",
+    "luge.space": "Пробіл",
+    "luge.approveTv": "Підтвердьте цей телевізор LG у застосунку чи браузері, де ви ввійшли в Silo.",
+    "luge.inWatchlist": "У списку",
+    "luge.scan": "Відскануйте телефоном або відкрийте адресу нижче й введіть код входу."
+  },
+  "ja": {
+    "luge.newCode": "新しいコード",
+    "luge.forgotPin": "PINを忘れた場合",
+    "luge.space": "スペース",
+    "luge.approveTv": "Silo にログイン済みのアプリまたはブラウザーで、この LG テレビを承認してください。",
+    "luge.inWatchlist": "リストに追加済み",
+    "luge.scan": "スマートフォンで読み取るか、下のアドレスを開いてコードを入力してください。"
+  },
+  "ko": {
+    "luge.newCode": "새 코드",
+    "luge.forgotPin": "PIN을 잊으셨나요?",
+    "luge.space": "공백",
+    "luge.approveTv": "Silo에 로그인한 앱이나 브라우저에서 이 LG TV를 승인하세요.",
+    "luge.inWatchlist": "관심 목록에 있음",
+    "luge.scan": "휴대폰으로 스캔하거나 아래 주소에서 로그인 코드를 입력하세요."
+  },
+  "zh-Hans": {
+    "luge.newCode": "新验证码",
+    "luge.forgotPin": "忘记 PIN 码？",
+    "luge.space": "空格",
+    "luge.approveTv": "请在已登录 Silo 的应用或浏览器中授权这台 LG 电视。",
+    "luge.inWatchlist": "已加入片单",
+    "luge.scan": "用手机扫码，或访问下方地址并输入登录码。"
+  },
+  "zh-Hant": {
+    "luge.newCode": "新驗證碼",
+    "luge.forgotPin": "忘記 PIN 碼？",
+    "luge.space": "空格",
+    "luge.approveTv": "請在已登入 Silo 的應用程式或瀏覽器中授權這台 LG 電視。",
+    "luge.inWatchlist": "已加入片單",
+    "luge.scan": "用手機掃碼，或前往下方網址並輸入登入碼。"
+  },
+  "ar": {
+    "luge.newCode": "رمز جديد",
+    "luge.forgotPin": "نسيت رمز PIN؟",
+    "luge.space": "مسافة",
+    "luge.approveTv": "وافق على تلفاز LG هذا من تطبيق أو متصفح سجلت الدخول منه إلى Silo.",
+    "luge.inWatchlist": "في قائمة المشاهدة",
+    "luge.scan": "امسح الرمز بهاتفك أو افتح العنوان أدناه وأدخل رمز تسجيل الدخول."
+  },
+  "hu": {
+    "luge.newCode": "Új kód",
+    "luge.forgotPin": "Elfelejtett PIN?",
+    "luge.space": "Szóköz",
+    "luge.approveTv": "Hagyd jóvá ezt az LG tévét egy olyan alkalmazásban vagy böngészőben, ahol bejelentkeztél a Silóba.",
+    "luge.inWatchlist": "A listán",
+    "luge.scan": "Olvasd be a telefonnal, vagy nyisd meg a lenti címet, és írd be a kódot."
+  },
+  "ro": {
+    "luge.newCode": "Cod nou",
+    "luge.forgotPin": "Ai uitat PIN-ul?",
+    "luge.space": "Spațiu",
+    "luge.approveTv": "Aprobă acest televizor LG dintr-o aplicație sau dintr-un browser în care te-ai conectat la Silo.",
+    "luge.inWatchlist": "În listă",
+    "luge.scan": "Scanează cu telefonul sau deschide adresa de mai jos și introdu codul."
+  },
+  "sk": {
+    "luge.newCode": "Nový kód",
+    "luge.forgotPin": "Zabudnutý PIN?",
+    "luge.space": "Medzera",
+    "luge.approveTv": "Schváľte tento televízor LG v aplikácii alebo prehliadači, kde ste prihlásení do Silo.",
+    "luge.inWatchlist": "V zozname",
+    "luge.scan": "Naskenujte telefónom alebo otvorte adresu nižšie a zadajte kód."
+  },
+  "sl": {
+    "luge.newCode": "Nova koda",
+    "luge.forgotPin": "Pozabljen PIN?",
+    "luge.space": "Presledek",
+    "luge.approveTv": "Potrdite ta televizor LG v aplikaciji ali brskalniku, kjer ste prijavljeni v Silo.",
+    "luge.inWatchlist": "Na seznamu",
+    "luge.scan": "Skenirajte s telefonom ali odprite spodnji naslov in vnesite kodo."
+  },
+  "bg": {
+    "luge.newCode": "Нов код",
+    "luge.forgotPin": "Забравен ПИН?",
+    "luge.space": "Интервал",
+    "luge.approveTv": "Одобрете този телевизор LG от приложение или браузър, в който сте влезли в Silo.",
+    "luge.inWatchlist": "В списъка",
+    "luge.scan": "Сканирайте с телефона или отворете адреса по-долу и въведете кода."
+  },
+  "el": {
+    "luge.newCode": "Νέος κωδικός",
+    "luge.forgotPin": "Ξεχάσατε το PIN;",
+    "luge.space": "Διάστημα",
+    "luge.approveTv": "Εγκρίνετε αυτή την τηλεόραση LG από εφαρμογή ή πρόγραμμα περιήγησης όπου έχετε συνδεθεί στο Silo.",
+    "luge.inWatchlist": "Στη λίστα",
+    "luge.scan": "Σαρώστε με το κινητό ή ανοίξτε την παρακάτω διεύθυνση και βάλτε τον κωδικό."
+  },
+  "ca": {
+    "luge.newCode": "Codi nou",
+    "luge.forgotPin": "Has oblidat el PIN?",
+    "luge.space": "Espai",
+    "luge.approveTv": "Autoritza aquest televisor LG des d’una aplicació o un navegador on hagis iniciat sessió a Silo.",
+    "luge.inWatchlist": "A la llista",
+    "luge.scan": "Escaneja amb el mòbil o obre l’adreça de sota i introdueix el codi."
+  },
+  "lt": {
+    "luge.newCode": "Naujas kodas",
+    "luge.forgotPin": "Pamiršote PIN?",
+    "luge.space": "Tarpas",
+    "luge.approveTv": "Patvirtinkite šį LG televizorių programėlėje arba naršyklėje, kurioje esate prisijungę prie „Silo“.",
+    "luge.inWatchlist": "Sąraše",
+    "luge.scan": "Nuskaitykite telefonu arba atverkite žemiau nurodytą adresą ir įveskite kodą."
+  },
+  "lv": {
+    "luge.newCode": "Jauns kods",
+    "luge.forgotPin": "Aizmirsāt PIN?",
+    "luge.space": "Atstarpe",
+    "luge.approveTv": "Apstipriniet šo LG televizoru lietotnē vai pārlūkā, kur esat pierakstījies pakalpojumā Silo.",
+    "luge.inWatchlist": "Sarakstā",
+    "luge.scan": "Skenējiet ar tālruni vai atveriet zemāk norādīto adresi un ievadiet kodu."
+  },
+  "et": {
+    "luge.newCode": "Uus kood",
+    "luge.forgotPin": "Unustasid PIN-koodi?",
+    "luge.space": "Tühik",
+    "luge.approveTv": "Kinnita see LG teler rakenduses või brauseris, kus oled Silosse sisse logitud.",
+    "luge.inWatchlist": "Vaatamisloendis",
+    "luge.scan": "Skanni telefoniga või ava allolev aadress ja sisesta kood."
+  },
+  "vi": {
+    "luge.newCode": "Mã mới",
+    "luge.forgotPin": "Quên mã PIN?",
+    "luge.space": "Dấu cách",
+    "luge.approveTv": "Phê duyệt TV LG này từ ứng dụng hoặc trình duyệt đã đăng nhập vào Silo.",
+    "luge.inWatchlist": "Trong danh sách",
+    "luge.scan": "Quét bằng điện thoại hoặc mở địa chỉ dưới đây và nhập mã đăng nhập."
+  },
+  "pt-PT": {
+    "luge.newCode": "Novo código",
+    "luge.forgotPin": "Esqueceu o PIN?",
+    "luge.space": "Espaço",
+    "luge.approveTv": "Autorize este televisor LG numa aplicação ou num navegador com sessão iniciada no Silo.",
+    "luge.inWatchlist": "Na minha lista",
+    "luge.scan": "Leia com o telemóvel ou abra o endereço abaixo e introduza o código."
+  },
+  "id": {
+    "luge.newCode": "Kode baru",
+    "luge.forgotPin": "Lupa PIN?",
+    "luge.space": "Spasi",
+    "luge.approveTv": "Setujui TV LG ini dari aplikasi atau browser yang sudah masuk ke Silo.",
+    "luge.inWatchlist": "Di daftar tonton",
+    "luge.scan": "Pindai dengan ponsel atau buka alamat di bawah dan masukkan kode masuk."
+  },
+  "ms": {
+    "luge.newCode": "Kod baharu",
+    "luge.forgotPin": "Lupa PIN?",
+    "luge.space": "Ruang",
+    "luge.approveTv": "Luluskan TV LG ini melalui aplikasi atau pelayar yang telah dilog masuk ke Silo.",
+    "luge.inWatchlist": "Dalam senarai",
+    "luge.scan": "Imbas dengan telefon atau buka alamat di bawah dan masukkan kod log masuk."
+  },
+  "he": {
+    "luge.newCode": "קוד חדש",
+    "luge.forgotPin": "שכחת את קוד ה-PIN?",
+    "luge.space": "רווח",
+    "luge.approveTv": "יש לאשר את טלוויזיית LG זו דרך יישום או דפדפן שכבר מחובר לחשבון Silo.",
+    "luge.inWatchlist": "ברשימת הצפייה",
+    "luge.scan": "סרקו בטלפון או פתחו את הכתובת למטה והזינו את קוד הכניסה."
+  },
+  "hi": {
+    "luge.newCode": "नया कोड",
+    "luge.forgotPin": "पिन भूल गए?",
+    "luge.space": "स्पेस",
+    "luge.approveTv": "जिस ऐप या ब्राउज़र में आपने Silo में साइन इन किया है, उससे इस LG टीवी को मंज़ूरी दें।",
+    "luge.inWatchlist": "वॉचलिस्ट में",
+    "luge.scan": "फ़ोन से स्कैन करें या नीचे दिया पता खोलकर साइन-इन कोड डालें।"
+  },
+  "th": {
+    "luge.newCode": "รหัสใหม่",
+    "luge.forgotPin": "ลืม PIN ใช่ไหม",
+    "luge.space": "เว้นวรรค",
+    "luge.approveTv": "อนุมัติทีวี LG เครื่องนี้จากแอปหรือเบราว์เซอร์ที่ลงชื่อเข้าใช้ Silo แล้ว",
+    "luge.inWatchlist": "อยู่ในรายการของฉัน",
+    "luge.scan": "สแกนด้วยโทรศัพท์หรือไปที่ที่อยู่ด้านล่างแล้วป้อนรหัสเข้าสู่ระบบ"
+  }
+}

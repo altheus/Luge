@@ -1,6 +1,7 @@
 //! Before Home: the server's address, signing in with a phone, and who is watching (`runtime/entry` decides, places are the
 //! web app's, `web/start-*.json`). The keyboard is this program's own: the player's window has none of the television's.
 use crate::draw::*;
+use crate::localize::{active as language, label as tr, Key as K};
 use crate::pictures::Fit;
 use crate::Key;
 use plx_gfx::gfx;
@@ -19,6 +20,8 @@ pub struct Who { pub id: String, pub name: String, pub image: String, pub initia
 #[serde(default)]
 pub struct Step { pub kind: Kind, pub title: String, pub text: String, pub error: String, pub status: String, pub value: String, pub code: String, pub url: String, pub qr: Vec<String>, pub people: Vec<Who>, pub chosen: String,
     /// Input must go back to the same question, even when it looks like the next.
+    pub prompt: Option<Prompt>,
+    pub scan: bool,
     pub revision: u64,
     /// Over the pages, which stay as they are.
     pub over: bool,
@@ -81,6 +84,46 @@ const KEYS: [[&str; 4]; 3] = [["1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbn
 /// The address card: its left edge inside, and its top.
 const CARD: (f32, f32) = (555.0, 234.0);
 
+// The first sign-in page can arrive before Plyn knows the TV language.
+// Only an explicit control marker permits translating a field. Names, links,
+// input and service notices continue to use their original bytes.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Prompt { Server, Viewer, Create, Approval, Failed, Denied, Expired }
+
+impl Step {
+    fn heading(&self, lang: crate::localize::Language) -> &str {
+        let key = match (self.kind, self.prompt) {
+            (Kind::Server, Some(Prompt::Server)) => K::ServersHeadline,
+            (Kind::Profiles, Some(Prompt::Viewer)) => K::ProfilesHeadline,
+            (Kind::Code, Some(Prompt::Create | Prompt::Approval | Prompt::Failed | Prompt::Denied | Prompt::Expired)) => K::SyncUseAnotherDevice,
+            _ => return &self.title,
+        };
+        lang.caption(key, &self.title)
+    }
+
+    fn instruction(&self, lang: crate::localize::Language) -> &str {
+        match (self.kind, self.prompt) {
+            (Kind::Server, Some(Prompt::Server)) => lang.caption(K::SetupPhoneEnterAddress, &self.text),
+            (Kind::Code, _) if self.scan => lang.caption(K::LugeScan, &self.text),
+            _ => &self.text,
+        }
+    }
+
+    fn pairing_status(&self, lang: crate::localize::Language) -> &str {
+        if self.kind != Kind::Code { return &self.status; }
+        let key = match self.prompt {
+            Some(Prompt::Create) => K::CommonLoading,
+            Some(Prompt::Approval) => K::TvSignInStatusWaiting,
+            Some(Prompt::Failed) => K::TvSignInStatusCouldntFinish,
+            Some(Prompt::Denied) => K::TvSignInStatusDenied,
+            Some(Prompt::Expired) => K::TvPairApprovalExpired,
+            _ => return &self.status,
+        };
+        lang.caption(key, &self.status)
+    }
+}
+
 impl Page {
     pub fn new(data: Step) -> Page {
         let on = match data.kind { Kind::Server | Kind::Type => Act::Type("q".into()), Kind::Ask => Act::Named(0), Kind::Pin => Act::Type("1".into()), Kind::Profiles => Act::Person(0), _ => Act::Call(if data.error.is_empty() { "changeServer" } else { "newCode" }) };
@@ -120,17 +163,8 @@ impl Page {
                 all
             }
             Kind::Ask => self.buttons(640.0),
-            Kind::Code => {
-                let (mut x, y) = (415.0, self.code_top() + 424.0 + self.error_room());
-                let mut all = vec![];
-                for (word, act) in [("New code", "newCode"), ("Use password instead", "password"), ("Change server", "changeServer")] {
-                    if act == "newCode" && self.data.error.is_empty() { continue }
-                    let w = wide(word, face(22, 600)).round() + 48.0;
-                    all.push(b(x, y, w, 54.0, Act::Call(act)));
-                    x += w + 12.0;
-                }
-                all
-            }
+            Kind::Code => code_controls(!self.data.error.is_empty(), self.code_top() + 424.0 + self.error_room())
+                .into_iter().map(|(area, _)| area).collect(),
             Kind::Profiles => {
                 let n = self.data.people.len();
                 let lines = n.div_ceil(6).max(1);
@@ -237,8 +271,11 @@ impl Page {
         card(x - 49.0, y - 49.0, 908.0, 710.0, 28.0, 80.0, 0.45);
         let full = self.data.kind == Kind::Type;
         spaced(&format!("{} FOR LG WEBOS", crate::APP.to_uppercase()), x, y, face(22, 700), GREY, 2.0);
-        put(&self.data.title, x, y + 33.0, face(48, 700), TEXT);
-        let (words, ink) = if self.data.error.is_empty() { (&self.data.text, faint(TEXT, 0.7)) } else { (&self.data.error, ROSE) };
+        let lang = crate::localize::device();
+        let title = self.data.heading(lang);
+        let title_font = control_face(title, 810.0, 48, 700);
+        put(&cut(title, 810.0, title_font), x, y + 33.0, title_font, TEXT);
+        let (words, ink) = if self.data.error.is_empty() { (self.data.instruction(lang), faint(TEXT, 0.7)) } else { (self.data.error.as_str(), ROSE) };
         for (n, line) in wrap(words, 810.0, face(22, 400), 2).iter().enumerate() { put(line, x, y + 114.0 + 28.0 * n as f32, face(22, 400), ink) ; }
         let field = y + 196.0;
         outline(x, field, 810.0, 62.0, 14.0, 2.0, white(0.4), rgb(11, 16, 25));
@@ -253,7 +290,7 @@ impl Page {
         }
         for b in self.boxes() {
             let on = b.act == self.on;
-            let word = match &b.act { Act::Type(s) if s == " " => "Space", Act::Type(s) => s.as_str(), Act::Clear => "Clear", Act::Layer(0) => "abc", Act::Layer(1) => "ABC", Act::Layer(_) => "#+=", Act::Go if full => self.data.label.as_str(), Act::Go => "Continue", _ => "" };
+            let word = match &b.act { Act::Type(s) if s == " " => language().word(K::LugeSpace), Act::Type(s) => s.as_str(), Act::Clear => language().word(K::ShellFieldClear), Act::Layer(0) => "abc", Act::Layer(1) => "ABC", Act::Layer(_) => "#+=", Act::Go if full => self.data.label.as_str(), Act::Go => language().word(K::CompanionContinue), _ => "" };
             if b.act == Act::Go { button(&b, word, on, !self.typed.is_empty() && !self.sent); continue }
             cap(ui, &b, word, on);
         }
@@ -263,31 +300,48 @@ impl Page {
         let d = &self.data;
         let (x, y) = (415.0, self.code_top());
         card(350.0, y - 59.0, 1220.0, 596.0 + self.error_room(), 32.0, 90.0, 0.48);
-        spaced("SIGN IN TO SILO", x, y, face(22, 700), GREY, 2.0);
-        put(&d.title, x, y + 33.0, face(48, 700), TEXT);
-        for (n, line) in wrap(&d.text, 650.0, face(22, 400), 2).iter().enumerate() { put(line, x, y + 118.0 + 34.0 * n as f32, face(22, 400), faint(TEXT, 0.72)); }
+        let sign_in = language().sign_in("Silo").to_uppercase();
+        spaced(&sign_in, x, y, face(22, 700), GREY, 2.0);
+        let lang = crate::localize::device();
+        let title = d.heading(lang);
+        let title_font = control_face(title, 667.0, 48, 700);
+        put(&cut(title, 667.0, title_font), x, y + 33.0, title_font, TEXT);
+        if d.scan {
+            let (lines, f) = flowing_hint(d.instruction(lang), 650.0, 2);
+            for (n, line) in lines.into_iter().take(2).enumerate() {
+                put(&cut(line, 650.0, f), x, y + 118.0 + 34.0 * n as f32, f, faint(TEXT, 0.72));
+            }
+        } else {
+            for (n, line) in wrap(&d.text, 650.0, face(22, 400), 2).iter().enumerate() { put(line, x, y + 118.0 + 34.0 * n as f32, face(22, 400), faint(TEXT, 0.72)); }
+        }
         if d.code.is_empty() { spaced("•••• ••••", x, y + 212.0, face(86, 700), faint(TEXT, 0.28), 10.0) } else { spaced(&d.code, x, y + 212.0, face(86, 700), TEXT, 10.0) }
         gfx::draw_shadow(x, y + 342.0, 10.0, 10.0, 5.0, 18.0, 0.0, 5.0, faint(rgb(241, 196, 83), 0.35).as_ptr());
         fill(x, y + 342.0, 10.0, 10.0, 5.0, faint(rgb(241, 196, 83), 0.78));
-        put(&d.status, x + 20.0, y + 334.0, face(22, 700), faint(TEXT, 0.78));
+        put(&cut(d.pairing_status(lang), 647.0, face(22, 700)), x + 20.0, y + 334.0, face(22, 700), faint(TEXT, 0.78));
         put(&cut(&d.url, 666.0, face(22, 400)), x, y + 374.0, face(22, 400), faint(TEXT, 0.55));
         let lines = self.error_lines();
         if !lines.is_empty() {
             fill(x, y + 418.0, 667.0, 24.0 + 26.0 * lines.len() as f32, 12.0, [210.0 / 255.0, 64.0 / 255.0, 64.0 / 255.0, 0.15]);
             for (n, line) in lines.iter().enumerate() { put(line, x + 14.0, y + 430.0 + 26.0 * n as f32, face(22, 400), ROSE); }
         }
-        for b in self.boxes() { button(&b, match b.act { Act::Call("newCode") => "New code", Act::Call("password") => "Use password instead", _ => "Change server" }, b.act == self.on, true) }
+        for (area, word) in code_controls(!d.error.is_empty(), y + 424.0 + self.error_room()) {
+            button(&area, word, area.act == self.on, true);
+        }
         let (qx, qy) = (1145.0, 305.0);
         fill(qx, qy, 360.0, 360.0, 22.0, white(if d.qr.is_empty() { 0.25 } else { 1.0 }));
         if self.qr.is_none() && !d.qr.is_empty() { self.qr = Some(squares(&d.qr, 360)) }
         if let Some(q) = &self.qr { let at = ((360.0 - q.1) / 2.0).floor(); gfx::draw_tex(q.0, qx + at, qy + at, q.1, q.1, 0.0, white(1.0).as_ptr()) }
-        for (n, line) in wrap("Approve this LG TV from an authenticated Silo app or browser.", 359.0, face(22, 400), 3).iter().enumerate() { centred(line, 1325.0, 685.0 + 31.0 * n as f32, face(22, 400), faint(TEXT, 0.58)) }
+        let (lines, f) = hint(language().word(K::LugeApproveTv));
+        for (n, line) in lines.into_iter().take(3).enumerate() {
+            centred(&cut(line, 359.0, f), 1325.0, 685.0 + 31.0 * n as f32, f, faint(TEXT, 0.58));
+        }
     }
 
     fn profiles(&mut self, ui: &mut Ui) {
         let d = &self.data;
-        let w = spaced_wide(&d.title, face(40, 900), -1.0);
-        spaced(&d.title, (960.0 - w / 2.0).round(), 144.0, face(40, 900), rgb(245, 245, 243), -1.0);
+        let title = d.heading(crate::localize::device());
+        let w = spaced_wide(title, face(40, 900), -1.0);
+        spaced(title, (960.0 - w / 2.0).round(), 144.0, face(40, 900), rgb(245, 245, 243), -1.0);
         centred(&cut(&d.text, 1600.0, face(22, 400)), 960.0, 200.0, face(22, 400), [235.0 / 255.0, 238.0 / 255.0, 245.0 / 255.0, 0.62]);
         for (n, line) in wrap(&d.error, 1100.0, face(24, 400), 2).iter().enumerate() { centred(line, 960.0, if d.people.is_empty() { 480.0 } else { 260.0 } + 34.0 * n as f32, face(24, 400), ROSE) }
         for b in self.boxes() {
@@ -314,16 +368,17 @@ impl Page {
         let who = Who { id: String::new(), name: d.title.clone(), image: d.url.clone(), initial: d.code.clone() };
         if !d.code.is_empty() || !d.url.is_empty() { avatar(ui, &who, 912.0, 234.0, 96.0, face(32, 900), 28.0) }
         centred(&cut(&d.title, 1200.0, face(48, 700)), 960.0, 337.0, face(48, 700), TEXT);
-        if d.error.is_empty() { centred(if d.text.is_empty() { "Enter this profile’s PIN" } else { &d.text }, 960.0, 418.0, face(22, 400), TEXT) } else { centred(&cut(&d.error, 1200.0, face(22, 400)), 960.0, 418.0, face(22, 400), ROSE) }
-        let words = if self.typed.is_empty() { "Enter PIN".to_string() } else { "•".repeat(self.typed.len()) };
+        if d.error.is_empty() { centred(if d.text.is_empty() { tr(K::PinPrompt, "Enter this profile’s PIN") } else { &d.text }, 960.0, 418.0, face(22, 400), TEXT) } else { centred(&cut(&d.error, 1200.0, face(22, 400)), 960.0, 418.0, face(22, 400), ROSE) }
+        let words = if self.typed.is_empty() { tr(K::ProfilesFormPinTitle, "Enter PIN").to_string() } else { "•".repeat(self.typed.len()) };
         let w = spaced_wide(&words, face(22, 400), 7.0);
         spaced(&words, (960.0 - w / 2.0).round(), 466.0, face(22, 400), TEXT, 7.0);
+        let back_label = format!("‹ {}", language().word(K::AccountProfiles));
         let mut go = Box4 { x: 888.0, y: 838.0, w: 144.0, h: 54.0, act: Act::Go };
         for b in self.boxes() {
             let on = b.act == self.on;
-            match &b.act { Act::Call("padForgot") => button(&b, "Forgot PIN?", on, true), Act::Call(_) => button(&b, if d.label.is_empty() { "‹ Profiles" } else { &d.label }, on, true), Act::Go => go = b, Act::Type(s) => cap(ui, &b, s, on), Act::Clear => cap(ui, &b, "Clear", on), _ => cap(ui, &b, "", on) }
+            match &b.act { Act::Call("padForgot") => button(&b, language().word(K::LugeForgotPin), on, true), Act::Call(_) => button(&b, if d.label.is_empty() { &back_label } else { &d.label }, on, true), Act::Go => go = b, Act::Type(s) => cap(ui, &b, s, on), Act::Clear => cap(ui, &b, language().word(K::ShellFieldClear), on), _ => cap(ui, &b, "", on) }
         }
-        button(&go, if self.sent { "Checking…" } else { "Continue" }, self.on == Act::Go && !self.typed.is_empty(), !self.typed.is_empty() && !self.sent);
+        button(&go, if self.sent { language().word(K::PinChecking) } else { language().word(K::CompanionContinue) }, self.on == Act::Go && !self.typed.is_empty(), !self.typed.is_empty() && !self.sent);
     }
 }
 
@@ -354,12 +409,81 @@ fn card(x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, dark: f32) {
 }
 fn ring(b: &Box4, r: f32) { crate::draw::ring(b.x, b.y, b.w, b.h, r) }
 /// The light one goes on, the dark ones lead elsewhere.
+// The action names also drive OK and pointer input. Translate only the
+// caption. Use shorter wording if all three buttons share the same row.
+fn code_actions(error: bool) -> [(&'static str, &'static str); 3] {
+    let language = crate::localize::active();
+    let mut row = [
+        (language.caption(K::LugeNewCode, "New code"), "newCode"),
+        (language.caption(K::TvSignInActionPassword, "Use password instead"), "password"),
+        (language.caption(K::CommonChangeServer, "Change server"), "changeServer"),
+    ];
+    let need = row[usize::from(!error)..].iter()
+        .map(|(text, _)| wide(text, face(22,600)).round() + 60.0).sum::<f32>() - 12.0;
+    if need > 667.0 {
+        row[1].0 = language.caption(K::SignInPassword, "Use password instead");
+    }
+    row
+}
+
+fn code_controls(error: bool, y: f32) -> Vec<(Box4, &'static str)> {
+    let actions = code_actions(error);
+    let shown = &actions[usize::from(!error)..];
+    let natural = |word| wide(word, face(22, 600)).round() + 48.0;
+    let need: f32 = shown.iter().map(|(w, _)| natural(*w)).sum();
+    let room = 667.0 - 12.0 * (shown.len() - 1) as f32;
+    let scale = (room / need).min(1.0);
+    let mut x = 415.0;
+    shown.iter().map(|&(word, act)| {
+        let w = (natural(word) * scale).floor();
+        let area = Box4 { x, y, w, h: 54.0, act: Act::Call(act) };
+        x += w + 12.0;
+        (area, word)
+    }).collect()
+}
+
+// The approval hint contains no server or account text. Keep mark clusters
+// together and allow flowing scripts without spaces, including Thai and CJK.
+fn hint_lines(text: &str, room: f32, font: i32) -> Vec<&str> {
+    let mut lines = vec![];
+    let mut rest = text;
+    while !rest.is_empty() {
+        if wide(rest, font) <= room { lines.push(rest); break; }
+        let stop = rest.char_indices().skip(1).filter(|&(_, c)| {
+            c.is_whitespace() || matches!(u32::from(c),
+                0x3041..=0x3096 | 0x30a1..=0x30fa | 0x3400..=0x9fff | 0xac00..=0xd7a3
+                | 0x0e01..=0x0e2e | 0x0e40..=0x0e44)
+        }).map(|(i, _)| i).collect::<Vec<_>>();
+        let count = stop.partition_point(|&i| wide(&rest[..i],font) <= room);
+        if count == 0 { lines.push(rest); break; }
+        let (one, next) = rest.split_at(stop[count-1]);
+        lines.push(one.trim_end());
+        rest = next.trim_start();
+    }
+    lines
+}
+
+fn hint(text: &str) -> (Vec<&str>, i32) {
+    flowing_hint(text, 359.0, 3)
+}
+
+fn flowing_hint(text: &str, room: f32, count: usize) -> (Vec<&str>, i32) {
+    for px in (17..=22).rev() {
+        let f = face(px, 400);
+        let lines = hint_lines(text, room, f);
+        if lines.len() <= count && lines.iter().all(|l| wide(l, f) <= room) {
+            return (lines, f);
+        }
+    }
+    (hint_lines(text, room, face(16, 400)), face(16, 400))
+}
+
 fn button(b: &Box4, word: &str, on: bool, can: bool) {
     let r = b.h / 2.0;
     if on { ring(b, r) }
     let (ground, ink) = if b.act == Act::Go { (TEXT, DARK) } else { (PILL, TEXT) };
     fill(b.x, b.y, b.w, b.h, r, faint(ground, if can { 1.0 } else { 0.45 }));
-    centred(word, b.x + b.w / 2.0, b.y + (b.h - 26.0) / 2.0, face(22, 600), ink);
+    control_centre(word, b.x + b.w / 2.0, b.y + (b.h - 26.0) / 2.0, b.w - 16.0, 22, 600, ink);
 }
 /// A key of a pad or keyboard.
 pub(crate) fn cap(ui: &mut Ui, b: &Box4, word: &str, on: bool) {
@@ -368,7 +492,7 @@ pub(crate) fn cap(ui: &mut Ui, b: &Box4, word: &str, on: bool) {
         outline(b.x - 2.0, b.y - 2.0, b.w + 4.0, b.h + 4.0, 16.0, 2.0, white(0.88), white(0.0));
     }
     outline(b.x, b.y, b.w, b.h, 14.0, 1.0, white(0.12), white(if on { 0.15 } else { 0.07 }));
-    if word.is_empty() { ui.icon(if b.act == Act::Mic { Icon::Mic } else { Icon::Erase }, b.x + (b.w / 2.0).floor() - 14.0, b.y + 15.0, 28, 28, TEXT) } else { centred(word, b.x + b.w / 2.0, b.y + 14.0, face(24, 400), TEXT) }
+    if word.is_empty() { ui.icon(if b.act == Act::Mic { Icon::Mic } else { Icon::Erase }, b.x + (b.w / 2.0).floor() - 14.0, b.y + 15.0, 28, 28, TEXT) } else { control_centre(word, b.x + b.w / 2.0, b.y + 14.0, b.w - 12.0, 24, 400, TEXT) }
 }
 
 /// Whole-pixel modules with four clear modules on every side of the code.
@@ -418,6 +542,62 @@ fn ground(kind: u8) -> Tex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_entry_uses_the_device_language_available_when_the_page_is_painted() {
+        let mut d: Step = serde_json::from_value(serde_json::json!({
+            "kind":"code", "title":"Use another device", "text":"Scan with your phone.",
+            "prompt":"approval", "scan":true, "status":"Waiting for approval…", "code":"KLMN-4821"
+        })).unwrap();
+        let en = crate::localize::Language::resolve_for_test("en");
+        let fr = crate::localize::Language::resolve_for_test("fr");
+        assert_eq!(d.heading(en), "Use another device");
+        assert_eq!(d.instruction(en), "Scan with your phone.");
+        assert_eq!(d.pairing_status(en), "Waiting for approval…");
+        assert_ne!(d.heading(en),d.heading(fr));
+        assert_eq!(d.heading(fr), fr.word(K::SyncUseAnotherDevice));
+        assert_eq!(d.instruction(fr), fr.word(K::LugeScan));
+        assert_eq!(d.pairing_status(fr), fr.word(K::TvSignInStatusWaiting));
+        assert_eq!(d.code,"KLMN-4821");
+        d.scan = false;
+        assert_eq!(d.instruction(fr), "Scan with your phone.");
+        d.kind = Kind::Profiles;
+        d.title = "Who's watching?".into();
+        assert_eq!(d.heading(fr), "Who's watching?");
+        d.prompt = Some(Prompt::Viewer);
+        assert_eq!(d.heading(fr), fr.word(K::ProfilesHeadline));
+        d.kind = Kind::Pin;
+        assert_eq!(d.heading(fr), "Who's watching?");
+    }
+
+    #[test]
+    fn phone_approval_hit_targets_use_the_labels_that_are_drawn() {
+        let mut p = page(Kind::Code);
+        let mut tags = 0;
+        for lang in crate::localize::available_for_test() {
+            crate::localize::set_viewer(Some(lang));
+            tags += 1;
+            for expired in [true, false] {
+                p.data.error = if expired { "expired".into() } else { String::new() };
+                let expected = code_controls(expired, p.code_top() + 424.0 + p.error_room());
+                let boxes = p.boxes();
+                assert_eq!(boxes.len(), if expired { 3 } else { 2 });
+                assert_eq!(expected.len(), boxes.len());
+                for ((area, word), hit) in expected.iter().zip(boxes.iter()) {
+                    assert!(!word.is_empty());
+                    assert!(area.x >= 415.0 && area.x + area.w <= 1082.0, "{}", lang.tag());
+                    assert!(area.act == hit.act && hit.x == area.x && hit.w == area.w && hit.y == area.y);
+                }
+                assert!(matches!(boxes.last().unwrap().act, Act::Call("changeServer")));
+                assert!(matches!(boxes[usize::from(expired)].act, Act::Call("password")));
+            }
+            let text = lang.word(K::LugeApproveTv);
+            let (lines, _) = hint(text);
+            assert_eq!(lines.concat().split_whitespace().collect::<String>(), text.split_whitespace().collect::<String>());
+        }
+        crate::localize::set_viewer(None);
+        assert_eq!(tags, 39);
+    }
     fn page(kind: Kind) -> Page { Page::new(Step { kind, title: "Finn".into(), ..Step::default() }) }
     #[test]
     fn an_address_is_typed_with_the_arrows() {

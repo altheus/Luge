@@ -49,6 +49,8 @@ def build(out, legacy, modern, work, *, icon_style=artwork.DEFAULT_STYLE,
         copy(pkg/name)
     for font in sorted((root/"app").glob("appfont*.ttf")):
         copy(font)
+    copy(root/"i18n/LICENSE", "licenses/Silo-translations.txt")
+    copy(pkg/"appfont-cjk.ttf")
     copy(pkg/"fonts/subs/manifest.json","fonts/subs/manifest.json")
     for weight in ("regular", "medium", "semibold", "bold", "black"):
         copy(pkg/f"inter-{weight}.otf")

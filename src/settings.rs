@@ -2,6 +2,7 @@
 //! question, a code to scan, a text. The look is Silo's on the Apple TV (`TVSettingsView.swift`), measured on the same
 //! 1920x1080 grid, with its small print at 22 px, the least that stays sharp here. Every section is here at once, so going from one to the next asks for nothing.
 use crate::action::Action;
+use crate::localize::{self, Key as Text, Language};
 use crate::draw::*;
 use crate::pages::{Did, Screen};
 use crate::start::{squares, Tex};
@@ -10,6 +11,79 @@ use crate::Key;
 use plx_gfx::gfx;
 use std::collections::HashMap;
 use std::time::Instant;
+
+// Only translate identifiers belonging to our controls. Keep the labels
+// and values of library, profile and other data rows intact.
+fn section_text(lang: Language, part: &crate::view::Section) -> (&str, &str) {
+    let (label, blurb) = match part.id.as_str() {
+        "general" => (Text::SettingsCategoryGeneral, Text::SettingsCategoryGeneralSubtitle),
+        "appearance" => (Text::SettingsCategoryAppearance, Text::SettingsCategoryAppearanceSubtitle),
+        "playback" | "advanced" => (Text::SettingsCategoryPlayback, Text::SettingsCategoryPlaybackSubtitle),
+        "subtitles" => (Text::SettingsCategorySubtitles, Text::SettingsCategorySubtitlesSubtitle),
+        "account" => (Text::SettingsCategoryAccountServer, Text::SettingsCategoryAccountServerSubtitle),
+        "support" => (Text::SettingsCategorySupportAbout, Text::SettingsCategorySupportAboutSubtitle),
+        _ => return (&part.label, &part.blurb),
+    };
+    (lang.caption(label, &part.label), lang.caption(blurb, &part.blurb))
+}
+
+fn heading_text<'a>(lang: Language, section: &str, title: &'a str) -> &'a str {
+    let key = match (section, title) {
+        ("general", "Startup") => Text::SettingsSectionStartup,
+        ("general", "Languages") => Text::SettingsSectionLanguages,
+        ("general", "Features") => Text::SettingsSectionFeatures,
+        ("appearance", "Accessibility") => Text::WebSettingsAccessibilityTitle,
+        ("appearance", "Home") => Text::NavHome,
+        ("appearance", "Title Pages") => Text::SettingsSectionTitlePages,
+        ("appearance", "Poster Badges") => Text::SettingsManifestUiCardOverlaysLabel,
+        ("appearance", "Spoilers") => Text::SettingsSectionSpoilers,
+        ("playback", "Video quality") => Text::SettingsPlaybackVideoQualitySection,
+        ("playback", "Connection") => Text::SettingsSectionConnection,
+        ("playback", "Audio & episodes") => Text::SettingsPlaybackAudioEpisodesSection,
+        ("playback" | "advanced", "Advanced") => Text::SettingsPlaybackAdvanced,
+        ("playback", "Reset") => Text::SettingsSectionReset,
+        ("playback", "Video") => Text::SettingsSectionVideo,
+        ("playback", "Audiobooks") => Text::SettingsSectionAudiobooks,
+        ("subtitles", "Appearance") => Text::SettingsCategoryAppearance,
+        _ => return title,
+    };
+    lang.caption(key, title)
+}
+
+fn control_text(lang: Language, row: &Setting) -> &str {
+    let key = match row.key.as_str() {
+        "profile-launch" => Text::SettingsControlProfileSelection,
+        "nav.show_audiobooks" => Text::SettingsGeneralAudiobooksTitle,
+        "home-sections" => Text::SettingsHomeSectionsTitle,
+        "ui.next_up_new_releases_first" => Text::SettingsManifestUiNextUpNewReleasesFirstLabel,
+        "ui.title_art" => Text::SettingsManifestUiTitleArtLabel,
+        "ui.title_art.all" => Text::SettingsTitleArtApplyToAll,
+        "catalog.hide_unwatched_episode_overviews" => Text::SettingsControlHideOverviews,
+        "playback.preferred_quality" => Text::SettingsControlResolution,
+        "playback.max_bitrate_kbps" => Text::SettingsControlBitrate,
+        "playback.buffering_quality_mode" => Text::SettingsBufferingQualityTitle,
+        "playback-connection-speed" => Text::SettingsConnectionSpeed,
+        "playback.audio_language" => Text::SettingsControlAudioLanguage,
+        "next-episode" => Text::SettingsPlaybackNextEpisode,
+        "playback.next_up_prompt_seconds" => Text::SettingsNextUpTitle,
+        "playback.intro_skip_mode" => Text::SettingsControlIntros,
+        "playback.auto_skip_recap" => Text::SettingsManifestPlaybackAutoSkipRecapLabel,
+        "playback.auto_skip_credits" => Text::SettingsControlCredits,
+        "player.resume_rewind_seconds" => Text::SettingsResumeRewindTitle,
+        "player.passout_threshold" => Text::SettingsStillWatchingTitle,
+        "player.video_skip_back_seconds" => Text::SettingsControlSkipBack,
+        "player.video_skip_forward_seconds" => Text::SettingsControlSkipForward,
+        "player.audiobook_skip_back_seconds" => Text::SettingsControlSkipBack,
+        "player.audiobook_skip_forward_seconds" => Text::SettingsControlSkipForward,
+        "reset-playback" => Text::SettingsPlaybackResetForDevice,
+        "playback-advanced-back" => Text::SettingsCategoryPlayback,
+        "playback.show_forced_subtitles" => Text::SettingsControlForced,
+        "catalog.metadata_language" => Text::SettingsControlMetadataLanguage,
+        "playback-advanced" => Text::SettingsPlaybackAdvanced,
+        _ => return &row.label,
+    };
+    lang.caption(key, &row.label)
+}
 
 const INK: Ink = rgb(244, 244, 247);
 const DARK: Ink = rgb(6, 6, 8);
@@ -274,7 +348,8 @@ impl Page {
             if !on(n) && lift > 0.0 { fill(88.0, y, 472.0, h, 14.0, white(0.15 * lift)) }
             if on(n) && n != OUT { DARK } else { INK }
         };
-        put("Settings", 108.0, 58.0, face(48, 700), INK);
+        let lang = localize::active();
+        put(&cut(lang.caption(Text::NavSettings, "Settings"), 437.0, face(48, 700)), 108.0, 58.0, face(48, 700), INK);
         let who = &self.data.who;
         let ink = ground(0, 132.0, 90.0);
         let url = who.image.as_deref().unwrap_or("");
@@ -291,21 +366,24 @@ impl Page {
             let (y, part) = (240.0 + 91.0 * n as f32, &self.data.sections[n]);
             let ink = ground(n + 1, y, 86.0);
             ui.icon(icon, 110.0, y + 29.0, 28, 28, ink);
-            put(&part.label, 155.0, y + 13.0, face(24, 500), ink);
-            put(&part.blurb, 155.0, y + 45.0, face(22, 400), faint(ink, 0.62));
+            let (label, blurb) = section_text(lang, part);
+            put(&cut(label, 385.0, face(24, 500)), 155.0, y + 13.0, face(24, 500), ink);
+            put(&cut(blurb, 385.0, face(22, 400)), 155.0, y + 45.0, face(22, 400), faint(ink, 0.62));
         }
         ground(OUT, 916.0, 62.0);
         let ink = if on(OUT) { white(1.0) } else { RED };
         ui.icon(Icon::Leave, 110.0, 933.0, 28, 28, ink);
-        put("Sign Out", 155.0, 932.0, face(24, 500), ink);
+        put(&cut(lang.caption(Text::SettingsAccountsSignOut, "Sign Out"), 385.0, face(24, 500)), 155.0, 932.0, face(24, 500), ink);
         put(&cut(&self.data.version, 432.0, face(22, 400)), 108.0, 996.0, face(22, 400), faint(INK, 0.5));
     }
     fn draw_pane(&self, ui: &mut Ui, away: bool) {
-        let part = &self.data.sections[self.section];
+        let section = &self.data.sections[self.section];
         framed(LEFT, 55.0, 62.0, 62.0, 16.0, 1.0, 0.12, 0.08);
         ui.icon(ICONS[self.stop() - 1], LEFT + 15.0, 70.0, 32, 32, INK);
-        put(&part.label, LEFT + 80.0, 46.0, face(40, 700), INK);
-        put(&part.blurb, LEFT + 80.0, 97.0, face(22, 400), SOFT);
+        let lang = localize::active();
+        let (heading, blurb) = section_text(lang, section);
+        put(&cut(heading, self.wide() - 80.0, face(40, 700)), LEFT + 80.0, 46.0, face(40, 700), INK);
+        put(&cut(blurb, self.wide() - 80.0, face(22, 400)), LEFT + 80.0, 97.0, face(22, 400), SOFT);
         // What has the focus stands out to the sides.
         clip(LEFT - 26.0, TOP, self.wide() + 52.0, FOOT - TOP);
         let by = self.slide.sample(ui.now, matches!(self.at, At::Pane(_))).round();
@@ -317,7 +395,9 @@ impl Page {
             if !(TOP - 700.0..FOOT + 30.0).contains(&y) { continue }
             match part {
                 Part::Head(words) => if visible(y, HEADING - 22.0 + ROOM) {
-                    spaced(&words.to_uppercase(), LEFT + 24.0, y, face(22, 600), SOFT, 1.0)
+                    let words = heading_text(lang, &section.id, words).to_uppercase();
+                    let extra = words.chars().count() as f32;
+                    spaced(&cut(&words, self.wide() - 48.0 - extra, face(22, 600)), LEFT + 24.0, y, face(22, 600), SOFT, 1.0)
                 },
                 Part::Note(row, lines) => for (n, line) in lines.iter().enumerate() {
                     let line_y = y + n as f32 * 30.0;
@@ -339,12 +419,15 @@ impl Page {
         // The words about the row with the focus, in the middle of their bar.
         let w = if self.docked() { 1182.0 } else { 1080.0 };
         framed(LEFT, 970.0, w, 76.0, 14.0, 1.0, 0.06, 0.035);
-        let words = self.row().map(|r| r.caption.as_str()).filter(|c| !c.is_empty()).unwrap_or(&part.blurb);
+        let words = self.row().map(|r| r.caption.as_str()).filter(|c| !c.is_empty()).unwrap_or(blurb);
         let lines = wrap(words, w - 48.0, face(22, 400), 2);
         let y = 1008.0 - 14.0 * lines.len() as f32;
         for (n, line) in lines.iter().enumerate() { put(line, LEFT + 24.0, y + 28.0 * n as f32, face(22, 400), SOFT); }
     }
     fn draw_row(&self, ui: &mut Ui, row: &Setting, y: f32, on: bool, lift: f32) {
+        let lang = localize::active();
+        let label = control_text(lang, row);
+        let custom = lang.caption(Text::SettingsPlaybackCustomBadge, "Custom");
         let (w, a) = (self.wide(), if row.dim { 0.45 } else { 1.0 });
         if on { platter(LEFT, y, w, ROOM, 6.0, lift, INK) } else if row.kind == Kind::Static { framed(LEFT, y, w, ROOM, 14.0, 1.0, 0.065, 0.03) } else { framed(LEFT, y, w, ROOM, 14.0, 1.0, 0.068 * a, 0.045 * a) }
         if !on && lift > 0.0 { fill(LEFT, y, w, ROOM, 14.0, white(0.15 * lift)) }
@@ -375,18 +458,18 @@ impl Page {
                 if row.kind == Kind::Value { ui.icon(Icon::Next, end - 18.0, y + 19.0, 24, 24, faint(ink, 0.5 * a)); end -= 28.0 }
                 if !row.value.is_empty() {
                     // The name comes first; a long value gives way.
-                    let words = cut(&row.value, (w - 180.0 - wide(&row.label, face(24, 500))).max(160.0), face(24, 400));
+                    let words = cut(&row.value, (w - 180.0 - wide(label, face(24, 500))).max(160.0), face(24, 400));
                     end -= wide(&words, face(24, 400)).ceil();
                     put(&words, end, y + 16.0, face(24, 400), faint(ink, 0.68 * a));
                 }
             }
         }
-        let badge = if row.custom { wide("Custom", face(22, 500)).ceil() + 20.0 } else { 0.0 };
+        let badge = if row.custom { wide(custom, face(22, 500)).ceil() + 20.0 } else { 0.0 };
         let room = end - 24.0 - (LEFT + 24.0) - if row.custom { badge + 14.0 } else { 0.0 };
-        let x = LEFT + 24.0 + put(&cut(&row.label, room, face(24, 500)), LEFT + 24.0, y + 16.0, face(24, 500), faint(ink, a)).ceil();
+        let x = LEFT + 24.0 + put(&cut(label, room.max(0.0), face(24, 500)), LEFT + 24.0, y + 16.0, face(24, 500), faint(ink, a)).ceil();
         if row.custom {
             fill(x + 14.0, y + 15.0, badge, 32.0, 16.0, if on { faint(DARK, 0.12) } else { white(0.09) });
-            put("Custom", x + 24.0, y + 17.0, face(22, 500), faint(ink, 0.72));
+            put(custom, x + 24.0, y + 17.0, face(22, 500), faint(ink, 0.72));
         }
     }
     /// How subtitles will look, on a picture as bright as the range the last row was about.
@@ -700,8 +783,35 @@ mod tests {
     use crate::view::{Account, Group, Section};
     fn row(key: &str, kind: Kind) -> Setting { Setting { key: key.into(), kind, label: key.into(), ..Default::default() } }
     fn lead(key: &str, to: &str) -> Setting { Setting { leads: Some(to.into()), ..row(key, Kind::Value) } }
+    #[test]
+    fn only_settings_controls_and_known_categories_are_localized() {
+        let lang = Language::resolve_for_test("de");
+        let s = data();
+        let mut general = s.sections[0].clone();
+        general.label = "General".into();
+        general.blurb = "Startup and languages".into();
+        assert_eq!(section_text(lang, &general), (lang.word(Text::SettingsCategoryGeneral), lang.word(Text::SettingsCategoryGeneralSubtitle)));
+        assert_eq!(section_text(Language::resolve_for_test("en"), &general), ("General", "Startup and languages"));
+        let legacy: Section = serde_json::from_str(r#"{"label":"General","blurb":"Startup and languages","groups":[]}"#).unwrap();
+        assert_eq!(section_text(lang, &legacy), ("General", "Startup and languages"));
+        assert_eq!(heading_text(lang, "account", "Home"), "Home");
+        assert_eq!(heading_text(lang, "appearance", "Home"), lang.word(Text::NavHome));
+        let mut r = row("playback.audio_language", Kind::Value);
+        r.label = "Audio Language".into();
+        r.value = "Deutsch (Haus)".into();
+        assert_eq!(control_text(lang, &r), lang.word(Text::SettingsControlAudioLanguage));
+        assert_eq!(r.value, "Deutsch (Haus)");
+        r.key = "switch-account:44".into();
+        assert_eq!(control_text(lang, &r), "Audio Language");
+        for choice in crate::localize::available_for_test() {
+            for section in &s.sections {
+                assert!(!section_text(choice, section).0.is_empty());
+            }
+        }
+    }
+
     fn data() -> Settings {
-        let part = |id: &str, rows: Vec<Setting>| Section { label: id.into(), blurb: String::new(), groups: vec![Group { title: String::new(), rows }] };
+        let part = |id: &str, rows: Vec<Setting>| Section { id: id.into(), label: id.into(), blurb: String::new(), groups: vec![Group { title: String::new(), rows }] };
         Settings {
             who: Account { name: "a".into(), under: String::new(), image: None, initial: "A".into() }, version: String::new(), preview: None, over: None,
             sections: vec![

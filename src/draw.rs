@@ -27,7 +27,26 @@ pub fn spaced(s: &str, x: f32, y: f32, f: i32, ink: Ink, gap: f32) { text::draw_
 pub fn spaced_wide(s: &str, f: i32, gap: f32) -> f32 { text::text_width_tracked(c(s).as_ptr(), f, 0, gap) }
 pub fn centred(s: &str, mid: f32, y: f32, f: i32, ink: Ink) { put(s, (mid - (wide(s, f) + 1.0) / 2.0).floor(), y, f, ink); }
 
-/// Cut as a browser does it: a space before the dots stays.
+/// Keep the same control and hit target for every language. Measure the
+/// rendered string in the real face before shortening it as a last resort.
+pub(crate) fn control_face(word: &str, room: f32, px: i32, weight: i32) -> i32 {
+    for size in (19..=px).rev() {
+        let f = face(size, weight);
+        if wide(word, f) <= room { return f; }
+    }
+    face(18, weight)
+}
+
+pub(crate) fn control_centre(word: &str, centre: f32, y: f32, room: f32, px: i32, weight: i32, ink: Ink) {
+    let f = control_face(word, room, px, weight);
+    if wide(word, f) <= room {
+        centred(word, centre, y, f, ink);
+    } else {
+        centred(&cut(word, room, f), centre, y, f, ink);
+    }
+}
+
+/// Keep a space before the ellipsis when it fits.
 pub fn cut(s: &str, room: f32, f: i32) -> String {
     if wide(s, f) <= room { return s.to_string() }
     let ends: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();

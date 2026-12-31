@@ -2,6 +2,7 @@
 //! Places are the web app's (`web/browse*.json`, `collection*.json`, `watchlist.json`, `search*.json`). The keyboard is this program's own.
 use crate::action::Action;
 use crate::draw::*;
+use crate::localize::{label as tr, Key as K};
 use crate::pages::{Did, Screen};
 use crate::start::{cap, near, Act, Box4};
 use crate::view::{Data, Grid, Look};
@@ -267,7 +268,7 @@ impl Page {
             for (n, line) in lines.iter().enumerate() { put(line, 332.0, top + 9.0 + 35.0 * n as f32, face(24, 400), faint(TEXT, 0.94)); }
         }
         let head = self.heading() - up;
-        put("Filmography", 88.0, head, face(22, 600), TEXT);
+        put(&cut(tr(K::PersonFilmography, "Filmography"), 1670.0, face(22, 600)), 88.0, head, face(22, 600), TEXT);
         let (mut x, mut from) = (88.0, 0);
         for row in &self.data.tabs {
             let on = (!ui.away && self.zone == Zone::Tabs && (from..from + row.len()).contains(&self.tab)).then(|| self.tab - from);
@@ -291,19 +292,19 @@ impl Page {
         }
         // LG draws the keyboard over the lower half, including our usual notices.
         if voice::keyboard() {
-            put("Voice search is unavailable. Type instead.", 1160.0, y + 37.0, face(24, 500), TEXT);
+            put(&cut(tr(K::SearchVoiceUnavailableTv, "Voice search is unavailable. Type instead."), 670.0, face(24, 500)), 1160.0, y + 37.0, face(24, 500), TEXT);
         }
         ui.icon(Icon::Search, 116.0, y + 37.0, 30, 30, white(0.62));
         let mut from = 0;
         while wide(&self.typed[from..], f) > 900.0 { from += self.typed[from..].chars().next().map_or(1, char::len_utf8) }
-        let end = if self.typed.is_empty() { put("Movies, series, episodes and people", 174.0, y + 33.0, f, white(0.4)); 0.0 } else { put(&self.typed[from..], 166.0, y + 33.0, f, TEXT) };
+        let end = if self.typed.is_empty() { put(&cut(tr(K::SearchInitialBodyPeople, "Movies, series, episodes and people"), 915.0, f), 174.0, y + 33.0, f, white(0.4)); 0.0 } else { put(&self.typed[from..], 166.0, y + 33.0, f, TEXT) };
         if self.typing() && !ui.away { fill((167.0 + end).round(), y + 34.0, 2.0, 38.0, 0.0, TEXT) }
         if self.typed.is_empty() { return }
         if let Some(tabs) = self.data.tabs.first() {
             let focus = (!ui.away && self.zone == Zone::Tabs).then_some(self.tab);
             capsule(tabs, 88.0, 286.0 - up, focus, self::on(Zone::Tabs, 0));
         } else {
-            let words = if self.data.note.is_empty() { "Results" } else { &self.data.note };
+            let words = if self.data.note.is_empty() { tr(K::WebItemMatchResults, "Results") } else { &self.data.note };
             let width = put(words, 88.0, 307.0 - up, face(32, 600), TEXT);
             if !self.data.cards.is_empty() { put(&self.data.cards.len().to_string(), 100.0 + width.round(), 315.0 - up, face(24, 600), GREY); }
         }
@@ -335,7 +336,14 @@ impl Page {
         spot(506.0, KEYS.1 - 32.0, 908.0, 440.0, WALL);
         for (n, b) in self.boxes().into_iter().enumerate() {
             spot(b.x, b.y, b.w, b.h, on(Zone::Keys, n));
-            let word = match &b.act { Act::Type(s) if s == " " => "Space", Act::Type(s) => s, Act::Clear => "Clear", Act::Go if !self.data.error.is_empty() => "Retry", Act::Go => "Done", _ => "" };
+            let word = match &b.act {
+                Act::Type(s) if s == " " => tr(K::LugeSpace, "Space"),
+                Act::Type(s) => s.as_str(),
+                Act::Clear => tr(K::ShellFieldClear, "Clear"),
+                Act::Go if !self.data.error.is_empty() => tr(K::CommonRetry, "Retry"),
+                Act::Go => tr(K::CommonDone, "Done"),
+                _ => "",
+            };
             cap(ui, &b, word, !ui.away && b.act == self.key);
         }
     }
@@ -466,7 +474,7 @@ impl Screen for Page {
             if voice::busy() {
                 put("Press Back to stop listening.", 88.0, 290.0, face(24, 400), GREY);
             } else if d.words.is_empty() {
-                put("Start typing to see matching titles and people.", 88.0, 290.0, face(24, 400), GREY);
+                put(&cut(tr(K::SearchInitialBodyPeople, "Start typing to see matching titles and people."), 1640.0, face(24, 400)), 88.0, 290.0, face(24, 400), GREY);
             } else { self.words(ui) }
         }
         if !d.letters.is_empty() { self.letters(ui) }

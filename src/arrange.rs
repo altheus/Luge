@@ -1,6 +1,7 @@
 //! Home Sections (`src/runtime/arrange.rs`): which rows Home and each library's own page show, and in what order.
 use crate::action::Action;
 use crate::draw::*;
+use crate::localize::{label as tr, Key as K};
 use crate::pages::{Did, Screen};
 use crate::view::{Arrange, Data, Shown};
 use crate::Key;
@@ -176,16 +177,25 @@ impl Screen for Page {
             if page.on { put("✓", 553.0, y + 22.0, face(27, 600), ink); }
         }
         unclip();
-        put("Home Sections", 650.0, 37.0, face(40, 700), white(1.0));
-        spaced("HOME SECTIONS", 650.0, 113.0, face(27, 600), white(0.6), 3.0);
+        let heading = tr(K::SettingsHomeSectionsTitle, "Home Sections");
+        put(&cut(heading, 1080.0, face(40, 700)), 650.0, 37.0, face(40, 700), white(1.0));
+        spaced(&heading.to_uppercase(), 650.0, 113.0, face(27, 600), white(0.6), 3.0);
         framed(650.0, 170.0, 1080.0, 112.0, 14.0, 2.0, 0.09, 0.07);
-        put(&cut(&d.title, 640.0, face(32, 500)), 676.0, 188.0, face(32, 500), white(1.0));
-        put(if self.editing { "Move rows into your preferred order." } else { &d.about }, 676.0, 228.0, face(27, 400), white(0.6));
-        let (word, w) = if self.editing { ("Done Editing", 216.0) } else { ("Edit", 136.0) };
-        for (word, x, w, on, can) in [(word, 1554.0 - w, w, At::Edit, self.edits()), ("Done", 1568.0, 136.0, At::Done, true)] {
+        let word = if self.editing { tr(K::SettingsHomeSectionsDoneEditing, "Done Editing") } else { tr(K::SettingsHomeSectionsEdit, "Edit") };
+        let done = tr(K::CommonDone, "Done");
+        let done_w = (wide(done, face(27, 600)) + 36.0).ceil().clamp(136.0, 245.0);
+        let done_x = 1704.0 - done_w;
+        let w = (wide(word, face(27, 600)) + 36.0).ceil().clamp(if self.editing { 216.0 } else { 136.0 }, 335.0);
+        let x = done_x - 14.0 - w;
+        let room = (x - 700.0).min(640.0);
+        put(&cut(&d.title, room, face(32, 500)), 676.0, 188.0, face(32, 500), white(1.0));
+        let hint = if self.editing { tr(K::SettingsHomeSectionsEditingHint, "Move rows into your preferred order.") } else { &d.about };
+        let hint_font = control_face(hint, room, 27, 400);
+        put(&cut(hint, room, hint_font), 676.0, 228.0, hint_font, white(0.6));
+        for (word, x, w, on, can) in [(word, x, w, At::Edit, self.edits()), (done, done_x, done_w, At::Done, true)] {
             if can { spot(x, 188.0, w, 76.0, (if on == At::Edit { EDIT } else { DONE }, 0)) }
             let ink = key(x, 188.0, w, at == Some(on), if can { 0.09 } else { 0.04 });
-            centred(word, x + w / 2.0, 210.0, face(27, 600), faint(ink, if can { 1.0 } else { 0.28 }));
+            control_centre(word, x + w / 2.0, 210.0, w - 20.0, 27, 600, faint(ink, if can { 1.0 } else { 0.28 }));
         }
         if d.rows.is_empty() {
             framed(X, TOP, 1072.0, 104.0, 14.0, 2.0, 0.09, 0.07);

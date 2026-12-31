@@ -600,6 +600,15 @@ pub fn webos_release_line(info: &crate::tv::device::Info) -> String {
     }
 }
 static CURRENT: OnceLock<LocaleContext> = OnceLock::new();
+
+/// The original UI locale from the one platform read at startup. Available to
+/// embedding apps even if this player has no translation for that language.
+pub fn device_ui_tag() -> Option<&'static str> {
+    DEVICE_UI.get().and_then(Option::as_deref)
+}
+
+static DEVICE_UI: OnceLock<Option<String>> = OnceLock::new();
+
 static SAVED_PREFERENCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The confirmed next-launch setting. Reading it never touches credential storage.
@@ -703,6 +712,7 @@ pub fn initialize(preference: Preference, controlled: bool) {
     // Record/replay must not depend on the TV or process environment. The preference is part
     // of the captured session; System resolves to English and formatting is fixed in both modes.
     if controlled {
+        let _ = DEVICE_UI.set(Some("en-US".to_owned()));
         let _ = CURRENT.set(LocaleContext::resolve(
             preference,
             Some("en-US"),
@@ -728,6 +738,15 @@ pub fn initialize(preference: Preference, controlled: bool) {
     let simulated_clock = std::env::var("PLXNATIVE_CLOCK").ok();
     #[cfg(feature = "sim")]
     let clock = simulated_clock.as_deref().filter(|v| matches!(*v, "12" | "24" | "locale")).or(clock);
+    // Retain the original system UI choice, even when the player maps it to
+    // a different language. An embedding app can have a larger catalogue.
+    #[cfg(feature = "sim")]
+    let simulated_ui = std::env::var("PLXNATIVE_LOCALE").ok();
+    #[cfg(feature = "sim")]
+    let device_ui = simulated_ui.as_deref().or(ui);
+    #[cfg(not(feature = "sim"))]
+    let device_ui = ui;
+    let _ = DEVICE_UI.set(device_ui.and_then(normalize).or_else(|| env.as_deref().and_then(normalize)));
     #[allow(unused_mut)]
     let mut cx = LocaleContext::resolve(preference, ui, fmt, clock, env.as_deref());
     #[cfg(feature = "sim")]

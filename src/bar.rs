@@ -31,6 +31,63 @@ pub struct Bar {
     /// The viewer's menu is open.
     menu: bool,
 }
+impl Go {
+    // Library names are viewer data, even when they happen to match a menu label.
+    // Keep the original label and destination untouched for focus and navigation.
+    fn caption(&self) -> &str {
+        use crate::localize::Key as K;
+        let key = match (self.call.as_deref(), self.show.as_ref()) {
+            (Some("openSettings"), _) => K::NavSettings,
+            (Some("openInbox"), _) => K::NotificationsInboxTitle,
+            (Some("switchProfile"), _) => K::MenuSwitchProfile,
+            (Some("changeAccount"), _) => K::MenuChangeAccount,
+            (Some("signOut"), _) => K::MenuSignOut,
+            (None, Some((kind, id))) => match (kind.as_str(), id.as_str(), self.icon.as_str()) {
+                ("rails", "home", "") => K::NavHome,
+                ("rails", "movies", "") => K::TopBarMovies,
+                ("rails", "series", "") => K::TopBarSeries,
+                ("rails", "foryou", "") => K::TopBarForYou,
+                ("rails", "foryou", "sparkles") => K::ForYouRecommendations,
+                ("rails", "requests", "requests") => K::MenuRequests,
+                ("rails", _, "sparkles") => K::LibraryRecommended,
+                ("grid", "history", "history") => K::MenuHistory,
+                ("grid", "favorites", "heart") => K::MenuFavorites,
+                ("grid", "watchlist", "bookmark") => K::MenuWatchlist,
+                ("grid", _, "grid") if id.starts_with("browse:") => K::NavBrowse,
+                ("grid", _, "collections") => K::LibraryCollections,
+                ("calendar", "", "") => K::TopBarCalendar,
+                ("settings", "", "settings") => K::NavSettings,
+                _ => return &self.label,
+            },
+            _ => return &self.label,
+        };
+        crate::localize::active().caption(key, &self.label)
+    }
+}
+
+// Reserve the clock independently of its current digits. Anchor shorter
+// rows at the original position and give longer translations the free area
+// after the logo. Focus and hit testing use the same measured tab widths.
+fn tab_geometry(items: &[Go]) -> (f32, f32, i32) {
+    if crate::localize::active().tag() == "en" { return (547.0, 29.0, 27); }
+    for (pad, px) in [(29.0,27), (20.0,27), (16.0,25), (14.0,23), (12.0,21), (8.0,21)] {
+        let span: f32 = items.iter().map(|item| tab_width(item, pad, px) + 8.0).sum();
+        let start = (1600.0 - span).min(547.0);
+        if start >= 314.0 { return (start, pad, px); }
+    }
+    (314.0, 8.0, 20)
+}
+
+fn tab_width(item: &Go, pad: f32, px: i32) -> f32 {
+    if item.label.is_empty() { return 60.0; }
+    let text = item.caption();
+    let mut w = wide(text, face(px, 500));
+    if crate::localize::active().tag() != "en" {
+        w = w.max(wide(text, face(px, 600)));
+    }
+    (w / 2.0).ceil() * 2.0 + 2.0 * pad
+}
+
 impl Bar {
     pub fn new() -> Bar { Bar { data: None, motion: motion::Motion::new(), flyout_hit: None, spots_current: false, at: 1, deep: vec![], menu: false } }
     /// Return whether this is still the same control after the refresh.
@@ -220,7 +277,8 @@ impl Bar {
         let light = self.motion.brightness.decorative(ui.now);
         // The 616 × 210 signature fits the tab height exactly. Its visible left edge lands at 88.
         ui.icon(Icon::Wordmark, 86.0, 58.0, 176, 60, white(light));
-        let (mut x, here) = (547.0, self.belongs(open));
+        let (mut x, pad, px) = tab_geometry(self.items());
+        let here = self.belongs(open);
         let count = self.items().len();
         let visible = self.preview(focus, ui.now);
         self.motion.switch(ui.now);
@@ -235,7 +293,7 @@ impl Bar {
         self.motion.update(count, target, here, ui.now);
         let mut under = None;
         for (n, item) in self.items().iter().enumerate() {
-            let w = if item.label.is_empty() { 60.0 } else { (wide(&item.label, face(27, 500)) / 2.0).ceil() * 2.0 + 58.0 };
+            let w = tab_width(item, pad, px);
             spot(x, 58.0, w, 60.0, (ITEM, n));
             let (on, active) = (focus && self.at == n && !self.menu, here == n);
             let (lit, selected) = self.motion.tab(n, ui.now);
@@ -257,7 +315,7 @@ impl Bar {
             }
             let ink = if lit >= 0.5 { DARK } else { white(if selected == 1.0 { 0.9 } else { 0.62 + 0.28 * selected }) };
             let ink = faint(ink, ink[3] * light);
-            if item.label.is_empty() { ui.icon(Icon::Search, x + 15.0, 73.0, 30, 30, ink) } else { put(&item.label, x + 29.0, 72.0, face(27, if on || active { 600 } else { 500 }), ink); }
+            if item.label.is_empty() { ui.icon(Icon::Search, x + 15.0, 73.0, 30, 30, ink) } else { put(item.caption(), x + pad, 72.0 + ((27 - px) / 2) as f32, face(px, if on || active { 600 } else { 500 }), ink); }
             x += w + 8.0;
         }
         let time = time();
@@ -289,7 +347,7 @@ impl Bar {
     /// What hangs under a section: its list, and beside it the parts of one library of several.
     fn lists(ui: &mut Ui, mid: f32, item: &Go, deep: &[usize], offset: f32, motion: &mut motion::Motion) -> Option<usize> {
         // As wide as its longest line wants.
-        let room = |lines: &[Go]| -> f32 { lines.iter().map(|l| wide(&l.label, face(22, 600)).ceil() + if l.more.is_empty() { 66.0 } else { 94.0 }).fold(LIST, f32::max).min(460.0) };
+        let room = |lines: &[Go]| -> f32 { lines.iter().map(|l| wide(l.caption(), face(22, 600)).ceil() + if l.more.is_empty() { 66.0 } else { 94.0 }).fold(LIST, f32::max).min(460.0) };
         let w = room(&item.more);
         let x = (mid - w / 2.0).round();
         let h = item.more.len() as f32 * 45.0 + 13.0;
@@ -325,7 +383,7 @@ impl Bar {
             if on { fill(x + 8.0, top, w - 16.0, 42.0, 8.0, if led { white(0.12 * a) } else { faint(TEXT, a) }) }
             let ink = if on && !led { faint(DARK, a) } else { white(0.9 * a) };
             if let Some(i) = Icon::named(&line.icon) { ui.icon(i, x + 17.0, top + 12.0, 18, 18, ink) }
-            put(&cut(&line.label, w - if line.more.is_empty() { 60.0 } else { 88.0 }, face(22, 600)), x + 44.0, top + 8.0, face(22, 600), ink);
+            put(&cut(line.caption(), w - if line.more.is_empty() { 60.0 } else { 88.0 }, face(22, 600)), x + 44.0, top + 8.0, face(22, 600), ink);
             if !line.more.is_empty() { ui.icon(Icon::Chevron, x + w - 35.0, top + 12.0, 18, 18, faint(ink, 0.6 * a)) }
         }
     }
@@ -353,7 +411,7 @@ impl Bar {
                 if on { fill(x + 11.0, top, 358.0, 42.0, 12.0, faint(if out { rgb(255, 225, 231) } else { TEXT }, a)) }
                 let ink = if on { faint(DARK, a) } else if out { [1.0, 188.0 / 255.0, 193.0 / 255.0, 0.96 * a] } else { white(0.9 * a) };
                 if let Some(i) = Icon::named(&line.icon) { ui.icon(i, x + 23.0, top + 11.0, 20, 20, ink) }
-                put(&line.label, x + 53.0, top + 8.0, face(22, 700), ink);
+                put(&cut(line.caption(), 300.0, face(22, 700)), x + 53.0, top + 8.0, face(22, 700), ink);
                 top += 42.0;
                 n += 1;
             }
@@ -383,6 +441,34 @@ fn time() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translated_menu_labels_cannot_rename_a_library_or_change_focus() {
+        let home = go("Home", "home", vec![]);
+        let mut library = go("Home", "movies:1", vec![]);
+        library.icon = "film".into();
+        let language = crate::localize::Language::resolve_for_test("de");
+        crate::localize::set_viewer(Some(language));
+        assert_eq!(library.caption(), "Home");
+        assert_eq!(home.caption(), language.word(crate::localize::Key::NavHome));
+        assert_ne!(home.caption(), library.caption());
+        assert_eq!(home.label, "Home");
+        assert_eq!(home.show.as_ref().unwrap().1, "home");
+        crate::localize::set_viewer(None);
+    }
+    #[test]
+    fn all_menu_translations_fit_between_the_wordmark_and_clock() {
+        let mut items = vec![go("", "search", vec![]), go("Home","home",vec![]),
+            go("Movies","movies",vec![]), go("Series","series",vec![]),
+            go("For You","foryou",vec![]), go("Calendar","",vec![])];
+        items[5].show = Some(("calendar".into(),String::new()));
+        for language in crate::localize::available_for_test() {
+            crate::localize::set_viewer(Some(language));
+            let (left, pad, px) = tab_geometry(&items);
+            let span: f32 = items.iter().map(|item| tab_width(item, pad, px) + 8.0).sum();
+            assert!(left >= 314.0 && left+span <= 1600.0, "{} {} {}", language.tag(), left, span);
+        }
+        crate::localize::set_viewer(None);
+    }
     fn go(label: &str, id: &str, more: Vec<Go>) -> Go { Go { label: label.into(), icon: String::new(), show: Some(("rails".into(), id.into())), call: None, more } }
     fn bar() -> Bar {
         let mut b = Bar::new();
