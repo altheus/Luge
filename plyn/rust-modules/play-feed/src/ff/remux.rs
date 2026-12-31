@@ -524,13 +524,23 @@ unsafe fn permitted(io: *mut AvioState) -> bool {
 
 // Some Matroska files have audio at zero and the first video packet
 // slightly later. The stream can declare zero for both. Only consider
-// a verified key inside the first 100 ms of the file.
+// a verified first key within Feed's forward tolerance relative to
+// the beginning of the file. A later key near a mid-film seek is ineligible.
 fn at_video_start(goal: i64, time: i64, tb: AVRational) -> bool {
     tb.num > 0
         && tb.den > 0
         && goal >= 0
         && time > goal
-        && i128::from(time) * i128::from(tb.num) * 1_000 <= 100 * i128::from(tb.den)
+        && i128::from(time) * i128::from(tb.num) * 1_000_000_000
+            <= i128::from(crate::native_executor::SEEK_STALE_AHEAD_NS) * i128::from(tb.den)
+}
+
+// Match the packet clock used by Feed. Legacy Matroska video may
+// carry only decode timestamps. A negative PTS is still a real PTS
+// and cannot be replaced with a later decode timestamp.
+fn key_time(pts: i64, dts: i64) -> Option<i64> {
+    let time = if pts == AV_NOPTS_VALUE { dts } else { pts };
+    (time >= 0).then_some(time)
 }
 
 unsafe fn read_key(
@@ -544,11 +554,11 @@ unsafe fn read_key(
             return None;
         }
         let video = (*pkt).stream_index == vi;
-        let time = (*pkt).pts;
+        let time = key_time((*pkt).pts, (*pkt).dts);
         let key = (*pkt).flags & AV_PKT_FLAG_KEY != 0;
         av_packet_unref(pkt);
         if video {
-            return (key && time >= 0).then_some(time);
+            return time.filter(|_| key);
         }
     }
     None
@@ -696,6 +706,20 @@ unsafe fn locate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefer_presentation_time_and_accept_only_a_real_fallback() {
+        let missing = AV_NOPTS_VALUE;
+        assert_eq!(key_time(90, 40), Some(90));
+        assert_eq!(key_time(0, 40), Some(0));
+        assert_eq!(key_time(85, missing), Some(85));
+        assert_eq!(key_time(missing, 90), Some(90));
+        assert_eq!(key_time(missing, 0), Some(0));
+        assert_eq!(key_time(missing, missing), None);
+        assert_eq!(key_time(missing, -1), None);
+        assert_eq!(key_time(-1, 100), None);
+    }
+
     fn get(data: &[u8], ts: i64, size: i64, duration: i64) -> Option<Anchor> {
         let mut bytes = 0;
         let mut read = |pos: i64, out: &mut [u8]| {
@@ -749,15 +773,19 @@ mod tests {
         for ts in 0..5 {
             assert!(at_video_start(ts, 5, ms));
         }
-        assert!(at_video_start(0, 23, ms));
+        for start in [23, 99, 100, 101, 250, 1_000, 6_000] {
+            assert!(at_video_start(0, start, ms));
+            assert!(at_video_start(start - 1, start, ms));
+        }
         for (target, start) in [(-1, 5), (5, 5), (6, 5), (0, 0), (0, -1), (0, i64::MIN),
-                               (0, 101), (1100, 1101), (99, i64::MAX)] {
+                               (0, 6_001), (6_000, 6_001), (99, i64::MAX)] {
             assert!(!at_video_start(target, start, ms));
         }
         let ticks = AVRational { num: 1, den: 90_000 };
-        assert!(at_video_start(0, 9_000, ticks));
-        assert!(!at_video_start(0, 9_001, ticks));
-        assert!(!at_video_start(0, 3, AVRational { num: 1001, den: 30_000 }));
+        assert!(at_video_start(0, 540_000, ticks));
+        assert!(!at_video_start(0, 540_001, ticks));
+        assert!(at_video_start(0, 179, AVRational { num: 1001, den: 30_000 }));
+        assert!(!at_video_start(0, 180, AVRational { num: 1001, den: 30_000 }));
         for (num, den) in [(0, 1), (-1, 1), (1, 0), (1, -1), (i32::MAX, 1)] {
             assert!(!at_video_start(0, i64::MAX, AVRational { num, den }));
         }
