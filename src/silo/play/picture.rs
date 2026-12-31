@@ -257,6 +257,30 @@ mod tests {
         json!({"video":{"detected":true, "hdr":hdr10 || dv, "hdr10":hdr10, "dolbyVision":dv}})
     }
 
+    #[test]
+    fn a_container_change_never_displaces_an_equal_direct_copy_or_a_viewer_pin() {
+        let mut open = panel(true, true);
+        let first = json!({"file_id":1, "container":"avi", "codec_video":"h264",
+            "resolution":"1080p", "bitrate":8000});
+        let mut other = first.clone();
+        other["container"] = "mkv".into();
+        other["file_id"] = 2.into();
+        let mut watch = json!({"versions":[first, other]});
+        let pick = |open, watch:&Value, mut choices| version(&open, watch, &mut choices).unwrap()["file_id"].clone();
+        assert_eq!(pick(open.clone(), &watch, json!({})), 2);
+        assert_eq!(pick(open.clone(), &watch, json!({"fileId":1,"pinsVersion":true})), 1);
+        watch["versions"][1]["bitrate"] = 4000.into();
+        assert_eq!(pick(open.clone(), &watch, json!({})), 1);
+        watch["versions"][1]["resolution"] = "720p".into();
+        assert_eq!(pick(open.clone(), &watch, json!({})), 1);
+        open["directOnly"] = true.into();
+        assert_eq!(pick(open.clone(), &watch, json!({})), 2);
+        let notice = lost(&open, &watch, &watch["versions"][1]).unwrap();
+        assert!(notice.contains("1080p") && notice.contains("720p"));
+        watch["versions"][1]["edition_key"] = "extended".into();
+        assert_eq!(pick(open, &watch, json!({})), 1);
+    }
+
     fn film() -> Value {
         json!({"versions":[
             {"file_id":1, "codec_video":"hevc", "resolution":"2160p", "hdr":true, "file_size":999,
