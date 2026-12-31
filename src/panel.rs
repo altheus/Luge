@@ -12,14 +12,37 @@ const W: f32 = 480.0;
 const MOST: f32 = 560.0;
 const INK: Ink = rgb(17, 18, 20);
 
-pub struct Panel { data: List, action_entry: Option<u64>, on: usize, slide: Move, /** The pointer chose the line: nothing moves under it. */ pointed: bool }
+// Keep the full item name available on a held OK before an action
+// such as removing an episode. Only the action menu gets extra lines.
+fn action_title(name: &str, fit: impl Fn(&str) -> String) -> Vec<String> {
+    let mut rest = name.trim();
+    let mut lines = Vec::new();
+    for line in 0..3 {
+        let clipped = fit(rest);
+        if clipped == rest || line == 2 {
+            lines.push(clipped);
+            break
+        }
+        let prefix = clipped.strip_suffix('…').unwrap_or(&clipped);
+        if prefix.is_empty() { lines.push(clipped); break }
+        let end = if rest[prefix.len()..].starts_with(char::is_whitespace) { prefix.len() }
+            else { prefix.rfind(char::is_whitespace).filter(|n| *n > 0).unwrap_or(prefix.len()) };
+        lines.push(rest[..end].trim_end().to_owned());
+        rest = rest[end..].trim_start();
+    }
+    lines
+}
+
+pub struct Panel { data: List, title: Vec<String>, action_entry: Option<u64>, on: usize, slide: Move, /** The pointer chose the line: nothing moves under it. */ pointed: bool }
 fn under(line: &Line) -> Vec<String> { if line.under.is_empty() { vec![] } else { wrap(&line.under, 420.0, face(22, 400), 2) } }
 fn tall(line: &Line) -> f32 { if line.heading { 50.0 } else { 48.0 + under(line).len() as f32 * 26.0 } }
 impl Panel {
     pub fn new(data: List) -> Panel {
         let on = if data.at >= 0 { data.at as usize } else { 0 };
         let action_entry = data.action_menu.then_some(data.revision);
-        let mut p = Panel { action_entry, on: 0, slide: Move::at(0.0), pointed: false, data };
+        let fit = |s: &str| cut(s, 426.0, face(24, 600));
+        let title = if data.action_menu { action_title(&data.title, fit) } else { Vec::new() };
+        let mut p = Panel { action_entry, title, on: 0, slide: Move::at(0.0), pointed: false, data };
         p.on = p.from(on.min(p.data.lines.len().saturating_sub(1)), 1).or(p.from(0, 1)).unwrap_or(0);
         p.slide = Move::at(p.wanted());
         p
@@ -42,8 +65,9 @@ impl Panel {
         None
     }
     fn words(&self) -> Vec<String> { if self.data.text.is_empty() { vec![] } else { wrap(&self.data.text, 426.0, face(22, 400), 4) } }
+    fn title_extra(&self) -> f32 { self.title.len().saturating_sub(1) as f32 * 30.0 }
     /// From the box's top to its first line.
-    fn head(&self) -> f32 { (if self.data.eyebrow.is_empty() { 58.0 } else { 84.0 }) + self.words().len() as f32 * 28.0 + if self.data.text.is_empty() { 0.0 } else { 8.0 } }
+    fn head(&self) -> f32 { (if self.data.eyebrow.is_empty() { 58.0 } else { 84.0 }) + self.title_extra() + self.words().len() as f32 * 28.0 + if self.data.text.is_empty() { 0.0 } else { 8.0 } }
     fn all(&self) -> f32 { self.data.lines.iter().map(tall).sum() }
     fn high(&self) -> f32 { (self.head() + 9.0 + self.all() + 10.0).min(MOST) }
     fn wanted(&self) -> f32 {
@@ -78,7 +102,13 @@ impl Panel {
         spot(X, y, W, h, WALL);
         let mut top = y + 20.0;
         if !d.eyebrow.is_empty() { spaced(&d.eyebrow, X + 27.0, y + 17.0, face(22, 600), dim(0.6), 3.0); top = y + 46.0 }
-        put(&cut(&d.title, 426.0, face(24, 600)), X + 27.0, top, face(24, 600), dim(1.0));
+        if !d.action_menu {
+            put(&cut(&d.title, 426.0, face(24, 600)), X + 27.0, top, face(24, 600), dim(1.0));
+        }
+        for (n, line) in self.title.iter().enumerate() {
+            put(line, X + 27.0, top + n as f32 * 30.0, face(24, 600), dim(1.0));
+        }
+        top += self.title_extra();
         for (n, line) in self.words().iter().enumerate() { put(line, X + 27.0, top + 36.0 + n as f32 * 28.0, face(22, 400), dim(0.7)); }
         let from = y + self.head();
         fill(X + 17.0, from, 446.0, 1.0, 0.0, dim(0.12));
@@ -184,6 +214,17 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn action_titles_wrap_at_words_or_unicode_boundaries_with_a_bounded_last_line() {
+        let fit = |s: &str| if s.chars().count() <= 7 { s.to_owned() }
+            else { format!("{}…", s.chars().take(6).collect::<String>()) };
+        assert_eq!(action_title("Pilot", fit), ["Pilot"]);
+        assert_eq!(action_title("An End Before", fit), ["An End", "Before"]);
+        assert_eq!(action_title("Warm Summer Light", fit), ["Warm", "Summer", "Light"]);
+        assert_eq!(action_title("冬の海に沈む太陽", fit), ["冬の海に沈む", "太陽"]);
+        assert_eq!(action_title("12345678901234567890", fit), ["123456", "789012", "345678…"]);
+        assert_eq!(action_title("Spring…", fit), ["Spring…"]);
+    }
     #[test]
     fn menu_and_scrim_request_frames_without_owning_focus_latency() {
         for entry in [None, Some(1)] {
