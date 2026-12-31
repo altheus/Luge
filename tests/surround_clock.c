@@ -89,8 +89,39 @@ static void jitter(int drift) {
     av_packet_free(&p);
 }
 
+static void pcm_layouts(void) {
+    AVCodecContext decoder = {0};
+    for (int n = 3; n <= 8; n++) {
+        decoder.ch_layout = (AVChannelLayout){ .nb_channels = n };
+        decoder.codec_id = AV_CODEC_ID_FLAC;
+        pcm_layout(&decoder);
+        assert(decoder.ch_layout.order == AV_CHANNEL_ORDER_UNSPEC);
+        decoder.codec_id = AV_CODEC_ID_PCM_S24LE;
+        pcm_layout(&decoder);
+        if (n == 6 || n == 8) {
+            AVChannelLayout expected = {0};
+            av_channel_layout_default(&expected, n);
+            assert(!av_channel_layout_compare(&expected, &decoder.ch_layout));
+            av_channel_layout_uninit(&expected);
+        } else {
+            assert(decoder.ch_layout.order == AV_CHANNEL_ORDER_UNSPEC);
+        }
+    }
+    decoder.ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_5POINT1;
+    pcm_layout(&decoder);
+    assert(decoder.ch_layout.u.mask == AV_CH_LAYOUT_5POINT1);
+    decoder.ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_7POINT1_WIDE;
+    pcm_layout(&decoder);
+    assert(decoder.ch_layout.u.mask == AV_CH_LAYOUT_7POINT1_WIDE);
+    decoder.ch_layout = (AVChannelLayout){ .order = AV_CHANNEL_ORDER_CUSTOM, .nb_channels = 6 };
+    pcm_layout(&decoder);
+    assert(decoder.ch_layout.order == AV_CHANNEL_ORDER_CUSTOM);
+    puts("PCM layout defaults match FFmpeg, explicit and compressed layouts unchanged");
+}
+
 int main(void) {
     setbuf(stdout, NULL);
+    pcm_layouts();
     for (int drift = -1; drift <= 1; drift++) jitter(drift);
     for (int rounded = 0; rounded <= 1; rounded++) {
         clean_clock(48000, rounded);

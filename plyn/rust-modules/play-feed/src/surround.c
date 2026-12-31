@@ -74,6 +74,26 @@ static int open_encoder(Surround *s, const AVCodec *enc) {
     return 0;
 }
 
+// Matroska integer PCM can carry a channel count without a speaker mask.
+// Match FFmpeg's conventional 5.1 and 7.1 orders for those streams only.
+// Keep explicit layouts and let compressed decoders identify their channels.
+static void pcm_layout(AVCodecContext *decoder) {
+    AVChannelLayout *layout = &decoder->ch_layout;
+    if (layout->order != AV_CHANNEL_ORDER_UNSPEC) return;
+    switch (decoder->codec_id) {
+    case AV_CODEC_ID_PCM_S16LE: case AV_CODEC_ID_PCM_S16BE:
+    case AV_CODEC_ID_PCM_S24LE: case AV_CODEC_ID_PCM_S24BE:
+    case AV_CODEC_ID_PCM_S32LE: case AV_CODEC_ID_PCM_S32BE:
+        if (layout->nb_channels == 6)
+            *layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_5POINT1_BACK;
+        else if (layout->nb_channels == 8)
+            *layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_7POINT1;
+        break;
+    default:
+        break;
+    }
+}
+
 Surround *luge_surround_new(const AVCodecParameters *par,
 #ifdef LUGE_BUNDLED
     const Api *api
@@ -117,8 +137,9 @@ Surround *luge_surround_new(const AVCodecParameters *par,
     s->output = CALL(av_frame_alloc)();
     s->packet = CALL(av_packet_alloc)();
     if (!s->decoder || !s->encoder || !s->input || !s->output || !s->packet ||
-        CALL(avcodec_parameters_to_context)(s->decoder, par) < 0 ||
-        CALL(avcodec_open2)(s->decoder, dec, NULL) < 0) goto fail;
+        CALL(avcodec_parameters_to_context)(s->decoder, par) < 0) goto fail;
+    pcm_layout(s->decoder);
+    if (CALL(avcodec_open2)(s->decoder, dec, NULL) < 0) goto fail;
     if (open_encoder(s, enc) < 0) goto fail;
     AVCodecContext *e = s->encoder;
     s->output->format = e->sample_fmt;
@@ -180,7 +201,7 @@ static int fold(Surround *s, Emit emit, void *ctx) {
     if (s->decoder->codec_id == AV_CODEC_ID_AAC && layout->nb_channels != 6) return -1;
     if (f->sample_rate != s->rate || layout->order != AV_CHANNEL_ORDER_NATIVE ||
         layout->nb_channels < 3 || layout->nb_channels > 8) return -1;
-    // Only named positions. Never assign speakers by channel count alone.
+    // At this point only complete, named speaker positions can be folded.
     const uint64_t mask = layout->u.mask;
     if ((mask & AV_CH_LAYOUT_STEREO) != AV_CH_LAYOUT_STEREO ||
         (mask & ~(AV_CH_LAYOUT_7POINT1 | AV_CH_BACK_CENTER))) return -1;
