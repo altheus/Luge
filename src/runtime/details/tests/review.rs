@@ -1493,6 +1493,35 @@ fn home_recheck_details_rejects_a_superseded_current_confirmation() {
 }
 
 #[test]
+fn playback_options_translates_controls_but_retains_actions_and_profile_data() {
+    let (mut f, pages) = setup(false);
+    let who = pages.ui.session().unwrap();
+    pages.ui.load_resolution(&who);
+    f.tasks.drain();
+    let request = f.fetch().0;
+    f.answer(request, 200, json!({"items":[{"key":"ui.app_language","value":"de-DE"}]}));
+    let libraries = Shared::default();
+    libraries.finish(Ok(json!([{"id":7,"name":"Subtitles"}])));
+    pages.ui.library(&who).unwrap().bind_libraries(libraries);
+    let request = film_visit(&mut f, &pages, None);
+    reply(&mut f, request, json!({"content_id":"m","versions":[
+        {"file_id":"41","library_id":"7","resolution":"2160p","hdr":true,"bitrate":25500},
+        {"file_id":"42","resolution":"2160p","hdr":true,"bitrate":25500}
+    ]}));
+    pages.action("options", &[json!("m")]);
+    let panel = last_page(&pages, "panel");
+    assert_eq!(panel["title"], "Wiedergabeoptionen");
+    assert!(pages.ui.panel_is("Playback Options"));
+    let rows = list(&panel["lines"]);
+    assert!(rows.iter().any(|r| r["heading"] == true && r["label"] == "Untertitel"));
+    assert!(rows.iter().any(|r| r["label"] == "Aus" && r["round"] == true));
+    let copies: Vec<_> = rows.iter().filter(|r| r["label"] == "4K · HDR").collect();
+    assert_eq!(copies.len(), 2);
+    assert_eq!(copies[0]["under"], "Subtitles");
+    assert_eq!(copies[1]["under"], "");
+}
+
+#[test]
 fn version_menu_keeps_identical_copies_selectable_with_profile_library_names() {
     for episode in [false, true] {
         let (mut f, pages) = setup(false);
