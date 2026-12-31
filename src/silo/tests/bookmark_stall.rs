@@ -8,6 +8,8 @@ fn answer(t: &mut Trial, request: Value, status: u16, body: Value) {
 
 fn play(t: &mut Trial, [mut open, watch]: [Value; 2], session: &str, panel: bool) {
     let n = open["n"].as_u64().unwrap();
+    let file = if open["choices"]["fileId"] == "7" { 7 } else { 8 };
+    let sound = open["choices"]["audioIndex"].as_i64().unwrap_or(0);
     let convert = open["convert"] == true;
     if panel {
         // Only the simulated display is missing from the page's launch.
@@ -20,10 +22,11 @@ fn play(t: &mut Trial, [mut open, watch]: [Value; 2], session: &str, panel: bool
         answer(t, caps, 200, json!({"installation_id":"i","features":[]}));
     }
     let ask = t.asked("/start");
-    assert_eq!(ask["body"]["file_id"], "8");
-    let mut reply = plan(session, 8, "/film");
+    assert_eq!(ask["body"]["file_id"], file.to_string());
+    let mut reply = plan(session, file, "/film");
     let p = &mut reply["playback_plan"];
     p["source"]["duration_seconds"] = 6000.into();
+    p["selected_tracks"]["audio"]["index"] = sound.into();
     if convert {
         p["delivery"] = "server_transcode_hls".into();
         p["stream"]["url"] = "/film.m3u8".into();
@@ -229,3 +232,87 @@ fn owner_sound_after_layer(seen: bool, paused: bool, base_picture: bool) {
 #[test] fn healthy_owner_base_paused() { owner_sound_after_layer(false, true, true) }
 #[test] fn healthy_owner_mid_playing() { owner_sound_after_layer(true, false, true) }
 #[test] fn healthy_owner_mid_paused() { owner_sound_after_layer(true, true, true) }
+
+mod sequences;
+
+#[test] fn bound_retry_while_saving_audio() { unsaved(false); }
+#[test] fn bound_retry_after_saving_audio_failed() { unsaved(true); }
+
+fn unsaved(failed: bool) {
+    for cause in ["sound", "layer", "conversion"] {
+        let mut page = crate::runtime::saving_page(watch(cause == "layer", false), json!(90),
+            json!({"fileId":"8","pinsVersion":true,"audioIndex":0}), Some(failed));
+        let mut t = Trial::new();
+        play(&mut t, page(&Value::Null), "before", true);
+        t.picture();
+        t.progress(47_123, State::Paused);
+        fail(&mut t, cause);
+        let retry = page(t.over());
+        assert_eq!(retry[0]["choices"]["audioIndex"], 0);
+        assert_eq!(retry[0]["choices"]["fileId"], "8");
+        assert_eq!(stop(&mut t, "before"), 47.123);
+        play(&mut t, retry, "after", true);
+        assert_eq!(t.order().start_ms, 47_123);
+        assert!(matches!(t.player.last(), Some(Command::Pause)));
+        assert_eq!(t.order().local_audio, cause == "sound");
+        assert_eq!(t.order().local_p81, cause == "layer");
+        t.tell(json!({"do":"stop"}));
+        assert_eq!(page(t.over()), [json!(47.123), json!(47.123)]);
+        assert_eq!(stop(&mut t, "after"), 47.123);
+    }
+}
+
+#[test]
+fn alternate_audio_relaunch_rebinds_original_once() {
+    for changed in ["none", "viewer", "item", "run", "original", "mix"] {
+        let mut detail = watch(true, true);
+        detail["versions"][1]["audio_tracks"][0]["index"] = 3.into();
+        let mut page = crate::runtime::bookmark_page(detail, json!(90), json!({}));
+        let mut t = Trial::new();
+        play(&mut t, page(&Value::Null), "fel", true);
+        t.picture();
+        t.progress(47_123, State::Paused);
+        fail(&mut t, "layer");
+        assert_eq!(stop(&mut t, "fel"), 47.123);
+        let ask = t.asked("/start");
+        let mut other = plan("other", 7, "/other");
+        other["playback_plan"]["selected_tracks"]["audio"]["index"] = 3.into();
+        answer(&mut t, ask, 200, other);
+        t.dress(1);
+        assert_eq!(t.order().selected_audio.as_deref(), Some("a3"));
+        t.picture();
+        t.progress(54_321, State::Paused);
+        t.event(Event::Failed { order_id:t.order().id.clone(), at_ms:0, why:Failure::Passthrough,
+            attempted_audio:Some("a3".into()), retry_at_ms:None, renewal_rejected:false, message:String::new() });
+        let mut launch = page(t.over());
+        assert_eq!(stop(&mut t, "other"), 54.321);
+        assert_eq!(launch[0]["localAudio"], "7");
+        match changed {
+            "viewer" => launch[0]["user"] = "elsewhere".into(),
+            "item" => launch[0]["item"] = "different".into(),
+            "run" => launch[0]["copyFrom"] = 99.into(),
+            "original" => launch[1]["watch"]["versions"][0]["file_id"] = "9".into(),
+            "mix" => launch[1]["watch"]["versions"][0]["audio_tracks"][0]["language"] = "de".into(),
+            _ => {}
+        }
+        play(&mut t, launch, "sound", true);
+        assert!(t.order().local_audio && !t.order().local_p81);
+        assert_eq!(t.order().selected_audio.as_deref(), Some("a3"));
+        fail(&mut t, "decoder");
+        if changed != "none" {
+            assert!(t.over().get("offerP81").is_none());
+            continue
+        }
+        assert_eq!(t.over()["offerP81"], "8");
+        let retry = page(t.over());
+        assert_eq!(stop(&mut t, "sound"), 54.321);
+        play(&mut t, retry, "base", true);
+        assert!(t.order().local_p81 && t.order().local_audio);
+        assert_eq!(t.order().selected_audio.as_deref(), Some("a0"));
+        assert_eq!(t.order().start_ms, 54_321);
+        assert!(matches!(t.player.last(), Some(Command::Pause)));
+        fail(&mut t, "decoder");
+        assert!(t.over().get("offerP81").is_none());
+        assert_eq!(stop(&mut t, "base"), 54.321);
+    }
+}

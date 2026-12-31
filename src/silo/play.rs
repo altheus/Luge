@@ -150,6 +150,28 @@ pub(super) struct RetryCaption {
     track: Box<order::CaptionKey>,
 }
 
+// Keep only the identity of the failed original across an alternate
+// copy's sound relaunch. The new Watch supplies the actual file and mix.
+pub(super) struct RetryCopy {
+    who: Who,
+    user: String,
+    item: String,
+    alternate: String,
+    original: String,
+    mix: Value,
+}
+
+impl RetryCopy {
+    fn resume(self, who: &Who, open: &Value) -> Option<String> {
+        (!who.temporary && who.n == self.who.n.checked_add(1)?
+            && open["copyFrom"].as_u64() == Some(self.who.n)
+            && who.server == self.who.server && who.profile == self.who.profile
+            && id(&open["user"]) == self.user && id(&open["item"]) == self.item
+            && open["localAudio"] == self.alternate && open["audioMix"] == self.mix
+            && open.get("localP81").is_none()).then_some(self.original)
+    }
+}
+
 impl RetryCaption {
     fn resume(self, who: &Who, open: &Value) -> Option<Pick> {
         if who.temporary || who.n == self.who.n || who.server != self.who.server
@@ -224,6 +246,7 @@ pub struct Play {
     pub(super) local_retry_order: Option<String>,
     // Only the automatic sibling of a failed full layer has this fallback.
     base_after_copy: Option<Box<Was>>,
+    retry_original: Option<String>,
     // Keep the saved position across a resume or an interrupted seek.
     // The replacement order takes ownership when it shows a picture.
     unplayed_resume: Option<f64>,
@@ -289,7 +312,7 @@ impl Films {
     pub fn tell(&mut self, now: u64, message: &Value, kept: Kept) -> Value {
         self.desk.kept = kept.settings;
         let mut said = Value::Null;
-        if message["do"] == "viewer" { self.desk.retry_caption = None; }
+        if message["do"] == "viewer" { self.desk.retry_caption = None; self.desk.retry_copy = None; }
         if message["do"] == "viewer" || text(&message["do"]).starts_with("device") {
             said = self.devices.tell(now, message, &mut self.play, &mut self.desk);
         }
@@ -352,7 +375,9 @@ impl Films {
         let seed = open.as_object_mut().and_then(|o| o.remove("upperPrefs"));
         let upper = seed.as_ref().filter(|_| retain_upper).map(crate::upper::Preferences::from_seed).unwrap_or_default();
         let mut play = Play {
-            upper, retain_upper, stereo_only: false, base_after_copy: None,
+            upper, retain_upper, base_after_copy: None,
+            retry_original: desk.retry_copy.take().and_then(|c| c.resume(&who, &open)),
+            stereo_only: message["localAudio"].is_string() && message["stereoOnly"] == true,
             who, way: Way { server: text(&message["server"]).into(), ..Way::default() }, open, watch: Value::Null, file: Value::Null, active: None, control: Control::default(), preview: preview::Preview::default(), order_id: name(), order: None, ordered_file: String::new(), ordered_captions: Vec::new(), paired: None, dress: Value::Null, extras: json!({}),
             started: false, local_retry_order: None, unplayed_resume: None, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
             reported: now, reporting: None, report_again: false, node: String::new(), node_renewed: None, failed_meanwhile: None, renewed: None, restarted: None, recovery: None, sign_in: false, over: false,
@@ -547,21 +572,17 @@ impl Play {
         }
     }
 
-    fn audio_retry_used(&self) -> bool {
-        // A mid-film layer failure spends the picture retry only.
-        self.open.get("localAudio").is_some() || self.open["recoveryUsed"] == true
-            && !(self.open.get("localP81").is_some() && self.order.as_ref().is_some_and(|o| o.local_p81))
-    }
-
     fn retry_in_place(&mut self, desk: &mut Desk, now: u64, route: LocalRetry) -> bool {
         let exhausted = match route {
             LocalRetry::Stereo(_) => self.stereo_only,
-            LocalRetry::Decode(_) => self.audio_retry_used(),
+            LocalRetry::Decode(_) => self.open.get("localAudio").is_some(),
             LocalRetry::BaseLayer => self.open["recoveryUsed"] == true,
         };
         if exhausted || !self.mounted_original() { return false }
+        if matches!(route, LocalRetry::BaseLayer) && self.started && !self.local_only() {
+            self.open["recoveryUsed"] = true.into();
+        }
         self.bind_local(route);
-        if self.started && !self.local_only() { self.open["recoveryUsed"] = true.into(); }
         // send_order keeps the same server session and uses a fresh player
         // ID, so late progress or Back from the failed order cannot commit.
         self.send_order(desk, now);
@@ -647,6 +668,14 @@ impl Play {
             if self.open["audioMix"].is_null() || self.open["audioMix"] != p7::mix(&file, choices["audioIndex"].as_i64()) {
                 return self.leave(desk, now, Some(super::phone::NO_MIX))
             }
+            self.base_after_copy = self.retry_original.take().and_then(|original| {
+                let cut = pick::editions(watch).into_iter().find(|c| c.files.contains(&&file))?;
+                let source = cut.files.into_iter().find(|f| id(&f["file_id"]) == original)?;
+                if !p7::known(source, &Value::Null) || !p7::plausible(source)
+                    || Parts::of(watch, source).is_some() { return None }
+                let at = pick::exact_sound(&file, source, choices["audioIndex"].as_i64()?)?;
+                Some(Box::new(Was { file:source.clone(), sound:Some(at), automatic:true }))
+            });
         }
         if self.open.get("localP81").is_some() && (self.needs_same_session() || Parts::of(watch, &file).is_some() || self.converting() || !self.pinned()
             || self.open["localP81"].as_str() != Some(id(&file["file_id"]).as_str())) {
@@ -1775,6 +1804,14 @@ impl Play {
             if let Some(was) = self.base_after_copy.take() {
                 return self.base_after_sibling(desk, now, *was)
             }
+            // The player can reject a full-layer Load before the parser
+            // reports a reason. Keep the mix and try the picture routes first.
+            // Before picture, a separate delivery node may be the cause.
+            // Let the existing origin retry below rule it out once.
+            let check_origin = why == Failure::Media && !self.started && self.node_attempt().is_some();
+            if !check_origin && self.p7() && self.open.get("localP81").is_none() {
+                return self.p7_failed(desk, now, true)
+            }
         }
         let local = self.local_only();
         // Decoder failures have no attempted track ID. A failed layer has
@@ -1808,7 +1845,7 @@ impl Play {
                 && self.order.as_ref().is_some_and(|o| o.local_audio);
             if file.is_empty() || self.ordered_file != file || self.order.is_none() || self.busy()
                 || mix.is_null() || self.converting() || self.stereo_only
-                || !encoder && self.audio_retry_used() {
+                || !encoder && self.open.get("localAudio").is_some() {
                 return self.leave(desk, now, Some("Audio passthrough unavailable. Check eARC access or turn off forced passthrough."))
             }
             if encoder {
@@ -1819,9 +1856,15 @@ impl Play {
                 if sound.is_some_and(|at| self.retry_in_place(desk, now, LocalRetry::Decode(at))) { return }
                 return self.leave(desk, now, Some("Audio passthrough unavailable. Check eARC access or turn off forced passthrough."))
             }
+            if let Some(was) = self.base_after_copy.take() {
+                desk.retry_copy = Some(RetryCopy {
+                    who:self.who.clone(), user:id(&self.open["user"]), item:id(&self.open["item"]),
+                    alternate:file.clone(), original:id(&was.file["file_id"]), mix:mix.clone(),
+                });
+            }
             let at = self.seconds(now);
             let mut offer = json!({"is":"over","n":self.who.n,"how":"back","at":at,
-                "recoveryUsed":self.started, "offerLocalAudio":file,"sound":sound,"audioMix":mix,
+                "recoveryUsed":self.open["recoveryUsed"], "offerLocalAudio":file,"sound":sound,"audioMix":mix,
                 "localP81":self.open.get("localP81").is_some()});
             self.retry_state(desk, &mut offer);
             self.finish(desk, now, Player::Stops);
@@ -1832,7 +1875,7 @@ impl Play {
         // Never replan it into an automatic conversion or an unarmed retry.
         if self.p7() && (p7::failed() || matches!(why, Failure::Media | Failure::Decoder | Failure::Player)
             && (self.open.get("localP81").is_some() || !p7::kept())) {
-            return self.p7_failed(desk, now)
+            return self.p7_failed(desk, now, false)
         }
         if !self.started && why == Failure::Network && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::NodeLost)) {
             self.failed_meanwhile = Some((self.order_id.clone(), why));
@@ -1989,7 +2032,7 @@ impl Play {
 
     fn offer(&mut self, desk: &mut Desk, now: u64, before_start: bool) {
         if self.open["recoveryUsed"] == true { return self.cannot(desk, now) }
-        if self.p7() { return self.p7_failed(desk, now) }
+        if self.p7() { return self.p7_failed(desk, now, false) }
         if self.converting() || !transcode::allowed(&self.file, &desk.kept) || Parts::of(&self.watch, &self.file).is_some() {
             return self.cannot(desk, now)
         }

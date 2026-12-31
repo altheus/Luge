@@ -57,4 +57,4 @@ mod tests {
 }
 
 #[cfg(test)]
-pub(crate) use play::{recovery_launch, bookmark_page};
+pub(crate) use play::{recovery_launch, bookmark_page, borrowed_launch, saving_page};

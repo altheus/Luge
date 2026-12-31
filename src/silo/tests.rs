@@ -292,9 +292,11 @@ fn check_node_replacement(after_picture: bool) {
         t.answer(&again, 200, accepted("/f"));
         t.dress(1);
         check(t.order());
-        // A terminal TV pipeline failure comes through the bridge as Decoder.
-        // No third order, no further start or replan, no converted replacement.
-        t.fails(Failure::Decoder);
+        // Once the origin also fails, offer its base to the page without
+        // another node attempt, a sound change or a server conversion.
+        t.fails(if after_picture { Failure::Decoder } else { Failure::Media });
+        assert_eq!(t.over()["offerP81"], "416");
+        assert_eq!(t.over()["sound"], n);
         assert_eq!(t.orders(), 2);
         assert!(t.quiet("/replan") && t.quiet("/start") && t.player.contains(&Command::Stop));
         assert_eq!(t.over()["how"], "back");

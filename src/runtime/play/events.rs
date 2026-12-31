@@ -192,15 +192,23 @@ impl Play {
             // reports any quality loss on the replacement route.
             let retry_bookmark = message["retryBookmark"].as_f64().filter(|at| *at >= 0.0);
             let retry_paused = message["retryPaused"] == true;
+            // Only this active run can offer an automatic retry. Its pinned
+            // mix is checked against the new Watch by the player.
+            let bound_retry = message["sound"].as_i64().is_some_and(|at| at >= 0)
+                && (if local.is_some() { &message["p81Mix"] } else if audio.is_some() { &message["audioMix"] }
+                    else { &message["conversionMix"] }).as_array().is_some_and(|mix| !mix.is_empty());
             if local.or(audio).is_some() {
                 if viewer != self.ui.viewer() || self.ui.client().check(&who).is_err() { return }
-                self.open(who, item, start, choices, Launch { recovery_used: message["recoveryUsed"] == true, retry_bookmark, retry_paused, local_p81, local_audio, retry_caption: caption, shuffle, ..Launch::default() });
+                self.open(who, item, start, choices, Launch {
+                    bound_retry, copy_from: audio.map(|_| n), recovery_used: message["recoveryUsed"] == true, stereo_only: message["stereoOnly"] == true,
+                    retry_bookmark, retry_paused, local_p81, local_audio, retry_caption: caption, shuffle, ..Launch::default()
+                });
                 return
             }
             if message["autoConvert"] == true {
                 if self.count.get() != n || self.active.get().is_some() || viewer != self.ui.viewer()
                     || self.ui.client().check(&who).is_err() { return }
-                self.open(who, item, start, choices, Launch { recovery_used: true, retry_bookmark, retry_paused, convert: true, conversion_mix, retry_caption: caption, shuffle, ..Launch::default() });
+                self.open(who, item, start, choices, Launch { bound_retry, recovery_used: true, retry_bookmark, retry_paused, convert: true, conversion_mix, retry_caption: caption, shuffle, ..Launch::default() });
                 return
             }
             let (title, body, accept) = (

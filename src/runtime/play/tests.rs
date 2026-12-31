@@ -878,8 +878,13 @@ fn automatic_conversion_opens_once_and_cannot_replay_a_stale_event() {
 }
 
 /// Exercise the same launch, track preference and transport paths as the page.
-pub(crate) fn recovery_launch(room: bool, paused: bool, detail: Value) -> [Value; 3] {
+pub(crate) fn recovery_launch(room: bool, paused: bool, guest: bool, detail: Value) -> [Value; 3] {
     let (mut f, play, host, who) = setup();
+    let who = if guest {
+        let mut fields = viewer();
+        fields["profileId"] = "guest".into();
+        f.client.loan(crate::runtime::client::fixture::as_loan(fields), Rc::new(|| {})).unwrap()
+    } else { who };
     let choices = json!({"fileId":detail["versions"][0]["file_id"],"pinsVersion":true,"audioIndex":1});
     if room {
         let n = play.room_start(who, movie(), choices, detail, 4, 23.5).unwrap();
@@ -893,6 +898,10 @@ pub(crate) fn recovery_launch(room: bool, paused: bool, detail: Value) -> [Value
 }
 
 pub(crate) fn bookmark_page(detail: Value, start: Value, choices: Value) -> impl FnMut(&Value) -> [Value; 2] {
+    saving_page(detail, start, choices, None)
+}
+
+pub(crate) fn saving_page(detail: Value, start: Value, choices: Value, failed: Option<bool>) -> impl FnMut(&Value) -> [Value; 2] {
     let (mut f, play, host, who) = setup();
     let mut item = movie();
     item["RunTimeTicks"] = json!(60_000_000_000u64);
@@ -903,9 +912,36 @@ pub(crate) fn bookmark_page(detail: Value, start: Value, choices: Value) -> impl
     let id = operation(&queued(&mut f), "watch");
     f.reply(id, json!({"ok":detail}));
     let read = host.details.film("m").unwrap().watch.unwrap();
-    play.start_ready(who, item, start, choices, read);
+    play.start_ready(who.clone(), item, start, choices, read);
+    let mut saving = None;
     move |event| {
+        if let Some(failed) = failed.filter(|_| !event.is_null() && saving.is_none()) {
+            play.event(&json!({"is":"sound","n":1,"index":0,"ordinal":0,"track":detail["versions"][0]["audio_tracks"][0]}));
+            let id = operation(&queued(&mut f), "seriesAudio");
+            if failed { f.reply(id, json!({"error":{"status":503}})); }
+            saving = Some(if failed { "Not saved" } else { "Saving…" });
+            assert_eq!(play.ui.watches().audio_label(&who, "m"), saving);
+            let run = play.on().unwrap();
+            let choice = json!({"fileId":"8","audioIndex":0,"pinsVersion":true});
+            play.start(who.clone(), movie(), json!(0), choice.clone());
+            play.open(run.who.clone(), movie(), json!(0), json!({}), Launch { goes_on:true, played:1, ..Launch::default() });
+            play.start_remote(who.clone(), movie(), json!(0), choice, json!({"attempt":"move"}));
+            assert_eq!(host.all("open").len(), 1);
+        }
         if !event.is_null() { play.event(event); }
+        if saving.is_some() {
+            assert_eq!(host.all("open").len(), 2, "bound retry blocked");
+            for (_, work) in queued(&mut f) {
+                match work {
+                    Work::Silo { command, .. } => assert!(!matches!(text(&command["op"]),
+                        "seriesAudio" | "clearSeriesAudio" | "watch"), "{command}"),
+                    Work::Fetch { url, .. } => assert!(!url.contains("/audio-prefs/")),
+                    _ => {}
+                }
+            }
+            assert_eq!(play.ui.watches().audio_label(&who, "m"), saving);
+            assert_ne!(host.last("watch")["audioUnavailable"], true);
+        }
         assert!(!queued(&mut f).iter().any(|(_, work)| matches!(work,
             Work::Silo { command, .. } if command["op"] == "watch")), "expected a cached Watch");
         if play.playing().is_some() {
@@ -942,4 +978,22 @@ fn bookmark_stall_accepted_conversion_is_scoped_to_the_originating_run() {
         if stale { assert!(next.get("retryBookmark").is_none()); }
         else { assert_eq!(next["retryBookmark"], 90.5); }
     }
+}
+
+pub(crate) fn borrowed_launch(guest: bool, detail: Value) -> [Value; 2] {
+    let (mut f, play, host, who) = setup();
+    let choices = json!({"fileId":"8","pinsVersion":true,"audioIndex":0});
+    if guest {
+        let mut fields = viewer();
+        fields["profileId"] = "guest".into();
+        let loan = f.client.loan(crate::runtime::client::fixture::as_loan(fields), Rc::new(|| {})).unwrap();
+        play.start_ready(loan, movie(), json!(90), choices, detail);
+    } else {
+        play.start_remote(who, movie(), json!(83), choices,
+            json!({"attempt":"11111111-2222-4333-8444-555555555555"}));
+        let id = operation(&queued(&mut f), "watch");
+        f.reply(id, json!({"ok":detail}));
+    }
+    f.tasks.drain();
+    [host.last("open"), host.last("watch")]
 }

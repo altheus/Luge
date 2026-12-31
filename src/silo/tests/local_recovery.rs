@@ -2,6 +2,10 @@ use super::*;
 use super::super::play::p7::TEST_FAILED;
 
 fn launch(room: bool, paused: bool, layer: bool) -> Trial {
+    launch_with_copy(room, paused, layer, false, false)
+}
+
+pub(super) fn launch_with_copy(room: bool, paused: bool, layer: bool, sibling: bool, guest: bool) -> Trial {
     let mut film = file(8, "2160p");
     film["container"] = "mkv".into();
     film["library_id"] = 1.into();
@@ -12,7 +16,7 @@ fn launch(room: bool, paused: bool, layer: bool) -> Trial {
     if layer {
         film["video_tracks"] = json!([{"dv_profile":7,"dv_bl_compat_id":6,"dv_el_present":true}]);
     }
-    let versions = if room { vec![film] } else {
+    let mut versions = if room { vec![film] } else {
         film["presentation_kind"] = "multipart_movie".into();
         film["presentation_group_key"] = "cut".into();
         film["presentation_part_total"] = 2.into();
@@ -22,7 +26,13 @@ fn launch(room: bool, paused: bool, layer: bool) -> Trial {
         first["file_id"] = "7".into();
         vec![first, film]
     };
-    let [open, watch, transport] = crate::runtime::recovery_launch(room, paused,
+    if sibling {
+        let mut other = versions.last().unwrap().clone();
+        other["file_id"] = "9".into();
+        other["video_tracks"] = json!([{"dv_profile":8,"dv_bl_compat_id":1}]);
+        versions.push(other);
+    }
+    let [open, watch, transport] = crate::runtime::recovery_launch(room, paused, guest,
         json!({"content_id":"m","versions":versions}));
     let mut t = Trial::new();
     let answer = |t: &mut Trial, request: Value, body: Value| {

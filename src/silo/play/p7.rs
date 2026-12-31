@@ -187,15 +187,15 @@ impl Play {
         let recovery_used = self.started || self.open["recoveryUsed"] == true;
         let mut offer = json!({"is":"over","n":self.who.n,"how":"back","at":at,
             "recoveryUsed":recovery_used, "offerP81":id(&self.file["file_id"]), "sound":sound,"p81Mix":mix,
-            "localAudio":self.open.get("localAudio").is_some()});
+            "localAudio":self.open.get("localAudio").is_some(), "stereoOnly":self.stereo_only});
         self.retry_state(desk, &mut offer);
         self.finish(desk, now, Player::Stops);
         desk.page(offer);
     }
 
-    pub(super) fn p7_failed(&mut self, desk: &mut Desk, now: u64) {
+    pub(super) fn p7_failed(&mut self, desk: &mut Desk, now: u64, player_failed: bool) {
         // The parser can refuse after the first picture was reported.
-        if self.open["recoveryUsed"] != true && (failed() || !kept()) && self.open.get("localP81").is_none()
+        if self.open["recoveryUsed"] != true && (player_failed || failed() || !kept()) && self.open.get("localP81").is_none()
             && self.local_allowed(desk)
             && self.active.as_ref().is_some_and(|a| compatible(&self.file, &a.plan)) {
             if self.local_only() || self.needs_same_session() {

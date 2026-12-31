@@ -69,7 +69,10 @@ impl Run {
 
 #[derive(Default)]
 struct Launch {
+    bound_retry: bool,
+    copy_from: Option<u64>,
     recovery_used: bool,
+    stereo_only: bool,
     retry_paused: bool,
     retry_bookmark: Option<f64>,
     shuffle: Option<super::details::shuffle::Shuffle>,
@@ -150,7 +153,7 @@ impl Play {
         let Ok(cards) = self.ui.cards(&who) else { return };
         let Ok(heads) = self.host.account_headers(&who) else { return };
         // Direct starts, Next and remote launches can bypass the title page.
-        if self.ui.watches().audio_blocked(&self.ui, &who, &item) { return }
+        if !launch.bound_retry && self.ui.watches().audio_blocked(&self.ui, &who, &item) { return }
         let display = cards.borrow().for_display(&item);
         let Some(mut title) = self.title(&who, &item, &Value::Null) else { return };
         title["backdrop"] = match order_picture(&display, &Value::Null) {
@@ -223,6 +226,8 @@ impl Play {
         if let Some((file, mix, caption)) = launch.local_audio {
             message["localAudio"] = file.into();
             message["audioMix"] = mix;
+            if let Some(n) = launch.copy_from { message["copyFrom"] = n.into(); }
+            if launch.stereo_only { message["stereoOnly"] = true.into(); }
             if let Some(from) = caption { message["captionFrom"] = from.into(); }
         }
         if launch.recovery_used { message["recoveryUsed"] = true.into(); }
@@ -238,7 +243,7 @@ impl Play {
             if let Some(mix) = launch.conversion_mix { message["conversionMix"] = mix; }
         }
         if !start.is_null() { message["start"] = if explicit { start["seek"].clone() } else { start }; }
-        let local_audio = (launch.remote.is_none() || run.room.is_some()) && !launch.convert;
+        let local_audio = !launch.bound_retry && (launch.remote.is_none() || run.room.is_some()) && !launch.convert;
         if let Some(remote) = launch.remote { message["remote"] = remote; }
         for (key, value) in [("series_id", run.item.get("SeriesId")), ("profile", fields.get("profileId")),
             ("sleep", run.choices.get("sleep")), ("wash", display.get("BackdropThumbhash"))] {
@@ -260,6 +265,7 @@ impl Play {
         self.during(&run, async move {
             let watch = if !play.current(&mine) { None }
                 else if let Some(ready) = launch.watch { Some(ready) }
+                else if launch.bound_retry { playback::retry_watch(&play.ui, &mine.who, &mine.item).await.ok() }
                 else { playback::get_watch_detail(&play.ui, &mine.who, &mine.item, false).await.ok() };
             let watch = watch.filter(|_| play.current(&mine)).map(Rc::new);
             mine.watch.finish(watch.clone());
@@ -331,6 +337,6 @@ impl Play {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{recovery_launch, bookmark_page};
+pub(crate) use tests::{recovery_launch, bookmark_page, borrowed_launch, saving_page};
 #[cfg(test)]
 pub(super) use tests::room_fixture;

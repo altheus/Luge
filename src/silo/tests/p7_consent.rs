@@ -322,7 +322,7 @@ fn p7load_an_approved_conversion_survives_same_file_renewal_but_never_a_new_play
 }
 
 #[test]
-fn a_recovered_play_cannot_start_another_local_recovery() {
+fn a_spent_picture_retry_only_blocks_another_picture_retry() {
     for why in [Failure::Passthrough, Failure::Decoder] {
         let (mut t, ask) = start(json!({"recoveryUsed":true}), 6);
         t.answer(&ask, 200, plan("recovered", 8, "/film"));
@@ -332,7 +332,12 @@ fn a_recovered_play_cannot_start_another_local_recovery() {
         t.fails(why);
         TEST_PARSER.with(|p| p.set(true));
         assert!(t.over().get("offerP81").is_none());
-        assert!(t.over().get("offerLocalAudio").is_none());
+        if why == Failure::Passthrough {
+            assert_eq!(t.over()["offerLocalAudio"], "8");
+            assert_eq!(t.over()["recoveryUsed"], true);
+        } else {
+            assert!(t.over().get("offerLocalAudio").is_none());
+        }
         assert!(t.quiet("/start"));
     }
 }
