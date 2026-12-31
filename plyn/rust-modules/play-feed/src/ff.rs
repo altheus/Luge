@@ -1706,6 +1706,7 @@ mod curl_cut_reopen_tests {
 
     struct CuttingCurl {
         body: Vec<u8>,
+        replace_on_read: bool,
         pos: usize,
         cut_at: Option<usize>,
         seeks: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
@@ -1717,6 +1718,7 @@ mod curl_cut_reopen_tests {
             (
                 Self {
                     body: body.to_vec(),
+                    replace_on_read: false,
                     pos: 0,
                     cut_at: Some(cut_at),
                     seeks: seeks.clone(),
@@ -1765,6 +1767,9 @@ mod curl_cut_reopen_tests {
             _: Option<std::time::Instant>,
             _: &mut dyn plx_base::checkpoint::Checkpoint,
         ) -> std::os::raw::c_int {
+            if std::mem::take(&mut self.replace_on_read) {
+                crate::shared::FEED_SHARED.seek_to_ns.store(0, std::sync::atomic::Ordering::Release);
+            }
             self.copy_next(dst)
         }
         fn seek(&mut self, to: i64) -> bool {
@@ -1885,6 +1890,32 @@ mod curl_cut_reopen_tests {
             crate::aq::aq_destroy(&mut *aq);
         }
         assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn replacement_during_read_keeps_the_wire_and_avio_offsets_together() {
+        use std::sync::atomic::Ordering;
+        let _serial = plx_base::testlock::serial();
+        let pending = &crate::shared::FEED_SHARED.seek_to_ns;
+        let saved = pending.swap(-1, Ordering::AcqRel);
+        let mut aq = crate::aq::aq_new(1 << 16);
+        let (mut curl, _) = CuttingCurl::new(b"ABCDEFGH", 8);
+        curl.replace_on_read = true;
+        let mut state = make_avio(super::Src::Curl(Box::new(curl)), 8, 0, &mut *aq);
+        let mut limit = super::remux::Limit::new(0);
+        limit.transport = true;
+        state.seek_limit = Some(limit);
+        let opaque = std::ptr::addr_of_mut!(state).cast();
+        let mut bytes = [0; 8];
+        let first = super::read_cb(opaque, bytes.as_mut_ptr(), 4);
+        let stopped = super::read_cb(opaque, bytes[4..].as_mut_ptr(), 4);
+        let replacement = pending.swap(saved, Ordering::AcqRel);
+        assert_eq!((first, stopped, replacement), (4, super::AVERROR_EOF, 0));
+        assert_eq!((state.off, state.body_bytes), (4, 4));
+        state.seek_limit = None;
+        assert_eq!(super::read_cb(opaque, bytes[4..].as_mut_ptr(), 4), 4);
+        assert_eq!(&bytes, b"ABCDEFGH");
+        crate::aq::aq_destroy(&mut *aq);
     }
 
     #[test]
@@ -2084,10 +2115,13 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 ),
                 Src::Idle => return AVERROR_EOF,
             };
-            if s.seek_limit.as_ref().is_some_and(|budget| budget.transport && remux::replaced()) {
+            // The reader has already consumed a positive result. Deliver it
+            // and advance both cursors even if a replacement or deadline
+            // raced the read. Limit::room stops the next callback.
+            if r <= 0 && s.seek_limit.as_ref().is_some_and(|budget| budget.transport && remux::replaced()) {
                 return AVERROR_EOF;
             }
-            if s.seek_limit.as_ref().is_some_and(|budget| std::time::Instant::now() >= budget.until) {
+            if r <= 0 && s.seek_limit.as_ref().is_some_and(|budget| std::time::Instant::now() >= budget.until) {
                 // A deadline while waiting on transport is not a malformed
                 // cue. Leave an interrupted connection eligible for renewal.
                 if r < 0 && !crate::aq::aq_is_aborted(s.aq) {

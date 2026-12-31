@@ -668,7 +668,11 @@ pub(super) unsafe fn land(
         cs.set_seeking(true)
     }
     let rv = if format_is(fmt, b"mpegts") {
-        transport(io, fmt, pkt, vi, ts, start)
+        let walk = &crate::shared::FEED_SHARED.transport_walk;
+        walk.store(true, Ordering::Release);
+        let result = transport(io, fmt, pkt, vi, ts, start);
+        walk.store(false, Ordering::Release);
+        result
     } else {
         locate(io, fmt, pkt, vi, ts, start)
     };
