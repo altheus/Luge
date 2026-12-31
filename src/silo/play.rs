@@ -1364,7 +1364,9 @@ impl Play {
             r.show(desk, r.state);
         }
         self.started = false;
-        if self.state == State::Paused { self.pause_request.get_or_insert(true); }
+        // Buffering says nothing about Pause. Carry the last confirmed state
+        // unless the viewer has explicitly changed it for the replacement.
+        if self.sampled_pause() { self.pause_request.get_or_insert(true); }
         let mut next = self.project(desk, now, Target {
             id: &self.order_id, active, dress: &self.dress, at_ms: self.at_ms,
             subtitle: self.subtitle, saved: false,
