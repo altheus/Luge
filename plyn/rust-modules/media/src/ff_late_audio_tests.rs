@@ -40,7 +40,7 @@
 //! route direct-plays by the part's file NAME, so an MPEG-TS called `.mp4` reaches the demuxer with
 //! start codes in every packet and no avcC record. The same harness pins that its H.264 arrives as
 //! whole access units (SPS, PPS and the IDR slice, not a five-byte delimiter), that a capture cut
-//! mid-GOP starts on its first keyframe, and that HEVC in a transport stream is refused.
+//! mid-GOP starts on its first keyframe, and that HEVC needs complete random-access setup.
 //!
 //! **The fixture.** H.264 from a noise source at 12 Mbit/s: noise is how ~13 MB of video is made
 //! to precede the first audio packet in a few seconds of encoding (the real film got there with
@@ -1415,15 +1415,69 @@ fn check_alac_block(offset_s: i64) {
     }
 }
 
-/// An HEVC elementary stream in a transport stream has start codes too, and this demuxer has no
-/// in-place framing for it (the DV and HDR10+ rewrites walk NALs by length). It must be REFUSED, as
-/// a codec with no framing is, not fed as the five-byte units the length walk made of it: a failed
-/// open recovers (Auto Original falls back to HLS) where a misframed one is a spinner nobody can leave.
+/// Compare each NAL payload of the first picture with the muxed source. The
+/// player normalizes start-code lengths, so a raw byte count is insufficient.
 #[test]
 #[ignore = "needs the host build of the bundled FFmpeg and the ffmpeg CLI - see the module doc"]
-fn an_annexb_hevc_transport_stream_is_refused_not_misframed() {
+fn an_annexb_hevc_transport_stream_reaches_the_video_lane_whole() {
     let _g = plx_base::testlock::serial();
-    let Some(mut p) = prepare_with_audio("ts-hevc", "aac", generate_hevc_ts) else {
+    let mut reference = Vec::new();
+    let Some(mut p) = prepare_with_audio("ts-hevc", "aac", |dir| {
+        let file = generate_hevc_ts(dir);
+        let raw = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-i"]).arg(&file)
+            .args(["-map", "0:v:0", "-frames:v", "1", "-c:v", "copy", "-f", "hevc", "-"])
+            .output().expect("extract the first HEVC picture");
+        assert!(raw.status.success() && raw.stdout.len() > 1024);
+        reference = raw.stdout;
+        file
+    }) else {
+        return;
+    };
+    fn nals(data: &[u8]) -> Vec<&[u8]> {
+        let mut units = Vec::new();
+        let mut from = 0;
+        while let Some((at, prefix)) = annexb_start(data, from) {
+            from = at + prefix;
+            let end = annexb_start(data, from).map_or(data.len(), |(i, _)| i);
+            assert!(end >= from + 3);
+            units.push(&data[from..end]);
+        }
+        units
+    }
+    let (pts, key, au) = first_video_au_bytes(&mut p.run, FIRST_AUDIO_DEADLINE).expect("no opening HEVC picture");
+    let (audio_pts, audio) = first_audio_au_bytes(&mut p.run, FIRST_AUDIO_DEADLINE).expect("no AAC alongside HEVC");
+    assert!((0..1_000_000_000).contains(&pts) && pts.abs_diff(audio_pts) < 1_000_000_000);
+    assert!(packet_has_adts(&audio) && !packet_has_adts(&audio[7..]));
+    assert_eq!(key, 1);
+    assert!(au.starts_with(&[0, 0, 0, 1]));
+    let actual = nals(&au);
+    let kinds: Vec<_> = actual.iter().map(|n| (n[0] >> 1) & 63).collect();
+    assert!(kinds.starts_with(&[35, 32, 33, 34]) && kinds.iter().any(|k| matches!(k, 19 | 20)), "{kinds:?}");
+    assert!(actual == nals(&reference), "the opening HEVC picture changed in transit: {kinds:?}");
+    assert!(!FEED_SHARED.demux_failed.load(Ordering::Acquire));
+}
+
+/// Keep the same transport, sound and picture packets, but change the VPS
+/// units to filler. No incomplete random access unit can reach the decoder.
+#[test]
+#[ignore = "needs the host build of the bundled FFmpeg and the ffmpeg CLI - see the module doc"]
+fn an_annexb_hevc_transport_stream_without_its_vps_is_refused_before_video() {
+    let _g = plx_base::testlock::serial();
+    let Some(mut p) = prepare_with_audio("ts-hevc-incomplete", "aac", |dir| {
+        let file = generate_hevc_ts(dir);
+        let mut bytes = std::fs::read(&file).unwrap();
+        let mut changed = 0;
+        for i in 0..=bytes.len() - 5 {
+            if bytes[i..i+5] == [0, 0, 1, 32 << 1, 1] {
+                bytes[i+3] = 38 << 1;
+                changed += 1;
+            }
+        }
+        assert!(changed > 0, "missing VPS in the control");
+        std::fs::write(&file, bytes).unwrap();
+        file
+    }) else {
         return;
     };
     let until = Instant::now() + FIRST_AUDIO_DEADLINE;
@@ -1432,9 +1486,8 @@ fn an_annexb_hevc_transport_stream_is_refused_not_misframed() {
     }
     assert!(
         FEED_SHARED.demux_failed.load(Ordering::Acquire),
-        "the open must fail ({} bytes of video queued: {:02x?})",
-        plx_play_feed::aq::aq_bytes(&mut *p.run.video),
-        first_video_au_bytes(&mut p.run, Duration::from_millis(50)).map(|(_, _, au)| au)
+        "the open must fail ({} bytes of video queued)",
+        plx_play_feed::aq::aq_bytes(&mut *p.run.video)
     );
     assert_eq!(plx_play_feed::aq::aq_bytes(&mut *p.run.video), 0, "no misframed unit reaches the video lane");
 }
