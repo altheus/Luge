@@ -376,6 +376,10 @@ pub(super) fn candidate_codec(track: &Value) -> bool {
 struct MainAudio { ids: Vec<i64>, choose: bool }
 
 fn main_audio(file: &Value, original: bool, confirmed: Option<i64>) -> Option<MainAudio> {
+    ranked_audio(file, original, confirmed, None)
+}
+
+fn ranked_audio(file: &Value, original: bool, confirmed: Option<i64>, language_hint: Option<&Value>) -> Option<MainAudio> {
     let tracks = list(&file["audio_tracks"]);
     if tracks.is_empty() { return None }
     let effective = confirmed.or_else(|| num(&file["effective_audio_track_index"])
@@ -383,7 +387,7 @@ fn main_audio(file: &Value, original: bool, confirmed: Option<i64>) -> Option<Ma
         .and_then(|n| audio_row(file, n)).map(|(i, _)| i);
     let default = tracks.iter().position(|t| yes(&t["default"]));
     let anchor = effective.or(default).unwrap_or(0);
-    let lang = &file["effective_audio_language"];
+    let lang = language_hint.unwrap_or(&file["effective_audio_language"]);
     let wanted = if language(lang).is_some() { lang } else { &tracks[anchor]["language"] };
     let base = language(wanted);
     // A wholly untagged inventory has no language boundary to cross. A
@@ -589,6 +593,24 @@ pub(crate) fn needs_audio_preference(file: &Value) -> bool {
     let mut languages = std::collections::HashSet::new();
     rows.iter().any(|t| !main_mix(t) || !languages.insert(spoken(t))
         || spoken(t).is_none() && rows.len() > 1 && !file["effective_audio_track_index"].is_null())
+}
+
+// Never reuse an ordinal across copies. A language is a hint for the
+// normal main-track ranking, including its role and duplicate-ID guards.
+pub(crate) fn fallback_sound<'a>(file: &'a Value, signature: &Value) -> Option<(i64, &'a Value)> {
+    let base = Value::String(spoken(signature)?);
+    let at = *ranked_audio(file, true, None, Some(&base))?.ids.first()?;
+    Some((at, audio_row(file, at)?.1))
+}
+
+pub(crate) fn valid_signature(signature: &Value) -> bool {
+    let strings = ["language", "codec", "title", "embedded_title", "layout", "label", "profile"];
+    let numbers = ["channels", "sample_rate"];
+    strings.iter().all(|&k| signature[k].is_null() || signature[k].is_string())
+        && numbers.iter().all(|&k| signature[k].is_null() || signature[k].as_u64().is_some_and(|n| n > 0))
+        && ROLES.iter().all(|&k| signature[k].is_null() || signature[k].is_boolean())
+        && (strings.iter().any(|&k| !text(&signature[k]).trim().is_empty())
+            || numbers.iter().any(|&k| !signature[k].is_null()))
 }
 
 pub(crate) fn saved_sound(file: &Value, pref: &Value) -> Option<i64> {

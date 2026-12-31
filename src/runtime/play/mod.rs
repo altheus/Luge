@@ -276,12 +276,17 @@ impl Play {
                 let saved = playback::audio::replay(&play.ui, &mine.who, &mine.item, detail, &mine.choices, &selection).await;
                 if !play.current(&mine) { return }
                 match saved {
-                    Ok(Some((file, at))) => {
+                    Ok(playback::audio::Replay::Saved(file, at)) => {
                         message["savedAudioFile"] = file;
                         message["savedAudio"] = at.into();
                     }
                     Err(_) => message["audioUnavailable"] = true.into(),
-                    Ok(None) => {}
+                    Ok(playback::audio::Replay::Fallback { file, track, notice }) => {
+                        message["fallbackFile"] = file;
+                        message["fallbackAudio"] = track.into();
+                        message["audioFallback"] = notice.into();
+                    }
+                    Ok(playback::audio::Replay::Auto) => {}
                 }
             }
             play.host.film(message);

@@ -33,7 +33,7 @@ fn rc2_enabler_play_opens_immediately_and_resolves_one_mix_without_driver_prompt
         assert!(play.ui.saved().store.borrow().get("luge-lossless-consent-v1").is_none());
         if case=="back" { assert!(host.all("watch").is_empty()); continue }
         let sent = host.last("watch");
-        if case=="refuse" { assert_eq!(sent["audioUnavailable"],true); }
+        if case=="refuse" { assert_ne!(sent["audioUnavailable"],true); assert!(sent["savedAudio"].is_null()); }
         else { assert_eq!(sent["savedAudio"],if case=="ac3" {8} else {4}); }
     }
 }
@@ -53,7 +53,7 @@ fn saved_audio_is_resolved_on_the_compatible_copy_and_uses_its_stream_id() {
     play.ui.spawn(async move {
         let open = json!({"video":{"detected":true, "hdr":false, "hdr10":false, "dolbyVision":false}});
         let choice = playback::audio::replay(&ui, &who, &episode(), &detail, &json!({}), &open).await.unwrap();
-        sink.replace(choice);
+        sink.replace(Some(choice));
     });
     let work = queued(&mut f);
     let id = work.iter().find_map(|(id, w)| match w {
@@ -62,7 +62,7 @@ fn saved_audio_is_resolved_on_the_compatible_copy_and_uses_its_stream_id() {
     }).expect("resolve the saved mix on the SDR fallback");
     f.answer(id, 200, json!({"series_id":"s","profile_id":"one","audio_track_index":1,
         "track_signature":{"codec":"ac3"}}));
-    assert_eq!(*result.borrow(), Some((json!(7), 4)));
+    assert_eq!(*result.borrow(), Some(playback::audio::Replay::Saved(json!(7), 4)));
 }
 
 #[test]
@@ -112,6 +112,82 @@ fn reopen_reads_the_series_ordinal_and_refuses_a_mismatched_profile() {
             "track_signature":{"codec":"ac3"}}));
         let sent = host.last("watch");
         if profile == "one" { assert_eq!(sent["savedAudio"], 4); }
-        else { assert_eq!(sent["audioUnavailable"], true); }
+        else { assert_ne!(sent["audioUnavailable"],true); assert!(sent["savedAudio"].is_null()); }
     }
+}
+
+fn saved_mix_reply(tracks: Value, status: u16, pref: Value) -> Value {
+    let (mut f, play, host, who) = setup();
+    let mut detail = watch();
+    detail["versions"][0]["audio_tracks"] = tracks;
+    play.start_ready(who, movie(), json!(0), json!({}), detail);
+    let work = queued(&mut f);
+    let id = work.iter().find_map(|(id, w)| match w {
+        Work::Fetch { method, url, .. } if *method == "GET" && url.ends_with("/audio-prefs/m") => Some(*id),
+        _ => None,
+    }).expect("one preference read");
+    f.answer(id, status, pref);
+    assert!(!queued(&mut f).iter().any(|(_,w)| matches!(w, Work::Fetch { url,.. } if url.contains("/audio-prefs/"))));
+    host.last("watch")
+}
+
+#[test]
+fn saved_mix_other_copies_fall_back_to_the_main_language() {
+    // Redacted inventories. Catalogue ordinals are implicit.
+    let tracks = json!([
+        {"title":"Dolby Atmos 7.1 Mix","embedded_title":"Dolby Atmos 7.1 Mix","language":"en","codec":"truehd",
+            "profile":"Dolby TrueHD + Dolby Atmos","layout":"7.1","channels":8,"bitrate":3753,"sample_rate":48000,"default":true},
+        {"title":"Compatibility Track","language":"en","codec":"ac3","layout":"5.1(side)","channels":6,"bitrate":640},
+        {"title":"Commentary by director and crew","language":"en","codec":"ac3","layout":"stereo","channels":2,"bitrate":192}
+    ]);
+    for (row,signature) in [
+        (0,json!({"language":"en","title":"TrueHD Atmos 7.1","codec":"truehd","layout":"7.1","channels":8})),
+        (1,json!({"language":"en","title":"E-AC-3 Atmos 5.1","codec":"eac3","channels":6})),
+        (0,json!({"language":"en","title":"ATSC A/52B (AC-3, E-AC-3)","codec":"eac3","channels":6})),
+        (0,json!({"language":"en","title":"DCA (DTS Coherent Acoustics)","codec":"dts","channels":6})),
+        (2,json!({"language":"en","title":"Commentary by Director and team","codec":"ac3","channels":2})),
+    ] {
+        let sent = saved_mix_reply(tracks.clone(),200,json!({"profile_id":"one","series_id":"m",
+            "audio_track_index":row,"track_signature":signature}));
+        assert_ne!(sent["audioUnavailable"],true);
+        assert_eq!(sent["fallbackAudio"],0);
+        assert!(sent["audioFallback"].as_str().unwrap().contains("English TrueHD 7.1"));
+        assert!(sent["savedAudio"].is_null());
+    }
+    for row in [1,2] {
+        let sent = saved_mix_reply(tracks.clone(),200,json!({"profile_id":"one","series_id":"m",
+            "audio_track_index":row,"track_signature":tracks[row]}));
+        assert_eq!(sent["savedAudio"],row);
+        assert!(sent["audioFallback"].is_null());
+    }
+}
+
+#[test]
+fn saved_mix_bad_reply_or_absent_language_keeps_auto() {
+    let tracks = json!([{"language":"en","codec":"truehd","channels":6,"default":true},
+        {"language":"en","codec":"ac3","channels":6},{"language":"en","codec":"flac","channels":2}]);
+    for (status, pref) in [
+        (404, json!({})), (500, json!({})), (200, json!([])),
+        (200,json!({"profile_id":"one","series_id":"m","audio_track_index":0,"track_signature":{"language":"de","codec":"dts"}})),
+        (200,json!({"profile_id":"one","series_id":"m","audio_track_index":0,"track_signature":{"language":"en","codec":42}})),
+        (200,json!({"profile_id":"other","series_id":"m","audio_track_index":1,"track_signature":{"language":"en","codec":"ac3"}})),
+    ] {
+        let sent = saved_mix_reply(tracks.clone(),status,pref);
+        assert_ne!(sent["audioUnavailable"],true);
+        assert!(sent["savedAudio"].is_null() && sent["fallbackAudio"].is_null());
+        assert_eq!(sent["audioFallback"].is_string(),status != 404);
+    }
+}
+
+#[test]
+fn saved_mix_language_beats_default_but_excludes_roles_and_duplicate_ids() {
+    let tracks = json!([{"index":0,"language":"en","codec":"truehd","default":true},
+        {"index":1,"language":"fr","codec":"aac","audio_description":true,"bitrate":8000},
+        {"index":2,"language":"fr","codec":"ac3","bitrate":640},
+        {"index":3,"language":"fr","codec":"eac3","bitrate":768},
+        {"index":4,"language":"fr","codec":"truehd","bitrate":4000},
+        {"index":4,"language":"fr","codec":"truehd","bitrate":4000}]);
+    let sent = saved_mix_reply(tracks,200,json!({"profile_id":"one","series_id":"m",
+        "audio_track_index":0,"track_signature":{"language":"fr","codec":"dts"}}));
+    assert_eq!(sent["fallbackAudio"],3);
 }

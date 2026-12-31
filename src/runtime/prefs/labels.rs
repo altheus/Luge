@@ -151,6 +151,12 @@ fn track_name(code: &str, extra: &str, row: usize) -> String {
     else { format!("Track {}", row + 1) }
 }
 
+pub(crate) fn playback_audio(track: &Value) -> String {
+    let language = language_display_name(track["language"].as_str().unwrap_or_default());
+    let codec = audio_codec(track["codec"].as_str().unwrap_or_default(), track["profile"].as_str().unwrap_or_default());
+    [language, codec, layout(track)].join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn audio_choice_label(track: &Value, row: usize) -> String {
     let label = audio_labels(track, row);
     join(&[label["name"].as_str().unwrap(), label["detail"].as_str().unwrap()])

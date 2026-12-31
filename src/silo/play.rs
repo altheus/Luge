@@ -243,6 +243,9 @@ pub struct Play {
     pub dress: Value,
     pub extras: Value,
     pub started: bool,
+    // Set only by local branches. A start has one terminal diagnostic.
+    start_reason: &'static str,
+    audio_fallback: Option<String>,
     pub(super) local_retry_order: Option<String>,
     // Only the automatic sibling of a failed full layer has this fallback.
     base_after_copy: Option<Box<Was>>,
@@ -379,7 +382,7 @@ impl Films {
             retry_original: desk.retry_copy.take().and_then(|c| c.resume(&who, &open)),
             stereo_only: message["localAudio"].is_string() && message["stereoOnly"] == true,
             who, way: Way { server: text(&message["server"]).into(), ..Way::default() }, open, watch: Value::Null, file: Value::Null, active: None, control: Control::default(), preview: preview::Preview::default(), order_id: name(), order: None, ordered_file: String::new(), ordered_captions: Vec::new(), paired: None, dress: Value::Null, extras: json!({}),
-            started: false, local_retry_order: None, unplayed_resume: None, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
+            started: false, start_reason: "start_cancelled", audio_fallback: None, local_retry_order: None, unplayed_resume: None, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
             reported: now, reporting: None, report_again: false, node: String::new(), node_renewed: None, failed_meanwhile: None, renewed: None, restarted: None, recovery: None, sign_in: false, over: false,
         };
         // A same-film automatic relaunch can start paused even before the
@@ -645,7 +648,11 @@ impl Play {
     /// The title's files and where it was left. Null: it can't be read.
     fn watched(&mut self, desk: &mut Desk, now: u64, message: &Value) {
         if !self.watch.is_null() { return }
-        if yes(&message["audioUnavailable"]) { return self.leave(desk, now, Some(super::phone::NO_MIX)) }
+        self.start_reason = "start_watch";
+        if yes(&message["audioUnavailable"]) {
+            self.start_reason = "start_audio_missing";
+            return self.leave(desk, now, Some(super::phone::NO_MIX))
+        }
         if self.open.get("localP81").is_none() && self.open.get("localAudio").is_none() && !self.converting() { p7::rearm() }
         let watch = &message["watch"];
         let mut choices = self.open["choices"].clone();
@@ -714,6 +721,7 @@ impl Play {
         let retry = self.open.get("localAudio").is_some() || self.open.get("localP81").is_some();
         let back = if remote.is_object() || self.converting() || retry { 0.0 } else { num(&desk.kept["player.resume_rewind_seconds"]).filter(|s| *s >= 0.0).map_or(7.0, |s| s.min(60.0)) };
         if !choices["audioIndex"].is_null() {
+            self.start_reason = "start_audio_missing";
             let at = choices["audioIndex"].as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64);
             if at.and_then(|n| pick::audio_row(&self.file, n)).is_none()
                 || !id(&choices["fileId"]).is_empty() && id(&choices["fileId"]) != id(&self.file["file_id"]) {
@@ -725,6 +733,21 @@ impl Play {
             // Original files retain their complete inventory. Ask for the
             // chosen index even if a legacy plan echoes a different default.
             self.sound = pick::request_mix(&self.file);
+            if let Some(words) = message["audioFallback"].as_str() {
+                desk.log("audio_preference_fallback");
+                self.audio_fallback = Some(words.into());
+                if id(&message["fallbackFile"]) == id(&self.file["file_id"]) {
+                    if let Some((at, language)) = message["fallbackAudio"].as_i64().and_then(|at| {
+                        let (_, track) = pick::audio_row(&self.file, at)?;
+                        Some((at, track["language"].clone()))
+                    }) {
+                        // Later main-track checks must use the same language as the start.
+                        self.file["effective_audio_language"] = language;
+                        self.file["effective_audio_track_index"] = at.into();
+                        self.sound = Some(at);
+                    }
+                }
+            }
         }
         // A retry can already have a negotiated identity. Rebind it to the
         // refreshed inventory in dressed, never to the old Watch number.
@@ -775,6 +798,7 @@ impl Play {
             || self.auto_mix() && !pick::main_available(&self.file)) {
             return self.offer(desk, now, true)
         }
+        self.start_reason = "start_cancelled";
         self.begin(Ask::Start, Then::First, now);
     }
 
@@ -1016,6 +1040,7 @@ impl Play {
     /// A rejected switch can still use the film on screen. Release the
     /// rejected session before asking for the previous original again.
     fn reject_file(&mut self, desk: &mut Desk, now: u64, plan: &Value) {
+        self.start_reason = "start_reject_file";
         let session = id(&plan["session_id"]);
         if self.active.as_ref().is_none_or(|a| a.session() != session) {
             desk.stop_session(&self.who, session, None, now);
@@ -1195,7 +1220,9 @@ impl Play {
         let file = active.file();
         if let Some(playing) = list(&self.watch["versions"]).iter().find(|f| id(&f["file_id"]) == file) {
             if changed { self.sound = wanted.or_else(|| active.sound().filter(|&at| super::sound(playing, at).is_some())); }
-            self.file = playing.clone();
+            if changed || self.audio_fallback.is_none() {
+                self.file = playing.clone();
+            }
         }
         if !self.who.temporary {
             let saved = json!({ "sessionId": active.session(), "serverUrl": self.who.server, "profileId": self.who.profile });
@@ -1329,6 +1356,7 @@ impl Play {
     }
     fn no_plan(&mut self, desk: &mut Desk, now: u64, said: Answer) {
         let Some(job) = self.job.take() else { return };
+        if matches!(job.then, Then::First) { self.start_reason = "start_no_plan"; }
         if matches!(job.then, Then::First) && matches!(&said, Answer::No { reason, .. } if matches!(reason.as_str(), "no_playable_file" | "adaptation_exhausted" | "adaptation_unavailable" | "client_hls_unsupported" | "no_alternate_version" | "bitrate_policy_unavailable")) {
             return self.offer(desk, now, false)
         }
@@ -1337,7 +1365,6 @@ impl Play {
         match job.then {
             Then::Saved => self.saved_unavailable(desk, now),
             Then::First => {
-                desk.log(format!("no session: {why}"));
                 if away { self.leave(desk, now, Some(if why == "no answer" { "Playback failed. The server can't be reached." } else { FAILED })) } else if pick::is_4k(&self.file) { self.leave(desk, now, Some(NOT_ORIGINAL)) } else { self.cannot(desk, now) }
             }
             Then::Renew => {
@@ -1491,6 +1518,12 @@ impl Play {
             }
             next.order.start_ms = seek.target.min(next.order.duration_ms.unwrap_or(u64::MAX));
             self.move_to(next.order.start_ms, now);
+        }
+        if let Some(words) = self.audio_fallback.take() {
+            next.order.picture_notice = Some(match next.order.picture_notice.take() {
+                Some(picture) => format!("{words}\n{picture}"),
+                None => words,
+            });
         }
         let order = next.order.clone();
         self.mount(next);
@@ -2087,6 +2120,7 @@ impl Play {
 
     /// Not for this player: the pages say what the file is.
     fn cannot(&mut self, desk: &mut Desk, now: u64) {
+        if self.start_reason == "start_cancelled" { self.start_reason = "start_cannot"; }
         // A failed replacement must also settle the title page and its cache.
         if self.open.get("retryBookmark").is_some() { return self.leave(desk, now, Some(UNPLAYABLE)) }
         let at = self.seconds(now);
@@ -2106,6 +2140,7 @@ impl Play {
     /// Ends Silo's session, once, with the last place.
     fn finish(&mut self, desk: &mut Desk, now: u64, player: Player) {
         if std::mem::replace(&mut self.over, true) { return }
+        if self.order.is_none() { desk.log(self.start_reason); }
         self.retire_captions(desk);
         // Back also removes the job's timer. Bound the outstanding start
         // and any expired copy together while the original run can clean up.

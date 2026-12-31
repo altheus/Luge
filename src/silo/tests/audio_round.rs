@@ -344,3 +344,69 @@ fn stale_session_and_malformed_ids_are_refused_without_a_write() {
     assert!(!t.pages.iter().any(|m| m["is"] == "sound"));
     assert!(!t.player.iter().any(|c| matches!(c,Command::Tracks { .. })));
 }
+
+#[test]
+fn saved_mix_fallback_is_automatic_and_keeps_picture_notice() {
+    let mut t = Trial::new();
+    let mut f = file(7, "1080p");
+    f["video_tracks"] = json!([{"hdr10_plus":true}]);
+    f["audio_tracks"] = json!([{"index":1,"language":"en","codec":"ac3","default":true},
+        {"index":2,"language":"fr","codec":"ac3","channels":6}]);
+    t.open(1,json!({"video":{"detected":true,"hdr":true,"hdr10":true}}));
+    t.server();
+    let words = "Your saved audio isn't in this version. Playing French AC3 5.1.";
+    t.tell(json!({"do":"watch","n":1,"watch":{"versions":[f]},
+        "fallbackAudio":2,"audioFallback":words,"fallbackFile":7}));
+    let start = t.asked("/start");
+    assert_eq!(start["body"]["audio_track_index"],2);
+    t.answer(&start,200,plan("s1",7,"/file"));
+    t.dress(1);
+    t.extras(1,json!({}));
+    let order = t.order();
+    assert!(!order.keep_audio);
+    assert!(order.picture_notice.as_deref().unwrap().contains(words));
+    assert!(order.picture_notice.as_deref().unwrap().contains("HDR10+"));
+}
+
+#[test]
+fn saved_mix_does_not_replace_a_missing_explicit_pick() {
+    let mut t = Trial::new();
+    t.open(1,json!({"choices":{"audioIndex":77}}));
+    t.server();
+    t.watch(1);
+    assert!(t.quiet("/start"));
+    assert_eq!(t.over()["notice"],super::super::phone::NO_MIX);
+}
+
+#[test]
+fn start_diagnostics_are_fixed_and_emitted_once_before_media() {
+    for reason in ["start_watch", "start_audio_missing", "start_reject_file", "start_no_plan", "start_cancelled"] {
+        let mut t = Trial::new();
+        let choices = if reason == "start_audio_missing" { json!({"audioIndex":99}) } else { json!({}) };
+        t.open(1,json!({"choices":choices}));
+        t.server();
+        let message = match reason {
+            "start_watch" => json!({"do":"watch","n":1,"watch":null}),
+            "start_audio_missing" => json!({"do":"watch","n":1,"watch":{"versions":[file(8,"2160p")]}}),
+            "start_cancelled" => json!({"do":"stop","n":1}),
+            _ => {
+                t.watch(1);
+                let start = t.asked("/start");
+                let (status, body) = if reason == "start_no_plan" {
+                    (403, problem("private-detail"))
+                } else {
+                    (200, plan("s1",99,"/private"))
+                };
+                json!({"do":"answer","id":start["id"],"status":status,"body":body.to_string(),
+                    "server":"https://silo.test","profile":"p"})
+            }
+        };
+        for input in [message, json!({"do":"drop","n":1})] {
+            t.films.tell(t.now,&input,Kept { settings:json!({}), left:None });
+        }
+        let logs: Vec<_> = t.films.desk.out.iter().filter_map(|out| match out {
+            Out::Log(line) => Some(line.as_str()), _ => None,
+        }).collect();
+        assert_eq!(logs,[reason]);
+    }
+}

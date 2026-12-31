@@ -226,7 +226,6 @@ impl Play {
         if how == "cannot" {
             let facts = run.facts.take();
             let detail = if facts.is_empty() { String::new() } else { format!(" ({facts})") };
-            self.host.log(&format!("not played {}", if facts.is_empty() { "unknown file" } else { facts.as_str() }));
             self.ui.notice(&format!("{} can't play this file yet{detail}.", crate::APP.trim()));
             return
         }

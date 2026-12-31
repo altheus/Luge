@@ -54,6 +54,7 @@ pub(super) fn report_url(release: &str, model: &str, lines: &[&str]) -> (String,
 }
 
 fn summary(first: &str) -> &'static str {
+    if let Some(code) = crate::runtime::host::start_event(first) { return code }
     match first {
         "not played" => "not played",
         "film page, one answer missing:" => "film page, one answer missing:",
