@@ -35,7 +35,7 @@ const BETWEEN_REPORTS: u64 = 5500;
 
 const LOST: &str = "Playback stopped because the server couldn't be reached.";
 const FAILED: &str = "Playback failed.";
-const NOT_ORIGINAL: &str = "The server can't send this 4K title as the original file, and it is never converted.";
+const NOT_ORIGINAL: &str = "Silo couldn’t send the original 4K file.";
 const UNPLAYABLE: &str = "This file couldn't be played.";
 const SECOND_LOST: &str = "Second subtitle unavailable.";
 const ASLEEP: &str = "The sleep timer ended playback.";
@@ -1826,8 +1826,8 @@ impl Play {
         let at = self.seconds(now);
         let mut offer = json!({"is":"over","n":self.who.n,"how":if self.in_room() { "local" } else if pick::is_4k(&self.file) { "back" } else { "cannot" },"at":at,
             "autoConvert":true,"offerConversion":id(&self.file["file_id"])});
-        // Only this confirmed file may carry a resolved choice through the
-        // consent prompt. Validate its identity again on the next Watch.
+        // Only this confirmed file may carry a resolved choice into the
+        // automatic retry. Validate its identity again on the next Watch.
         let sound = if self.started {
             self.sound.or_else(|| self.active.as_ref().and_then(Active::sound))
         } else if self.auto_mix() && self.sound.is_none() {
@@ -1893,7 +1893,7 @@ impl Play {
         };
         desk.page(json!({ "is": "over", "n": self.who.n, "how": how, "at": at, "notice": notice, "count": count }));
     }
-    /// The files of this cut: the qualities there are, since nothing is converted.
+    /// The original files of this cut, before any adaptation for playback.
     pub fn files(&self) -> Vec<&Value> {
         let playing = id(&self.file["file_id"]);
         let mut files = match Parts::of(&self.watch, &self.file) {
