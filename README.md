@@ -18,6 +18,8 @@ I built Luge to play my 4K Blu-ray remuxes straight from [Silo](https://siloserv
 
 In RC2.3, two runners form the Luge logo as the app opens.
 
+Luge uses your TV's own font for Chinese, Japanese and Korean. If you see empty boxes instead of text, install the [international version](https://github.com/altheus/Luge/releases/download/v0.1.10-rc.2.3/io.github.altheus.luge_0.1.10_arm_international.ipk).
+
 [SHA-256 checksum](https://github.com/altheus/Luge/releases/download/v0.1.10-rc.2.3/io.github.altheus.luge_0.1.10_arm.ipk.sha256) · [Full release notes](https://github.com/altheus/Luge/releases/tag/v0.1.10-rc.2.3) · **Upgrading?** Check the [C1 audio steps](#do-i-need-dts-enabler) or [CX/GX sign-in steps](#recommended-setup) first.
 
 [![Luge Home with Beacon Sound selected and a Continue Watching row showing five films](docs/screenshots/home.png)](docs/screenshots/home.png)

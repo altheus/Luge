@@ -21,7 +21,7 @@ player = root / "plyn"
 pkg = player / "pkg"
 
 def build(out, legacy, modern, work, *, icon_style=artwork.DEFAULT_STYLE,
-          icon_color=artwork.DEFAULT_COLOR):
+          icon_color=artwork.DEFAULT_COLOR, international=False):
     icons = artwork.launcher(icon_style, icon_color)
     tree = work / "root"
     app = tree / "usr/palm/applications" / APP_ID
@@ -50,7 +50,8 @@ def build(out, legacy, modern, work, *, icon_style=artwork.DEFAULT_STYLE,
     for font in sorted((root/"app").glob("appfont*.ttf")):
         copy(font)
     copy(root/"i18n/LICENSE", "licenses/Silo-translations.txt")
-    copy(pkg/"appfont-cjk.ttf")
+    if international:
+        copy(pkg/"appfont-cjk.ttf")
     copy(pkg/"fonts/subs/manifest.json","fonts/subs/manifest.json")
     for weight in ("regular", "medium", "semibold", "bold", "black"):
         copy(pkg/f"inter-{weight}.otf")
@@ -59,7 +60,8 @@ def build(out, legacy, modern, work, *, icon_style=artwork.DEFAULT_STYLE,
     for name, path in icons.items():
         copy(path, name)
     copy(root / "brand/png/splash.png")
-    (app/"build.txt").write_text(f"v{version}-rc.2.3\n")
+    label = "-international" if international else ""
+    (app/"build.txt").write_text(f"v{version}-rc.2.3{label}\n")
     (app/"spool-storage.json").write_text(json.dumps({"silo-webos-local-settings":json.dumps({"player.native_player":True})}))
     info = dict(id=APP_ID,version=version,vendor="altheus",type="native",main="plxnative",
         title="Luge",appDescription=CAPTION,icon="icon.png",largeIcon="largeIcon.png",
@@ -89,7 +91,8 @@ webOS-Package-Format-Version: 2
     errors = mkipk.storage_archive_errors(d.read_bytes(), APP_ID)
     if errors:
         raise ValueError(", ".join(errors))
-    result = out/f"{APP_ID}_{version}_arm.ipk"
+    suffix = "_international" if international else ""
+    result = out/f"{APP_ID}_{version}_arm{suffix}.ipk"
     mkipk.write_ar(result,[("debian-binary",b"2.0\n"),(c.name,c.read_bytes()),(d.name,d.read_bytes())])
     print(hashlib.sha256(result.read_bytes()).hexdigest(),result.name)
 
@@ -102,7 +105,9 @@ if __name__ == "__main__":
                         help="Launcher lettering (default: %(default)s)")
     parser.add_argument("--icon-color", choices=artwork.COLORS, default=artwork.DEFAULT_COLOR,
                         help="Launcher background (default: %(default)s)")
+    parser.add_argument("--international", action="store_true",
+                        help="Include the Chinese, Japanese and Korean fallback font")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         build(args.out, args.legacy, args.modern, Path(work),
-              icon_style=args.icon_style, icon_color=args.icon_color)
+              icon_style=args.icon_style, icon_color=args.icon_color, international=args.international)
