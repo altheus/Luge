@@ -85,6 +85,14 @@ enum Then {
     /// Another file of the title; `back`: that one won't do, so the old one again.
     Switch { was: Box<Was>, back: bool },
 }
+
+impl Then {
+    /// A one-use start can need another delivery before its first order.
+    fn opening(&self, order: Option<&Order>) -> bool {
+        matches!(self, Self::First) || matches!(self, Self::Convert) && order.is_none()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Was { file: Value, sound: Option<i64>, automatic: bool }
 
@@ -852,6 +860,9 @@ impl Play {
                     let (body, tried) = match &job.then {
                         Then::Withdraw(reason) => active.failed_route(&server, &desk.app, &request, &self.file, sound, at,
                             (reason, "The server invalidated this plan.")),
+                        Then::Convert if self.open["h264Only"] == true =>
+                            active.failed_route(&server, &desk.app, &request, &self.file, sound, at,
+                                ("container_unsupported", "The segmented player requires MPEG-TS.")),
                         Then::Convert => active.failed_route(&server, &desk.app, &request, &self.file, sound, at,
                             ("direct_play_failed", "The player could not play the original file.")),
                         Then::Again if self.recovery.is_some() && node.is_none() =>
@@ -957,25 +968,31 @@ impl Play {
         }
     }
     fn adopt(&mut self, desk: &mut Desk, now: u64, mut plan: Value) {
+        let mut retry_avc = false;
+        let first = self.job.as_ref().is_some_and(|j| j.then.opening(self.order.as_ref()));
         if self.converting() {
             // The converted feed carries a single mix. The player cannot
             // correct an absent or conflicting server selection afterwards.
             let selected = &plan["selected_tracks"]["audio"];
             let wrong_mix = self.sound.is_some_and(|at| selected["index"].as_i64() != Some(at)
                 || !selected["id"].is_null() && text(&selected["id"]) != format!("file:{}:audio:{at}",id(&self.file["file_id"])));
-            // The server can encode HEVC only as fragmented MP4. Retire
-            // that unplayed session before retrying once with MPEG-TS AVC.
+            // Silo encodes HEVC as fragmented MP4. A guest or transfer
+            // must keep its session even if no picture has played yet.
             if !wrong_mix && plan["delivery"] == "server_transcode_hls"
                 && plan["effective_recipe"]["video_codec"] == "hevc"
                 && self.open["video"]["hevc"] == true && self.open["h264Only"] != true
-                && id(&plan["effective_media_file_id"]) == id(&self.file["file_id"])
-                && self.active.is_none() && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First)) {
-                desk.stop_session(&self.who,id(&plan["session_id"]),None,now);
-                self.open["h264Only"] = true.into();
-                return self.begin(Ask::Start,Then::First,now)
+                && id(&plan["effective_media_file_id"]) == id(&self.file["file_id"]) {
+                if self.active.is_none() && first && !self.needs_same_session() {
+                    desk.stop_session(&self.who,id(&plan["session_id"]),None,now);
+                    self.open["h264Only"] = true.into();
+                    return self.begin(Ask::Start,Then::First,now)
+                }
+                retry_avc = self.needs_same_session()
+                    && (first && self.active.is_none() || self.job.as_ref().is_some_and(|j| matches!(j.then, Then::Convert)))
+                    && ["session_id", "plan_id", "plan_attempt_key"].iter().all(|key| !id(&plan[*key]).is_empty());
             }
             if wrong_mix || !transcode::allowed(&self.file, &desk.kept)
-                || !transcode::accepts_for(&plan, &self.file, num(&self.open["cap"]).unwrap_or(2160.0) as u32, &self.open)
+                || !retry_avc && !transcode::accepts_for(&plan, &self.file, num(&self.open["cap"]).unwrap_or(2160.0) as u32, &self.open)
                 || !transcode::valid_url(&order::media(&self.way, &plan, false).url.0) {
                 return self.reject_file(desk, now, &plan)
             }
@@ -1000,7 +1017,7 @@ impl Play {
             || self.active.as_ref().is_some_and(|a| a.session() != id(&plan["session_id"]))) {
             return self.reject_file(desk, now, &plan);
         }
-        let first_pick = self.sound.is_some() && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First));
+        let first_pick = self.sound.is_some() && first;
         if (self.pinned() || first_pick) && effective != asked {
             // A whole-title resume can resolve to a different disc in this cut.
             // A different copy of the same disc is still a substitution.
@@ -1010,7 +1027,7 @@ impl Play {
                 p.resumes_version(&self.file, &effective, fixed));
             if !next_part { return self.reject_file(desk, now, &plan) }
         }
-        if self.open["remote"].is_object() && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First)) {
+        if self.open["remote"].is_object() && first {
             let sound = num(&plan["selected_tracks"]["audio"]["index"]).map(|n| n as i64);
             let missing_text = if let Pick::At(at) = self.pick {
                 order::page_caption(&plan, &self.file, at).is_none()
@@ -1025,7 +1042,7 @@ impl Play {
         let selected = list(&self.watch["versions"]).iter().find(|f| id(&f["file_id"]) == effective);
         let protected = self.p7() || p7::source7(&self.file, &plan["source"])
             || selected.is_some_and(|f| p7::known(f, &Value::Null));
-        if protected && (asked.is_empty() || effective != asked) {
+        if protected && (asked.is_empty() || effective != asked || retry_avc) {
             return self.reject_file(desk, now, &plan)
         }
         let changed = !effective.is_empty() && effective != asked;
@@ -1033,8 +1050,7 @@ impl Play {
         // never replace the local selection on the new player order.
         let mut wanted = if changed {
             selected.and_then(|f| pick::same_sound(&self.file, f, self.sound))
-        } else if self.sound.is_none() && self.auto_mix()
-            && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First)) {
+        } else if self.sound.is_none() && self.auto_mix() && first {
             pick::auto_sounds(&self.file).first().copied()
         } else { self.sound };
         if self.sound.is_some() && wanted.is_none() {
@@ -1050,7 +1066,7 @@ impl Play {
                 let at = if echo.is_null() { Some(super::index(&audio[0],0)) } else { echo.as_i64() };
                 let confirmed = at.and_then(|id| pick::confirmed_sounds(playing, id).first().copied());
                 if confirmed.is_none() { return self.reject_file(desk, now, &plan) }
-                if audio.len() > 1 && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First)) {
+                if audio.len() > 1 && first {
                     wanted = confirmed;
                 }
             }
@@ -1127,6 +1143,12 @@ impl Play {
         }
         // The server has only just heard where the film is.
         self.reported = now;
+        if retry_avc {
+            // Only after the file, mix, session and new plan key have
+            // passed validation. Never issue an order for the fMP4 plan.
+            self.open["h264Only"] = true.into();
+            return self.begin(Ask::Replan(None), Then::Convert, now)
+        }
         match &job.then {
             Then::Saved => unreachable!("a saved subtitle is staged before adoption"),
             Then::First => {
@@ -1186,7 +1208,8 @@ impl Play {
         }
         let Some(job) = self.job.take_if(|j| j.dressing) else { return };
         self.dress = message["dress"].clone();
-        let (first, back) = (matches!(job.then, Then::First), matches!(job.then, Then::Switch { back: true, .. }));
+        let first = job.then.opening(self.order.as_ref());
+        let back = matches!(job.then, Then::Switch { back: true, .. });
         if back && self.failed_meanwhile.is_none() && self.same_captions() {
             // The old film never stopped: it only needs the new session's address.
             self.renew(desk);
@@ -1911,7 +1934,7 @@ impl Play {
         // automatic retry. Validate its identity again on the next Watch.
         let sound = if self.started {
             self.sound.or_else(|| self.active.as_ref().and_then(Active::sound))
-        } else if self.auto_mix() && self.sound.is_none() {
+        } else if self.sound.is_none() && (self.auto_mix() || before_start && self.needs_same_session()) {
             let Ok(resolved) = pick::consent_mix(&self.file) else {
                 return self.leave(desk,now,Some(super::phone::NO_MIX))
             };
