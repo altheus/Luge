@@ -10913,7 +10913,8 @@ fn transport_and_surround_real_media() {
                         let mut out = vec![];
                         let input = packet_bytes(pkt);
                         let key = annexb_hevc_access_unit(input, Some(&mut file_headers), &mut out).unwrap();
-                        if file.starts_with("hlg-single") && frames == 24 {
+                        if key.is_key() { access_points.push(frames); }
+                        if file.starts_with("hlg-single") && frames > 0 && key.is_key() {
                             let mut random = vec![];
                             assert!(ts_hevc_access_unit(input, &mut random).is_err());
                             assert!(annexb_hevc_access_unit(input, Some(&mut at_seek), &mut random).unwrap().is_key());
@@ -10931,6 +10932,10 @@ fn transport_and_surround_real_media() {
                     opus.extend_from_slice(packet_bytes(pkt));
                 }
                 av_packet_unref(pkt);
+            }
+            if file.starts_with("hlg-single") {
+                assert_eq!(access_points.first(), Some(&0));
+                assert_eq!(access_points.len(), 2);
             }
             if webm {
                 assert_eq!(access_points.first(), Some(&0));
