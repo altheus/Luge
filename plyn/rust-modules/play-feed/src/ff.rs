@@ -4088,7 +4088,12 @@ impl FileHevcHeaders {
             if !single_layer_hevc(nal) { return None }
             match nal[0] >> 1 {
                 kind @ 32..=34 => {
-                    if nal.len() > 64 * 1024 || sets[(kind - 32) as usize].replace(nal).is_some() { return None }
+                    if nal.len() > 64 * 1024 { return None }
+                    // The probe may leave Annex B trailing_zero_8bits between
+                    // parameter sets. Their RBSP stop bit ends a nonzero byte.
+                    // Compare the same payload as in a demuxed access unit.
+                    let end = nal.iter().rposition(|&b| b != 0)? + 1;
+                    if end < 3 || sets[(kind - 32) as usize].replace(&nal[..end]).is_some() { return None }
                 }
                 62 | 63 => return None,
                 _ => {}
@@ -4234,6 +4239,14 @@ fn file_hevc_reuses_only_a_stable_matching_set_and_never_uses_another_segments_h
     assert_eq!(annexb_nals(&out).map(|n| n[0] >> 1).collect::<Vec<_>>(), [35, 32, 33, 34, 20]);
     assert_eq!(stream_transfer(2, &out), (18, true));
     assert!(ts_hevc_access_unit(&next, &mut out).is_err());
+    let padded = |nal: &[u8]| [nal, &[0; 3]].concat();
+    let probe = packet(&[&padded(vps), &padded(sps), &padded(pps)]);
+    let mut primed = FileHevcHeaders::read(&probe).unwrap();
+    assert!(primed == h);
+    annexb_hevc_access_unit(&first, Some(&mut primed), &mut out).unwrap();
+    assert!(annexb_hevc_access_unit(&next, Some(&mut primed), &mut out).unwrap().is_key());
+    assert_eq!(out, expected);
+    assert!(FileHevcHeaders::read(&packet(&[&[64, 1, 0, 0], sps, pps])).is_none());
     let wrong = packet(&[aud, &[40, 1, 0x90, 0x80]]);
     assert!(annexb_hevc_access_unit(&wrong, Some(&mut h), &mut out).is_err());
     let mut other = sps.to_vec();
