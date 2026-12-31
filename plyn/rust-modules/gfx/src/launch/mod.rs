@@ -85,8 +85,10 @@ const SIZE: (i32, i32) = (1600, 900);
 const TEXTURE: u32 = 0x0DE1;
 const ARRAY_BUFFER: u32 = 0x8892;
 const BLEND: u32 = 0x0BE2;
-// Blend, scissor, depth, stencil, cull, sample alpha to coverage, sample coverage.
-const CAPS: [u32; 7] = [BLEND, 0x0C11, 0x0B71, 0x0B90, 0x0B44, 0x809E, 0x80A0];
+// Keep dithering off for both passes from the first draw. Main UI setup
+// disables it too. Switching it mid-loop can rebuild both driver programs.
+const DITHER: u32 = 0x0BD0;
+const CAPS: [u32; 8] = [BLEND, 0x0C11, 0x0B71, 0x0B90, 0x0B44, 0x809E, 0x80A0, DITHER];
 
 /// Only scalar integer queries belong here.
 unsafe fn scalar(key: u32) -> i32 {

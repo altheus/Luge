@@ -136,6 +136,40 @@ impl Spool {
         }
     }
 
+    /// A driver may compile a program only on its first draw. Exercise one
+    /// small patch of the covered back buffer at a time, presenting the loop
+    /// between programs. The first page clears this buffer before its fade.
+    pub(in crate::app) fn prepare_page(&mut self, platform: &Platform, surface: &dyn Surface) {
+        use plx_gfx::{gfx, text};
+        let covered = |owner: &Self| owner.launch.as_ref()
+            .is_some_and(|l| !l.timeline.skipped && l.start.elapsed() < FADE_AT);
+        if !covered(self) { return }
+        let dark = [0., 0., 0., 1.];
+        let pale = [1., 1., 1., 0.5];
+        gfx::draw_grad4(0., 0., 8., 8., dark.as_ptr(), pale.as_ptr(), pale.as_ptr(), pale.as_ptr());
+        self.progress(platform, surface);
+        if !covered(self) { return }
+        text::draw_text(
+            c"…".as_ptr(), 0., 0., text::fit::face(27, 400), pale.as_ptr(), 0, 0, gfx::Zoom::NONE,
+        );
+        self.progress(platform, surface);
+        if !covered(self) { return }
+        gfx::draw_rrect_sheened(0., 0., 8., 8., 3., 3., dark.as_ptr(), 1., pale.as_ptr(), 0., 1.);
+        self.progress(platform, surface);
+        if !covered(self) { return }
+        // Like posters, use non-power-of-two dimensions. Some drivers choose
+        // a different sampling path for a power-of-two texture.
+        let tile = gfx::upload_rgba(0, 3, 5, [255u8; 3 * 5 * 4].as_ptr());
+        if tile != 0 {
+            for radius in [0., 2.] {
+                if !covered(self) { break }
+                gfx::draw_tex(tile, 0., 0., 8., 8., radius, pale.as_ptr());
+                self.progress(platform, surface);
+            }
+            gfx::delete_tex(tile);
+        }
+    }
+
     /// Submit the dark frame immediately. Sample only when due between setup
     /// stages. Never delay the first real page for the sake of the animation.
     pub(in crate::app) fn progress(&mut self, platform: &Platform, surface: &dyn Surface) {
