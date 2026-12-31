@@ -38,6 +38,8 @@ struct Inside {
     availability: Option<(bool, bool)>,
     began: Instant,
     home_drawn: bool,
+    first_visit: bool,
+    launching: bool,
     /// When Play was pressed.
     asked: Arc<Mutex<Option<Instant>>>,
 }
@@ -67,32 +69,50 @@ impl Pages for Inside {
     fn wheel(&mut self, down: bool) { self.dirty |= self.app.wheel(down, Instant::now()) }
     fn keyboard(&self) -> bool { voice::keyboard() }
     fn foreground(&mut self, visible: bool) {
-        if self.visible != visible { crate::perf::visible(visible && !self.hidden) }
+        if self.visible != visible {
+            crate::perf::visible(visible && !self.hidden);
+            if visible { plx_os::tv::receiver::refresh() }
+        }
         self.visible = visible;
     }
     fn reader_stopped(&mut self, final_close: bool) { self.app.core.reader_stopped(final_close); }
     fn measuring(&self) -> bool { crate::perf::enabled() }
-    fn launch_ready(&self) -> bool { self.front && self.app.launch_ready() }
+    fn launch_accepts_input(&self) -> bool { self.app.launch_ready() }
+    fn launch_first_visit(&self) -> bool { self.first_visit }
+    fn launch_ready(&self) -> bool {
+        self.front && self.app.launch_ready() && self.ui.as_ref().is_some_and(|ui| {
+            !self.app.home_visible() || ui.launch_ready()
+        })
+    }
     fn launch_presented(&mut self) {
+        self.launching = true;
         say(&format!("launch submitted after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3));
     }
     fn launch_marker(&mut self, phase: &'static str, frames: u32, stalls: u32, worst_ms: u32) {
+        if matches!(phase, "cancel" | "reveal") { self.launching = false; }
         say(&format!("launch {phase} after {} ms frames={frames} stalls={stalls} gap={worst_ms}", self.began.elapsed().as_millis()));
     }
     fn suspended(&mut self, hidden: bool) {
+        if hidden && !self.hidden {
+            if let Some(ui) = &mut self.ui { ui.art.leave_home(); }
+        }
         self.hidden = hidden;
         crate::perf::visible(self.visible && !hidden);
     }
     fn player_displaced(&mut self, count: u32) { crate::perf::player_displaced(count) }
     fn player_interrupted(&mut self) { crate::perf::focus_replaced(true) }
     fn player_direction(&mut self, at: Instant) { crate::perf::input(at, true) }
-    fn submitted(&mut self, now: Instant, period: Option<std::time::Duration>, hud: bool) {
-        crate::perf::submitted(now, period, hud);
+    fn submitted_motion(&mut self, now: Instant, period: Option<std::time::Duration>,
+                        hud: bool, focus: bool, picker: bool) {
+        crate::perf::submitted(now, period, hud, focus, picker);
     }
     fn text(&mut self, text: Option<&str>) { self.dirty |= self.app.write(text, Instant::now()) }
     fn tick(&mut self, front: bool) -> bool {
         let now = Instant::now();
         if front != std::mem::replace(&mut self.front, front) {
+            if !front {
+                if let Some(ui) = &mut self.ui { ui.art.leave_home(); }
+            }
             self.dirty = true;
             if crate::perf::enabled() { crate::perf::visible(self.visible && !self.hidden) }
             match *self.asked.lock().unwrap() {
@@ -116,7 +136,9 @@ impl Pages for Inside {
         let now = Instant::now();
         let ui = self.ui.get_or_insert_with(|| { say(&format!("first drawing after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3)); Ui::new() });
         ui.now = now;
+        self.app.prepare_art(ui);
         ui.art.begin(now);
+        ui.launch_frame(self.launching && self.app.home_visible());
         self.dirty = false;
         self.app.draw(ui);
         if self.visible && self.front && self.app.mark_home(&mut self.home_drawn) {
@@ -159,6 +181,7 @@ impl Pages for Inside {
 
 /// Luge's code started, and its pages handed to the player. Call it before the player starts.
 pub fn begin(store: Store) {
+    let first_visit = store.first_visit;
     let began = Instant::now();
     let (tx, messages) = channel();
     let (orders, commands) = channel();
@@ -167,7 +190,7 @@ pub fn begin(store: Store) {
     let core = Core::start(store, tx, orders);
     core.begin();
     set_pages(Box::new(Inside { app: App::new(core), ui: None, messages, commands: Some(commands), dirty: true, minute: 0, front: true, visible: false, hidden: false, availability: None,
-        began, home_drawn: false, asked: Arc::default() }));
+        began, home_drawn: false, first_visit, launching: false, asked: Arc::default() }));
 }
 
 #[cfg(feature = "sim")]

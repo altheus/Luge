@@ -32,7 +32,21 @@ fn directed(extras: &Value) -> String {
 impl Page {
     pub(super) fn draw(&self) {
         if !self.current() { return }
+        let fractions = self.title.borrow().show.as_ref().is_some_and(|show|
+            show.seasons.iter().any(|s| s["Availability"].is_string()));
+        if let Ok(cards) = self.ui().cards(&self.who) {
+            let mut cards = cards.borrow_mut();
+            cards.begin_badge_page(self.visit);
+            if fractions { cards.want_season_badges(self.visit); }
+        }
         if let Ok(data) = self.payload() { self.ui().page(self.kind, &self.id, data); }
+        // The payload can also have related or franchise posters without seasons.
+        {
+            let page = self.clone();
+            self.ui().read_card_badges(&self.who, false, move |enabled| {
+                if enabled && page.current() { page.draw(); }
+            });
+        }
     }
 
     fn payload(&self) -> Result<Value> {
@@ -116,7 +130,7 @@ impl Page {
             data["tagline"] = text(&extras["tagline"]).into();
             if start["canResume"] == true {
                 data["resume"] = true.into();
-                data["left"] = left(start["position"].as_f64().unwrap_or_default(),
+                data["left"] = left(self.ui().language(), start["position"].as_f64().unwrap_or_default(),
                     start["duration"].as_f64().unwrap_or_default(), false);
             }
         }
@@ -202,7 +216,11 @@ impl Seasons<'_> {
             if entry["type"] == "episode" { self.episode(season, &entry["episode"]) }
             else { self.gap(season, entry) }
         }).collect();
-        json!({"label":season_name(season), "at":at, "episodes":episodes})
+        let mut label = season_name(season);
+        if let Some(fraction) = self.cards.season_fraction(season) {
+            label.push_str(&format!(" · {fraction}"));
+        }
+        json!({"label":label, "at":at, "episodes":episodes})
     }
 
     fn image(&self, season: &Value, visible: &Value) -> String {
@@ -225,7 +243,9 @@ impl Seasons<'_> {
         } else {
             (caption(&item, false), "Missing".into(), "Missing")
         };
-        json!({"id":"", "title":title, "meta":meta, "image":self.image(season, &item), "progress":0,
+        let request = (badge == "Missing" && !self.child && season_number(season) > 0)
+            .then(|| season["Id"].as_str()).flatten();
+        json!({"id":"", "request_season":request, "title":title, "meta":meta, "image":self.image(season, &item), "progress":0,
             "watched":false, "badge":badge, "parts":[], "overview":"", "left":null, "play":"", "resume":false})
     }
 
@@ -246,7 +266,7 @@ impl Seasons<'_> {
             "progress":episode["UserData"]["PlayedPercentage"].as_f64().unwrap_or_default() / 100.0,
             "watched":is_watched(&episode), "badge":"", "parts":self.parts(&episode, false),
             "overview":join(&[text(&episode["Name"]), text(&episode["Overview"])]),
-            "left":left(at, duration, false),
+            "left":left(self.ui.language(), at, duration, false),
             "play":format!("{play} {}", caption(&episode, true)), "resume":at > 0.0
         })
     }

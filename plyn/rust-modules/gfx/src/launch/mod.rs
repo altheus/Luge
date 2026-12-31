@@ -1,4 +1,4 @@
-//! Single-batch launch animation. Requires the shell's current context throughout
+//! Launch scene and its fade over the live page. Requires the shell's current context throughout
 //! construction, drawing and destruction. The caller owns presentation.
 use crate::gl_boundary::gl_imports;
 #[cfg(not(any(test, feature = "test-support")))]
@@ -34,6 +34,10 @@ gl_imports! {
     fn glClearColor(r: f32, g: f32, b: f32, a: f32); ();
     fn glClear(mask: u32); ();
     fn glBindFramebuffer(target: u32, name: u32); ();
+    fn glGenFramebuffers(n: i32, names: *mut u32); ();
+    fn glFramebufferTexture2D(target: u32, point: u32, kind: u32, tex: u32, level: i32); ();
+    fn glCheckFramebufferStatus(target: u32) -> u32; 0;
+    fn glDeleteFramebuffers(n: i32, names: *const u32); ();
     fn glCreateShader(kind: u32) -> u32; 0;
     fn glShaderSource(shader: u32, n: i32, src: *const *const c_char, len: *const i32); ();
     fn glCompileShader(shader: u32); ();
@@ -77,11 +81,14 @@ gl_imports! {
     fn glDeleteVertexArrays(n: i32, names: *const u32); ();
 }
 
+const SIZE: (i32, i32) = (1600, 900);
 const TEXTURE: u32 = 0x0DE1;
 const ARRAY_BUFFER: u32 = 0x8892;
 const BLEND: u32 = 0x0BE2;
-// Blend, scissor, depth, stencil, cull, sample alpha to coverage, sample coverage.
-const CAPS: [u32; 7] = [BLEND, 0x0C11, 0x0B71, 0x0B90, 0x0B44, 0x809E, 0x80A0];
+// Keep dithering off for both passes from the first draw. Main UI setup
+// disables it too. Switching it mid-loop can rebuild both driver programs.
+const DITHER: u32 = 0x0BD0;
+const CAPS: [u32; 8] = [BLEND, 0x0C11, 0x0B71, 0x0B90, 0x0B44, 0x809E, 0x80A0, DITHER];
 
 /// Only scalar integer queries belong here.
 unsafe fn scalar(key: u32) -> i32 {
@@ -121,32 +128,15 @@ unsafe fn link(program: u32, es: bool) -> Option<i32> {
         varying mediump vec2 uv;
         varying mediump vec4 color;
         void main() {
-            gl_Position = vec4((position_uv.xy - vec2(308.,105.)) * scale, 0., 1.);
+            gl_Position = vec4((position_uv.xy - vec2(800.,450.)) * scale, 0., 1.);
             uv = position_uv.zw;
             color = tint;
         }") || !attach(program, 0x8B30, fs, c"
         uniform sampler2D sprites;
         varying mediump vec2 uv;
         varying mediump vec4 color;
-        // Screen-anchored 8x8 Bayer thresholds. The pattern stays still
-        // while the glow travels. Each tile averages half a colour step.
-        float rank2(vec2 p) {
-            vec2 b = mod(floor(p), 2.);
-            return 2. * abs(b.x - b.y) + b.y;
-        }
-        float threshold(vec2 p) {
-            return (16. * rank2(p) + 4. * rank2(.5 * p) + rank2(.25 * p) + .5) / 64.;
-        }
         void main() {
-            if (color.rgb == vec3(0.)) {
-                // First layer only. Resolve #163ba6 at 36% over #10121d
-                // before quantising, preserving the original radial fade.
-                float a = .36 * color.a * max(0., 1. - length(2. * uv - 1.));
-                vec3 light = floor(vec3(6., 41., 137.) * a + threshold(gl_FragCoord.xy));
-                gl_FragColor = vec4((vec3(16., 18., 29.) + light) / 255., 1.);
-            } else {
-                gl_FragColor = texture2D(sprites, uv) * color;
-            }
+            gl_FragColor = texture2D(sprites, uv) * color;
         }") {
         return None;
     }
@@ -196,6 +186,8 @@ impl Attribute {
 pub struct Renderer {
     program: u32,
     texture: u32,
+    scene: u32,
+    target: u32,
     buffer: u32,
     #[cfg(not(target_arch = "arm"))]
     vao: u32,
@@ -213,6 +205,8 @@ impl Drop for Renderer {
                 glDeleteVertexArrays(1, &self.vao);
             }
             glDeleteBuffers(1, &self.buffer);
+            glDeleteFramebuffers(1, &self.target);
+            glDeleteTextures(1, &self.scene);
             glDeleteTextures(1, &self.texture);
             if self.program != 0 {
                 glDeleteProgram(self.program);
@@ -251,18 +245,20 @@ impl Renderer {
                 return None;
             }
             let limit = scalar(0x0D33); // MAX_TEXTURE_SIZE
-            if limit <= 0 || atlas::WIDTH.max(atlas::HEIGHT) > limit as usize {
+            if limit < SIZE.0 || atlas::WIDTH.max(atlas::HEIGHT) > limit as usize {
                 return None;
             }
             let mut renderer = Self {
                 program: glCreateProgram(),
                 texture: 0,
+                scene: 0,
+                target: 0,
                 buffer: 0,
                 #[cfg(not(target_arch = "arm"))]
                 vao: 0,
                 es,
                 scale: -1,
-                vertices: Vec::new(),
+                vertices: Vec::with_capacity(2100),
                 _thread: PhantomData,
             };
             if renderer.program == 0 {
@@ -278,7 +274,9 @@ impl Renderer {
             }
             glGenBuffers(1, &mut renderer.buffer);
             glGenTextures(1, &mut renderer.texture);
-            if renderer.buffer == 0 || renderer.texture == 0 {
+            glGenTextures(1, &mut renderer.scene);
+            glGenFramebuffers(1, &mut renderer.target);
+            if renderer.buffer == 0 || renderer.texture == 0 || renderer.scene == 0 || renderer.target == 0 {
                 return None;
             }
             let pixels = atlas::pixels()?;
@@ -301,15 +299,25 @@ impl Renderer {
                 (buffer, values)
             });
             glPixelStorei(0x0CF5, 1);
-            glBindTexture(TEXTURE, renderer.texture);
-            for key in [0x2800, 0x2801] {
-                glTexParameteri(TEXTURE, key, 0x2601); // LINEAR, no mipmaps
+            for (name, w, h, data) in [
+                (renderer.texture, atlas::WIDTH as i32, atlas::HEIGHT as i32, pixels.as_ptr().cast()),
+                (renderer.scene, SIZE.0, SIZE.1, ptr::null::<c_void>()),
+            ] {
+                glBindTexture(TEXTURE, name);
+                for key in [0x2800, 0x2801] {
+                    glTexParameteri(TEXTURE, key, 0x2601); // LINEAR, no mipmaps
+                }
+                for key in [0x2802, 0x2803] {
+                    glTexParameteri(TEXTURE, key, 0x812F); // CLAMP_TO_EDGE for NPOT
+                }
+                glTexImage2D(TEXTURE, 0, 0x1908, w, h, 0, 0x1908, 0x1401, data);
             }
-            for key in [0x2802, 0x2803] {
-                glTexParameteri(TEXTURE, key, 0x812F); // CLAMP_TO_EDGE for NPOT
-            }
-            glTexImage2D(TEXTURE, 0, 0x1908, atlas::WIDTH as i32, atlas::HEIGHT as i32,
-                0, 0x1908, 0x1401, pixels.as_ptr().cast());
+            let target = if es { 0x8D40 } else { 0x8CA9 };
+            let framebuffer = scalar(0x8CA6);
+            glBindFramebuffer(target, renderer.target);
+            glFramebufferTexture2D(target, 0x8CE0, TEXTURE, renderer.scene, 0);
+            let complete = glCheckFramebufferStatus(target) == 0x8CD5;
+            glBindFramebuffer(target, framebuffer as u32);
             glBindTexture(TEXTURE, texture as u32);
             glPixelStorei(0x0CF5, alignment);
             if let Some((buffer, values)) = unpack {
@@ -318,17 +326,29 @@ impl Renderer {
                 }
                 glBindBuffer(0x88EC, buffer as u32);
             }
-            (glGetError() == 0).then_some(renderer)
+            (glGetError() == 0 && complete).then_some(renderer)
         }
     }
 
-    /// Render to the window without swapping. The viewBox uses xMidYMid meet.
-    pub fn draw(&mut self, ms: f32, width: i32, height: i32) -> bool {
-        if width <= 0 || height <= 0 || !ms.is_finite() {
+    /// Composite the entire scene once, including its backdrop. Fading the
+    /// individual sprites would let the page bleed through the sled twice.
+    pub fn draw(&mut self, ms: f32, opacity: f32, brand: f32, width: i32, height: i32) -> bool {
+        if width <= 0 || height <= 0 || !ms.is_finite() || !(0.0..=1.0).contains(&opacity) {
             return false;
         }
         self.vertices.clear();
-        motion::scene(ms.clamp(0.0, 3050.0), &mut self.vertices);
+        motion::scene(ms.max(0.), brand, &mut self.vertices);
+        let count = self.vertices.len() as i32;
+        // The FBO origin is bottom left. Preserve the aspect ratio and
+        // centre the art on surfaces that differ from the design viewport.
+        let (w, h) = (width as f32, height as f32);
+        let scale = (w / SIZE.0 as f32).min(h / SIZE.1 as f32);
+        for [u, v] in [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]] {
+            let uv = [0.5 + (u - 0.5) * w / (scale * SIZE.0 as f32),
+                      0.5 - (v - 0.5) * h / (scale * SIZE.1 as f32)];
+            self.vertices.push(Vertex { xy: [u * SIZE.0 as f32, v * SIZE.1 as f32], uv,
+                color: [1., 1., 1., opacity] });
+        }
         unsafe {
             if !begin_pass() {
                 return false;
@@ -361,27 +381,25 @@ impl Renderer {
             let [sr, dr, sa, da, rgb, alpha] =
                 [0x80C9, 0x80C8, 0x80CB, 0x80CA, 0x8009, 0x883D].map(|key| scalar(key) as u32);
 
-            // The simulator can present through a supersampled framebuffer.
-            // On the television the same API returns the window target.
+            glBindFramebuffer(target, self.target);
+            glViewport(0, 0, SIZE.0, SIZE.1);
+            for cap in &CAPS[1..] { glDisable(*cap); }
+            glColorMask(1, 1, 1, 1);
+            glClearColor(3. / 255., 4. / 255., 6. / 255., 1.);
+            glClear(0x4000);
+            glEnable(BLEND);
+            glBlendEquationSeparate(0x8006, 0x8006);
+            glBlendFuncSeparate(0x0302, 0x0303, 1, 0x0303);
+            glUseProgram(self.program);
+            glBindTexture(TEXTURE, self.texture);
+            glUniform2f(self.scale, 2. / SIZE.0 as f32, -2. / SIZE.1 as f32);
+            self.triangles(0, count);
+
+            // Never clear the real frame. Its page and posters have already drawn.
             glBindFramebuffer(target, plx_base::surface::frame_fb());
             glViewport(0, 0, width, height);
-            for cap in &CAPS[1..] {
-                glDisable(*cap);
-            }
-            glColorMask(1, 1, 1, 1);
-            glClearColor(16. / 255., 18. / 255., 29. / 255., 1.);
-            glClear(0x4000);
-            if !self.vertices.is_empty() {
-                glEnable(BLEND);
-                glBlendEquationSeparate(0x8006, 0x8006);
-                glBlendFuncSeparate(0x0302, 0x0303, 1, 0x0303);
-                glUseProgram(self.program);
-                glBindTexture(TEXTURE, self.texture);
-                let (w, h) = (width as f32, height as f32);
-                let scale = 2. * (w / 1600.).min(h / 900.);
-                glUniform2f(self.scale, scale / w, -scale / h);
-                self.triangles();
-            }
+            glBindTexture(TEXTURE, self.scene);
+            self.triangles(count, 6);
 
             glBindBuffer(ARRAY_BUFFER, buffer as u32);
             glBindTexture(TEXTURE, texture as u32);
@@ -400,7 +418,7 @@ impl Renderer {
         }
     }
 
-    unsafe fn triangles(&self) {
+    unsafe fn triangles(&self, first: i32, count: i32) {
         #[cfg(not(target_arch = "arm"))]
         let previous = if !self.es {
             let name = scalar(0x85B5);
@@ -410,12 +428,15 @@ impl Renderer {
             None
         };
         let saved = self.es.then(|| [0, 1].map(|i| Attribute::save(i)));
+        // On GLES each restored attribute rebinds its own buffer, which may
+        // be zero. Every pass must capture our VBO before supplying offsets.
+        glBindBuffer(ARRAY_BUFFER, self.buffer);
         let stride = std::mem::size_of::<Vertex>() as i32;
         for (index, offset) in [(0, 0), (1, std::mem::offset_of!(Vertex, color))] {
             glEnableVertexAttribArray(index);
             glVertexAttribPointer(index, 4, 0x1406, 0, stride, offset as *const c_void);
         }
-        glDrawArrays(4, 0, self.vertices.len() as i32);
+        glDrawArrays(4, first, count);
         if let Some([position_uv, tint]) = saved {
             position_uv.restore(0);
             tint.restore(1);

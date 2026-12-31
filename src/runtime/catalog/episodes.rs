@@ -42,14 +42,18 @@ pub(crate) fn is_resumable(seconds: f64, total: f64) -> bool {
     seconds > 30.0 && total - seconds > 5.0
 }
 
-pub(crate) fn remaining_label(seconds: f64) -> String {
+pub(crate) fn remaining_label(language: crate::localize::Language, seconds: f64) -> String {
+    use crate::localize::Key;
     let whole = seconds.round().max(0.0) as u64;
     let minutes = whole / 60;
-    match minutes {
-        0 => format!("{whole}s left"),
-        1..=59 => format!("{minutes}m left"),
-        _ => format!("{}h {}m left", minutes / 60, minutes % 60),
-    }
+    let time = match minutes {
+        0 => language.word(Key::CatalogRuntimeSeconds).replacen("{seconds}", &whole.to_string(), 1),
+        1..=59 => language.word(Key::CatalogRuntimeMinutesShort).replacen("{minutes}", &minutes.to_string(), 1),
+        _ => language.word(Key::CatalogRuntimeHoursMinutes)
+            .replacen("{hours}", &(minutes / 60).to_string(), 1)
+            .replacen("{minutes}", &(minutes % 60).to_string(), 1),
+    };
+    language.word(Key::HomeTimeLeft).replacen("{time}", &time, 1)
 }
 
 pub(crate) fn resume_position(item: &Value) -> f64 {

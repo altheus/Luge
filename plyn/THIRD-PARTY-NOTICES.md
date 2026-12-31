@@ -57,9 +57,10 @@ component is present. Only demuxers, parsers, bitstream filters, *subtitle* deco
 LGPL audio decoders the app runs itself are enabled — video and, in the ordinary case, audio are
 decoded by the television's hardware, not by FFmpeg. FLAC, ALAC and LPCM are decoded by the app
 because the television's player has no input for them; the result is fed to it as PCM. The DTS core is decoded
-by the app (`dca`) where Force Direct Play has no native path for it or a refused open falls back to it. The one external library enabled is **zlib**,
-the television's own `libz.so.1` (not redistributed — see section 3), which the Matroska demuxer
-needs to inflate compressed subtitle tracks.
+by the app (`dca`) where Force Direct Play has no native path for it or a refused open falls back to it.
+The Matroska demuxer inflates compressed subtitle tracks using **zlib**.
+The Luge webOS build statically links the same zlib 1.4 archive as the subtitle renderer
+(`licenses/zlib-1.4.txt`). Other targets can use their platform library.
 
 **You may modify and replace them.** They are ordinary shared libraries, loaded at run time by
 `dlopen` from the application's own directory; no FFmpeg code is linked into the `plxnative`
@@ -88,10 +89,11 @@ uses `libass-plx-host.so.0`. The Tizen packages carry the same library too, as
 | FriBidi | 1.0.18 | LGPL-2.1-or-later (`licenses/LGPL-2.1.txt`) |
 | HarfBuzz | 15.2.0 | Old MIT (`licenses/HarfBuzz-Old-MIT.txt`) |
 | libunibreak | 8.0.1 | zlib (`licenses/libunibreak-Zlib.txt`) |
+| zlib | 1.4 | zlib (`licenses/zlib-1.4.txt`) |
 
 Portions of this software are copyright © 2026 The FreeType Project
-(https://freetype.org). All rights reserved. Its built-in gzip reader contains
-zlib 1.3.1, Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler. FriBidi is
+(https://freetype.org). All rights reserved. Its gzip reader uses a private static
+copy of zlib 1.4, Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler. FriBidi is
 Copyright (C) 1999, 2000, 2017-2019 Dov Grobgeld; 2001, 2002, 2004, 2005 Behdad Esfahbod;
 2004 Sharif FarsiWeb, Inc.; and other contributors;
 the complete per-file notices accompany its source. libunibreak is Copyright (C) Wu Yongwei,
@@ -111,7 +113,8 @@ track that uses many scripts is not cut off at the tenth face. It touches `libas
 `ci/build-libass.py` (which fails the build unless the files then match the digests pinned in
 `ci/dependencies.json`), and is released under libass's own ISC licence.
 The library is built without system font providers or external font-library
-dependencies. FreeType's optional external compression/image libraries are disabled;
+dependencies. FreeType uses the zlib archive built from the pinned source.
+Its other optional external compression and image libraries are disabled.
 HarfBuzz uses FreeType and its built-in Unicode data, without ICU or platform shapers.
 
 You may modify and rebuild the complete library, including FriBidi, using the

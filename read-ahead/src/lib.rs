@@ -133,6 +133,7 @@ struct State {
     /// Bytes read since the last jump to somewhere not held.
     since_jump: u64,
     wide: bool,
+    seeking: bool,
     clock: u64,
     active: usize,
     idle_warm: usize,
@@ -238,6 +239,7 @@ impl ReadAhead {
                 pos: at,
                 since_jump: 0,
                 wide: false,
+                seeking: false,
                 clock: 0,
                 active: 0,
                 idle_warm: 0,
@@ -281,8 +283,8 @@ impl ReadAhead {
                     st.clock += 1;
                     st.slots[i].used = st.clock;
                     st.waiting = None;
-                    if (!st.wide && st.since_jump >= WIDEN_AFTER) || split(st.pos).0 != block {
-                        st.wide |= st.since_jump >= WIDEN_AFTER;
+                    if (!st.seeking && !st.wide && st.since_jump >= WIDEN_AFTER) || split(st.pos).0 != block {
+                        st.wide |= !st.seeking && st.since_jump >= WIDEN_AFTER;
                         self.shared.work.notify_all();
                     }
                     return Ok(Some(n));
@@ -323,6 +325,16 @@ impl ReadAhead {
             }
             st = self.shared.data.wait_timeout(st, deadline - now).unwrap().0;
         }
+    }
+
+    /// Index probes read a few disjoint ranges. Keep filling the current
+    /// block but do not turn each range into a full playback window.
+    pub fn set_seeking(&self, seeking: bool) {
+        let mut st = self.shared.lock();
+        st.seeking = seeking;
+        st.wide = false;
+        st.since_jump = 0;
+        self.shared.work.notify_all();
     }
 
     /// Moves the position. Costs nothing when the bytes there are held.
@@ -659,7 +671,7 @@ extern "C" fn on_body(data: *mut c_char, size: usize, n: usize, t: *mut c_void) 
         return len;
     }
     let slot = t.job.slot;
-    let filled = {
+    let (filled, take) = {
         let mut st = t.shared.lock();
         if st.superseded(t.job) {
             return 0;
@@ -681,13 +693,16 @@ extern "C" fn on_body(data: *mut c_char, size: usize, n: usize, t: *mut c_void) 
             t.checked = true;
         }
         let s = &st.slots[slot];
-        if s.cancel || s.filled + len > s.end {
+        if s.cancel || s.filled >= s.end {
             return 0;
         }
-        s.filled
+        // Some origins honour the start but extend a 206 to EOF. Keep
+        // exactly our final bytes or a non-aligned block can retry forever.
+        // A short callback return tells curl to stop this response.
+        (s.filled, len.min(s.end - s.filled))
     };
-    unsafe { std::ptr::copy_nonoverlapping(data as *const u8, t.shared.base.add(slot * BLOCK + filled), len) };
-    publish(t, len, now)
+    unsafe { std::ptr::copy_nonoverlapping(data as *const u8, t.shared.base.add(slot * BLOCK + filled), take) };
+    publish(t, take, now)
 }
 
 fn publish(t: &Transfer, len: usize, now: Instant) -> usize {

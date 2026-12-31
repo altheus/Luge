@@ -31,6 +31,34 @@ pub struct Hero {
     pub left: Option<Left>,
 }
 #[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct PosterBadge {
+    pub label: String,
+    pub position: String,
+    #[serde(default)]
+    pub id: String,
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub style: serde_json::Value,
+    #[serde(rename = "accentColor")]
+    pub accent: Option<String>,
+    #[serde(rename = "showIcon")]
+    pub show_icon: Option<bool>,
+    pub image: Option<String>,
+    pub replacement: Option<String>,
+    pub second: Option<String>,
+    #[serde(default, rename = "imageOnly")]
+    pub image_only: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum MediaBadges {
+    Single(String),
+    Positioned(Vec<PosterBadge>),
+    Status { remaining: u64, items: Vec<PosterBadge> },
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Card {
     pub id: String,
     pub open: Open,
@@ -39,7 +67,7 @@ pub struct Card {
     #[serde(default)]
     pub image: Option<String>,
     #[serde(default, rename = "mediaBadge")]
-    pub media_badge: Option<String>,
+    pub media_badge: Option<MediaBadges>,
     pub progress: f32,
     pub watched: bool,
     pub hero: Option<Hero>,
@@ -136,6 +164,8 @@ pub struct Season {
 }
 #[derive(Deserialize, Clone, Debug)]
 pub struct Episode {
+    #[serde(default)]
+    pub request_season: Option<String>,
     /// Empty for one the server doesn't have.
     pub id: String,
     pub title: String,
@@ -260,6 +290,8 @@ pub struct Line {
 }
 #[derive(Deserialize, Clone, Debug)]
 pub struct List {
+    #[serde(default)]
+    pub action_menu: bool,
     pub revision: u64,
     pub reset: bool,
     pub eyebrow: String,
@@ -298,7 +330,7 @@ pub struct Setting {
 #[derive(Deserialize, Clone, Debug)]
 pub struct Group { pub title: String, pub rows: Vec<Setting> }
 #[derive(Deserialize, Clone, Debug)]
-pub struct Section { pub label: String, pub blurb: String, pub groups: Vec<Group> }
+pub struct Section { #[serde(default)] pub id: String, pub label: String, pub blurb: String, pub groups: Vec<Group> }
 #[derive(Deserialize, Clone, Debug)]
 pub struct Account { pub name: String, pub under: String, #[serde(default)] pub image: Option<String>, pub initial: String }
 #[derive(Deserialize, Clone, Debug)]
@@ -358,6 +390,7 @@ pub enum Data {
 }
 #[derive(Debug)]
 pub enum Message {
+    Language(Option<crate::localize::Language>),
     Group(Option<String>),
     #[cfg(feature = "player")]
     Recovery(serde_json::Value),

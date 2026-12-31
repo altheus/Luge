@@ -4,14 +4,19 @@ mod accounts;
 mod appearance;
 mod connection;
 mod data;
+mod devices;
 mod document;
 mod manifest;
+mod metadata;
+mod overlays;
 mod pending;
 mod performance;
 mod rows;
 mod help;
 #[cfg(feature = "player")]
 mod audio;
+#[cfg(feature = "player")]
+mod fel;
 mod support;
 mod writes;
 #[cfg(test)]
@@ -73,13 +78,12 @@ struct State {
     load_error: String,
     retrying: bool,
     role: String,
-    metadata: bool,
-    badges: bool,
+    overlay_config: Option<Value>,
     adult: bool,
     #[cfg(feature = "player")]
     primary: bool,
     #[cfg(feature = "player")]
-    audio_setup: Option<std::result::Result<(), plx_os::tv::lossless::Problem>>,
+    opening_homebrew: Weak<()>,
     look: Value,
     look_here: bool,
     brightness: Option<Value>,
@@ -93,7 +97,7 @@ struct State {
 
 impl State {
     fn fresh() -> Self {
-        Self { values: json!({}), badges: true, look: style::default_appearance(), ..Self::default() }
+        Self { values: json!({}), look: style::default_appearance(), ..Self::default() }
     }
 
     fn bump(&mut self, key: &str) -> u64 {
@@ -125,9 +129,21 @@ impl std::ops::Deref for Editor {
 // command, never in the JSON sent to the renderer or the input queue.
 #[derive(Clone)]
 enum Action {
+    BadgeOptions(&'static str),
+    BadgeField(&'static str),
+    BadgeList(&'static str),
+    BadgeItem(&'static str, String),
+    BadgeSelect(&'static str, String, &'static str),
+    Exceptions(Option<String>),
+    Picture,
+    Passthrough,
+    Profile7,
+    Signal,
     Close,
     #[cfg(feature = "player")]
     Audio(audio::Choice),
+    #[cfg(feature = "player")]
+    Fel,
     Retry,
     Choose(&'static str, String),
     Save(&'static str, Value),
@@ -150,6 +166,7 @@ enum Action {
     SetLaunch(Launch),
     Navigate(&'static str),
     Pin(&'static str),
+    Devices(devices::Command),
     SignOut(Account),
     Remove(Account, Departure),
     PhoneCode,
@@ -214,7 +231,7 @@ impl Settings {
             let mut s = self.state.borrow_mut();
             s.adult = false;
             #[cfg(feature = "player")]
-            { s.primary = false; }
+            { s.primary = false; s.opening_homebrew = Weak::new(); }
             s.over = None;
             s.runs.clear();
         }
@@ -244,6 +261,9 @@ impl Settings {
         self.visit.set(self.ui.visit());
         let Some(editor) = self.editor() else { return };
         self.state.borrow_mut().retrying = false;
+        // A previous visit may have seen a different receiver on the same input.
+        #[cfg(feature = "player")]
+        plx_os::tv::receiver::refresh();
         if let Some(account) = pending { editor.sign_out(account); } else { editor.draw(); }
         editor.discover();
         editor.load();
@@ -271,6 +291,8 @@ impl Settings {
         };
         if let Some(action) = action {
             self.state.borrow_mut().over = None;
+            #[cfg(feature = "player")]
+            { self.state.borrow_mut().opening_homebrew = Weak::new(); }
             self.sheet_revision.set(self.sheet_revision.get() + 1);
             editor.run(action);
         } else if name == "phoneAccessChanged" { editor.draw(); }
@@ -297,9 +319,17 @@ impl Editor {
         if !self.visible() { return }
         use Action::*;
         match action {
+            BadgeOptions(key) => self.badge_options(key),
+            BadgeField(field) => self.badge_field(field),
+            BadgeList(key) => self.badge_list(key),
+            BadgeItem(key,id) => self.badge_item(key,&id),
+            BadgeSelect(key,id,field) => self.badge_select(key,&id,field),
+            Exceptions(source) => self.exceptions(source),
             Close => self.draw(),
             #[cfg(feature = "player")]
             Audio(choice) => self.audio_choice(choice),
+            #[cfg(feature = "player")]
+            Fel => self.fel_details(),
             Retry => {
                 if self.state.borrow().retrying { return }
                 self.state.borrow_mut().retrying = true;
@@ -321,6 +351,7 @@ impl Editor {
                         "reduce-motion" => local::set_reduce_motion(&mut store, value == true),
                         "missing-episodes" => catalog::set_show_missing_episodes(&mut store, value == true),
                         "force-audio-passthrough" => local::set_local_force_audio_passthrough(&mut store, text(&value)),
+                        "dolby-vision-profile7" => local::set_profile7_always(&mut store, value == true),
                         "subtitles-after-skip-back" => local::set_local_subtitles_after_skip_back(&mut store, value == true),
                         _ => return,
                     }
@@ -342,6 +373,7 @@ impl Editor {
             }
             Navigate(name) => self.ui.action(name, vec![]),
             Pin(mode) => self.pin(mode),
+            Devices(command) => self.devices(command),
             SignOut(account) => self.sign_out(account),
             Remove(account, owner) => self.remove(account, owner),
             PhoneCode => self.phone_code(),
@@ -349,6 +381,10 @@ impl Editor {
             ForgetPhone(id) => self.forget_phone(&id),
             Report(details, at) => self.report(details, at),
             Privacy => self.privacy(),
+            Picture => self.picture_output(),
+            Passthrough => self.choose_passthrough(),
+            Profile7 => self.choose_profile7(),
+            Signal => self.signal_information(),
             Source => self.source(),
             Thanks(at) => self.thanks(at),
             Licenses => self.licenses(),

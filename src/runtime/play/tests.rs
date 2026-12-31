@@ -112,6 +112,7 @@ fn ready_watch_is_the_one_opened_with_manual_original_audio_and_restart_zero() {
         let key = url.split_once("keys=").unwrap().1;
         keys.push(key.to_owned());
         match key {
+            "playback.next_up_enabled" => f.answer(id, 200, json!({"items":[{"key":key,"value":true}]})),
             "playback.auto_play_next" => f.answer(id, 200, json!({"items":[{"key":key,"value":false}]})),
             "playback.next_up_prompt_seconds" => f.answer(id, 200, json!({"items":[{"key":key,"value":20}]})),
             _ => f.answer(id, 404, json!({})),
@@ -641,21 +642,35 @@ fn subtitle_identity_live_never_saves_to_another_series() {
 }
 
 #[test]
-fn passthrough_refusal_offers_back_or_one_local_play_without_changing_settings() {
-    for accept in [false, true] {
+fn decoded_retry_drops_the_old_copy_number_and_returns_only_the_play_reference() {
+    let (_f,play,host,who)=setup();
+    play.ui.begin_page("film","m");
+    play.start_ready(who,movie(),json!(0),json!({"subtitleIndex":0}),watch());
+    let n=host.last("open")["n"].clone();
+    play.event(&json!({"is":"over","n":n,"how":"back","at":53.5,"offerLocalAudio":"7",
+        "sound":6,"audioMix":["dts"],"captionFrom":n}));
+    let again=host.last("open");
+    assert_eq!(again["captionFrom"],n);
+    assert_eq!(again["choices"]["fileId"],"7");
+    assert!(again["choices"].get("subtitleIndex").is_none());
+    assert_eq!(again["choices"]["subtitleOff"],true);
+}
+
+#[test]
+fn passthrough_refusal_plays_on_decoded_without_changing_settings() {
+    for p81 in [false, true] {
         let (f, play, host, who) = setup();
         super::local::set_local_force_audio_passthrough(&mut f.saved.store.borrow_mut(), "dts");
         play.ui.begin_page("film", "m");
         play.start_ready(who.clone(), movie(), json!(0), json!({"fileId":"8","subtitleIndex":2}), watch());
         let n = host.last("open")["n"].clone();
-        play.event(&json!({"is":"over","n":n,"how":"back","at":53.5,"offerLocalAudio":"8","sound":6,"audioMix":["dts"]}));
-        assert!(play.on().is_none());
-        assert_eq!(host.all("open").len(), 1);
-        play.ui.choose(play.ui.current_panel(), usize::from(accept));
-        assert_eq!(host.all("open").len(), 1 + usize::from(accept));
-        if accept {
+        play.event(&json!({"is":"over","n":n,"how":"back","at":53.5,"offerLocalAudio":"8","sound":6,"audioMix":["dts"],"localP81":p81,"recoveryUsed":true}));
+        assert_eq!(host.all("open").len(), 2, "no question first");
+        {
             let again = host.last("open");
-            assert!(again.get("convert").is_none() && again.get("localP81").is_none());
+            assert!(again.get("convert").is_none());
+            assert_eq!(again.get("localP81").is_some(), p81);
+            assert_eq!(again["recoveryUsed"], true);
             assert_eq!(again["localAudio"], "8");
             assert_eq!(again["audioMix"], json!(["dts"]));
             assert_eq!(again["start"], 53.5);
@@ -738,3 +753,247 @@ fn conversion_keeps_a_verified_stored_pick_only_on_its_own_file() {
 }
 
 mod audio_round;
+
+#[test]
+fn next_up_requires_known_settings_except_on_a_proven_legacy_server() {
+    for (enabled, auto, revision, expected) in [
+        (None, Some(true), 33, false), (Some(true), None, 33, false),
+        (None, Some(true), 32, true), (None, Some(false), 32, false),
+        (None, Some(true), 0, false), (Some(true), Some(true), 33, true),
+        (Some(false), Some(true), 33, false), (Some(true), Some(false), 33, false),
+    ] {
+        let (mut f, play, host, who) = setup();
+        play.ui.begin_page("film","m");
+        play.start_ready(who, movie(), json!(0), json!({}), watch());
+        for (id, work) in queued(&mut f) {
+            let Work::Fetch { url, .. } = work else { continue };
+            let Some((_,key)) = url.split_once("keys=") else { continue };
+            let value = match key {
+                "playback.next_up_enabled" => enabled,
+                "playback.auto_play_next" => auto,
+                _ => continue,
+            };
+            if let Some(value) = value {
+                f.answer(id,200,json!({"items":[{"key":key,"value":value}]}));
+            } else { f.answer(id,503,json!({})); }
+        }
+        for (id, work) in queued(&mut f) {
+            if matches!(work,Work::Fetch { url,.. } if url.ends_with("/settings/contract")) {
+                f.answer(id,200,json!({"revision":revision}));
+            }
+        }
+        let extras = host.all("extras");
+        let answer = extras.iter().find_map(|e| e["extras"]["plays_on"].as_bool());
+        assert_eq!(answer,Some(expected),"{enabled:?} {auto:?} {revision}");
+        let visible = extras.iter().find_map(|e| e["extras"]["show_next"].as_bool());
+        assert_eq!(visible, Some(enabled.unwrap_or(revision == 32)));
+    }
+}
+
+#[test]
+fn only_the_matching_automatic_relaunch_inherits_pause() {
+    for key in ["offerLocalAudio","offerConversion","offerP81"] {
+        for paused in [false,true] {
+            let (_f,play,host,who)=setup();
+            play.ui.begin_page("film","m");
+            play.start_ready(who,movie(),json!(0),json!({}),watch());
+            assert!(host.last("open").get("retryPaused").is_none());
+            let n=host.last("open")["n"].clone();
+            let mut over=json!({"is":"over","n":n,"how":"back","at":47.123,"retryPaused":paused,
+                "autoConvert":key=="offerConversion","sound":0,"audioMix":["ac3"],"p81Mix":["ac3"],"conversionMix":["ac3"]});
+            over[key]="8".into();
+            play.event(&over);
+            play.event(&over);
+            assert_eq!(host.all("open").len(),2);
+            let next=host.last("open");
+            assert_eq!(next["retryPaused"]==true,paused,"{key}");
+            assert_eq!(next["start"],47.123);
+            assert_eq!(next["choices"]["fileId"],"8");
+        }
+    }
+}
+
+#[test]
+fn live_off_replaces_opening_choices_and_a_retry_cannot_follow_a_viewer() {
+    for leave in [false,true] {
+        let (_f,play,host,who)=setup();
+        play.ui.begin_page("film","m");
+        play.start_ready(who,movie(),json!(0),json!({"subtitleIndex":0,"storedSubtitle":{"fileId":"7"}}),watch());
+        let n=host.last("open")["n"].clone();
+        if leave { play.ui.forget(); }
+        play.event(&json!({"is":"over","n":n,"how":"back","at":53.5,"offerLocalAudio":"7",
+            "sound":6,"audioMix":["dts"],"captionOff":true}));
+        assert_eq!(host.all("open").len(),if leave {1} else {2});
+        if !leave {
+            let again=host.last("open");
+            assert!(again.get("captionFrom").is_none());
+            assert!(again["choices"].get("subtitleIndex").is_none());
+            assert!(again["choices"].get("storedSubtitle").is_none());
+            assert_eq!(again["choices"]["subtitleOff"],true);
+        }
+    }
+}
+
+#[test]
+fn quality_follow_confirmed_conversion_only_carries_its_own_resolved_mix() {
+    for accept in [false,true] {
+        let (_f,play,host,who)=setup();
+        play.ui.begin_page("film","m");
+        play.start_ready(who,movie(),json!(0),json!({}),watch());
+        let n=host.last("open")["n"].clone();
+        let mix=json!(["truehd","Atmos",8]);
+        play.event(&json!({"is":"over","n":n,"how":"cannot","at":12,
+            "offerConversion":"8","sound":9,"conversionMix":mix}));
+        assert_eq!(host.all("open").len(),1);
+        play.ui.choose(play.ui.current_panel(),usize::from(accept));
+        assert_eq!(host.all("open").len(),1+usize::from(accept));
+        if accept {
+            let again=host.last("open");
+            assert_eq!(again["convert"],true);
+            assert_eq!(again["choices"]["fileId"],"8");
+            assert_eq!(again["choices"]["audioIndex"],9);
+            assert_eq!(again["conversionMix"],mix);
+        }
+    }
+}
+
+#[test]
+fn automatic_conversion_opens_once_and_cannot_replay_a_stale_event() {
+    let (_f,play,host,who)=setup();
+    play.ui.begin_page("film","m");
+    play.start_ready(who,movie(),json!(0),json!({}),watch());
+    let n=host.last("open")["n"].clone();
+    let msg=json!({"is":"over","n":n,"how":"cannot","at":67.123,"offerConversion":"8",
+        "autoConvert":true,"sound":9,"conversionMix":["flac",6]});
+    play.event(&msg);
+    play.event(&msg);
+    assert_eq!(host.all("open").len(),2);
+    let next=host.last("open");
+    assert_eq!(next["convert"],true);
+    assert_eq!(next["recoveryUsed"],true);
+    assert_eq!(next["start"],67.123);
+    assert_eq!(next["choices"]["fileId"],"8");
+    assert_eq!(next["choices"]["audioIndex"],9);
+    assert_eq!(next["conversionMix"],msg["conversionMix"]);
+}
+
+/// Exercise the same launch, track preference and transport paths as the page.
+pub(crate) fn recovery_launch(room: bool, paused: bool, guest: bool, detail: Value) -> [Value; 3] {
+    let (mut f, play, host, who) = setup();
+    let who = if guest {
+        let mut fields = viewer();
+        fields["profileId"] = "guest".into();
+        f.client.loan(crate::runtime::client::fixture::as_loan(fields), Rc::new(|| {})).unwrap()
+    } else { who };
+    let choices = json!({"fileId":detail["versions"][0]["file_id"],"pinsVersion":true,"audioIndex":1});
+    if room {
+        let n = play.room_start(who, movie(), choices, detail, 4, 23.5).unwrap();
+        play.room_command(n, if paused { "pause" } else { "play" }, 0.0);
+    } else {
+        play.start_ready(who, movie(), json!({"seek":143.5}), choices, detail);
+        play.command(&json!({"name":if paused { "pause" } else { "play" }})).unwrap();
+    }
+    f.tasks.drain();
+    [host.last("open"), host.last("watch"), host.last(if room { "roomApply" } else { "command" })]
+}
+
+pub(crate) fn bookmark_page(detail: Value, start: Value, choices: Value) -> impl FnMut(&Value) -> [Value; 2] {
+    saving_page(detail, start, choices, None)
+}
+
+pub(crate) fn saving_page(detail: Value, start: Value, choices: Value, failed: Option<bool>) -> impl FnMut(&Value) -> [Value; 2] {
+    let (mut f, play, host, who) = setup();
+    let mut item = movie();
+    item["RunTimeTicks"] = json!(60_000_000_000u64);
+    play.ui.cards(&who).unwrap().borrow_mut().card(&item, false, false).unwrap();
+    play.ui.begin_page("film", "m");
+    host.details.on_show("film");
+    assert!(host.details.show("film", "m"));
+    let id = operation(&queued(&mut f), "watch");
+    f.reply(id, json!({"ok":detail}));
+    let read = host.details.film("m").unwrap().watch.unwrap();
+    play.start_ready(who.clone(), item, start, choices, read);
+    let mut saving = None;
+    move |event| {
+        if let Some(failed) = failed.filter(|_| !event.is_null() && saving.is_none()) {
+            play.event(&json!({"is":"sound","n":1,"index":0,"ordinal":0,"track":detail["versions"][0]["audio_tracks"][0]}));
+            let id = operation(&queued(&mut f), "seriesAudio");
+            if failed { f.reply(id, json!({"error":{"status":503}})); }
+            saving = Some(if failed { "Not saved" } else { "Saving…" });
+            assert_eq!(play.ui.watches().audio_label(&who, "m"), saving);
+            let run = play.on().unwrap();
+            let choice = json!({"fileId":"8","audioIndex":0,"pinsVersion":true});
+            play.start(who.clone(), movie(), json!(0), choice.clone());
+            play.open(run.who.clone(), movie(), json!(0), json!({}), Launch { goes_on:true, played:1, ..Launch::default() });
+            play.start_remote(who.clone(), movie(), json!(0), choice, json!({"attempt":"move"}));
+            assert_eq!(host.all("open").len(), 1);
+        }
+        if !event.is_null() { play.event(event); }
+        if saving.is_some() {
+            assert_eq!(host.all("open").len(), 2, "bound retry blocked");
+            for (_, work) in queued(&mut f) {
+                match work {
+                    Work::Silo { command, .. } => assert!(!matches!(text(&command["op"]),
+                        "seriesAudio" | "clearSeriesAudio" | "watch"), "{command}"),
+                    Work::Fetch { url, .. } => assert!(!url.contains("/audio-prefs/")),
+                    _ => {}
+                }
+            }
+            assert_eq!(play.ui.watches().audio_label(&who, "m"), saving);
+            assert_ne!(host.last("watch")["audioUnavailable"], true);
+        }
+        assert!(!queued(&mut f).iter().any(|(_, work)| matches!(work,
+            Work::Silo { command, .. } if command["op"] == "watch")), "expected a cached Watch");
+        if play.playing().is_some() {
+            let open = host.last("open");
+            let watch = host.last("watch");
+            assert_eq!(open["n"], watch["n"]);
+            [open, watch]
+        } else {
+            let watch = host.details.film("m").unwrap().watch.unwrap();
+            [host.all("left").last().map_or(Value::Null, |v| v["position"].clone()),
+                watch["user_data"]["position_seconds"].clone()]
+        }
+    }
+}
+
+pub(in crate::runtime) fn room_fixture() -> (Ui, Rc<Play>, Session) {
+    let (_f, play, _, who) = setup();
+    (play.ui.clone(), play, who)
+}
+
+#[test]
+fn bookmark_stall_accepted_conversion_is_scoped_to_the_originating_run() {
+    for stale in [true, false] {
+        let (_f, play, host, who) = setup();
+        play.ui.begin_page("film", "m");
+        play.start_ready(who.clone(), movie(), json!(0), json!({}), watch());
+        let n = host.last("open")["n"].clone();
+        play.event(&json!({"is":"over","n":n,"how":"cannot","at":83,"retryBookmark":90.5,"offerConversion":"8"}));
+        let panel = play.ui.current_panel();
+        if stale { play.start_ready(who, episode(), json!(0), json!({}), watch()); }
+        play.ui.choose(panel, 1);
+        assert_eq!(host.all("open").len(), 2);
+        let next = host.last("open");
+        if stale { assert!(next.get("retryBookmark").is_none()); }
+        else { assert_eq!(next["retryBookmark"], 90.5); }
+    }
+}
+
+pub(crate) fn borrowed_launch(guest: bool, detail: Value) -> [Value; 2] {
+    let (mut f, play, host, who) = setup();
+    let choices = json!({"fileId":"8","pinsVersion":true,"audioIndex":0});
+    if guest {
+        let mut fields = viewer();
+        fields["profileId"] = "guest".into();
+        let loan = f.client.loan(crate::runtime::client::fixture::as_loan(fields), Rc::new(|| {})).unwrap();
+        play.start_ready(loan, movie(), json!(90), choices, detail);
+    } else {
+        play.start_remote(who, movie(), json!(83), choices,
+            json!({"attempt":"11111111-2222-4333-8444-555555555555"}));
+        let id = operation(&queued(&mut f), "watch");
+        f.reply(id, json!({"ok":detail}));
+    }
+    f.tasks.drain();
+    [host.last("open"), host.last("watch")]
+}

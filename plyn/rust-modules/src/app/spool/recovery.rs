@@ -181,14 +181,14 @@ mod tests {
                 let mut overlay = Overlay::default();
                 let mut report = Report { id: "film".into(), started, ..Report::default() };
                 let event = if renewal {
-                    report.fail(Failure::Network, "No link".into(), false, None).unwrap()
+                    report.fail(Failure::Network, "No link".into(), false, None, None).unwrap()
                 } else {
                     let seen = Seen { failure: Some((Failure::Network, "Lost".into())), ..Seen::default() };
                     report.frame(1, &seen).pop().unwrap()
                 };
                 overlay.observe(&report, &event);
                 assert_eq!(overlay.covers(), started);
-                assert!(report.fail(Failure::Network, "Again".into(), false, None).is_none());
+                assert!(report.fail(Failure::Network, "Again".into(), false, None, None).is_none());
                 let mut other = Overlay::default();
                 report.id = "new".into();
                 other.observe(&report, &event);

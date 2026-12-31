@@ -21,13 +21,15 @@ pub(super) const LOOK: &str = "playback.subtitle_appearance";
 pub(super) const LANGUAGE: &str = "playback.subtitle_language";
 pub(super) const MODE: &str = "playback.subtitle_mode";
 pub(super) const FORCED: &str = "playback.show_forced_subtitles";
+pub(super) const EXCEPTIONS: &str = "catalog.metadata_language_overrides";
 pub(super) const META: &str = "catalog.metadata_language";
 pub(super) const PLAYBACK: &[&str] = &[AUDIO, QUALITY, RATE, BUFFER, NEXT[0], NEXT[1], PROMPT,
     INTRO, RECAP, CREDITS];
 pub(super) const RETIRED_INTRO: &str = "playback.auto_skip_intro";
 pub(super) const HDR: &str = "player.hdr_enabled";
 pub(super) const VISION: &str = "player.dolby_vision_enabled";
-pub(super) const NEWER: &[&str] = &[NEXT[0], AGE];
+pub(super) const HOME_ROWS: [&str;3] = ["ui.next_up_mode", "ui.next_up_new_releases_first", "home.hide_watched_items"];
+pub(super) const NEWER: &[&str] = &[NEXT[0], AGE, HOME_ROWS[0], HOME_ROWS[1], HOME_ROWS[2], EXCEPTIONS];
 pub(super) const ALL: &[&str] = &[
     BOOKS, META, IMAGES, DESCRIPTIONS, "ui.card_presentation", ART, AUDIO, QUALITY, RATE, BUFFER,
     NEXT[1], PROMPT, INTRO, RECAP, CREDITS, "ui.text_scale", "ui.text_weight", "ui.high_contrast",

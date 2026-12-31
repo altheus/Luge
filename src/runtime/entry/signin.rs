@@ -1,4 +1,18 @@
 use super::*;
+use crate::localize::Key as LabelKey;
+
+// Server selection and account authentication precede the new viewer.
+// Resolve controls on the device and leave all input and notices intact.
+fn entry_label(key: LabelKey, english: &'static str) -> &'static str {
+    crate::localize::device().caption(key, english)
+}
+
+fn password_label(name: &str) -> String {
+    let lang = crate::localize::device();
+    if lang.tag() == "en" { format!("Password for {name}") }
+    else { format!("{} · {name}", lang.word(LabelKey::SignInPassword)) }
+}
+
 
 pub(super) fn address(typed: &str) -> String {
     let v = typed.trim().trim_end_matches('/');
@@ -67,7 +81,7 @@ impl Entry {
     pub(super) fn ask_server(&self, value: &str, error: &str, corrected: Option<String>) {
         self.advance();
         if error.is_empty() { self.state.borrow_mut().corrected = corrected; }
-        self.draw(json!({"kind":"server","title":"Choose your server",
+        self.draw(json!({"kind":"server","prompt":"server","title":"Choose your server",
             "text":"Enter the address of your Silo server.","value":value,"error":error}));
     }
 
@@ -150,7 +164,8 @@ impl Entry {
             "Scan with your phone. You can also visit the address below and type the sign-in code."
         } else { notice };
         self.state.borrow_mut().code_destination = Some(login.destination.clone());
-        self.draw(json!({"kind":"code","title":"Use another device","text":words,"status":"Creating sign-in code…"}));
+        self.draw(json!({"kind":"code","prompt":"create","scan":notice.is_empty(),
+            "title":"Use another device","text":words,"status":"Creating sign-in code…"}));
         if fresh { let _ = self.ui.client().clear_pairing(url); }
         if login.recovery.is_none() {
             for op in ["needsSetup", "invites"] {
@@ -194,11 +209,11 @@ impl Entry {
         let mut pending = match answer {
             Ok(data) => data,
             Err(error) => {
-                return self.say(json!({"status":"Could not create code",
+                return self.say(json!({"prompt":"failed","status":"Could not create code",
                     "error":error.text("Request another sign-in code.")}));
             }
         };
-        self.say(json!({"status":"Waiting for approval…","code":text(&pending,"code"),
+        self.say(json!({"prompt":"approval","status":"Waiting for approval…","code":text(&pending,"code"),
             "url":text(&pending,"url"),"qr":self.ui.qr(text(&pending,"qr"))}));
         let mut delay = interval(&pending);
         loop {
@@ -224,6 +239,7 @@ impl Entry {
                 Ok(data) => {
                     let denied = data["status"] == "denied";
                     self.say(json!({"code":"","url":"","qr":[],
+                        "prompt":if denied {"denied"} else {"expired"},
                         "status":if denied {"Sign-in denied"} else {"Code expired"},
                         "error":if denied {"The other device declined this request."} else {"Request a new code to sign in."}}));
                     return;
@@ -328,12 +344,16 @@ impl Entry {
         let Some(login) = Login::capture(self) else { return self.ask_server("", "", None) };
         if !login.current(self) { return login.cancel(self); }
         let name = name.or_else(|| self.ui.saved().store.borrow().get("silo-username")).unwrap_or_default();
-        self.type_line(json!({"title":"Sign in with a password","text":"Username",
-            "value":name,"error":error,"label":"Next"}), move |app, input| {
+        self.type_line(json!({"title":entry_label(LabelKey::TvSignInFormTitle,"Sign in with a password"),"text":entry_label(LabelKey::SignInForgotLoginPlaceholder,"Username or email"),
+            "value":name,"error":error,"label":entry_label(LabelKey::FirstRunTourNext,"Next")}), move |app, input| {
             if !login.current(app) { return login.cancel(app); }
             let Some(name) = input else { return app.current_code(false) };
-            app.type_line(json!({"title":"Sign in with a password","text":format!("Password for {name}"),
-                "secret":true,"label":"Sign in"}), move |app, input| {
+            let name = name.trim().to_owned();
+            if name.is_empty() {
+                return app.username("Enter your username or email.", Some(name));
+            }
+            app.type_line(json!({"title":entry_label(LabelKey::TvSignInFormTitle,"Sign in with a password"),"text":password_label(&name),
+                "secret":true,"label":entry_label(LabelKey::SignInSubmit,"Sign in")}), move |app, input| {
                 if !login.current(app) { return login.cancel(app); }
                 let Some(secret) = input else { return app.username("", Some(name)) };
                 app.wait("Signing in…");

@@ -19,6 +19,14 @@ pub enum AVBufferRef {}
 // AVStream is opaque here: read only the fields needed at the FFmpeg 9.0 offsets
 // asserted against the bundled headers by ci/ffabi-assert.c.
 pub enum AVStream {}
+
+/// Leading public fields of AVIndexEntry. Borrowed for the timestamp
+/// lookup only. The bitfields and all storage stay with libavformat.
+#[repr(C)]
+pub struct AVIndexPrefix {
+    pub pos: i64,
+    pub timestamp: i64,
+}
 // ---- The FFmpeg 9.0 ABI, on 32-bit ARM. ----
 //
 // These were a RUNTIME TABLE selected per libavformat major, because the app read the
@@ -335,6 +343,10 @@ plx_base::dynlib! {
     ) -> c_int;
     fn av_read_frame(s: *mut AVFormatContext, pkt: *mut AVPacket) -> c_int;
     fn av_seek_frame(s: *mut AVFormatContext, stream_index: c_int, ts: i64, flags: c_int) -> c_int;
+    fn avio_seek(s: *mut AVIOContext, offset: i64, whence: c_int) -> i64;
+    fn avio_read(s: *mut AVIOContext, buf: *mut u8, size: c_int) -> c_int;
+    fn avformat_index_get_entry_from_timestamp(st: *mut AVStream, ts: i64, flags: c_int) -> *const AVIndexPrefix;
+    fn av_add_index_entry(st: *mut AVStream, pos: i64, timestamp: i64, size: c_int, distance: c_int, flags: c_int) -> c_int;
     fn avformat_close_input(s: *mut *mut AVFormatContext);
     fn avio_alloc_context(
         buffer: *mut u8,
@@ -905,6 +917,11 @@ pub fn force_speed_decoder_for_test(on: bool) {
 /// the outside looks identical to a stall.
 pub fn abi_ok() -> bool {
     ABI_OK.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Only query the version-checked library. An older package can still play stereo.
+pub fn ac3_encoder_available() -> bool {
+    abi_ok() && unsafe { !avcodec_find_encoder_by_name(c"ac3".as_ptr()).is_null() }
 }
 
 /// Preserve the previous gate across a nested host FFmpeg fixture.

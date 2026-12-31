@@ -32,7 +32,7 @@ impl Grid {
         if matches!(self.source, Source::Collections(_)) && !self.items.is_empty() {
             return json!([{"what":"groups","label":"Browse by group","icon":"filter","dim":""}])
         }
-        if !matches!(self.source, Source::Catalog(_) | Source::Collection(_)) { return json!([]) }
+        if !matches!(self.source, Source::Catalog(_)) { return json!([]) }
         let count = self.filters.as_object().into_iter().flat_map(|m| m.values()).filter(|v| !list(v).is_empty()).count();
         let fields = self.fields();
         let sort = fields.iter().find(|row| row["id"] == self.sort).map_or(self.sort.as_str(), |row| text(&row["label"]));
@@ -41,7 +41,10 @@ impl Grid {
             {"what":"sort","icon":"sort","label":format!("Sort · {sort}"),"dim":sort_direction_label(&self.sort,&self.order)},
             {"what":"filter","icon":"filter","label":if count > 0 { format!("Filter · {count}") } else { "Filter".into() },"dim":""}
         ]);
-        if matches!(self.source, Source::Collection(_)) { pills.as_array_mut().unwrap().truncate(1); }
+        if self.shuffle_allowed {
+            let label = if self.scope.is_object() { "Shuffle Collection" } else { "Shuffle Library" };
+            pills.as_array_mut().unwrap().push(json!({"what":"shuffle","icon":"switch","label":label,"dim":""}));
+        }
         pills
     }
 }
@@ -91,6 +94,12 @@ impl Browse {
     pub(super) fn pill(&self, p: &Page, handle: &Handle, what: &str) {
         let grid = handle.borrow();
         let (this,p,handle) = (self.clone(),p.clone(),handle.clone());
+        if what == "shuffle" {
+            if grid.shuffle_allowed {
+                if let Some(queue) = &grid.shuffle { queue.press(&self.ui,&p.who); }
+            }
+            return
+        }
         if grid.saving_sort { self.ui.notice("Saving the collection order…"); return }
         if matches!(grid.source, Source::Collections(_)) {
             let mut lines = vec![];
@@ -192,7 +201,12 @@ impl Browse {
         }
     }
 
-    fn filters(&self, draft: Draft, at: usize) {
+    fn filters(&self, mut draft: Draft, at: usize) {
+        let (pending,missing) = {
+            let grid = draft.handle.borrow();
+            if let Some(options) = &grid.options { draft.facets = Rc::new(facets(options)); }
+            (grid.loading_options.clone(),grid.options.is_none())
+        };
         let mut lines: Vec<_> = draft.facets.iter().map(|facet| {
             let value = match list(&draft.filters[facet.id]) {
                 [] => "Any".into(),
@@ -213,6 +227,11 @@ impl Browse {
         let reset = lines.len();
         let can_reset = draft.filters.as_object().is_some_and(|map| map.values().any(|v| !list(v).is_empty()));
         if can_reset { lines.push(json!({"label":"Reset filters"})); }
+        let retry = lines.len();
+        if missing {
+            lines.push(if pending.is_some() { json!({"label":"Loading more filters…","heading":true}) }
+                else { json!({"label":"More filters unavailable · Retry"}) });
+        }
         let (app,done) = (self.clone(),draft.clone());
         let back = Rc::new(move || {
             if !app.current(&done.page) { return }
@@ -226,9 +245,14 @@ impl Browse {
             app.anew(&done.page,&done.handle);
         });
         let this = self.clone();
-        self.ui.panel(json!({"eyebrow":"FILTER BY","title":"Filters","at":at,"lines":lines}),move |i| {
+        let refresh = draft.clone();
+        let revision = self.ui.panel(json!({"eyebrow":"FILTER BY","title":"Filters","at":at,"lines":lines}),move |i| {
             if !this.current(&draft.page) { return }
             let mut next = draft.clone();
+            if missing && i == retry {
+                this.grid_options(&draft.page,&draft.handle);
+                return this.filters(next,0)
+            }
             if i < n { return this.inside(next,i) }
             if i == n + 1 || i == n + 2 { next.all = i == n + 1; }
             else if can_reset && i == reset { next.filters = json!({}); }
@@ -240,6 +264,15 @@ impl Browse {
             } else { return }
             this.filters(next,0);
         },Some(back));
+        if let Some(ready) = pending {
+            let app = self.clone();
+            self.ui.spawn(async move {
+                ready.wait().await;
+                if app.current(&refresh.page) && app.ui.current_panel() == revision {
+                    app.filters(refresh,at);
+                }
+            });
+        }
     }
 
     fn inside(&self, draft: Draft, n: usize) {

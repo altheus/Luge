@@ -420,6 +420,67 @@ pub(crate) fn bind_host_ffmpeg() -> HostFfmpeg {
     plx_media_codecs::host_test_support::bind_host_ffmpeg()
 }
 
+/// Decode the plain PGS display set from the existing Matroska control. Only
+/// the white PDS entry in a private packet copy changes. Never edit AVBufferRef.
+#[test]
+#[ignore = "requires host FFmpeg and mkv_zlib_subs.mkv"]
+fn pq_pgs_raises_only_neutral_letters_after_real_palette_decode() {
+    use plx_playback_contract::subtitle::BitmapDisplay;
+    let _g = plx_base::testlock::serial();
+    let _ffmpeg = bind_host_ffmpeg();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/mkv_zlib_subs.mkv");
+    let url = CString::new(path.to_str().unwrap()).unwrap();
+    let sample = |transfer, y, cr| unsafe {
+        let mut fmt = std::ptr::null_mut();
+        assert!(avformat_open_input(&mut fmt, url.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) >= 0);
+        let streams = (*fmt).streams;
+        let infos = SubTracks::inspect(fmt, streams);
+        assert_eq!(infos[1].codec_name, "hdmv_pgs_subtitle");
+        let plan = SideTracks::new(&infos).decode_plan();
+        let mut subs = SubTracks::open(streams, infos, plan);
+        subs.set_video_transfer(transfer);
+        let mut pkt = av_packet_alloc();
+        assert!(!pkt.is_null());
+        let mut result = None;
+        while av_read_frame(fmt, pkt) >= 0 {
+            let si = (*pkt).stream_index;
+            if subs.position(si) == Some(1) && (*pkt).size > 0 {
+                let mut bytes = std::slice::from_raw_parts((*pkt).data, (*pkt).size as usize).to_vec();
+                let pds = [0x14,0,17,0,0,0,16,128,128,0,1,235,128,128,255,2,16,128,128,160];
+                if let Some(i) = bytes.windows(pds.len()).position(|w| w == pds) {
+                    bytes[i + 11] = y;
+                    bytes[i + 12] = cr;
+                    bytes.extend_from_slice(&[0; 64]);
+                    let original = (*pkt).data;
+                    (*pkt).data = bytes.as_mut_ptr();
+                    let raw = subs.decode(1, pkt, *streams.add(si as usize), true, crate::player::SUB_BITMAP_BUDGET);
+                    (*pkt).data = original;
+                    if let Some(RawCue::Bitmap { display: BitmapDisplay::Set { rects, .. }, .. }) = raw {
+                        let r = &rects[0];
+                        assert!(r.index.contains(&1) && r.index.contains(&2));
+                        assert_eq!(r.palette[2], [0,0,0,160]);
+                        result = Some(r.palette[1]);
+                    }
+                }
+            }
+            av_packet_unref(pkt);
+            if result.is_some() { break }
+        }
+        av_packet_free(&mut pkt);
+        subs.close();
+        avformat_close_input(&mut fmt);
+        result.expect("no decoded plain PGS display")
+    };
+    let gray = sample(1, 137, 128);
+    assert!((139..=143).contains(&gray[0]));
+    assert_eq!(sample(2, 137, 128), gray);
+    assert_eq!(sample(16, 137, 128), [255,255,255,255]);
+    for (y, cr) in [(137, 151), (80, 128), (235, 128)] {
+        assert_eq!(sample(16, y, cr), sample(1, y, cr));
+    }
+}
+
 /// **A subtitle track muxed by mkvmerge is zlib-compressed, and the bundled FFmpeg must undo it.**
 ///
 /// mkvmerge's default for `S_HDMV/PGS` and `S_VOBSUB` tracks is Matroska ContentCompression with

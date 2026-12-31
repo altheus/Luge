@@ -51,8 +51,6 @@ impl Lane {
 }
 
 impl Watches {
-    pub(crate) fn audio_revision(&self) -> u64 { self.audio_revision.get() }
-
     pub(crate) fn audio_status(&self, who: &Session, id: &str) -> Option<Status> {
         self.audio.borrow().iter().find(|lane| lane.matches(who, id)).map(|lane| {
             if lane.failed { Status::Failed } else { Status::Saving(lane.done.clone()) }
@@ -126,37 +124,59 @@ impl Watches {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum Replay {
+    Auto,
+    Saved(Value, i64),
+    Fallback { file: Value, track: Option<i64>, notice: String },
+}
+
 // A fresh Watch only gives us the server's default. Reopen a saved pick
 // using its probe signature and ordinal when that default can be ambiguous.
 // The catalog, never the Watch response, supplies the preference scope.
 pub(crate) async fn replay(ui: &Ui, who: &Session, item: &Value, watch: &Value,
-    choices: &Value, cap: u32) -> Result<Option<i64>>
+    choices: &Value, opening: &Value) -> Result<Replay>
 {
     use super::Error;
     let cache = ui.watches();
     let id = key(item);
     if let Some(words) = cache.audio_refusal(who, item) { return Err(Error::Plain(words)) }
     if !choices["audioIndex"].is_null() || who.temporary() || !matches_watch(item, watch) {
-        return Ok(None)
+        return Ok(Replay::Auto)
     }
-    let Some(file) = super::select_playback_version(watch, choices, cap) else { return Ok(None) };
-    if !crate::silo::needs_audio_preference(file) { return Ok(None) }
+    let Some(file) = crate::silo::automatic_version(opening, watch, &mut choices.clone()) else { return Ok(Replay::Auto) };
+    if !crate::silo::needs_audio_preference(file) { return Ok(Replay::Auto) }
     if matches!(id, "" | "." | "..") || id.chars().any(char::is_control) { return Err(Error::invalid()) }
     let revision = cache.audio_revision.get();
     let path = format!("/audio-prefs/{}", crate::silo::encoded(id));
     let reply = ui.client().get(who, path).await;
     ui.client().check(who)?;
     if revision != cache.audio_revision.get() { return Err(Error::Changed) }
+    let fallback = |track: Option<(i64, &Value)>| {
+        let notice = match track {
+            Some((_, row)) => format!("Your saved audio isn't in this version. Playing {}.",
+                crate::runtime::prefs::labels::playback_audio(row)),
+            None => "Saved audio unavailable. Using automatic audio selection.".into(),
+        };
+        Ok(Replay::Fallback { file: file["file_id"].clone(), track: track.map(|(at, _)| at), notice })
+    };
     let pref = match reply {
         Ok(pref) => pref,
-        Err(e) if e.answered(404) => return Ok(None),
-        Err(e) => return Err(e),
+        Err(e) if e.answered(404) => return Ok(Replay::Auto),
+        Err(Error::Changed) => return Err(Error::Changed),
+        Err(_) => return fallback(None),
     };
     if !matches_id(&pref["series_id"], id) || !matches_id(&pref["profile_id"], text(&who.fields()["profileId"])) {
-        return Err(Error::invalid())
+        return fallback(None)
     }
-    // Legacy rows can predate signatures. A bare ordinal from another
-    // episode is not a stream ID on this one.
-    if pref["audio_track_index"] == -1 || pref["track_signature"].is_null() { return Ok(None) }
-    crate::silo::saved_sound(file, &pref).map(Some).ok_or(Error::Plain("Choose audio in Options."))
+    if pref["audio_track_index"] == -1 { return Ok(Replay::Auto) }
+    // A bare ordinal from another episode is not a stream ID on this one.
+    let signature = &pref["track_signature"];
+    if pref["audio_track_index"].as_u64().is_none() || !crate::silo::valid_signature(signature) {
+        return fallback(None)
+    }
+    match crate::silo::saved_sound(file, &pref) {
+        Some(at) => Ok(Replay::Saved(file["file_id"].clone(), at)),
+        None => fallback(crate::silo::fallback_sound(file, signature)),
+    }
 }

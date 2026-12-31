@@ -224,9 +224,8 @@ fi
 # so on nearly every Blu-ray remux the image-subtitle decoder was handed `78 da …`, found no
 # display set, and produced nothing — playback perfect, not one `image cue`, on every television
 # (`subtitle_image_pgs` in two release audits). `--enable-zlib` is explicit, so configure FAILS if
-# the library is absent instead of quietly building the old behaviour. It links the system
-# `libz.so.1`, present on every firmware inventory `fwsym` holds (platform releases 1.2.0
-# to 11.2.0, zlib 1.2.7 to 1.3.1) and on macOS; `make check-ffmpeg` is the test that holds it in place.
+# the library is absent. Luge supplies the private archive built for FreeType.
+# Other targets keep their existing platform library when no archive is specified.
 if [ -n "$HOST" ]; then
   # No --arch/--cpu/--target-os: configure detects this Mac, which is the point.
   set -- --prefix=/plx
@@ -261,7 +260,19 @@ set -- "$@" \
   --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,extract_extradata \
   --enable-decoder=pgssub,dvdsub,dvbsub,ass,srt,subrip,text,mov_text,webvtt \
   --enable-decoder=aac,ac3,eac3,dca,mp3,mp2,flac,opus,vorbis,truehd,mlp,alac,pcm_s16le,pcm_s24le,pcm_s16be,pcm_s24be,pcm_s32le,pcm_s32be \
+  --enable-encoder=ac3,eac3 \
   --enable-protocol=file
+
+ZLIB_KEY=
+if [ -n "${PLX_ZLIB_PREFIX:-}" ]; then
+  # Avoid absolute checkout paths in the configuration reported by FFmpeg.
+  zprefix=$(cd "$PLX_ZLIB_PREFIX" && pwd -P)
+  for f in include/zlib.h include/zconf.h lib/libz.a; do
+    test -s "$zprefix/$f" || { echo "missing private zlib input: $f" >&2; exit 1; }
+    ZLIB_KEY="$ZLIB_KEY$(shasum -a 256 "$zprefix/$f" | cut -d' ' -f1)"
+  done
+  set -- "$@" --extra-cflags=-I./plx-zlib --extra-ldflags='-L./plx-zlib -Wl,--exclude-libs,libz.a'
+fi
 
 if [ -n "$TIZEN_ARCH" ] || [ "${RELEASE:-}" = "1" ]; then
   set -- "$@" --disable-swscale
@@ -291,7 +302,7 @@ if [ -n "$CACHE_ROOT" ]; then
   mkdir -p "$CACHE_ROOT"
   CACHE_ROOT=$(cd "$CACHE_ROOT" && pwd)
 fi
-FLAGS_ALL=$*
+FLAGS_ALL="$*|$ZLIB_KEY"
 if [ -n "$CACHE_ROOT" ] || [ -n "$TIZEN_ARCH" ]; then
   # THE COMPILER IS AN INPUT, and naming only the PATH to it is not naming it. `WEBOS_SDK` is a
   # fixed location — `make setup-env` reinstalls the NDK in place — so an upgraded toolchain
@@ -536,7 +547,13 @@ fi
 # Reconfigure only when the flags change; FFmpeg's configure is slow and this script is a
 # prerequisite of every build.
 FLAGS_FILE="$SRC/.plx-flags"
-NEW_FLAGS=$*
+NEW_FLAGS="$*|$ZLIB_KEY"
+if [ -n "$ZLIB_KEY" ]; then
+  mkdir -p plx-zlib
+  for f in include/zlib.h include/zconf.h lib/libz.a; do
+    cmp -s "$zprefix/$f" "plx-zlib/$(basename "$f")" || cp "$zprefix/$f" plx-zlib/
+  done
+fi
 if [ ! -f "$FLAGS_FILE" ] || [ "$(cat "$FLAGS_FILE")" != "$NEW_FLAGS" ]; then
   echo "ffmpeg: configuring ($VERSION, $([ "${RELEASE:-}" = 1 ] && echo release || echo dev))"
   ./configure "$@" > "$WORK/configure.log" 2>&1 || {

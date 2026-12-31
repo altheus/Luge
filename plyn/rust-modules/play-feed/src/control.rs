@@ -55,6 +55,13 @@ pub struct FeedBackend {
 }
 
 impl FeedBackend {
+    pub(crate) fn video_signal(&self) -> plx_playback_contract::feed::VideoObservation {
+        if !self.resources.is_live() { return Ok(None) }
+        self.resources.shared().sink_mailbox.video_signal()
+    }
+}
+
+impl FeedBackend {
     pub fn new(resources: FeedResources) -> Self {
         Self {
             resources,

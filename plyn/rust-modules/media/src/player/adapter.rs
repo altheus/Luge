@@ -1352,6 +1352,11 @@ impl PlayerAdapter {
         self.physical.feed_display_facts().unwrap_or(self.display_facts)
     }
 
+    /// Non-blocking sample of the active video load. No feed means no sample.
+    pub fn video_signal(&self) -> plx_playback_contract::feed::VideoObservation {
+        self.physical.feed_video_signal()
+    }
+
     /// Whether an ACB plane handle has been created for the composed Feed backend.
     pub(super) fn feed_acb_ok(&self) -> bool {
         self.physical.feed_acb_ok()

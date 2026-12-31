@@ -2094,6 +2094,7 @@ fn avio_state_for(
         parked_at_end: false,
         body_silence: super::test_support::fixture_body_silence(),
         heal: HealBudget::default(),
+        seek_limit: None,
     }
 }
 

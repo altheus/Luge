@@ -26,7 +26,7 @@ impl Resources {
             presses: RefCell::default(),
             library: Library::new(ui.client().clone(), who.clone(), ui.spawner().clone()),
             caps: Rc::new(Capabilities::new(who, ui.spawner())),
-            cards: Rc::new(RefCell::new(Cards::new(ui.client(), who))),
+            cards: Rc::new(RefCell::new(Cards::for_viewer(ui.client(), who, ui.0.language.clone()))),
         }
     }
     fn matches(&self, client: &Client, who: &Session) -> bool {
@@ -274,15 +274,25 @@ impl Ui {
             let state = &ui.0.services.playback;
             let retired = || state.borrow().quality.begin() != generation;
             if retired() { return }
-            let keys = ["playback.preferred_quality", HDR, DOLBY_VISION];
-            let rows = ui.effective_until(&who, &keys, &retired).await;
+            let keys = ["playback.preferred_quality", HDR, DOLBY_VISION, crate::localize::APP_LANGUAGE];
+            let mut rows = ui.effective_until(&who, &keys, &retired).await;
             if retired() || ui.client().check(&who).is_err() { return }
+            // Older contracts can reject an unknown key for the whole projection.
+            // Keep the existing video request intact on those servers.
+            if matches!(&rows, Err(e) if e.answered(422) || e.answered(400)) {
+                rows = ui.effective_until(&who, &keys[..3], &retired).await;
+                if retired() || ui.client().check(&who).is_err() { return }
+            }
             let mut prefs = state.borrow_mut();
             prefs.quality.loaded(generation, rows.as_ref().ok());
             if let Ok(rows) = rows {
                 prefs.hdr = prefs.hdr.or_else(|| rows[HDR]["value"].as_bool());
                 prefs.dolby_vision = prefs.dolby_vision.or_else(|| rows[DOLBY_VISION]["value"].as_bool());
                 drop(prefs);
+                let choice = crate::localize::preference(&rows);
+                if ui.0.language.replace(choice) != choice {
+                    ui.emit(super::Effect::Language(choice));
+                }
                 let read = ui.0.services.playback_loaded.borrow().clone();
                 if let Some(read) = read { read(&who); }
             }

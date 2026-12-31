@@ -54,6 +54,7 @@ pub(super) fn report_url(release: &str, model: &str, lines: &[&str]) -> (String,
 }
 
 fn summary(first: &str) -> &'static str {
+    if let Some(code) = crate::runtime::host::start_event(first) { return code }
     match first {
         "not played" => "not played",
         "film page, one answer missing:" => "film page, one answer missing:",
@@ -173,6 +174,23 @@ impl Editor {
             "text":"Open the form on your phone. Check the Luge version and review the report.",
             "note":format!("The form includes {} {}{suffix}.", app(), version()),"qr":self.ui.qr(&url),
             "buttons":buttons,"at":if toggle { at } else { 0 }}), actions));
+    }
+
+    pub(super) fn signal_information(&self) {
+        self.over(Sheet::new(json!({"kind":"read","title":"Signal Information","parts":[
+            ["During playback","Open More and turn on Signal Information in the native video player. Turn it off there when you finish.",""],
+            ["Video","Compare the file’s frame rate with the stream and the LG decoder. Unknown means there is no current reading.",""],
+            ["Motion","OSD timing estimates the graphics layer rate. A 5:5 match allows five ticks per frame. It cannot confirm panel refresh or frame repeats.",""]],
+            "buttons":[button("Done")]}), vec![Action::Close]));
+    }
+
+    pub(super) fn picture_output(&self) {
+        use crate::runtime::picture;
+        let saved = self.ui.video_settings(&self.who);
+        self.over(Sheet::new(json!({"kind":"read","title":"Picture output","parts":[
+            ["HDR",picture::hdr_help(saved),""],
+            ["Dolby Vision",picture::dv_help(saved),""]],
+            "buttons":[button("Done")]}), vec![Action::Close]));
     }
 
     pub(super) fn source(&self) {

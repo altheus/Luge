@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// Number of container ordinals the player can address per track type.
+pub const TRACK_LIMIT: u32 = 512;
+
 pub const VERSION: u32 = 1;
 pub const PORT: u16 = 47653;
 
@@ -161,13 +164,21 @@ pub struct Order {
     /// Allow this original file’s Profile 7 enhancement layer to be dropped locally.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_p81: bool,
-    /// The viewer chose local audio for this play only. Never change the saved receiver mode.
+    /// Decode this mix for this play only. Never change the saved receiver mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_audio: bool,
+    /// Local surround encoding already failed. Do not retry it on this order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stereo_only: bool,
     /// A named viewer choice or saved mix. Only an unselected default can
     /// move to a similar track to improve receiver compatibility.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_audio: bool,
+    /// Main soundtrack IDs in viewer preference and bitrate order for an
+    /// automatic original. Empty preserves the older compatible-mix policy.
+    /// This list never renumbers the streams in the physical file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_audio: Vec<String>,
     pub video: Video,
     pub audio: Vec<Audio>,
     /// [`Audio::id`]. None: the file's default.
@@ -227,6 +238,13 @@ pub struct Order {
     /// over the first picture, even when loading was too brief to read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_notice: Option<String>,
+    /// What this copy, or this television, leaves out of the picture. The
+    /// player says it once, with any loss of sound it finds itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_notice: Option<String>,
+    /// Try the selected FEL original when the TV has not answered yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub try_fel: bool,
 }
 
 /// How long a start took in the player, in ms since the order came. 0: not known.
@@ -242,6 +260,30 @@ pub struct Took {
     pub picture_ms: u32,
 }
 
+/// Keep fractions as supplied. A decimal report does not identify a
+/// particular film time base, even if it is close to a common one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalRate {
+    Ratio(u32, u32),
+    Decimal { units: u64, places: u8 },
+    Variable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalDelivery { Direct, Remux, Transcode, Unknown }
+
+/// Technical metadata only. Never include a media URL, title or viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSignal {
+    pub delivery: SignalDelivery,
+    pub source: Option<SignalRate>,
+    pub stream: Option<SignalRate>,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// What the web app says about the file, ready to show. Empty: nothing to say.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -252,6 +294,8 @@ pub struct Words {
     /// Two rows of Stats: `Direct play, file untouched · main server`, and `MKV · 61.2 GB · 73.4 Mbps average`.
     pub route: String,
     pub file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal: Option<SourceSignal>,
 }
 
 /// The viewer's settings that the player follows. Spool is the only place that keeps them: the player
@@ -646,6 +690,10 @@ pub enum Event {
         at_ms: u64,
         why: Failure,
         message: String,
+        /// A Feed seek interrupted before its first picture. Retry this target,
+        /// including an explicit zero, but save only the confirmed at_ms.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at_ms: Option<u64>,
         /// A failed carrier may belong to a live switch that never reached
         /// its first picture. Retry identity only, never a track receipt.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -692,12 +740,16 @@ pub enum Want {
 pub enum Failure {
     /// A requested receiver route could not be established or was lost.
     Passthrough,
+    /// The local Dolby Digital encoder could not deliver this soundtrack.
+    Surround,
     /// The server or the network.
     Network,
     /// The file can't be read.
     Media,
     /// The TV refused it.
     Decoder,
+    /// The file could not supply a verified random access point.
+    Position,
     /// Any other fault in the player.
     Player,
 }

@@ -42,8 +42,8 @@ fn photo(who: &Session, person: &mut Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn search_people(client: &Client, who: &Session, query: &str) -> Result<Value> {
-    let mut people = catalog(client, who, "searchPeople", json!({"query":query})).await?;
+pub(crate) async fn search_people(client: &Client, who: &Session, query: &str, scope: Option<&str>) -> Result<Value> {
+    let mut people = catalog(client, who, "searchPeople", json!({"query":query,"scope":scope})).await?;
     for person in people.as_array_mut().ok_or_else(Error::invalid)? { photo(who, person)?; }
     Ok(people)
 }
@@ -99,6 +99,9 @@ pub(crate) async fn get_title_details(
     let mut reply = catalog(client, who, "titleDetails", args).await?;
     let item = title_card(&reply["item"], library)?;
     let mut details = json!({"item":item});
+    if let Some(tag) = reply["item"]["pending_translation_language"].as_str() {
+        details["pendingTranslationLanguage"] = tag.into();
+    }
     if let Some(extras) = reply.get_mut("extras") { details["extras"] = extras.take(); }
     Ok(details)
 }

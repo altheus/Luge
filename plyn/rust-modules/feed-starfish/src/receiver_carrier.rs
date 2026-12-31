@@ -540,12 +540,27 @@ impl SessionCarrier {
         drop(old_lease);
     }
 
+    /// A normal teardown joins Load before release. Cancel only a pending
+    /// request here. An installed lease still belongs to the release path.
+    pub(crate) fn cancel_pending(&self, epoch: u32) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.machine.is_requested(epoch) {
+            let effects = inner.machine.step(CarrierEvent::DisarmIfEpoch { epoch });
+            debug_assert!(effects.is_empty());
+        }
+    }
+
+    pub(crate) fn requested(&self, epoch: u32) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).machine.is_requested(epoch)
+    }
+
     /// Arm the `KADP_AUDIO_FeedRenderer` seam and `/dev/earc_route` lease for `epoch` on the Load
     /// thread before `StarfishMediaAPIs::Load`. Returns `Ok(true)` when armed, `Ok(false)` when
     /// `epoch` was already cancelled/stopped/superseded (dropping any opened lease immediately),
     /// or `Err(HbrArmError)` on missing seam or refused lease.
     pub(crate) fn arm_for_load(&self, epoch: u32) -> Result<bool, HbrArmError> {
-        self.arm_for_load_with(epoch, c_seam_available(), plx_os::tv::sound::hbr_lease)
+        self.arm_for_load_with(epoch, c_seam_available(), ||
+            plx_os::tv::sound::hbr_lease(|| self.requested(epoch)))
     }
 
     pub(crate) fn arm_for_load_with<F>(
@@ -566,7 +581,11 @@ impl SessionCarrier {
         if !seam_available {
             return Err(HbrArmError::SeamUnavailable);
         }
-        let lease = open_lease().map_err(|e| HbrArmError::LeaseRefused(e.to_string()))?;
+        let lease = match open_lease() {
+            Ok(lease) => lease,
+            Err(_) if !self.requested(epoch) => return Ok(false),
+            Err(e) => return Err(HbrArmError::LeaseRefused(e.to_string())),
+        };
         let (drop_lease, armed_now) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let effects = inner.machine.step(CarrierEvent::ArmIfRequested { epoch });
@@ -960,6 +979,27 @@ mod tests {
         carrier.reject(3, last_seq);
         assert_eq!(carrier.queued_len(), MAX_CARRIER_CHUNKS - 1);
         assert!(carrier.stage(3, 999 * CARRIER_FRAME_NS, chunk_bytes(0)).is_some());
+    }
+
+    #[test]
+    fn c1_back_before_join_cancels_wait_without_refusal_or_device_open() {
+        let carrier = SessionCarrier::new();
+        carrier.request_epoch(42);
+        let mut opened = false;
+        let armed = carrier.arm_for_load_with(42, true, || {
+            carrier.cancel_pending(42);
+            if !carrier.requested(42) { return Err(std::io::ErrorKind::Interrupted.into()) }
+            opened = true;
+            std::fs::File::open("/dev/null")
+        }).unwrap();
+        assert!(!armed && !opened && !carrier.has_lease());
+        carrier.request_epoch(43);
+        carrier.cancel_pending(42);
+        assert!(carrier.requested(43));
+        carrier.arm_with_lease(43, None);
+        carrier.cancel_pending(43);
+        assert!(carrier.is_armed());
+        carrier.disarm();
     }
 
     #[test]

@@ -14,9 +14,36 @@ pub(super) fn launch(ui: &Ui) -> (Launch, &'static str, &'static str) {
     LAUNCHES.into_iter().find(|row| row.0 == saved).unwrap_or(LAUNCHES[0])
 }
 
-fn local_pills(key: &'static str, label: &str, value: &str, rows: &[(&str, &str)]) -> Row {
-    let choices = rows.iter().map(|&(key, label)| Choice::new(label, key)).collect();
-    Row::pills(key, label, choices, &json!(value), |v| Action::Local(key, v))
+const PASSTHROUGH: [(&str, &str, &str); 4] = [
+    ("auto", "Automatic", "Dolby Digital, DD+, TrueHD, Atmos, DTS-HD and DTS:X, whenever your receiver supports them."),
+    ("dts_truehd", "Always, All Formats", "Try TrueHD, Atmos, DTS-HD and DTS:X up to 7.1, even if the receiver reports less."),
+    ("dts", "Always DTS-HD and DTS:X", "Try DTS-HD and DTS:X up to 7.1, even if the receiver reports less. Decode TrueHD."),
+    ("off", "Decode on TV", "The TV handles Dolby Digital, DD+ and DTS. TrueHD and DTS-HD may lose channels, Atmos or DTS:X."),
+];
+
+fn passthrough_name(mode: &str) -> &'static str {
+    PASSTHROUGH.iter().find(|row| row.0 == mode).unwrap_or(&PASSTHROUGH[0]).1
+}
+
+impl Editor {
+    fn passthrough_label(&self) -> &'static str {
+        self.ui.language().caption(crate::localize::Key::PlayerHudAudioPassthrough, "Passthrough")
+    }
+
+    pub(super) fn choose_passthrough(&self) {
+        let mode = local::local_force_audio_passthrough(&self.ui.saved().store.borrow());
+        self.pick(self.passthrough_label(), PASSTHROUGH.into_iter().map(|(value, label, words)|
+            (Choice::new(self.ui.language().setting("force-audio-passthrough", label), value).detail(words),
+             value == mode, Action::Local("force-audio-passthrough", json!(value)))).collect());
+    }
+
+    pub(super) fn choose_profile7(&self) {
+        let always = local::profile7_always(&self.ui.saved().store.borrow());
+        self.pick("Dolby Vision Profile 7", [(false, "Automatic", "Use both layers when the TV confirms support."),
+            (true, "Always", "Try both layers of a full enhancement layer (FEL) film even if TV support is unconfirmed.")].into_iter().map(|(value, label, words)|
+            (Choice::new(self.ui.language().setting("dolby-vision-profile7", label), value).detail(words),
+             value == always, Action::Local("dolby-vision-profile7", json!(value)))).collect());
+    }
 }
 
 impl State {
@@ -68,7 +95,7 @@ impl Editor {
     pub(super) fn general(&self, s: &State) -> Vec<Group> {
         vec![
             Group::new("Startup", vec![Row::value("profile-launch", "Profile Selection", launch(&self.ui).1, Action::LaunchPicker)]),
-            Group::new("Languages", s.plain(META, "Metadata Language").filter(|_| s.metadata).into_iter().collect()),
+            Group::new("Languages", s.metadata_rows()),
             Group::new("Features", s.plain(BOOKS, "Audiobooks").into_iter().collect()),
         ]
     }
@@ -76,12 +103,24 @@ impl Editor {
     pub(super) fn launch_picker(&self) {
         let current = launch(&self.ui).0;
         self.pick("Profile Selection", LAUNCHES.into_iter().map(|(mode, label, detail)| {
-            (Choice::new(label, Value::Null).detail(detail), current == mode, Action::SetLaunch(mode))
+            (Choice::new(self.ui.language().setting("profile-launch", label), Value::Null).detail(detail), current == mode, Action::SetLaunch(mode))
         }).collect());
     }
 
     pub(super) fn appearance(&self, s: &State) -> Vec<Group> {
         let reduced = local::motion_reduced(&self.ui.saved().store.borrow());
+        let mut home = vec![Row::plain(json!({"key":"home-sections","kind":"value",
+            "label":"Home Sections","open":["arrange",""]}))];
+        if !self.who.temporary() && !text(&self.who.fields()["profileId"]).is_empty() {
+            for (key, label) in HOME_ROWS.into_iter().zip(["Next Up on Home", "Show new episodes first", "Hide watched items on Home"]) {
+                let Some(field) = s.field(key) else { continue };
+                if s.remote(key) && list(&field["allowed_scopes"]).iter().any(|scope| scope=="profile")
+                    && (if key == HOME_ROWS[0] { matches!(s.values[key].as_str(), Some("combined" | "separate")) }
+                        else { s.values[key].is_boolean() }) {
+                    home.extend(s.plain(key, label));
+                }
+            }
+        }
         let mut titles = vec![];
         if s.has(ART) {
             let show = s.values[ART] != false;
@@ -94,11 +133,11 @@ impl Editor {
                 Row::toggle(key, label, s.values[key] == true, Action::Spoiler(key))
             }).collect();
         vec![
-            Group::new("Home", vec![Row::plain(json!({"key":"home-sections","kind":"value",
-                "label":"Home Sections","open":["arrange",""]}))]),
+            Group::new("Home", home),
             Group::new("Accessibility", vec![Row::toggle("reduce-motion", "Reduce Motion", reduced,
                 Action::Local("reduce-motion", json!(!reduced)))]),
             Group::new("Title Pages", titles),
+            Group::new("Poster Badges", s.badge_rows()),
             Group::new("Spoilers", spoilers),
         ]
     }
@@ -167,24 +206,37 @@ impl Editor {
                 "A newer Silo server is needed to change video skips."),
             s.skips("Audiobooks", "player.audiobook_skip_back_seconds", "player.audiobook_skip_forward_seconds",
                 "This server cannot sync audiobook skips across devices."),
-            Group::new("Advanced", vec![Row::plain(json!({"key":"playback-advanced","kind":"value","label":"Advanced","leads":"advanced"}))]),
+            Group::new("Picture & sound", vec![Row::plain(json!({"key":"playback-advanced","kind":"value","label":"Picture & Sound","leads":"advanced"}))]),
             Group::new("Reset", reset),
         ]
     }
 
     pub(super) fn advanced(&self, s: &State) -> Vec<Group> {
-        let mut rows = vec![
-            Row::plain(json!({"key":"playback-advanced-back","kind":"value","label":"Playback","leads":"playback"})),
-        ];
-        for (key, label) in [(HDR, "HDR"), (VISION, "Dolby Vision")] {
-            if self.video_supported(s, key) { rows.push(s.toggle(key, label)); }
-        }
-        let store = self.ui.saved().store.borrow();
-        rows.push(local_pills("force-audio-passthrough", "Force Audio Passthrough", local::local_force_audio_passthrough(&store),
-            &[("off","Off"), ("auto","Auto"), ("dts","DTS"), ("dts_truehd","DTS + TrueHD")]));
-        drop(store);
+        let back = Row::plain(json!({"key":"playback-advanced-back","kind":"value","label":"Playback","leads":"playback"}));
+        // Each choice sits under the one it depends on, then what it leads to now.
+        let (hdr, vision) = (self.video_supported(s, HDR), self.video_supported(s, VISION));
+        let hdr_on = !hdr || s.value(HDR) == true;
+        let vision_on = hdr_on && (!vision || s.value(VISION) == true);
+        let mut video = vec![];
+        if hdr { video.push(s.toggle(HDR, "HDR")); }
+        if vision { video.push(s.toggle(VISION, "Dolby Vision").with("dim", !hdr_on)); }
         #[cfg(feature = "player")]
-        self.audio_rows(s, &mut rows);
-        vec![Group::new("Advanced", rows)]
+        {
+            let always = local::profile7_always(&self.ui.saved().store.borrow());
+            video.push(Row::value("dolby-vision-profile7", "Dolby Vision Profile 7", if always { "Always" } else { "Automatic" },
+                Action::Profile7).with("dim", !vision_on));
+        }
+        video.push(Row::value("picture-output", "Picture now",
+            &self.ui.language().picture_status(crate::runtime::picture::label(self.ui.video_settings(&self.who))), Action::Picture));
+        let mode = local::local_force_audio_passthrough(&self.ui.saved().store.borrow());
+        #[cfg_attr(not(feature = "player"), allow(unused_mut))]
+        let mut audio = vec![Row::value("force-audio-passthrough", self.passthrough_label(), passthrough_name(mode), Action::Passthrough)];
+        #[cfg(feature = "player")]
+        self.audio_rows(s, &mut audio);
+        #[cfg_attr(not(feature = "player"), allow(unused_mut))]
+        let mut details = vec![Row::value("signal-info", "Signal Information", "Video and motion".into(), Action::Signal)];
+        #[cfg(feature = "player")]
+        details.push(self.fel_row());
+        vec![Group::new("", vec![back]), Group::new("Video", video), Group::new("Audio", audio), Group::new("Details", details)]
     }
 }

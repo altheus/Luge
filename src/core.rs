@@ -98,15 +98,12 @@ impl Core {
         let answers = tx.clone();
         let prompt = crate::prompt::Prompt::default();
         let shown = prompt.clone();
-        // The player may ask before the thread runs. Until a protected
-        // store opens, no saved consent or account can be assumed.
+        // The player may ask before the thread runs. Only restore preferences
+        // after the active store and any required PIN check are ready.
         #[cfg(any(test, feature = "tv"))]
         let opening = store.opening.take();
         #[cfg(any(test, feature = "tv"))]
-        if opening.is_some() {
-            #[cfg(feature = "player")]
-            plx_os::tv::receiver::hold_access(true);
-        } else { prepare(&mut store); }
+        if opening.is_none() { prepare(&mut store); }
         #[cfg(not(any(test, feature = "tv")))]
         prepare(&mut store);
         std::thread::Builder::new().name("core".into()).stack_size(1 << 20).spawn(move || {
@@ -160,8 +157,6 @@ impl Core {
 }
 
 fn prepare(store: &mut Store) {
-    #[cfg(feature = "player")]
-    crate::runtime::restore_audio_permission(store);
     follow(store.get(SETTINGS).as_deref());
     still(store.get(STILL).as_deref());
     store.observe(preference);
@@ -216,7 +211,7 @@ fn preference(key: &str, value: Option<&str>) {
 const STILL: &str = "luge-reduce-motion-v1";
 fn still(value: Option<&str>) {
     let reduced = value == Some("1");
-    crate::draw::STILL.store(reduced, std::sync::atomic::Ordering::Relaxed);
+    crate::draw::set_reduced(reduced);
     plx_base::motion::set_reduced(reduced);
 }
 
@@ -226,6 +221,12 @@ pub(crate) const SETTINGS: &str = "silo-webos-local-settings";
 fn follow(settings: Option<&str>) {
     let all: serde_json::Value = settings.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
     *PASSTHROUGH.lock().unwrap() = all["player.force_audio_passthrough"].as_str().unwrap_or_default().into();
+    #[cfg(feature = "player")]
+    {
+        use plxnative_modules::host::Passthrough::{Dts, DtsTrueHd};
+        let choice = passthrough();
+        plx_os::tv::receiver::insist(matches!(choice, Dts | DtsTrueHd), choice == DtsTrueHd);
+    }
 }
 #[cfg(feature = "player")]
 pub fn passthrough() -> plxnative_modules::host::Passthrough {
@@ -436,8 +437,6 @@ fn run(store: Store, rx: Receiver<In>, events: Sender<In>, pages: Sender<Message
     running.listen(&rx);
     #[cfg(any(test, feature = "tv"))]
     if running.native.store.borrow().fenced() {
-        #[cfg(feature = "player")]
-        plx_os::tv::receiver::hold_access(true);
         let _ = running.orders.send(Command::Stop);
         let out = running.pages.clone();
         drop(running);

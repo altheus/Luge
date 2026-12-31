@@ -3,6 +3,7 @@
 #[path = "allowances.rs"]
 mod allowances;
 mod editor;
+mod exclusions;
 mod save;
 
 use super::*;
@@ -45,6 +46,8 @@ struct Form {
     pin: String,
     profiles: Vec<Value>,
     requests: bool,
+    tags: Option<Vec<String>>,
+    loaded_tags: Vec<String>,
     libraries: Option<Vec<Value>>,
     error: String,
     busy: bool,
@@ -65,6 +68,12 @@ impl Form {
         self.access.allowed = found["allowedLibraryIds"].as_array().ok_or_else(Error::invalid)?.iter()
             .map(|v| v.as_u64().ok_or_else(Error::invalid)).collect::<Result<_>>()?;
         self.access.requests = found["requestsAllowed"].as_bool().ok_or_else(Error::invalid)?;
+        if self.tags.is_some() {
+            // A missing list on an existing profile cannot safely be replaced.
+            self.tags = found["excludedTags"].as_array().and_then(|items|
+                items.iter().map(|item| item.as_str().map(str::to_owned)).collect());
+            self.loaded_tags = self.tags.clone().unwrap_or_default();
+        }
         self.loaded = self.access.clone();
         Ok(())
     }
@@ -193,6 +202,7 @@ impl Entry {
                         return app.present_profiles(live, login, people, true, "");
                     }
                     form.requests = data["requestsAllowedSupported"] == true;
+                    if data["excludedTagsSupported"] == true { form.tags = Some(vec![]); }
                     if data["farmAvatarsSupported"] == true {
                         let found = app.ui.client().guarded(&who, "avatarCatalog", json!({}), &current).await;
                         if !current() { return; }

@@ -127,6 +127,7 @@ fn apply_more_action_with_pages(
 ) {
     match a {
         plx_appkit::more_menu::Action::ToggleStats => crate::app::diagnostics::toggle(),
+        plx_appkit::more_menu::Action::Signal => crate::app::diagnostics::toggle_signal(),
         // A rung of the playback-quality ladder — a routing POLICY, not a number handed to a
         // running stream. Not deferred either: `route::set_quality` re-asks the routing question
         // for the playback on screen and reloads only when the answer changed.

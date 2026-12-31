@@ -122,7 +122,15 @@ impl Client {
     }
 
     pub async fn request(&self, who: &Session, request: Request) -> Result<Value> {
-        let response = self.response(who, &request, &|| false).await?;
+        self.request_when(who, request, &|| true).await
+    }
+
+    /// Check the action that authorized a request before every send, including
+    /// after a shared token renewal. A refusal already in flight still reaches
+    /// the original viewer, even if a newer query has replaced the result set.
+    pub(super) async fn request_when(&self, who: &Session, request: Request,
+        current: &dyn Fn() -> bool) -> Result<Value> {
+        let response = self.response_when(who, &request, &|| false, current).await?;
         request.json(&response)
     }
 
@@ -161,6 +169,11 @@ impl Client {
     /// Terminal cleanup may stop an existing play as its original viewer.
     /// No new stream, bearer refresh or replay after a viewer change.
     pub async fn response(&self, who: &Session, req: &Request, retired: &dyn Fn() -> bool) -> Result<Rc<Answer>> {
+        self.response_when(who, req, retired, &|| true).await
+    }
+
+    async fn response_when(&self, who: &Session, req: &Request, retired: &dyn Fn() -> bool,
+        current: &dyn Fn() -> bool) -> Result<Rc<Answer>> {
         if !who.temporary() { self.0.accounts.retry() }
         let (sent, refresh) = self.tokens(who);
         let ended = retired();
@@ -172,6 +185,7 @@ impl Client {
         }
         let mut previous = None;
         for attempt in 0..=1 {
+            if !current() { return Err(Error::Changed) }
             if attempt == 1 {
                 if let Err(failure) = self.refresh(who, &sent, &refresh).await {
                     if failure == Error::Changed && retired() && req.stop() {
@@ -194,6 +208,7 @@ impl Client {
                     if let Some(response) = previous { return Ok(response) }
                 }
             } else if sent.is_empty() { continue }
+            if !current() { return Err(Error::Changed) }
             let reply = self.fetch(who, req, &who.bearer()).await?;
             let ended = retired();
             if ended || self.check(who).is_err() {

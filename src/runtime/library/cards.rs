@@ -111,9 +111,12 @@ pub(crate) fn catalog_card(row: &Value) -> Value {
     let id = if row["content_id"].is_null() { key(&row["id"]) } else { key(&row["content_id"]) };
     let mut card = json!({
         "Id":id, "Name":nonempty(&row["title"]).unwrap_or("Untitled"), "Type":name, "UserData":data,
+        "HistoryItemId":nonempty(&row["watch"]["media_item_id"]),
         "Genres":list(&row["genres"]).iter().filter_map(Value::as_str).collect::<Vec<_>>(),
         "NotInterested":state["not_interested"].as_bool(),
         "Resolution":row["overlay_summary"]["resolution"].as_str(),
+        "OverlaySummary":row["overlay_summary"].as_object(),
+        "CustomOverlays":row["custom_overlays"].as_array(),
         "ProductionYear":row["year"].as_f64().filter(|&n| n != 0.0)
             .or_else(|| row["release_year"].as_f64()).map(number),
         "ReleaseDate":nonempty(&row["release_date"]).or_else(|| row["first_air_date"].as_str()),
@@ -128,6 +131,28 @@ pub(crate) fn catalog_card(row: &Value) -> Value {
         ("logo_url", "LogoUrl"),
     ] {
         if let Some(s) = row[from].as_str() { card[to] = s.into(); }
+    }
+    if kind == "series" || (kind == "season" && row["is_specials"] != true
+        && row["season_number"].as_u64().is_some_and(|n| n > 0)) {
+        let fraction = &row["availability"];
+        if let (Some(have), Some(total)) = (fraction["have"].as_u64(), fraction["total"].as_u64()) {
+            if total > 0 && have <= total { card["Availability"] = format!("{have}/{total}").into(); }
+        }
+    }
+    if matches!(kind.as_str(), "series" | "season") && state["played"] != true
+        && state["watched_count"].as_u64().unwrap_or(0) > 0 {
+        if let Some(n) = state["unplayed_count"].as_u64().filter(|n| *n > 0) {
+            card["RemainingEpisodes"] = n.into();
+        }
+    }
+    for (from, to) in [("studios", "BadgeStudio"), ("networks", "BadgeNetwork")] {
+        if let Some(name) = list(&row[from]).iter().find_map(nonempty) { card[to] = name.into(); }
+    }
+    for (from, to) in [("original_language", "BadgeLanguage"), ("show_status", "ShowStatus")] {
+        if let Some(value) = nonempty(&row[from]) { card[to] = value.into(); }
+    }
+    for (from, to) in [("rating_rt_critic", "RtCritic"), ("rating_rt_audience", "RtAudience")] {
+        if let Some(n) = row[from].as_f64().filter(|n| (0.0..=100.0).contains(n)) { card[to] = number(n); }
     }
     let index = if kind == "season" { "season_number" } else { "episode_number" };
     for (from, to) in [

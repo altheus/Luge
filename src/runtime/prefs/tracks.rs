@@ -136,9 +136,13 @@ pub(crate) fn preferred_resolution(value: &Value) -> u32 {
 pub(crate) fn selection_watch(watch: &Value) -> Value {
     let mut slim = project(watch, &["playback_variants", "user_data"]);
     slim["versions"] = Value::Array(list(&watch["versions"]).iter().map(|file| {
-        project(file, &["file_id", "edition_key", "edition_raw", "resolution", "file_size", "hdr",
+        let mut row = project(file, &["file_id", "edition_key", "edition_raw", "resolution", "file_size", "bitrate", "hdr",
             "duration", "duration_seconds", "presentation_kind", "presentation_group_key",
-            "presentation_part_index", "presentation_part_total"])
+            "presentation_part_index", "presentation_part_total"]);
+        if let Some(video) = list(&file["video_tracks"]).first() {
+            row["video_tracks"] = json!([project(video, &["width", "height", "bitrate"])]);
+        }
+        row
     }).collect());
     slim
 }

@@ -47,6 +47,7 @@ fn pcm_output_does_not_mismatch_the_compressed_source() {
 /// Captured by the media composition and moved into one demux worker. Authorization is checked
 /// afresh on every request by the injected range factory and plaintext redirect gate.
 pub struct DemuxTransport {
+    pub(crate) surround: bool,
     pub silo_playlist: Option<String>,
     /// (this play permits local conversion, viewer wants Dolby Vision).
     pub p7_choice: Option<(bool, bool)>,
@@ -76,6 +77,7 @@ impl DemuxTransport {
         credential_gate: plx_net::stream::redirect::CredentialGate) -> Self {
         Self {
             range,
+            surround: false,
             silo_playlist: None,
             p7_choice: None,
             p7_granted_at_open: false,
@@ -1246,9 +1248,12 @@ pub fn exploration_timeout_is_final(
     })
 }
 
+mod remux;
+
 /// AVIO backing state: wraps the demux transport so libavformat reads through it and can seek by
 /// byte offset. Boxed so its address is stable for the C callbacks.
 pub struct AvioState {
+    pub seek_limit: Option<remux::Limit>,
     pub src: Src,
     pub range: Arc<dyn RangeFactory>,
     pub credential_gate: plx_net::stream::redirect::CredentialGate,
@@ -1701,6 +1706,7 @@ mod curl_cut_reopen_tests {
 
     struct CuttingCurl {
         body: Vec<u8>,
+        replace_on_read: bool,
         pos: usize,
         cut_at: Option<usize>,
         seeks: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
@@ -1712,6 +1718,7 @@ mod curl_cut_reopen_tests {
             (
                 Self {
                     body: body.to_vec(),
+                    replace_on_read: false,
                     pos: 0,
                     cut_at: Some(cut_at),
                     seeks: seeks.clone(),
@@ -1760,6 +1767,9 @@ mod curl_cut_reopen_tests {
             _: Option<std::time::Instant>,
             _: &mut dyn plx_base::checkpoint::Checkpoint,
         ) -> std::os::raw::c_int {
+            if std::mem::take(&mut self.replace_on_read) {
+                crate::shared::FEED_SHARED.seek_to_ns.store(0, std::sync::atomic::Ordering::Release);
+            }
             self.copy_next(dst)
         }
         fn seek(&mut self, to: i64) -> bool {
@@ -1808,7 +1818,121 @@ mod curl_cut_reopen_tests {
             parked_at_end: false,
             body_silence: super::BODY_SILENCE,
             heal: super::HealBudget::default(),
+            seek_limit: None,
         }
+    }
+
+    // Synthetic fixture manifest lines contain the filename, GOP and duration
+    // in seconds, then the video key PTS values from a sequential ffprobe run.
+    #[test]
+    fn seek_to_preceding_key() {
+        use super::*;
+        let Some(dir) = std::env::var_os("LUGE_SEEK_FIXTURES") else { return };
+        let root = std::path::PathBuf::from(dir);
+        let _serial = plx_base::testlock::serial();
+        assert!(boot_at(&root.join("ffmpeg-prefix-host/lib")));
+        let mut failures = Vec::new();
+        for row in std::fs::read_to_string(root.join("cases")).unwrap().lines() {
+            let mut fields = row.split_whitespace();
+            let name = fields.next().unwrap();
+            let numbers: Vec<i64> = fields.map(|s| s.parse().unwrap()).collect();
+            let keys = &numbers[2..];
+            let bytes = std::fs::read(root.join(name)).unwrap();
+            let mut aq = crate::aq::aq_new(1 << 16);
+            let (mut curl, seeks) = CuttingCurl::new(&[], 0);
+            curl.cut_at = None;
+            let size = bytes.len() as i64;
+            curl.body = bytes;
+            let mut io = make_avio(Src::Curl(Box::new(curl)), size, 0, &mut *aq);
+            unsafe {
+                let pb = avio_alloc_context(av_malloc(65536).cast(), 65536, 0,
+                    std::ptr::addr_of_mut!(io).cast(), Some(read_cb), None, Some(seek_cb));
+                assert!(!pb.is_null());
+                let mut fmt = avformat_alloc_context();
+                (*fmt).pb = pb;
+                assert_eq!(avformat_open_input(&mut fmt, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+                assert!(avformat_find_stream_info(fmt, std::ptr::null_mut()) >= 0);
+                let vi = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, std::ptr::null_mut(), 0);
+                assert!(vi >= 0);
+                let tb = stream_time_base(*(*fmt).streams.add(vi as usize));
+                let second = i64::from(tb.den) / i64::from(tb.num);
+                let mut pkt = av_packet_alloc();
+                let mid = keys[keys.len() / 2];
+                let end = keys[0] + numbers[1] * second;
+                for target in [end - second / 2, keys[0], mid - 1, mid, mid + 1,
+                    keys[0] + second / 2, keys[keys.len()-1] + second, end - 1, mid - second / 2] {
+                    let expected = *keys.iter().rev().find(|&&k| k <= target).unwrap();
+                    let before = io.body_bytes;
+                    seeks.lock().unwrap().clear();
+                    if remux::eligible(fmt, size, 1) {
+                        io.seek_limit = Some(remux::Limit::new(before));
+                    }
+                    let rv = remux::land(&mut io, fmt, pkt, vi, target);
+                    let read = io.body_bytes - before;
+                    let jumps = seeks.lock().unwrap().len();
+                    let mut first = None;
+                    while rv >= 0 && av_read_frame(fmt, pkt) >= 0 {
+                        if (*pkt).stream_index == vi {
+                            first = Some(((*pkt).pts, (*pkt).flags & AV_PKT_FLAG_KEY != 0));
+                        }
+                        av_packet_unref(pkt);
+                        if first.is_some() { break }
+                    }
+                    let (hops, mib) = if name.ends_with("ts") { (96, 128) } else { (32, 24) };
+                    let ok = first == Some((expected, true)) && jumps <= hops && read <= mib * 1024 * 1024;
+                    println!("CASE {name} target={target} expected={expected} first={first:?} rv={rv} bytes={read} jumps={jumps} ok={ok}");
+                    if !ok { failures.push((name.to_owned(), target)); }
+                }
+                av_packet_free(&mut pkt);
+                avformat_close_input(&mut fmt);
+                free_avio(pb);
+            }
+            crate::aq::aq_destroy(&mut *aq);
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn replacement_during_read_keeps_the_wire_and_avio_offsets_together() {
+        use std::sync::atomic::Ordering;
+        let _serial = plx_base::testlock::serial();
+        let pending = &crate::shared::FEED_SHARED.seek_to_ns;
+        let saved = pending.swap(-1, Ordering::AcqRel);
+        let mut aq = crate::aq::aq_new(1 << 16);
+        let (mut curl, _) = CuttingCurl::new(b"ABCDEFGH", 8);
+        curl.replace_on_read = true;
+        let mut state = make_avio(super::Src::Curl(Box::new(curl)), 8, 0, &mut *aq);
+        let mut limit = super::remux::Limit::new(0);
+        limit.transport = true;
+        state.seek_limit = Some(limit);
+        let opaque = std::ptr::addr_of_mut!(state).cast();
+        let mut bytes = [0; 8];
+        let first = super::read_cb(opaque, bytes.as_mut_ptr(), 4);
+        let stopped = super::read_cb(opaque, bytes[4..].as_mut_ptr(), 4);
+        let replacement = pending.swap(saved, Ordering::AcqRel);
+        assert_eq!((first, stopped, replacement), (4, super::AVERROR_EOF, 0));
+        assert_eq!((state.off, state.body_bytes), (4, 4));
+        state.seek_limit = None;
+        assert_eq!(super::read_cb(opaque, bytes[4..].as_mut_ptr(), 4), 4);
+        assert_eq!(&bytes, b"ABCDEFGH");
+        crate::aq::aq_destroy(&mut *aq);
+    }
+
+    #[test]
+    fn remux_sparse_failed_range_reopen_is_a_transport_failure() {
+        let mut aq = crate::aq::aq_new(1 << 16);
+        let (curl, recorded) = CuttingCurl::new(b"ABCDEFGH", 4);
+        // The size came from the initial response. This simulated source
+        // rejects a later in-bounds request, as when a connection expires.
+        let mut state = make_avio(super::Src::Curl(Box::new(curl)), 64, 4, &mut *aq);
+        state.seek_limit = Some(super::remux::Limit::new(0));
+        let opaque = std::ptr::addr_of_mut!(state).cast();
+        assert_eq!(super::seek_cb(opaque, 32, super::SEEK_SET), -1);
+        assert!(state.io_failed);
+        assert_eq!(super::seek_cb(opaque, 2, super::SEEK_SET), 2);
+        assert!(!state.io_failed);
+        assert_eq!(*recorded.lock().unwrap(), vec![32, 2]);
+        crate::aq::aq_destroy(&mut *aq);
     }
 
     #[test]
@@ -1898,9 +2022,17 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 s.clear_bounce();
                 return AVERROR_EOF;
             }
+            let n = if let Some(budget) = &mut s.seek_limit {
+                let allowed = budget.room(s.body_bytes, n);
+                if allowed <= 0 { return AVERROR_EOF }
+                allowed
+            } else { n };
             let bounced = s.take_bounce(std::slice::from_raw_parts_mut(dst, n.max(0) as usize));
             if bounced > 0 {
                 s.off += bounced as i64;
+                if let Some(limit) = &mut s.seek_limit {
+                    limit.observe(std::slice::from_raw_parts(dst, (bounced as usize).min(n as usize).min(12)));
+                }
                 s.body_bytes = s.body_bytes.saturating_add(bounced as u64);
                 return bounced as c_int;
             }
@@ -1950,14 +2082,18 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
             // head). It keeps the pre-heal behaviour.
             let direct_play = s.acquisition.is_none();
             let silence_deadline = (s.may_heal_at_offset() && blocking_deadline.is_none()).then(|| std::time::Instant::now() + s.body_silence);
-            let live_deadline = blocking_deadline.map(|deadline| deadline.at).or(silence_deadline);
+            let mut live_deadline = blocking_deadline.map(|deadline| deadline.at).or(silence_deadline);
+            let mut seek_wake = s.seek_limit.as_ref().map(|limit| remux::Wake { aq: s.aq, until: limit.until, transport: limit.transport });
+            if let Some(wake) = &seek_wake {
+                live_deadline = Some(live_deadline.map_or(wake.until, |other| other.min(wake.until)));
+            }
             // Both sources use the same three-way return — >0 bytes, 0 clean end, <0 error — so
             // the EOF decision below stays one branch rather than one per transport.
             let read_started = std::time::Instant::now();
             let mut unarmed = plx_base::checkpoint::NoCheckpoint;
             let checkpoint: &mut dyn plx_base::checkpoint::Checkpoint = match &mut s.acquisition {
                 Some(acquisition) => acquisition,
-                None => &mut unarmed,
+                None => match seek_wake.as_mut() { Some(wake) => wake, None => &mut unarmed },
             };
             let r = match &mut s.src {
                 // Parked at the end by `seek_cb`: the clean end, without asking a transport whose
@@ -1979,6 +2115,21 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 ),
                 Src::Idle => return AVERROR_EOF,
             };
+            // The reader has already consumed a positive result. Deliver it
+            // and advance both cursors even if a replacement or deadline
+            // raced the read. Limit::room stops the next callback.
+            if r <= 0 && s.seek_limit.as_ref().is_some_and(|budget| budget.transport && remux::replaced()) {
+                return AVERROR_EOF;
+            }
+            if r <= 0 && s.seek_limit.as_ref().is_some_and(|budget| std::time::Instant::now() >= budget.until) {
+                // A deadline while waiting on transport is not a malformed
+                // cue. Leave an interrupted connection eligible for renewal.
+                if r < 0 && !crate::aq::aq_is_aborted(s.aq) {
+                    s.io_failed = true;
+                    return AVERROR_IO;
+                }
+                return AVERROR_EOF;
+            }
             let wake =
                 if r == plx_net::stream::HTTP_READ_DEADLINE || r == range_io::READ_DEADLINE {
                     let Some(current_rebuffering) = s.observer.rebuffering() else {
@@ -2103,6 +2254,9 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
             if s.first_byte_at.is_none() {
                 s.first_byte_at = Some(std::time::Instant::now());
             }
+            if let Some(limit) = &mut s.seek_limit {
+                limit.observe(std::slice::from_raw_parts(dst, (r as usize).min(n as usize).min(12)));
+            }
             s.body_bytes = s.body_bytes.saturating_add(r as u64);
             s.off += r as i64;
             if !s.observer.publish(DemuxCallbackEffect::NetworkBytes(r as i64)) {
@@ -2138,6 +2292,7 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
             s.clear_bounce();
             return -1;
         }
+        if s.seek_limit.as_mut().is_some_and(|budget| !budget.jump()) {return -1}
         s.clear_bounce();
         let target = match whence {
             SEEK_SET => offset,
@@ -2196,7 +2351,7 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
                     path: &from,
                     credentials: None,
                     range_from: Some(target),
-                    deadline: None,
+                    deadline: s.seek_limit.as_ref().map(|limit| limit.until),
                     same_origin_only: false,
                     credential_gate: s.credential_gate,
                 };
@@ -2233,7 +2388,8 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
                         crossed
                     }
                     Ok(plx_net::stream::redirect::Opened::Tls(t)) => {
-                        match open_curl_hop(s.range.as_ref(), &t.url(), target, aq) {
+                        match open_curl_hop(s.range.as_ref(), &t.url(), target, aq,
+                            s.seek_limit.as_ref().map(|limit| limit.until)) {
                             Ok(cs) => {
                                 hopped_to_tls = Some(cs);
                                 true
@@ -2260,7 +2416,7 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
                     cs.note_reopen_unsent(target);
                     false
                 } else {
-                    cs.seek(target)
+                    cs.seek_until(target, s.seek_limit.as_ref().map(|limit| limit.until))
                 }
             }
             Src::Idle => false,
@@ -2274,6 +2430,9 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
             reopen_began.elapsed().as_millis()
         ));
         if !ok {
+            if s.seek_limit.is_some() && !crate::aq::aq_is_aborted(aq) {
+                s.io_failed = true;
+            }
             return -1;
         }
         s.off = target;
@@ -2542,7 +2701,7 @@ pub fn av1_packet_to_tu(pkt: &[u8], key: bool, cfg: &[u8], f: Av1Framing, out: &
 pub enum VideoFraming {
     /// NAL units rewritten to Annex-B with the parameter sets prepended at each keyframe. How the
     /// packet delimits them is [`NalInput`]: a length before each NAL (`packet_to_annexb`), or start
-    /// codes already (`annexb_h264_access_unit`, H.264 only).
+    /// codes already (`annexb_h264_access_unit` or `ts_hevc_access_unit`).
     AnnexB { hevc: bool },
     /// Section-5 temporal units with the av1C configuration in-band (`av1_packet_to_tu`).
     Av1,
@@ -2802,8 +2961,8 @@ pub fn dovi_converts_to_p81(d: &AVDOVIDecoderConfigurationRecord) -> bool {
 
 // Use the checked order on every feed open. A native Load can clear the
 // previous failure, even while the viewer's 8.1 choice is still active.
-fn parser_for_open(choice: Option<(bool, bool)>, admitted: bool, kept: bool) -> bool {
-    kept && !(admitted && choice == Some((true, true)))
+fn parser_for_open(choice: Option<(bool, bool)>, admitted: bool, kept: impl FnOnce() -> bool) -> bool {
+    !(admitted && choice == Some((true, true))) && kept()
 }
 
 /// None refuses the stream. Some(false) preserves both layers.
@@ -3139,17 +3298,10 @@ impl RbspBits<'_> {
     }
 }
 
-/// The VUI `transfer_characteristics` of an HEVC SPS NAL (header included), or `None` for any other
-/// NAL, an SPS with no colour description, or one that does not parse. Reads ITU-T H.265 7.3.2.2
-/// up to the VUI's `video_signal_type` (E.2.1): everything ahead of it, the short-term reference
-/// picture sets included, has to be walked because none of it has a fixed width.
-fn hevc_sps_transfer(nal: &[u8]) -> Option<c_int> {
-    if nal.len() < 3 || (nal[0] >> 1) & 0x3f != 33 {
-        return None;
-    }
-    let rbsp = sei_rbsp(&nal[2..]);
-    let r = &mut RbspBits { b: &rbsp, pos: 0 };
-    r.skip(4)?; // sps_video_parameter_set_id
+/// The same SPS prefix identifies its VPS and the PPS's parent for a
+/// continuous transport stream. Keep the bit cursor for VUI parsing.
+fn hevc_sps_ids(r: &mut RbspBits<'_>) -> Option<(u32, u32, usize)> {
+    let vps = r.u(4)?; // sps_video_parameter_set_id
     let max_sub_layers_minus1 = r.u(3)? as usize;
     r.skip(1)?; // sps_temporal_id_nesting_flag
     // profile_tier_level(1, max_sub_layers_minus1): the general part is 96 bits.
@@ -3164,7 +3316,20 @@ fn hevc_sps_transfer(nal: &[u8]) -> Option<c_int> {
     for &(profile, level) in sub.iter().take(max_sub_layers_minus1) {
         r.skip(if profile { 88 } else { 0 } + if level { 8 } else { 0 })?;
     }
-    r.ue()?; // sps_seq_parameter_set_id
+    Some((vps, r.ue()?, max_sub_layers_minus1))
+}
+
+/// The VUI `transfer_characteristics` of an HEVC SPS NAL (header included), or `None` for any other
+/// NAL, an SPS with no colour description, or one that does not parse. Reads ITU-T H.265 7.3.2.2
+/// up to the VUI's `video_signal_type` (E.2.1): everything ahead of it, the short-term reference
+/// picture sets included, has to be walked because none of it has a fixed width.
+fn hevc_sps_transfer(nal: &[u8]) -> Option<c_int> {
+    if nal.len() < 3 || (nal[0] >> 1) & 0x3f != 33 {
+        return None;
+    }
+    let rbsp = sei_rbsp(&nal[2..]);
+    let r = &mut RbspBits { b: &rbsp, pos: 0 };
+    let (_, _, max_sub_layers_minus1) = hevc_sps_ids(r)?;
     if r.ue()? == 3 {
         r.skip(1)?; // separate_colour_plane_flag
     }
@@ -4012,6 +4177,285 @@ pub fn annexb_start(data: &[u8], from: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// A continuous HEVC file may carry its VPS, SPS and PPS only once. Never
+/// combine partial updates, carry headers between files or apply them to
+/// a different slice configuration. A splice disables reuse for this file.
+#[derive(Default, PartialEq)]
+enum FileHevcHeaders {
+    #[default]
+    Empty,
+    Fixed { pps: u32, bytes: Vec<u8> },
+    AfterSeek(Vec<u8>),
+    Changed,
+}
+
+impl FileHevcHeaders {
+    fn read(prefix: &[u8]) -> Option<Self> {
+        let mut sets = [None; 3];
+        for nal in annexb_nals(prefix) {
+            if !single_layer_hevc(nal) { return None }
+            match nal[0] >> 1 {
+                kind @ 32..=34 => {
+                    if nal.len() > 64 * 1024 { return None }
+                    // The probe may leave Annex B trailing_zero_8bits between
+                    // parameter sets. Their RBSP stop bit ends a nonzero byte.
+                    // Compare the same payload as in a demuxed access unit.
+                    let end = nal.iter().rposition(|&b| b != 0)? + 1;
+                    if end < 3 || sets[(kind - 32) as usize].replace(&nal[..end]).is_some() { return None }
+                }
+                62 | 63 => return None,
+                _ => {}
+            }
+        }
+        let [Some(vps), Some(sps), Some(pps)] = sets else { return None };
+        let s = sei_rbsp(&sps[2..]);
+        let (vps_id, sps_id, _) = hevc_sps_ids(&mut RbspBits { b: &s, pos: 0 })?;
+        let p = sei_rbsp(&pps[2..]);
+        let mut bits = RbspBits { b: &p, pos: 0 };
+        let pps_id = bits.ue()?;
+        if vps_id != u32::from(vps[2] >> 4) || sps_id > 15 || pps_id > 63 || bits.ue()? != sps_id {
+            return None
+        }
+        let mut bytes = Vec::new();
+        for nal in [vps, sps, pps] {
+            bytes.extend_from_slice(&[0, 0, 0, 1]);
+            bytes.extend_from_slice(nal);
+        }
+        Some(Self::Fixed { pps: pps_id, bytes })
+    }
+
+    fn observe(&mut self, prefix: &[u8]) {
+        if matches!(self, Self::Changed) { return }
+        self.confirm(Self::read(prefix).unwrap_or(Self::Changed));
+    }
+
+    fn confirm(&mut self, next: Self) {
+        match (&*self, &next) {
+            (Self::Empty, _) => *self = next,
+            (Self::AfterSeek(old), Self::Fixed { bytes, .. }) if old == bytes => *self = next,
+            _ if *self == next => {}
+            _ => *self = Self::Changed,
+        }
+    }
+
+    // A splice can redefine PPS 0 as another PPS 0. No pre-seek header
+    // may supply a slice until the media at the new location confirms it.
+    fn seek(&mut self) {
+        if let Self::Fixed { bytes, .. } = self {
+            *self = Self::AfterSeek(std::mem::take(bytes));
+        }
+    }
+
+    fn needs_history(&self, data: &[u8]) -> bool {
+        if !matches!(self, Self::AfterSeek(_)) { return false }
+        // The ordinary parser handles any in-band setup. Only pay for a
+        // look-behind at the first headerless random-access picture.
+        for nal in annexb_nals(data) {
+            if !single_layer_hevc(nal) { return false }
+            match nal[0] >> 1 {
+                16..=21 => return true,
+                0..=34 | 62 | 63 => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn for_irap(&self, nal: &[u8]) -> Option<&[u8]> {
+        let Self::Fixed { pps, bytes } = self else { return None };
+        // First slice and no_output_of_prior_pics_flag precede slice_pic_parameter_set_id.
+        // A valid identifier fits within the first two payload bytes.
+        let mut bits = RbspBits { b: nal.get(2..)?, pos: 2 };
+        (bits.ue()? == *pps).then_some(bytes)
+    }
+}
+
+fn single_layer_hevc(nal: &[u8]) -> bool {
+    nal.len() >= 3 && nal[0] & 0x81 == 0 && nal[1] & 0xf8 == 0 && nal[1] & 7 != 0
+}
+
+/// Re-read an uninterrupted span ending at the *same* video packet. Keep
+/// the original AVPacket alive while libavformat uses a separate reference.
+/// A successful read leaves the demuxer immediately after the landing. No
+/// look-behind audio, subtitles or pictures are sent to any consumer.
+/// On failure the cursor is unusable and the caller must stop this open.
+unsafe fn hevc_history(
+    fmt: *mut AVFormatContext, vi: i32, from: i64, target: *const AVPacket,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<FileHevcHeaders> {
+    let pos = (*target).pos;
+    const CORRUPT: c_int = 2; // AV_PKT_FLAG_CORRUPT
+    if pos < 0 || (*target).flags & CORRUPT != 0 || cancelled() { return None }
+    let mut probe = av_packet_alloc();
+    if probe.is_null() { return None }
+    let found = (|| {
+        if av_seek_frame(fmt, vi, from, AVSEEK_FLAG_BACKWARD) < 0 { return None }
+        let mut headers = FileHevcHeaders::Empty;
+        let mut previous = -1;
+        let mut out = Vec::new();
+        while !cancelled() && av_read_frame(fmt, probe) >= 0 {
+            if (*probe).stream_index == vi {
+                let at = (*probe).pos;
+                let data = packet_bytes(probe);
+                if at <= previous || at > pos || (*probe).flags & CORRUPT != 0 { return None }
+                if at == pos {
+                    return (data == packet_bytes(target) && matches!(headers, FileHevcHeaders::Fixed { .. }))
+                        .then_some(headers);
+                }
+                previous = at;
+                annexb_hevc_access_unit(data, Some(&mut headers), &mut out).ok()?;
+                if headers == FileHevcHeaders::Changed { return None }
+            }
+            av_packet_unref(probe);
+        }
+        None
+    })();
+    av_packet_free(&mut probe);
+    found
+}
+
+/// HLS segments must always be independent. No earlier file or segment
+/// can supply the missing setup for the next one.
+fn ts_hevc_access_unit(data: &[u8], out: &mut Vec<u8>) -> Result<Keyframe, &'static str> {
+    annexb_hevc_access_unit(data, None, out)
+}
+
+fn annexb_hevc_access_unit(
+    data: &[u8], mut file: Option<&mut FileHevcHeaders>, out: &mut Vec<u8>,
+) -> Result<Keyframe, &'static str> {
+    out.clear();
+    let (at, _) = annexb_start(data, 0).ok_or("missing HEVC start code")?;
+    if data[..at].iter().any(|&v| v != 0) { return Err("invalid HEVC prefix") }
+    let mut sets = 0;
+    let mut key = Keyframe::No;
+    let mut picture = false;
+    let mut after_delimiter = 0;
+    for nal in annexb_nals(data) {
+        if !single_layer_hevc(nal) {
+            return Err("invalid or layered HEVC unit")
+        }
+        let kind = nal[0] >> 1;
+        match kind {
+            32..=34 if picture => {
+                if let Some(h) = file.as_deref_mut() { *h = FileHevcHeaders::Changed; }
+            }
+            32..=34 => sets |= 1 << (kind - 32),
+            62 | 63 => return Err("Dolby Vision transport requires a verified configuration"),
+            0..=31 if !picture => {
+                picture = true;
+                if sets != 0 {
+                    if let Some(h) = file.as_deref_mut() { h.observe(out); }
+                }
+                if (16..=21).contains(&kind) {
+                    if sets == 0 && nal[2] & 0x80 != 0 {
+                        if let Some(prefix) = file.as_deref().and_then(|h| h.for_irap(nal)) {
+                            out.splice(after_delimiter..after_delimiter, prefix.iter().copied());
+                            sets = 7;
+                        }
+                    }
+                    if sets != 7 || nal[2] & 0x80 == 0 { return Err("incomplete HEVC random access unit") }
+                    key = if matches!(kind,19|20) { Keyframe::Clean } else { Keyframe::HevcIrapNotIdr(kind) };
+                }
+            }
+            _ => {}
+        }
+        let stripped = strip_hdr10plus_sei(nal);
+        let bytes = match &stripped {
+            SeiStrip::Keep => nal,
+            SeiStrip::Drop => continue,
+            SeiStrip::Rewrite(bytes) => bytes,
+        };
+        out.extend_from_slice(&[0,0,0,1]);
+        out.extend_from_slice(bytes);
+        if kind == 35 && !picture { after_delimiter = out.len(); }
+    }
+    if !picture && sets != 0 {
+        if let Some(h) = file { h.observe(out); }
+    }
+    Ok(key)
+}
+
+#[test]
+fn transport_hevc_requires_a_fresh_random_access_unit_and_rejects_dolby_layers() {
+    let mut out = vec![];
+    let packet = |types: &[u8]| types.iter().flat_map(|&t| [0,0,1,t<<1,1,128]).collect::<Vec<_>>();
+    for kind in [19,20,21] {
+        assert!(ts_hevc_access_unit(&packet(&[32,33,34,kind]), &mut out).unwrap().is_key());
+        assert_eq!(annexb_nals(&out).count(), 4);
+        assert!(ts_hevc_access_unit(&packet(&[33,34,kind]), &mut out).is_err());
+    }
+    assert_eq!(ts_hevc_access_unit(&packet(&[1]), &mut out), Ok(Keyframe::No));
+    for kind in [62,63] { assert!(ts_hevc_access_unit(&packet(&[kind]), &mut out).is_err()); }
+    assert!(ts_hevc_access_unit(&[0,0,1,2], &mut out).is_err());
+}
+
+#[test]
+fn file_hevc_reuses_only_a_stable_matching_set_and_never_uses_another_segments_headers() {
+    // Main 10, 320x180, HLG from the synthetic transport fixture.
+    let vps: &[u8] = &[0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3c, 0x95, 0x94, 0x09];
+    let sps: &[u8] = &[0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3c, 0xa0, 0x0a, 0x08, 0x0c, 0x1f, 0x3b, 0x65, 0x95, 0x95, 0x29, 0x30, 0xbc, 0x05, 0xa8, 0x48, 0x90, 0x48, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x03, 0x03, 0x01];
+    let pps: &[u8] = &[0x44, 0x01, 0xc0, 0x73, 0xc1, 0x89];
+    let aud: &[u8] = &[70, 1, 0x10];
+    let key: &[u8] = &[40, 1, 0xac, 0x74];
+    let packet = |units: &[&[u8]]| {
+        let mut bytes = vec![];
+        for unit in units {
+            bytes.extend_from_slice(&[0, 0, 1]);
+            bytes.extend_from_slice(unit);
+        }
+        bytes
+    };
+    let first = packet(&[aud, vps, sps, pps, key]);
+    let next = packet(&[aud, key]);
+    let mut out = vec![];
+    let mut h = FileHevcHeaders::default();
+    assert!(annexb_hevc_access_unit(&next, Some(&mut h), &mut out).is_err());
+    assert!(annexb_hevc_access_unit(&first, Some(&mut h), &mut out).unwrap().is_key());
+    let expected = out.clone();
+    assert!(annexb_hevc_access_unit(&next, Some(&mut h), &mut out).unwrap().is_key());
+    assert_eq!(out, expected);
+    assert_eq!(annexb_nals(&out).map(|n| n[0] >> 1).collect::<Vec<_>>(), [35, 32, 33, 34, 20]);
+    assert_eq!(stream_transfer(2, &out), (18, true));
+    assert!(ts_hevc_access_unit(&next, &mut out).is_err());
+    let padded = |nal: &[u8]| [nal, &[0; 3]].concat();
+    let probe = packet(&[&padded(vps), &padded(sps), &padded(pps)]);
+    let mut primed = FileHevcHeaders::read(&probe).unwrap();
+    assert!(primed == h);
+    primed.seek();
+    primed.seek();
+    assert!(primed.needs_history(&next));
+    assert!(!primed.needs_history(&first));
+    assert!(!primed.needs_history(&packet(&[aud, &[2, 1, 0x80]])));
+    assert!(annexb_hevc_access_unit(&next, Some(&mut primed), &mut out).is_err());
+    annexb_hevc_access_unit(&first, Some(&mut primed), &mut out).unwrap();
+    assert!(primed == h);
+    assert!(!primed.needs_history(&next));
+    assert!(annexb_hevc_access_unit(&next, Some(&mut primed), &mut out).unwrap().is_key());
+    assert_eq!(out, expected);
+    assert!(FileHevcHeaders::read(&packet(&[&[64, 1, 0, 0], sps, pps])).is_none());
+    let wrong = packet(&[aud, &[40, 1, 0x90, 0x80]]);
+    assert!(annexb_hevc_access_unit(&wrong, Some(&mut h), &mut out).is_err());
+    let mut other = sps.to_vec();
+    other[2] ^= 0x10;
+    assert!(FileHevcHeaders::read(&packet(&[vps, &other, pps])).is_none());
+    assert!(FileHevcHeaders::read(&packet(&[vps, sps, pps, pps])).is_none());
+    assert!(FileHevcHeaders::read(&packet(&[vps, sps, pps, &[124, 1, 0x80]])).is_none());
+    let mut changed = pps.to_vec();
+    changed[3] ^= 1;
+    primed.seek();
+    let other_segment = FileHevcHeaders::read(&packet(&[vps, sps, &changed])).unwrap();
+    primed.confirm(other_segment);
+    assert!(primed == FileHevcHeaders::Changed);
+    assert!(annexb_hevc_access_unit(&next, Some(&mut primed), &mut out).is_err());
+    for update in [packet(&[pps]), packet(&[vps, sps, &changed, key])] {
+        let mut h = FileHevcHeaders::read(&first).unwrap();
+        annexb_hevc_access_unit(&update, Some(&mut h), &mut out).unwrap();
+        assert!(annexb_hevc_access_unit(&next, Some(&mut h), &mut out).is_err());
+        assert!(annexb_hevc_access_unit(&first, Some(&mut h), &mut out).unwrap().is_key());
+        assert!(annexb_hevc_access_unit(&next, Some(&mut h), &mut out).is_err());
+    }
+}
+
 /// An HLS segment's access unit: [`annexb_h264_access_unit`] where only an IDR is a keyframe, which
 /// is how PMS's x264 opens every segment.
 pub fn ts_h264_access_unit(
@@ -4468,12 +4912,16 @@ fn open_curl_hop(
     url: &str,
     at: i64,
     aq: *mut AuQueue,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Box<dyn RangeReader>, range_io::OpenErr> {
     let reservation = range.reserve_open()?;
     if unsafe { crate::aq::aq_is_aborted(aq) } {
         return Err(range_io::OpenErr::Aborted);
     }
-    range.open_reserved(url, at, reservation)
+    match deadline {
+        Some(until) => range.open_reserved_until(url, at, reservation, until, &mut remux::Wake { aq, until, transport: false }),
+        None => range.open_reserved(url, at, reservation),
+    }
 }
 
 /// The progressive (direct-play) open of a PLAINTEXT part URL, redirects followed. A PMS-hosted
@@ -4519,7 +4967,7 @@ pub fn open_plain_progressive(
                 size,
             ))
         }
-        Ok(Opened::Tls(t)) => match open_curl_hop(transport.range.as_ref(), &t.url(), 0, aq_p) {
+        Ok(Opened::Tls(t)) => match open_curl_hop(transport.range.as_ref(), &t.url(), 0, aq_p, None) {
             Ok(cs) => {
                 let (st, size) = (cs.status(), cs.size());
                 observer.publish(DemuxCallbackEffect::FileSize(size));
@@ -4886,6 +5334,7 @@ unsafe fn hls_input(
             parked_at_end: false,
             body_silence: BODY_SILENCE,
             heal: HealBudget::default(),
+            seek_limit: None,
         }),
         avio: std::ptr::null_mut(),
         fmt: std::ptr::null_mut(),
@@ -5297,16 +5746,19 @@ unsafe fn hls_demux_segment_with_aac(
     let vst = *streams.add(vi as usize);
     let vcp = stream_codecpar(vst);
     let vcodec = std::ffi::CStr::from_ptr(avcodec_get_name((*vcp).codec_id)).to_string_lossy();
-    if !plx_playback_contract::demux::hls_accepts_codecs(&vcodec, None) {
-        return Err(HlsExit::Failed("HLS segment video is not H.264"));
+    let hevc = net.observer.declared_video_code() == Some(crate::LoadVideo::H265.diag_code());
+    if vcodec != if hevc { "hevc" } else { "h264" } || hevc && live {
+        return Err(HlsExit::Failed("HLS segment video disagrees with Load"));
     }
+    let dolby = matches!(acodec, "ac3" | "eac3");
     let (aac_adts, aac_dur_params, audio_rate_hz) = if ai >= 0 {
         let acp = stream_codecpar(*streams.add(ai as usize));
-        let acodec = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id)).to_string_lossy();
-        if !plx_playback_contract::demux::hls_accepts_codecs(&vcodec, Some(&acodec)) {
-            return Err(HlsExit::Failed("HLS segment audio is not AAC"));
+        let actual = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id)).to_string_lossy();
+        if dolby && (live || actual != acodec || net.observer.declared_audio_code() != Some(if acodec == "ac3" { 1 } else { 2 }))
+            || !dolby && actual != "aac" {
+            return Err(HlsExit::Failed("HLS segment audio disagrees with Load"));
         }
-        let adts_p = adts_params(acp);
+        let adts_p = if dolby { None } else { adts_params(acp) };
         if aac_adts_wanted {
             log_hls_audio_change(acp, adts_p);
         }
@@ -5376,12 +5828,12 @@ unsafe fn hls_demux_segment_with_aac(
                 }
                 return Err(HlsExit::Failed(HLS_VIDEO_NO_TIMESTAMP));
             };
-            let is_key = ts_h264_access_unit(
-                std::slice::from_raw_parts((*input.pkt).data, (*input.pkt).size.max(0) as usize),
-                &mut params,
-                &mut aubuf,
-            )
-            .map_err(HlsExit::Failed)?;
+            let bytes = std::slice::from_raw_parts((*input.pkt).data, (*input.pkt).size.max(0) as usize);
+            let is_key = if hevc {
+                ts_hevc_access_unit(bytes, &mut aubuf).map_err(HlsExit::Failed)?.is_key()
+            } else {
+                ts_h264_access_unit(bytes, &mut params, &mut aubuf).map_err(HlsExit::Failed)?
+            };
             // Keep the segment's real timeline origin even when its leading pictures are not
             // published; otherwise clock.end() would credit the discarded prefix as buffer.
             let pts = clock.normalize_video(raw_pts).0.saturating_mul(1_000_000);
@@ -5440,7 +5892,7 @@ unsafe fn hls_demux_segment_with_aac(
             let duration_ns = packet_duration
                 .or_else(|| adts_duration_ns(raw))
                 .or(aac_duration);
-            let data = if aac_adts_wanted {
+            let data = if dolby { raw.to_vec() } else if aac_adts_wanted {
                 let Some(framed) = adts_framed(raw, aac_adts).map(std::borrow::Cow::into_owned) else {
                     av_packet_unref(input.pkt);
                     return Err(HlsExit::Failed("AAC packet is neither ADTS nor reframable"));
@@ -7215,6 +7667,11 @@ fn hls_demux(
         });
     }
     let bitstream = transport.bitstream;
+    let surround = transport.surround;
+    if surround && (acodec != "aac" || abr.is_some() || transport.silo_playlist.is_none()) {
+        return Err(HlsExit::Failed("invalid surround HLS route"));
+    }
+    let mut vod = crate::surround::Vod::default();
     let mut net = HlsNet { hs, curl: None, range: transport.range, credential_gate: transport.credential_gate, observer: session.observer(), carry: None };
     let mut cursor = if let Some(url) = transport.silo_playlist {
         let start = session.clock().display_base_ns().max(0) as u64 / 1_000_000;
@@ -7242,17 +7699,22 @@ fn hls_demux(
 
     loop {
         let Some(adaptive_session) = adaptive.as_mut() else {
-            let Some((segment, output, clock, fetch_abandoned)) = hls_read_active(
-                &mut cursor, &mut net, &mut timeline, &mut prefetched, aq, acodec, bitstream.aac_adts, None,
+            let Some((segment, mut output, clock, fetch_abandoned)) = hls_read_active(
+                &mut cursor, &mut net, &mut timeline, &mut prefetched, aq, acodec, surround || bitstream.aac_adts, None,
             )? else { break; };
+            if surround {
+                vod.convert(&mut output, cursor.ended && cursor.pending.is_empty())
+                    .ok_or(HlsExit::Failed("invalid six-channel AAC stream"))?;
+            }
             if !stream_facts_published && output.video_width > 0 && output.video_height > 0 {
                 stream_facts_published = true;
+                let hevc = net.observer.declared_video_code() == Some(crate::LoadVideo::H265.diag_code());
                 session.media().publish(DemuxEffect::StreamFacts(
                     plx_playback_contract::packet_sink::StreamConfig {
                         video: Some(plx_playback_contract::packet_sink::VideoConfig {
-                            codec: "h264".into(),
+                            codec: if hevc { "hevc" } else { "h264" }.into(),
                             codec_data: None,
-                            bitstream: bitstream.h264,
+                            bitstream: if hevc { bitstream.hevc } else { bitstream.h264 },
                             coded_size: plx_playback_contract::packet_sink::Size {
                                 w: output.video_width.max(0) as u32,
                                 h: output.video_height.max(0) as u32,
@@ -7265,11 +7727,11 @@ fn hls_demux(
                         audio: (output.audio_rate_hz > 0).then(|| {
                             plx_playback_contract::packet_sink::AudioConfig {
                                 kind: plx_playback_contract::packet_sink::RouteAudioKind::Codec(
-                                    "aac".into(),
+                                    if surround { "ac3" } else { acodec }.into(),
                                 ),
                                 sample_rate: output.audio_rate_hz.max(0) as u32,
-                                channels: 2,
-                                bitrate: 0,
+                                channels: if surround { 6 } else { 2 },
+                                bitrate: if surround { 640_000 } else { 0 },
                                 codec_data: None,
                             }
                         }),
@@ -7300,7 +7762,7 @@ fn hls_demux(
                         aq,
                         &mut net,
                         acodec,
-                        bitstream.aac_adts,
+                        surround || bitstream.aac_adts,
                         timeline,
                         clock,
                         None,
@@ -7761,6 +8223,73 @@ mod audio_codec_name_tests {
         assert!(!audio_name_matches("truehd", "dca"));
         assert!(!audio_name_matches("ac3", "eac3"));
     }
+}
+
+/// Matroska may give several ALAC packets one block timestamp. Advance only
+/// consecutive duplicates by the PCM actually decoded, including short frames.
+/// Every different timestamp (even a backward jump) is a new anchor.
+struct AlacBlockClock {
+    rate: u32,
+    stride: usize,
+    anchor: Option<i64>,
+    frames: u64,
+    packets: u16,
+}
+
+impl AlacBlockClock {
+    fn new(formats: &[u8], out: crate::ff_pcm::PcmOut) -> Option<Self> {
+        if !formats.split(|&b| b == b',').any(|name| name == b"matroska")
+            || out.rate == 0 || !matches!(out.bits, 16 | 32) || !(1..=8).contains(&out.channels) {
+            return None;
+        }
+        Some(Self { rate: out.rate, stride: (out.bits / 8 * out.channels) as usize,
+            anchor: None, frames: 0, packets: 0 })
+    }
+
+    fn reset(&mut self) {
+        self.anchor = None;
+        self.frames = 0;
+        self.packets = 0;
+    }
+
+    fn stamp(&mut self, time: Option<i64>) -> i64 {
+        // The Matroska lace count minus one occupies a single byte.
+        if self.anchor != time || time.is_none() || self.packets == 256 {
+            self.reset();
+            self.anchor = time;
+        }
+        self.packets += 1;
+        let delta = self.frames.saturating_mul(1_000_000_000) / u64::from(self.rate);
+        time.unwrap_or(0).saturating_add(delta.min(i64::MAX as u64) as i64)
+    }
+
+    fn decoded(&mut self, bytes: usize) {
+        self.frames = self.frames.saturating_add((bytes / self.stride) as u64);
+    }
+}
+
+#[test]
+fn alac_only_advances_equal_matroska_times_and_restarts_at_seek() {
+    let shape = crate::ff_pcm::PcmOut::exact(48_000, 16, 2);
+    assert!(AlacBlockClock::new(b"mov,mp4,m4a", shape).is_none());
+    let mut c = AlacBlockClock::new(b"matroska,webm", shape).unwrap();
+    let at = Some(2_789_000_000);
+    for expected in [2_789_000_000, 2_874_333_333, 2_959_666_666] {
+        assert_eq!(c.stamp(at), expected);
+        c.decoded(4096 * 4);
+    }
+    assert_eq!(c.stamp(at), 3_045_000_000);
+    c.decoded(480 * 4);
+    assert_eq!(c.stamp(at), 3_055_000_000);
+    assert_eq!(c.stamp(Some(9_000_000_000)), 9_000_000_000);
+    c.decoded(4096 * 4);
+    assert_eq!(c.stamp(at), 2_789_000_000);
+    c.decoded(4096 * 4);
+    c.reset();
+    assert_eq!(c.stamp(at), 2_789_000_000);
+    c.decoded(4096 * 4);
+    assert_eq!(c.stamp(None), 0);
+    assert_eq!(c.stamp(at), 2_789_000_000);
 }
 
 /// PURE: whether the demuxer would hand the TV this stream's packets RAW although the Load declared
@@ -8259,6 +8788,7 @@ pub fn demux(
                     parked_at_end: false,
                     body_silence: BODY_SILENCE,
                     heal: HealBudget::default(),
+                    seek_limit: None,
                 });
                 let buf = av_malloc(65536) as *mut u8;
                 if buf.is_null() {
@@ -8447,7 +8977,29 @@ pub fn demux(
                 // Native DTS: the set's own decoder takes the core. Not when the Load declared the lossy PCM,
                 // which is the app decoding DTS itself (`pcm_dec` below, `Caps::app_decodes_lossy_track`),
                 // and not when receiver passthrough owns the lane.
-                let dts_audio = ai >= 0 && !pcm_lossy() && !receiver_mode.is_passthrough() && std::ffi::CStr::from_ptr(avcodec_get_name(
+                // Each Load freezes both the source track and the output codec.
+                // Reopen both codecs on a seek, discarding the old overlap.
+                let surround = transport.surround;
+                let mut encoder = None;
+                if surround {
+                    if ai >= 0 && want_aidx >= 0 && nth_audio_stream(fmt, want_aidx) == Some(ai)
+                        && speed_permille == crate::shared::RATE_NORMAL && !receiver_mode.is_passthrough() {
+                        let par = stream_codecpar(*streams.add(ai as usize));
+                        let actual = std::ffi::CStr::from_ptr(avcodec_get_name((*par).codec_id)).to_string_lossy();
+                        if plx_os::devcaps::audio_codec_id(&actual) == plx_os::devcaps::audio_codec_id(&acodec)
+                            && session.observer().declared_audio_code() == Some(1) {
+                            encoder = crate::surround::Encoder::new(par);
+                        }
+                    }
+                    if encoder.is_none() {
+                        session.media().record("ff: surround encoder or selected source unavailable");
+                        session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAudioAu));
+                        avformat_close_input(&mut fmt);
+                        free_avio(avio);
+                        break;
+                    }
+                }
+                let dts_audio = encoder.is_none() && ai >= 0 && !pcm_lossy() && !receiver_mode.is_passthrough() && std::ffi::CStr::from_ptr(avcodec_get_name(
                     (*stream_codecpar(*streams.add(ai as usize))).codec_id
                 )).to_bytes() == b"dts";
                 if dts_audio {
@@ -8458,7 +9010,7 @@ pub fn demux(
                 // panel plays the wrong pitch. Not at a speed: that session's Load declares the
                 // speed decoder's own PCM (`engine::app_pcm_for_rate`), `SpeedDecoder` below decodes
                 // it too, and the two must never both decode one stream.
-                let app_decoded = if ai >= 0 && !receiver_mode.is_passthrough() {
+                let app_decoded = if encoder.is_none() && ai >= 0 && !receiver_mode.is_passthrough() {
                     let name = std::ffi::CStr::from_ptr(avcodec_get_name(
                         (*stream_codecpar(*streams.add(ai as usize))).codec_id
                     )).to_string_lossy();
@@ -8488,10 +9040,12 @@ pub fn demux(
                     break;
                 }
                 let mut pcm_dec: Option<crate::ff_pcm::PcmDecoder> = None;
+                let mut alac_clock = None;
                 if let Some(name) = app_decoded.as_deref().filter(|_| {
                     FEED_AUDIO.load(Ordering::Relaxed) && speed_permille == crate::shared::RATE_NORMAL
                 }) {
-                    let opened = match pcm_out() {
+                    let shape = pcm_out();
+                    let opened = match shape {
                         Some(out) => crate::ff_pcm::PcmDecoder::open_for_sink(
                             stream_codecpar(*streams.add(ai as usize)),
                             out,
@@ -8505,6 +9059,15 @@ pub fn demux(
                                 "ff: {name} -> PCM decoding on{}",
                                 if d.core_only() { " (core only)" } else { "" }
                             ));
+                            if name == "alac" && !(*fmt).iformat.is_null() {
+                                // SAFETY: the opened context owns a live AVInputFormat. Its
+                                // first public field is const char *name (comma-separated).
+                                let names = (*fmt).iformat.cast::<*const std::os::raw::c_char>().read();
+                                if !names.is_null() {
+                                    let formats = std::ffi::CStr::from_ptr(names).to_bytes();
+                                    alac_clock = shape.and_then(|out| AlacBlockClock::new(formats, out));
+                                }
+                            }
                             pcm_dec = Some(d);
                         }
                         Err(why) => {
@@ -8519,7 +9082,7 @@ pub fn demux(
                 // Decoded blocks shorter than 10 ms (TrueHD's 1/1200 s access units) go to the lane
                 // gathered into AUs of about that length (`ff_pcm::AuBatcher`).
                 let mut pcm_batch = pcm_dec.as_ref().map(|d| d.au_batcher());
-                let audio_rate_hz = if ai >= 0 {
+                let audio_rate_hz = if surround { 48_000 } else if ai >= 0 {
                     (*stream_codecpar(*streams.add(ai as usize))).sample_rate
                 } else {
                     0
@@ -8539,7 +9102,7 @@ pub fn demux(
                 } else {
                     None
                 };
-                if ai >= 0
+                if ai >= 0 && encoder.is_none()
                     && native_rate_fed(
                         FEED_AUDIO.load(Ordering::Relaxed),
                         receiver_mode,
@@ -8593,8 +9156,7 @@ pub fn demux(
                 // trusts the part's file NAME, so a transport or elementary stream called `.mp4`
                 // arrives here with no avcC/hvcC record and start codes in every packet; walked by
                 // length, each access unit came out as the five bytes `00 00 00 01 09` (#1084).
-                // H.264 is framed in place (`annexb_h264_access_unit`); HEVC has no such framing, so
-                // it is refused here, like a codec with no framing, rather than misframed.
+                // H.264 and HEVC are framed in place at complete random access points.
                 let extradata: &[u8] = if (*vcp).extradata.is_null() || (*vcp).extradata_size <= 0 {
                     &[]
                 } else {
@@ -8611,15 +9173,6 @@ pub fn demux(
                         "ff: the stream's clock starts at {}ms; rebased to 0",
                         origin_ns / 1_000_000
                     ));
-                }
-                if nal_input == NalInput::StartCodes && framing == (VideoFraming::AnnexB { hevc: true }) {
-                    session.media().record(
-                        "ff: HEVC with start codes and no hvcC record (a transport or elementary stream) has no framing here; refusing the stream",
-                    );
-                    session.media().publish(DemuxEffect::FailFault(DemuxFault::NoFraming));
-                    avformat_close_input(&mut fmt);
-                    free_avio(avio);
-                    break;
                 }
                 // What the Load declared (`dg_load_v`, 0 when this start sent a static payload) must
                 // be what the file is: a Load that says one codec over another codec's bitstream is a
@@ -8660,7 +9213,7 @@ pub fn demux(
                 } else {
                     (0, String::new())
                 };
-                let mismatch_a = audio_declaration_mismatch(declared_a, actual_a, receiver_mode.is_hbr());
+                let mismatch_a = encoder.is_none() && audio_declaration_mismatch(declared_a, actual_a, receiver_mode.is_hbr());
                 if mismatch_v || mismatch_a {
                     // The conditional probe's answer: what the file REALLY is, in the Load's own
                     // code space, for every axis that lied. The pump's one-shot retry reloads with
@@ -8685,7 +9238,7 @@ pub fn demux(
                 // Opus and native DTS go to the television's own decoder (`ff_native_audio.rs`): record
                 // only after framing / LoadMismatch guards pass and never when the app is decoding PCM
                 // or running off 1x speed, so app-decoded DTS never triggers a native decoder refusal.
-                if ai >= 0 {
+                if ai >= 0 && encoder.is_none() {
                     let acp = stream_codecpar(*streams.add(ai as usize));
                     let aname = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id))
                         .to_string_lossy()
@@ -8729,7 +9282,7 @@ pub fn demux(
                 let dv_p7 = if p7 {
                     let Some(convert) = conf.and_then(|d| p7_conversion(&d, is_hevc,
                         transport.p7_choice, transport.p7_load,
-                        parser_for_open(transport.p7_choice, transport.p7_granted_at_open, plx_base::fel::kept()))) else {
+                        parser_for_open(transport.p7_choice, transport.p7_granted_at_open, plx_base::fel::kept))) else {
                         session.media().record("ff: Profile 7 needs a matching original Load or explicit local 8.1 permission");
                         session.media().publish(DemuxEffect::FailFault(DemuxFault::NoUsableVideo));
                         avformat_close_input(&mut fmt);
@@ -8837,6 +9390,7 @@ pub fn demux(
                 } else {
                     parse_extradata(extradata.as_ptr(), extradata.len(), is_hevc)
                 };
+                sub_tracks.set_video_transfer((*vcp).color_trc);
                 let mut rpu_scan = if is_hevc && conf.is_none() {
                     let (trc, from_sps) = stream_transfer((*vcp).color_trc, &param_blob);
                     if from_sps {
@@ -8849,6 +9403,13 @@ pub fn demux(
                     RpuOnlyScan::NONE
                 };
                 let av1_cfg = if is_av1 { parse_av1c(extradata) } else { Vec::new() };
+                // This file's probe is a baseline. A seek suspends reuse
+                // until a matching in-band setup has been observed again.
+                let mut file_headers = if is_hevc && nal_input == NalInput::StartCodes {
+                    FileHevcHeaders::read(extradata).unwrap_or_default()
+                } else {
+                    FileHevcHeaders::default()
+                };
                 let av1_framing = if is_av1 {
                     Av1Framing::from_trigger(plx_base::devtrig::read("av1obu").as_deref())
                 } else {
@@ -8945,7 +9506,10 @@ pub fn demux(
                             )
                         }
                         ReceiverMode::Standard => {
-                            if let Some(p) = pcm_out() {
+                            if surround {
+                                plx_playback_contract::packet_sink::RouteAudioKind::Codec(
+                                    "ac3".into())
+                            } else if let Some(p) = pcm_out() {
                                 plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Ok(
                                     crate::PcmFormat {
                                         sample_rate: p.rate,
@@ -8969,6 +9533,7 @@ pub fn demux(
                         }
                     };
                     let (a_codec_data, a_bitrate) = match &kind {
+                        _ if surround => (None, 640_000),
                         plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Ok(p)) => {
                             let pcm_bps = p
                                 .sample_rate
@@ -8985,8 +9550,8 @@ pub fn demux(
                     };
                     Some(plx_playback_contract::packet_sink::AudioConfig {
                         kind,
-                        sample_rate: (*acp).sample_rate.max(0) as u32,
-                        channels: (*acp).ch_layout.nb_channels.max(0) as u32,
+                        sample_rate: if surround { 48_000 } else { (*acp).sample_rate.max(0) as u32 },
+                        channels: if surround { 6 } else { (*acp).ch_layout.nb_channels.max(0) as u32 },
                         bitrate: a_bitrate,
                         codec_data: a_codec_data,
                     })
@@ -9013,7 +9578,7 @@ pub fn demux(
                 // A start-code stream's own parameter sets, cached from the units that carry them so
                 // a keyframe without its own can take them (`annexb_h264_access_unit`).
                 let mut annexb_params = H264ParamSets::default();
-                let mut annexb_wait_key = framing.initial_keyframe_wait();
+                let mut annexb_wait_key = if nal_input == NalInput::StartCodes { Some(0) } else { framing.initial_keyframe_wait() };
                 let mut annexb_rejected = 0u32;
 
                 let pkt = av_packet_alloc();
@@ -9078,17 +9643,21 @@ pub fn demux(
                         sub_tracks.discard_held();
                         session.media().record(&format!("ff: seek begin {}s", seek_ns / 1_000_000_000));
                         let seek_began = std::time::Instant::now();
+                        let bounded = remux::eligible(fmt, state.size, seek_ns);
                         // Only an in-flight original with a known file clock.
                         // A cold resume, remux and rebased capture are unaffected.
                         if anchor_taken && !side_owner && carried_ask.is_none() && origin_ns == 0 {
                             let intent = session.clock().user_sequence();
                             let current = session.clock().user_sequence_sampler();
+                            if bounded { state.seek_limit = Some(remux::Limit::captions(state.body_bytes)); }
                             sub_tracks.seek_text(fmt, pkt, vi, seek_ns, session.subtitle(),
                                 ass_generation, || crate::aq::aq_is_aborted(aq_p) || current() != Some(intent));
                             if crate::aq::aq_is_aborted(aq_p) { break }
                         }
                         // Always land normally. No preroll packet goes to A/V.
-                        let sr = av_seek_frame(fmt, vi, ts, AVSEEK_FLAG_BACKWARD);
+                        // Subtitle look-behind has a separate time and byte allowance.
+                        if bounded { state.seek_limit = Some(remux::Limit::new(state.body_bytes)); }
+                        let sr = remux::land(&mut *state, fmt, pkt, vi, ts);
                         session.media().record(&format!(
                             "ff: seek {}s rv={sr} ms={}",
                             seek_ns / 1_000_000_000,
@@ -9097,15 +9666,47 @@ pub fn demux(
                         // Never label the previous cursor (or text look-behind)
                         // as this seek's A/V. Shutdown already owns an abort.
                         if crate::aq::aq_is_aborted(aq_p) { break }
+                        if bounded && remux::replaced() { continue }
                         if sr < 0 {
+                            // A missing landing with working transport is a
+                            // file limitation. A new URL cannot repair it.
+                            if bounded && !state.io_failed {
+                                session.media().publish(DemuxEffect::NoteFault(DemuxFault::SeekUnavailable));
+                            }
                             session.media().publish(DemuxEffect::IoFailed);
                             break;
                         }
                         // What the feed gets from here on is this seek's, and nothing before it was.
+                        // A cold transport seek bypasses the opening H.264
+                        // access unit. Prime the same cache from this stream's
+                        // probed Annex B setup. Never replace in-band sets.
+                        if bounded && nal_input == NalInput::StartCodes && !is_hevc
+                            && annexb_params.sps.is_empty() && annexb_params.pps.is_empty()
+                        {
+                            let cp = stream_codecpar(vst);
+                            if !(*cp).extradata.is_null() && (*cp).extradata_size > 0 {
+                                let data = std::slice::from_raw_parts((*cp).extradata, (*cp).extradata_size as usize);
+                                let mut setup = H264ParamSets::default();
+                                if annexb_h264_access_unit(data, Rap::IdrOnly, &mut setup, &mut aubuf) == Ok(false)
+                                    && !setup.sps.is_empty() && !setup.pps.is_empty()
+                                {
+                                    annexb_params = setup;
+                                }
+                            }
+                        }
+                        file_headers.seek();
                         crate::aq::aq_set_seek(aq_p, seek_ns);
                         crate::aq::aq_set_seek(aqa_p, seek_ns);
                         headroom.restart(aq_p);
-                        annexb_wait_key = framing.initial_keyframe_wait();
+                        annexb_wait_key = if nal_input == NalInput::StartCodes { Some(0) } else { framing.initial_keyframe_wait() };
+                        if let Some(clock) = &mut alac_clock { clock.reset(); }
+                        if surround {
+                            encoder = crate::surround::Encoder::new(stream_codecpar(*(*fmt).streams.add(ai as usize)));
+                            if encoder.is_none() {
+                                session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAudioAu));
+                                break;
+                            }
+                        }
                         if let Some(dec) = pcm_dec.as_mut() {
                             dec.reset_stream();
                         }
@@ -9127,6 +9728,17 @@ pub fn demux(
                         // loop and never surfaces as a read error.
                         reached_eof = !state.io_failed && !crate::aq::aq_is_aborted(aq_p);
                         if reached_eof {
+                            if let Some(enc) = encoder.as_mut() {
+                                let gate = audio_push_gate(aq_p, headroom.video_reach_ns());
+                                let tail = enc.push(std::ptr::null(), 0);
+                                if tail.is_none_or(|chunks| push_progressive_audio_chunks(
+                                    aq_p, aqa_p, chunks, 32_000_000, gate, &mut headroom,
+                                    session.media(), || state.drain_wire()) != 0) {
+                                    reached_eof = false;
+                                    session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAudioAu));
+                                    break;
+                                }
+                            }
                             reached_eof = flush_progressive_audio_eof(
                                 aq_p,
                                 aqa_p,
@@ -9180,6 +9792,47 @@ pub fn demux(
                             ))
                         } else if is_vp9 {
                             Keyframe::of(vp9_packet_to_frame(pkt_bytes, (*pkt).flags & AV_PKT_FLAG_KEY != 0, &mut aubuf))
+                        } else if nal_input == NalInput::StartCodes && is_hevc {
+                            if file_headers.needs_history(pkt_bytes) {
+                                let limit = remux::Limit::hevc(state.body_bytes);
+                                let until = limit.until;
+                                // Prefer the start for short files. For longer
+                                // ones try a nearby setup within the same cap.
+                                let from = if (*pkt).pos <= 24 * 1024 * 1024 {
+                                    0
+                                } else {
+                                    let ns = pts_ns(pkt, vst).saturating_sub(15_000_000_000).max(0);
+                                    av_rescale_q(ns.saturating_add(origin_ns), NS_TB, stream_time_base(vst))
+                                };
+                                state.seek_limit = Some(limit);
+                                let found = hevc_history(fmt, vi, from, pkt, || {
+                                    crate::aq::aq_is_aborted(aq_p) || std::time::Instant::now() >= until
+                                });
+                                state.seek_limit = None;
+                                if crate::aq::aq_is_aborted(aq_p) || state.io_failed {
+                                    av_packet_unref(pkt);
+                                    if state.io_failed && !crate::aq::aq_is_aborted(aq_p) {
+                                        session.media().publish(DemuxEffect::IoFailed);
+                                    }
+                                    break;
+                                }
+                                file_headers.confirm(found.unwrap_or(FileHevcHeaders::Changed));
+                            }
+                            match annexb_hevc_access_unit(pkt_bytes, Some(&mut file_headers), &mut aubuf) {
+                                Ok(key) => {
+                                    if key.is_key() {
+                                        sub_tracks.set_video_transfer(stream_transfer((*vcp).color_trc, &aubuf).0);
+                                    }
+                                    key
+                                }
+                                Err(why) => {
+                                    av_packet_unref(pkt);
+                                    session.media().record(why);
+                                    session.media().publish(DemuxEffect::FailFault(DemuxFault::NoFraming));
+                                    session.media().publish(DemuxEffect::IoFailed);
+                                    break;
+                                }
+                            }
                         } else if nal_input == NalInput::StartCodes {
                             let rap = Rap::IdrOrIntra { container_key: (*pkt).flags & AV_PKT_FLAG_KEY != 0 };
                             Keyframe::of(match annexb_h264_access_unit(pkt_bytes, rap, &mut annexb_params, &mut aubuf) {
@@ -9319,7 +9972,8 @@ pub fn demux(
                         headroom.video_pushed(pts);
                     } else if si == ai && FEED_AUDIO.load(Ordering::Relaxed) {
                         let ast = *streams.add(ai as usize);
-                        let pts = pts_ns(pkt, ast);
+                        let time = pts_ns_opt(pkt, ast);
+                        let pts = time.unwrap_or(0);
                         let dur_ns = pkt_duration_ns(pkt, ast);
                         // The audio lane runs past its soft cap while the video lane is starved
                         // ([`AUDIO_AHEAD_HEADROOM`]); the gate is what makes that decision, here.
@@ -9335,6 +9989,15 @@ pub fn demux(
                                 session.media(),
                                 || state.drain_wire(),
                             )
+                        } else if let Some(enc) = encoder.as_mut() {
+                            let Some(chunks) = enc.push(pkt, time.unwrap_or(i64::MIN)) else {
+                                session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAudioAu));
+                                session.media().publish(DemuxEffect::IoFailed);
+                                av_packet_unref(pkt);
+                                break;
+                            };
+                            push_progressive_audio_chunks(aq_p, aqa_p, chunks, 32_000_000, gate,
+                                &mut headroom, session.media(), || state.drain_wire())
                         } else if aac_adts.is_some() || is_raw_aac {
                             let raw = packet_bytes(pkt);
                             let framed = if aac_adts.is_some() {
@@ -9354,6 +10017,7 @@ pub fn demux(
                                 || state.drain_wire(),
                             )
                         } else if let Some(dec) = pcm_dec.as_mut() {
+                            let pts = alac_clock.as_mut().map_or(pts, |clock| clock.stamp(time));
                             let (pcm_pts, pcm) = match dec.decode(pkt, pts) {
                                 Ok(decoded) => decoded,
                                 Err(why) => {
@@ -9367,6 +10031,7 @@ pub fn demux(
                                     break;
                                 }
                             };
+                            if let Some(clock) = &mut alac_clock { clock.decoded(pcm.len()); }
                             match pcm_batch.as_mut().and_then(|b| b.push(pcm_pts, pcm)) {
                                 None => 0,
                                 Some((au_pts, au)) => push_progressive_audio_au(
@@ -9741,6 +10406,45 @@ mod progressive_demux_exit_tests {
         let node = crate::aq::aq_pop(q, &mut eof);
         assert!(node.is_null());
         eof != 0
+    }
+
+    #[test]
+    fn remux_renegotiated_range_is_bounded_even_while_waiting_for_headers() {
+        use std::{net::TcpListener, time::{Duration, Instant}};
+        let _serial = plx_base::testlock::serial();
+        if !plx_net::net::global_init() || !range_io::available() { return }
+        struct LocalOnly;
+        impl range_io::UrlAuthorizer for LocalOnly {
+            fn allows(url: &str) -> bool { url.starts_with("http://127.0.0.1:") }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/seek", listener.local_addr().unwrap());
+        // Keep the connection open but return no headers. The curl source is
+        // the one that handles the new target after a change of scheme.
+        let (done, rx) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(2) {
+                if let Ok((_client, _)) = listener.accept() {
+                    let _ = rx.recv_timeout(Duration::from_millis(850));
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            false
+        });
+        let mut aq = crate::aq::aq_new(1024);
+        let factory = range_io::AuthorizingRangeFactory::<LocalOnly>::new();
+        let start = Instant::now();
+        let until = start + Duration::from_millis(150);
+        let result = open_curl_hop(&factory, &url, 679_162, &mut *aq, Some(until));
+        let elapsed = start.elapsed();
+        let _ = done.send(());
+        crate::aq::aq_destroy(&mut *aq);
+        assert!(peer.join().unwrap());
+        assert!(elapsed < Duration::from_millis(550), "range hop waited {elapsed:?} past {until:?}");
+        assert!(matches!(result, Err(range_io::OpenErr::Deadline | range_io::OpenErr::Stopped)));
     }
 
     #[test]
@@ -10271,5 +10975,255 @@ mod native_audio_fed_tests {
                 "receiver passthrough ({mode:?}) feeds PCM/AC3-PLUS carrier, never native DTS"
             );
         }
+    }
+}
+
+/// Optional integration fixtures are generated outside the tree, and only
+/// the bundled library is loaded. Decode the captured outputs independently.
+#[test]
+fn transport_and_surround_real_media() {
+    let Some(root) = std::env::var_os("LUGE_MEDIA_FIXTURES") else { return };
+    let root = std::path::PathBuf::from(root);
+    let _serial = plx_base::testlock::serial();
+    assert!(boot_at(&root.join("ffmpeg-prefix-host/lib")));
+    assert!(plx_media_codecs::ffi::ac3_encoder_available());
+    if let Ok(adts) = std::fs::read(root.join("six.aac")) {
+        let mut vod = crate::surround::Vod::default();
+        let mut damaged = crate::surround::Vod::default();
+        let mut recovered = Vec::new();
+        let mut input = adts.as_slice();
+        let mut packets = vec![];
+        let mut index = 0i64;
+        while !input.is_empty() {
+            let mut segment = HlsSegmentOutput {
+                aus: vec![], transfer: SegmentTransfer { bytes: 0, active_us: 0, total_us: 0, audio_expected: true },
+                video_width: 320, video_height: 180, audio_rate_hz: 48000, video_tail_ns: 0,
+                audio_tail_ns: None, video_pts_dropped: 0,
+            };
+            for _ in 0..31 {
+                if input.is_empty() { break }
+                assert_eq!(input[0],255);
+                let len = (usize::from(input[3]&3)<<11) | (usize::from(input[4])<<3) | usize::from(input[5]>>5);
+                assert!(len>7);
+                segment.aus.push(HlsAu {data:input[..len].to_vec(),pts_ns:1_000_000_000+index*1024*1_000_000_000/48000,
+                    dur_ns:21_333_333,key:1,es:2});
+                index+=1;
+                input=&input[len..];
+            }
+            let original = std::mem::take(&mut segment.aus);
+            for (i, au) in original.iter().enumerate() {
+                let mut data = au.data.clone();
+                if index == 62 && i == 10 { data = vec![0;3]; }
+                segment.aus.push(HlsAu {data, pts_ns:au.pts_ns, dur_ns:au.dur_ns, es:2, key:1});
+            }
+            damaged.convert(&mut segment, input.is_empty()).unwrap();
+            recovered.extend(segment.aus.drain(..).map(|p| p.pts_ns));
+            segment.aus = original;
+            vod.convert(&mut segment, input.is_empty()).unwrap();
+            packets.extend(segment.aus);
+        }
+        assert!(packets.len()>90);
+        assert_eq!(recovered, packets.iter().map(|p| p.pts_ns).collect::<Vec<_>>());
+        for (i,p) in packets.iter().enumerate() {
+            assert_eq!(p.pts_ns,994_666_667+i as i64*32_000_000);
+            assert_eq!(p.dur_ns,32_000_000);
+        }
+        std::fs::write(root.join("six.aac.es"),packets.into_iter().flat_map(|p| p.data).collect::<Vec<_>>()).unwrap();
+    }
+    let mut files=vec!["hlg.ts", "hlg.m2ts", "six.mkv", "eight.mov", "pcm.mov"];
+    for extra in ["truehd.mkv","dts.mkv","pcm51.mkv","pcm71.mkv","pcm71.mov",
+                  "hlg-single.ts","hlg-single.m2ts","vp9.webm","av1.webm"] {
+        if root.join(extra).exists() { files.push(extra) }
+    }
+    for file in files {
+        let webm = file.ends_with(".webm");
+        let video = file.starts_with("hlg") || webm;
+        let damage = matches!(file,"truehd.mkv" | "dts.mkv");
+        let path = CString::new(root.join(file).to_str().unwrap()).unwrap();
+        let mut bytes = vec![];
+        let mut stamps = vec![];
+        unsafe {
+            let mut fmt = std::ptr::null_mut();
+            assert_eq!(avformat_open_input(&mut fmt,path.as_ptr(),std::ptr::null_mut(),std::ptr::null_mut()),0);
+            assert!(avformat_find_stream_info(fmt,std::ptr::null_mut()) >= 0);
+            let kind = if video { AVMEDIA_TYPE_VIDEO } else { AVMEDIA_TYPE_AUDIO };
+            let index = av_find_best_stream(fmt,kind,-1,-1,std::ptr::null_mut(),0);
+            assert!(index >= 0);
+            let par = stream_codecpar(*(*fmt).streams.add(index as usize));
+            let mut opus = Vec::new();
+            let mut access_points = Vec::new();
+            let av1 = if webm {
+                let expected = file.split('.').next().unwrap();
+                assert_eq!(std::ffi::CStr::from_ptr(avcodec_get_name((*par).codec_id)).to_str().unwrap(), expected);
+                assert_eq!(((*par).width, (*par).height), (320,180));
+                let audio = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, std::ptr::null_mut(), 0);
+                assert_eq!((index, audio), (0, 1));
+                let acp = stream_codecpar(*(*fmt).streams.add(audio as usize));
+                assert_eq!(std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id)).to_bytes(), b"opus");
+                if expected == "av1" && !(*par).extradata.is_null() && (*par).extradata_size > 0 {
+                    parse_av1c(std::slice::from_raw_parts((*par).extradata, (*par).extradata_size as usize))
+                } else { Vec::new() }
+            } else { Vec::new() };
+            let mut encoder = (!video).then(|| crate::surround::Encoder::new(par).unwrap());
+            if damage {
+                // Seek replaces both contexts. No packets, or only TrueHD
+                // minors after the final major sync, must be a clean drain.
+                let mut empty = crate::surround::Encoder::new(par).unwrap();
+                assert!(empty.push(std::ptr::null(), 0).unwrap().is_empty());
+                if file == "truehd.mkv" {
+                    let mut before_sync = crate::surround::Encoder::new(par).unwrap();
+                    let mut packet: AVPacket = std::mem::zeroed();
+                    let mut minor = [0u8; 10 + 64];
+                    minor[..10].copy_from_slice(&[0, 5, 0, 40, 17, 34, 51, 68, 85, 102]);
+                    packet.data = minor.as_mut_ptr();
+                    packet.size = 10;
+                    let mut headroom = PreAudioHeadroom::default();
+                    assert_eq!(headroom.before_video(true, true, 0), VideoStep::Grant(PRE_AUDIO_VIDEO_HEADROOM));
+                    for i in 0..5 {
+                        let aus = before_sync.push(&packet, 9_000_000_000 + i * 833_333).unwrap();
+                        for (pts, _) in aus { headroom.after_audio(pts); }
+                    }
+                    assert!(before_sync.push(std::ptr::null(), 0).unwrap().is_empty());
+                    assert!(headroom.first_audio_ns.is_none());
+                    // Startup that exhausts the pre-audio grant with no
+                    // decoded sound must still take the NoAudioAu branch.
+                    assert_eq!(headroom.before_video(true, true, 0), VideoStep::Fail);
+                }
+            }
+            // Exercise the same compressed packets through independent
+            // contexts so the clean capture remains a reference.
+            let mut trials = Vec::new();
+            if damage {
+                for case in ["one bad packet", "budget", "missing", "gap", "overlap", "jump"] {
+                    trials.push((case, crate::surround::Encoder::new(par).unwrap(), Vec::new()));
+                }
+            }
+            let mut pkt = av_packet_alloc();
+            assert!(!pkt.is_null());
+            let mut frames = 0;
+            let mut file_headers = FileHevcHeaders::default();
+            let mut at_seek = if file.starts_with("hlg-single") && !(*par).extradata.is_null()
+                && (*par).extradata_size > 0
+            {
+                let bytes = std::slice::from_raw_parts((*par).extradata, (*par).extradata_size as usize);
+                FileHevcHeaders::read(bytes).unwrap_or_default()
+            } else {
+                FileHevcHeaders::default()
+            };
+            while av_read_frame(fmt,pkt) >= 0 {
+                if (*pkt).stream_index == index {
+                    if let Some(enc) = encoder.as_mut() {
+                        let time = pts_ns_opt(pkt, *(*fmt).streams.add(index as usize)).unwrap();
+                        for (case, trial, times) in &mut trials {
+                            let budget = crate::ff_pcm::MAX_CONSECUTIVE_DECODE_ERRORS as usize;
+                            if *case == "budget" && frames > 100 + budget { continue }
+                            if *case == "missing" && frames == 100 { continue }
+                            let at = 1_000_000_000 + time + match *case {
+                                "gap" if frames >= 100 => 500_000_000,
+                                "overlap" if frames >= 100 => -50_000_000,
+                                "jump" if frames >= 100 => 10_000_000_000,
+                                _ => 0,
+                            };
+                            let mut bad: AVPacket = std::mem::zeroed();
+                            let mut zeros = [0u8; 3 + 64];
+                            bad.data = zeros.as_mut_ptr();
+                            bad.size = 3;
+                            let corrupt = *case == "one bad packet" && frames == 100
+                                || *case == "budget" && frames >= 100;
+                            let chunks = trial.push(if corrupt { &bad } else { pkt }, at);
+                            if *case == "budget" && frames == 100 + budget {
+                                assert!(chunks.is_none(), "{file} must stop after the budget");
+                            } else {
+                                times.extend(chunks.expect("recoverable packet").into_iter().map(|p| p.0));
+                            }
+                        }
+                        for (pts, data) in enc.push(pkt,1_000_000_000 + time)
+                            .unwrap_or_else(|| panic!("{file} failed to encode packet {frames}")) {
+                            stamps.push(pts);
+                            bytes.extend(data);
+                        }
+                    } else if webm {
+                        let input = packet_bytes(pkt);
+                        let key = (*pkt).flags & AV_PKT_FLAG_KEY != 0;
+                        let mut out = vec![];
+                        let got = if file == "vp9.webm" {
+                            vp9_packet_to_frame(input, key, &mut out)
+                        } else {
+                            av1_packet_to_tu(input, key, &av1, Av1Framing::DEFAULT, &mut out)
+                        };
+                        if got { access_points.push(frames); }
+                        assert!(!out.is_empty());
+                        bytes.extend_from_slice(&(out.len() as u32).to_le_bytes());
+                        bytes.extend(out);
+                    } else {
+                        // TS has no container colour record. Require transfer 18
+                        // on every emitted random access point, with no MDCV.
+                        let mut out = vec![];
+                        let input = packet_bytes(pkt);
+                        let key = annexb_hevc_access_unit(input, Some(&mut file_headers), &mut out).unwrap();
+                        if key.is_key() { access_points.push(frames); }
+                        if file.starts_with("hlg-single") && frames > 0 && key.is_key() {
+                            let mut random = vec![];
+                            assert!(ts_hevc_access_unit(input, &mut random).is_err());
+                            at_seek.seek();
+                            assert!(at_seek.needs_history(input));
+                            assert!(annexb_hevc_access_unit(input, Some(&mut at_seek), &mut random).is_err());
+                            assert!(hevc_history(fmt, index, 0, pkt, || true).is_none());
+                            at_seek.confirm(hevc_history(fmt, index, 0, pkt, || false).expect("continuous setup"));
+                            assert!(annexb_hevc_access_unit(input, Some(&mut at_seek), &mut random).unwrap().is_key());
+                            assert_eq!(random, out);
+                        }
+                        if frames == 0 { assert!(key.is_key()); }
+                        if key.is_key() {
+                            assert_eq!(stream_transfer((*par).color_trc, &out).0,18);
+                            assert_eq!(stream_transfer(2, &out), (18,true));
+                        }
+                        bytes.extend(out);
+                    }
+                    frames += 1;
+                } else if webm && (*pkt).stream_index == 1 {
+                    opus.extend_from_slice(packet_bytes(pkt));
+                }
+                av_packet_unref(pkt);
+            }
+            if file.starts_with("hlg-single") {
+                assert_eq!(access_points.first(), Some(&0));
+                assert_eq!(access_points.len(), 2);
+            }
+            if webm {
+                assert_eq!(access_points.first(), Some(&0));
+                assert!(access_points.len() >= 2 && !opus.is_empty());
+                std::fs::write(root.join(format!("{file}.audio")), opus).unwrap();
+            }
+            if let Some(enc) = encoder.as_mut() {
+                for (pts, data) in enc.push(std::ptr::null(),0).unwrap() {
+                    stamps.push(pts);
+                    bytes.extend(data);
+                }
+                for (case, mut trial, mut times) in trials {
+                    assert!(frames > 150);
+                    if case == "budget" { continue }
+                    times.extend(trial.push(std::ptr::null(),0).unwrap().into_iter().map(|p| p.0));
+                    assert!(times.windows(2).all(|p| p[1] > p[0]), "{file} {case}");
+                    let shift = match case {
+                        "gap" => 500_000_000,
+                        "overlap" => -50_000_000,
+                        "jump" => 10_000_000_000,
+                        _ => 0,
+                    };
+                    if case == "jump" { assert!(times.len() <= stamps.len()+1); }
+                    let expected = *stamps.last().unwrap() + shift;
+                    assert!(times.last().unwrap().abs_diff(expected) <= 32_000_000, "{file} {case}");
+                }
+                assert_eq!(stamps[0],994_666_667);
+                assert!(stamps.windows(2).all(|p| p[1]-p[0] == 32_000_000));
+            } else {
+                assert_eq!(frames,48);
+            }
+            av_packet_free(&mut pkt);
+            avformat_close_input(&mut fmt);
+        }
+        assert!(!bytes.is_empty());
+        std::fs::write(root.join(format!("{file}.es")),bytes).unwrap();
     }
 }

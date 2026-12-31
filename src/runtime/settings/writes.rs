@@ -45,6 +45,15 @@ impl Editor {
     }
 
     fn refresh(&self, key: &str) {
+        if matches!(key, api::OVERLAY_KEY | api::OVERLAYS | api::CUSTOM) {
+            if let Ok(cards) = self.ui.cards(&self.who) { cards.borrow_mut().invalidate_badges(); }
+        }
+        if HOME_ROWS.contains(&key) {
+            // Silo recomputes membership and ordering. Never re-sort a page
+            // here or change the player's separate Next Up preferences.
+            let _ = self.host.browse().with_home_cache(&self.who, |cache| cache.clear());
+            if self.ui.at("rails", "home") { self.ui.again(); }
+        }
         if key == AUDIO || subtitles::is_preference_key(key) { self.ui.watches().invalidate(None); }
         if subtitles::is_preference_key(key) {
             self.spawn(|e| async move { e.host.details().load_subtitle_preferences(&e.who).await; });

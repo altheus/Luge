@@ -116,7 +116,7 @@ fn more_about_a_global_pick_supersedes_the_library_copy_for_details_and_watch() 
         click(&mut tv,2);
         assert_eq!(tv.last("go"),json!([page,"same"]));
 
-        let details = Details::new(tv.app.ui.clone());
+        let details = Details::with_browse(tv.app.ui.clone(),tv.app.clone());
         tv.app.on_show(page);
         details.on_show(page);
         tv.app.ui.begin_page(page,"same");

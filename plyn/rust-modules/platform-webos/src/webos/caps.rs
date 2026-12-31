@@ -215,6 +215,14 @@ fn run_transport(started: Instant, want_dv: bool, want_edid: bool, major: u32) {
             );
         }
     }
+    // Reuse the background connection after publishing Dolby Vision. An
+    // older TV refusing the HDR key cannot suppress the other answers.
+    if plx_base::paths::app_id() == plx_base::paths::SPOOL_APP_ID {
+        if let Ok(reply) = registration.call("luna://com.webos.service.config/getConfigs",
+            r#"{"configNames":["tv.model.supportHDR"]}"#, Duration::from_millis(650)) {
+            dv::publish_hdr10(&reply);
+        }
+    }
 }
 
 #[cfg(test)]

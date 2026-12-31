@@ -410,3 +410,21 @@ fn wake_during_delete_reacquires_the_current_rotated_grant_for_the_chooser() {
     f.reply(list, json!({"ok":[remaining_manager()]}));
     assert!(app.state.borrow().front["kind"] == "profiles");
 }
+
+#[test]
+fn rejected_password_keeps_identifier_and_saved_accounts_intact() {
+    let (_disk, mut f, app) = saved(false);
+    let before = f.saved.store.borrow().get(SERVERS);
+    app.current_code(false);
+    send(&app,"password","");
+    send(&app,"typed","  reader@example.test  ");
+    send(&app,"typed","  synthetic  ");
+    f.tasks.drain();
+    let (id,command) = f.operation("password");
+    assert_eq!(command["password"],"  synthetic  ");
+    f.reply(id,json!({"error":{"network":true}}));
+    let state = app.state.borrow();
+    assert_eq!(state.front["value"],"reader@example.test");
+    assert!(!state.front.to_string().contains("synthetic"));
+    assert_eq!(f.saved.store.borrow().get(SERVERS),before);
+}

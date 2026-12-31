@@ -2644,6 +2644,78 @@ fn a_cull_margin_keeps_a_card_just_off_the_left_edge() {
     assert!(b > a, "a 400 px margin registers cards the plain shelf culls: {a} vs {b}");
 }
 
+// Exercise the real cull and composition path without issuing GPU commands.
+fn paint_scroll(r: &Rig<Shelf>, p: Painter) {
+    struct Strip<'a>(&'a Cards);
+    impl CardSource<FixtureHost> for Strip<'_> {
+        fn len(&self) -> usize { self.0.len() }
+        fn elem(&self, i: usize) -> u32 { self.0.elem(i) }
+        fn index_of(&self, e: &u32) -> Option<usize> { self.0.index_of(e) }
+        fn loaded(&self, i: usize) -> bool { self.0.loaded(i) }
+        fn art(&self, _: usize) -> Art<'_> { unreachable!() }
+        fn label(&self, _: usize) -> TileLabel { TileLabel::default() }
+        fn draws_itself(&self) -> bool { true }
+        fn compose(&self, p: Painter, i: usize, tile: &super::Tile, measure: &dyn plx_machine::machine::Measure,
+            _: Option<&TileLabel>, _: impl FnMut(Painter, &TileLabel)) {
+            self.0.overlay(p, i, tile, measure);
+        }
+    }
+    let cx = r.cx();
+    let f = DrawFrame::new(&cx, p);
+    r.sect.paint(&f, p, &Strip(&r.src), SHELF_AT);
+}
+
+#[test]
+fn shelf_scroll_requires_motion_and_a_visible_card_on_the_same_tick() {
+    let _guard = plx_base::testlock::serial();
+    let mut r = settled::<Shelf>(24);
+    r.land_focus(100, By::Dir);
+    r.sect.track_focus_scroll();
+    r.run(1);
+    paint_scroll(&r, Painter::root());
+    assert!(!r.sect.focus_motion_active(r.ms), "the pop alone is not travel");
+    r.land_focus(119, By::Dir);
+    r.sect.track_focus_scroll();
+    r.run(1);
+    assert!(r.sect.scroll() > 0.0);
+    assert!(!r.sect.focus_motion_active(r.ms), "no paint yet");
+    for p in [Painter::recording(), Painter::root().alpha(0.0),
+        Painter::root().clipped(Rect::new(300.0, 20.0, 50.0, 50.0)), Painter::root().translate(-10000.0, 0.0)] {
+        paint_scroll(&r, p);
+        assert!(!r.sect.focus_motion_active(r.ms));
+    }
+    r.src.unloaded = 0..24;
+    paint_scroll(&r, Painter::root());
+    assert!(!r.sect.focus_motion_active(r.ms));
+    r.src.unloaded = 0..0;
+    paint_scroll(&r, Painter::root());
+    assert!(r.sect.focus_motion_active(r.ms));
+    assert!(!r.sect.focus_motion_active(r.ms + 1));
+    r.sect.track_focus_scroll();
+    assert!(!r.sect.focus_motion_active(r.ms), "new turn even at the same timestamp");
+}
+
+#[test]
+fn shelf_scroll_retargets_and_goes_quiet_with_focus_still_on_the_row() {
+    let _guard = plx_base::testlock::serial();
+    let mut r = settled::<Shelf>(24);
+    let paint = |r: &mut Rig<Shelf>| {
+        r.sect.track_focus_scroll();
+        r.run(1);
+        paint_scroll(r, Painter::root());
+        r.sect.focus_motion_active(r.ms)
+    };
+    r.land_focus(119, By::Dir);
+    assert!(paint(&mut r));
+    r.land_focus(100, By::Dir);
+    assert!(paint(&mut r));
+    for _ in 0..240 {
+        r.sect.track_focus_scroll();
+        r.run(1);
+    }
+    assert!(!paint(&mut r));
+}
+
 /// `paint` draws exactly what `draw` does without registering stops.
 #[test]
 fn paint_draws_the_cards_and_registers_no_stops() {

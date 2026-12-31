@@ -3,9 +3,9 @@ from hashlib import sha256
 from pathlib import Path
 import sys
 
-UPSTREAM = 'e008b8d8b3c95b2a5f9031eb89872472172a88cc849b4999eec233a6dc1a8373'
-C1 = '4d99b393c1c2960c19ca89a77675d1c3302f77651c33edda9789de7e93302407'
-MODERN = '674208ce7134040f0c3b2e34d70bf9eb7069c797b051d591571dae6ade86085e'
+LEGACY = 'd215f299562d7b4113cec1fdd856175caada144932e24eb730e11268c0602faf'
+C1 = 'a37913934b455246b424b20610e67d9b070f2a5c58d39ca0483e13a7e5433684'
+MODERN = '03cd876e6d786dff068ffdbfaf4472bae77289462523b77006e6e170df721dbb'
 
 
 def verify(data, expected):
@@ -14,7 +14,7 @@ def verify(data, expected):
 
 
 def replay(original, modern):
-    verify(original, UPSTREAM)
+    verify(original, LEGACY)
     verify(modern, MODERN)
     data = original
     for old in (b'/run/dts25/fel\0', b'/run/dts25/fel.log\0'):

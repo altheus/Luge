@@ -203,7 +203,7 @@ fn video_start_reads_quality_and_both_switches_together_without_device_mirrors()
     f.tasks.drain();
     let (id, work) = f.fetch();
     assert!(matches!(work, Work::Fetch { method:"GET", url, heads, .. }
-        if url.ends_with("/settings/values/effective?keys=playback.preferred_quality&keys=player.hdr_enabled&keys=player.dolby_vision_enabled")
+        if url.ends_with("/settings/values/effective?keys=playback.preferred_quality&keys=player.hdr_enabled&keys=player.dolby_vision_enabled&keys=ui.app_language")
         && heads.contains("x-profile-id: one") && heads.contains("x-silo-client-family: tv")));
     f.answer(id, 200, json!({"items":[
         {"key":"playback.preferred_quality","value":"1080p"},
@@ -516,4 +516,88 @@ fn playback_loaded_notifies_after_commit_only_for_a_current_successful_read() {
     let retired = load_video(&ui, &who, &mut f);
     ui.forget();
     f.answer(retired, 200, settings);
+}
+
+#[test]
+fn language_and_video_are_read_together_without_saving_or_changing_media_choices() {
+    let mut f = Fixture::new(viewer());
+    let ui = Ui::fixture(&f);
+    let who = ui.session().unwrap();
+    ui.client().device_id().unwrap();
+    let before = f.saved.store.borrow().keys();
+    ui.load_resolution(&who);
+    f.tasks.drain();
+    let (id, work) = f.fetch();
+    assert!(matches!(work, Work::Fetch {method:"GET", url, heads,..}
+        if url.ends_with("&keys=ui.app_language")
+        && !url.contains("audio_language") && !url.contains("metadata")
+        && heads.contains("x-profile-id: one") && heads.contains("x-silo-client-family: tv")));
+    f.answer(id, 200, json!({"items":[
+        {"key":"ui.app_language","value":"pt-PT"},
+        {"key":"playback.preferred_quality","value":"720p"},
+        {"key":"player.dolby_vision_enabled","value":false}
+    ]}));
+    assert_eq!(video(&ui, &who), (true, false));
+    assert_eq!(ui.resolution(), 720);
+    assert!(f.saved.store.borrow().keys() == before && f.io.take().is_none());
+}
+
+#[test]
+fn language_on_an_older_contract_still_loads_all_three_video_choices() {
+    let mut f = Fixture::new(viewer());
+    let ui = Ui::fixture(&f);
+    let who = ui.session().unwrap();
+    let id = load_video(&ui, &who, &mut f);
+    f.answer(id, 422, json!({}));
+    let (next, work) = f.fetch();
+    assert!(matches!(work, Work::Fetch {method:"GET", url,..} if url.ends_with(
+        "/settings/values/effective?keys=playback.preferred_quality&keys=player.hdr_enabled&keys=player.dolby_vision_enabled"
+    )));
+    f.answer(next, 200, json!({"items":[
+        {"key":"playback.preferred_quality","value":"1080p"},
+        {"key":"player.hdr_enabled","value":false},
+        {"key":"player.dolby_vision_enabled","value":false}
+    ]}));
+    assert_eq!(video(&ui,&who), (false,false));
+    assert_eq!(ui.resolution(), 1080);
+    assert!(f.io.take().is_none());
+}
+
+#[test]
+fn language_changes_follow_the_current_viewer_and_ignore_late_replies() {
+    let mut f = Fixture::new(viewer());
+    let ui = Ui::fixture(&f);
+    let who = ui.session().unwrap();
+    let stale = load_video(&ui, &who, &mut f);
+    let active = load_video(&ui, &who, &mut f);
+    let body = |tag: Value| json!({"items":[{"key":"ui.app_language","value":tag}]});
+    f.answer(active, 200, body(json!("de-DE")));
+    assert!(matches!(ui.take(),Some(Effect::Language(Some(language))) if language.tag() == "de"));
+    f.answer(stale, 200, body(json!("es")));
+    assert!(ui.take().is_none());
+    let current = load_video(&ui, &who, &mut f);
+    f.answer(current, 200, body(Value::Null));
+    assert!(matches!(ui.take(),Some(Effect::Language(None))));
+    let now = load_video(&ui, &who, &mut f);
+    f.answer(now, 200, body(json!("fr")));
+    let last = load_video(&ui, &who, &mut f);
+    ui.forget();
+    f.replace(viewer());
+    f.answer(last, 200, body(json!("es")));
+    while let Some(event) = ui.take() {
+        assert!(!matches!(event,Effect::Language(Some(_))));
+    }
+    assert!(ui.0.language.get().is_none());
+}
+
+#[test]
+fn permission_errors_do_not_retry_another_projection() {
+    for code in [403, 429, 500] {
+        let mut f = Fixture::new(viewer());
+        let ui = Ui::fixture(&f);
+        let id = load_video(&ui, &ui.session().unwrap(), &mut f);
+        f.answer(id, code, json!({}));
+        assert!(f.io.take().is_none());
+        assert!(ui.0.language.get().is_none());
+    }
 }

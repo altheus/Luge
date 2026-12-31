@@ -399,6 +399,7 @@ fn fetch_file(url: &str, headers: Vec<String>, max: usize, transfer: Option<&Con
 }
 
 pub struct ParallelSource<A: UrlAuthorizer> {
+    seeking: bool,
     url: String,
     held: Option<Held>,
     reader: Arc<ReadAhead>,
@@ -434,7 +435,7 @@ impl<A: UrlAuthorizer> ParallelSource<A> {
         }
         let url = config.url.clone();
         let reader = ReadAhead::open(config, at).map_err(open_error)?;
-        let source = ParallelSource { url, held: None, reader: Arc::new(reader), reservation, failure: None, status: 206, policy: std::marker::PhantomData };
+        let source = ParallelSource { seeking: false, url, held: None, reader: Arc::new(reader), reservation, failure: None, status: 206, policy: std::marker::PhantomData };
         // Like `CurlSource`, an open has succeeded once the server has answered with this range.
         while source.reader.size().is_none() {
             if source.aborted() {
@@ -447,7 +448,7 @@ impl<A: UrlAuthorizer> ParallelSource<A> {
     fn open_link(link: Arc<RenewableLink>, config: Config, at: i64, reservation: OpenReservation) -> Result<Self, OpenErr> {
         let abort = reservation.abort.clone();
         let (held, reader) = Held::open(link, config, at, &mut || !abort.as_ref().is_some_and(|a| a.is_set()))?;
-        Ok(ParallelSource { url: String::new(), held: Some(held), reader, reservation, failure: None, status: 206, policy: std::marker::PhantomData })
+        Ok(ParallelSource { seeking: false, url: String::new(), held: Some(held), reader, reservation, failure: None, status: 206, policy: std::marker::PhantomData })
     }
     fn aborted(&self) -> bool {
         self.reservation.abort.as_ref().is_some_and(|a| a.is_set())
@@ -455,6 +456,10 @@ impl<A: UrlAuthorizer> ParallelSource<A> {
 }
 
 impl<A: UrlAuthorizer> RangeReader for ParallelSource<A> {
+    fn set_seeking(&mut self, seeking: bool) {
+        self.seeking = seeking;
+        self.reader.set_seeking(seeking);
+    }
     fn body_receipt(&mut self) -> crate::stream::BodyReceipt {
         let ahead = self.reader.stats().ready;
         crate::stream::BodyReceipt { ahead, finished: self.reader.position() + ahead >= self.size(), stepped: false }
@@ -502,7 +507,10 @@ impl<A: UrlAuthorizer> RangeReader for ParallelSource<A> {
                     };
                     let held = self.held.as_mut().expect("checked above");
                     match held.replace(&self.reader, e, &mut idle) {
-                        Ok(Some(new)) => self.reader = new,
+                        Ok(Some(new)) => {
+                            if self.seeking { new.set_seeking(true) }
+                            self.reader = new;
+                        }
                         Ok(None) => {}
                         Err(_) if stopped => return READ_STOPPED,
                         // The owner aborts its queues before signalling this reservation.

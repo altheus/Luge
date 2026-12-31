@@ -91,6 +91,8 @@ pub struct Hardware {
     /// e.g. "HE_DTV_W19H_AFAAABAA" or the SoC name — whichever key this firmware carries
     pub board: String,
     pub hw_revision: String,
+    /// Keep the chip classification without storing the raw NYX hardware ID.
+    pub lm21u: bool,
 }
 
 impl Hardware {
@@ -116,6 +118,7 @@ static NO_HARDWARE: Hardware = Hardware {
     model: String::new(),
     board: String::new(),
     hw_revision: String::new(),
+    lm21u: false,
 };
 
 /// What the set is. All-empty when the file could not be read; read with `get()` like [`info`].
@@ -278,6 +281,7 @@ mod tests {
             model: "49SM9000PLA".into(),
             board: "HE_DTV_W19H".into(),
             hw_revision: String::new(),
+            ..Hardware::default()
         };
         assert_eq!(hw.set_line(), "49SM9000PLA · HE_DTV_W19H");
         assert_eq!(Hardware::default().set_line(), "");

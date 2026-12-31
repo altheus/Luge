@@ -19,10 +19,9 @@ mod browse;
 mod entry;
 mod phone;
 mod play;
+mod picture;
 #[cfg(feature = "player")]
 mod lossless;
-#[cfg(feature = "player")]
-pub(crate) use lossless::restore_audio_permission;
 mod settings;
 mod layout;
 
@@ -56,3 +55,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) use play::{recovery_launch, bookmark_page, borrowed_launch, saving_page};

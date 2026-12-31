@@ -2248,6 +2248,9 @@ pub fn intended_pos_known_ns(ps: &crate::route::PlaybackSession) -> Option<i64> 
             || facts.status == Some(PlaybackState::Playing) {
             if let Some(position) = facts.position_ns { return Some(position); }
         }
+    } else if let Some(target) = ps.readout().unconfirmed_seek_target() {
+        // A terminal error ends loading before teardown saves the latest Feed seek.
+        return Some(target);
     }
     let t = seek_display_ns(ps);
     if loading(ps) && t.is_some() {
@@ -4478,6 +4481,7 @@ mod tests {
             model: "43LM6300PVB".into(),
             board: "m3r".into(),
             hw_revision: String::new(),
+            ..Default::default()
         };
         let line = support_line_of(&i, &hw, FailureKind::TvPipeline);
         assert_eq!(

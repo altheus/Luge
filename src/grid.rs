@@ -2,6 +2,7 @@
 //! Places are the web app's (`web/browse*.json`, `collection*.json`, `watchlist.json`, `search*.json`). The keyboard is this program's own.
 use crate::action::Action;
 use crate::draw::*;
+use crate::localize::{label as tr, Key as K};
 use crate::pages::{Did, Screen};
 use crate::start::{cap, near, Act, Box4};
 use crate::view::{Data, Grid, Look};
@@ -124,10 +125,17 @@ impl Page {
         if self.data.person.as_ref().is_some_and(|p| !p.bio.is_empty()) { z.push(Zone::Bio) }
         if !self.data.tabs.is_empty() { z.push(Zone::Tabs) }
         if !self.data.pills.is_empty() { z.push(Zone::Pills) }
-        if !self.data.cards.is_empty() { z.push(Zone::Cards) }
+        if !self.data.cards.is_empty() || !self.data.error.is_empty() { z.push(Zone::Cards) }
         z
     }
-    fn typed(&mut self) -> Did { Did::Call(Action::one("gridType", self.typed.as_str())) }
+    fn typed(&mut self) -> Did {
+        self.data.cards.clear();
+        self.data.tabs.clear();
+        self.data.more = false;
+        self.data.error.clear();
+        self.data.awaiting_search = true;
+        Did::Call(Action::one("gridType", self.typed.as_str()))
+    }
     fn step(&mut self, key: Key) -> Did {
         let zones = self.zones();
         let z = zones.iter().position(|z| *z == self.zone);
@@ -193,6 +201,7 @@ impl Page {
             Act::Erase if self.typed.pop().is_some() => {}
             Act::Clear if !self.typed.is_empty() => self.typed.clear(),
             Act::Mic => { voice::listen(); return Did::Moved }
+            Act::Go if !self.data.error.is_empty() => return Did::Call(Action::new("gridRetry")),
             Act::Go if zones.len() > 1 => { self.zone = zones[1]; return Did::Moved }
             _ => return Did::Nothing,
         }
@@ -259,7 +268,7 @@ impl Page {
             for (n, line) in lines.iter().enumerate() { put(line, 332.0, top + 9.0 + 35.0 * n as f32, face(24, 400), faint(TEXT, 0.94)); }
         }
         let head = self.heading() - up;
-        put("Filmography", 88.0, head, face(22, 600), TEXT);
+        put(&cut(tr(K::PersonFilmography, "Filmography"), 1670.0, face(22, 600)), 88.0, head, face(22, 600), TEXT);
         let (mut x, mut from) = (88.0, 0);
         for row in &self.data.tabs {
             let on = (!ui.away && self.zone == Zone::Tabs && (from..from + row.len()).contains(&self.tab)).then(|| self.tab - from);
@@ -283,25 +292,25 @@ impl Page {
         }
         // LG draws the keyboard over the lower half, including our usual notices.
         if voice::keyboard() {
-            put("Voice search is unavailable. Type instead.", 1160.0, y + 37.0, face(24, 500), TEXT);
+            put(&cut(tr(K::SearchVoiceUnavailableTv, "Voice search is unavailable. Type instead."), 670.0, face(24, 500)), 1160.0, y + 37.0, face(24, 500), TEXT);
         }
         ui.icon(Icon::Search, 116.0, y + 37.0, 30, 30, white(0.62));
         let mut from = 0;
         while wide(&self.typed[from..], f) > 900.0 { from += self.typed[from..].chars().next().map_or(1, char::len_utf8) }
-        let end = if self.typed.is_empty() { put("Movies, series, episodes and people", 174.0, y + 33.0, f, white(0.4)); 0.0 } else { put(&self.typed[from..], 166.0, y + 33.0, f, TEXT) };
+        let end = if self.typed.is_empty() { put(&cut(tr(K::SearchInitialBodyPeople, "Movies, series, episodes and people"), 915.0, f), 174.0, y + 33.0, f, white(0.4)); 0.0 } else { put(&self.typed[from..], 166.0, y + 33.0, f, TEXT) };
         if self.typing() && !ui.away { fill((167.0 + end).round(), y + 34.0, 2.0, 38.0, 0.0, TEXT) }
         if self.typed.is_empty() { return }
         if let Some(tabs) = self.data.tabs.first() {
             let focus = (!ui.away && self.zone == Zone::Tabs).then_some(self.tab);
             capsule(tabs, 88.0, 286.0 - up, focus, self::on(Zone::Tabs, 0));
         } else {
-            let words = if self.data.note.is_empty() { "Results" } else { &self.data.note };
+            let words = if self.data.note.is_empty() { tr(K::WebItemMatchResults, "Results") } else { &self.data.note };
             let width = put(words, 88.0, 307.0 - up, face(32, 600), TEXT);
             if !self.data.cards.is_empty() { put(&self.data.cards.len().to_string(), 100.0 + width.round(), 315.0 - up, face(24, 600), GREY); }
         }
     }
     fn words(&self, ui: &Ui) {
-        put("Recent Searches", 88.0, 307.0, face(32, 600), TEXT);
+        put(&cut(tr(K::LugeRecentSearches, "Recent Searches"), 1640.0, face(32, 600)), 88.0, 307.0, face(32, 600), TEXT);
         for (n, word) in self.data.words.iter().map(String::as_str).chain(["Clear recent searches"]).take(6).enumerate() {
             let (y, on) = (362.0 + n as f32 * 56.0, !ui.away && self.zone == Zone::Words && self.word == n);
             spot(74.0, y, 640.0, 56.0, self::on(Zone::Words, n));
@@ -327,7 +336,14 @@ impl Page {
         spot(506.0, KEYS.1 - 32.0, 908.0, 440.0, WALL);
         for (n, b) in self.boxes().into_iter().enumerate() {
             spot(b.x, b.y, b.w, b.h, on(Zone::Keys, n));
-            let word = match &b.act { Act::Type(s) if s == " " => "Space", Act::Type(s) => s, Act::Clear => "Clear", Act::Go => "Done", _ => "" };
+            let word = match &b.act {
+                Act::Type(s) if s == " " => tr(K::LugeSpace, "Space"),
+                Act::Type(s) => s.as_str(),
+                Act::Clear => tr(K::ShellFieldClear, "Clear"),
+                Act::Go if !self.data.error.is_empty() => tr(K::CommonRetry, "Retry"),
+                Act::Go => tr(K::CommonDone, "Done"),
+                _ => "",
+            };
             cap(ui, &b, word, !ui.away && b.act == self.key);
         }
     }
@@ -346,9 +362,11 @@ impl Screen for Page {
         let did = self.step(key);
         self.follow(now, 170);
         // The next titles before the last ones are reached.
-        if did == Did::Moved && self.data.more && self.wanted != self.data.cards.len() && self.at / COLUMNS + 4 > self.rows() {
+        let end = key == Key::Down && self.zone == Zone::Cards && did == Did::Nothing;
+        if (did == Did::Moved || end) && self.data.more && self.wanted != self.data.cards.len() && self.at / COLUMNS + 4 > self.rows() {
             self.wanted = self.data.cards.len();
-            return Did::Call(Action::new("gridMore"));
+            let fetch = Action::new("gridMore");
+            return if end { Did::Retry(fetch) } else { Did::Call(fetch) };
         }
         did
     }
@@ -389,6 +407,19 @@ impl Screen for Page {
         (self.at, self.word) = (0, 0);
         self.typed()
     }
+    fn renew_front(&mut self, data: Data, now: Instant) -> Did {
+        let owner = self.surface();
+        if self.zone != Zone::Cards || crate::perf::ticket() == 0 {
+            self.renew(data, now);
+            return Did::Nothing;
+        }
+        let previous = self.data.cards.get(self.at).map(|c| c.id.clone());
+        self.renew(data, now);
+        if self.zone != Zone::Cards || self.data.cards.get(self.at).map(|c| &c.id) != previous.as_ref() {
+            crate::perf::target_replaced(owner);
+        }
+        Did::Nothing
+    }
     fn renew(&mut self, data: Data, now: Instant) {
         let Data::Grid(data) = data else { return };
         // A focused card follows its title through a refresh. From the sort and filter
@@ -396,6 +427,8 @@ impl Screen for Page {
         let on = self.data.cards.get(self.at).map(|c| c.id.clone());
         let first = self.data.cards.first().map(|c| c.id.clone());
         self.data = *data;
+        // A continuation can finish without adding a card. Let the next move retry.
+        if self.data.more { self.wanted = 0; }
         if self.data.cards.first().map(|c| &c.id) != first.as_ref() { (self.wanted, self.pointed) = (0, false) }
         if self.data.cards.get(self.at).map(|c| &c.id) != on.as_ref() {
             self.at = if self.zone == Zone::Pills || self.data.look == Look::Search && self.zone == Zone::Tabs { 0 } else {
@@ -424,21 +457,32 @@ impl Screen for Page {
         let top = if self.barred { TOP } else { 0.0 };
         clip(0.0, top, 1920.0, 1080.0 - top);
         self.head(ui, up);
+        if !ui.away && self.zone == Zone::Cards { expect_cue() }
         for (n, c) in self.data.cards.iter().enumerate() {
             let (x, y) = (s.x + (n % COLUMNS) as f32 * s.step, s.y + (n / COLUMNS) as f32 * s.row - up);
             // One row more on each side is asked for, so it is there when it comes in.
             if y + s.row < -s.row || y > 1080.0 + s.row { continue }
             if y + s.row < 0.0 || y > 1080.0 { ui.art.ready(c.image.as_deref().unwrap_or(""), s.size.0 as u32, s.size.1 as u32, crate::pictures::Fit::Cover, ui.now); continue }
             spot(x, y, s.size.0, s.size.1 + 80.0, on(Zone::Cards, n));
-            card(ui, on(Zone::Cards, n), c, x, y, s.size, s.grow, !ui.away && self.zone == Zone::Cards && n == self.at);
+            let focused = !ui.away && self.zone == Zone::Cards && n == self.at;
+            if focused { cue(x, y, s.size.0, s.size.1, top, 1080.0) }
+            card(ui, on(Zone::Cards, n), c, x, y, s.size, s.grow, focused);
         }
         unclip();
         let d = &self.data;
-        if !d.error.is_empty() { spot(480.0, 400.0, 960.0, 240.0, on(Zone::Cards, 0)); self.middle(&d.error, "Press OK to try again") } else if d.busy { self.middle("Loading…", "") } else if !d.empty.0.is_empty() { self.middle(&d.empty.0, &d.empty.1) } else if d.look == Look::Search && self.typed.is_empty() {
+        if !d.error.is_empty() {
+            spot(480.0, 400.0, 960.0, 240.0, on(Zone::Cards, 0));
+            self.middle(&d.error, if self.typing() { "Choose Retry on the keyboard" } else { "Press OK to try again" })
+        } else if d.busy {
+            let key = if d.look == Look::Search { K::SearchSearching } else { K::CommonLoading };
+            self.middle(tr(key, "Loading…"), "")
+        } else if !d.empty.0.is_empty() {
+            self.middle(&d.empty.0, &d.empty.1)
+        } else if d.look == Look::Search && self.typed.is_empty() {
             if voice::busy() {
                 put("Press Back to stop listening.", 88.0, 290.0, face(24, 400), GREY);
             } else if d.words.is_empty() {
-                put("Start typing to see matching titles and people.", 88.0, 290.0, face(24, 400), GREY);
+                put(&cut(tr(K::SearchInitialBodyPeople, "Start typing to see matching titles and people."), 1640.0, face(24, 400)), 88.0, 290.0, face(24, 400), GREY);
             } else { self.words(ui) }
         }
         if !d.letters.is_empty() { self.letters(ui) }
@@ -455,6 +499,23 @@ mod tests {
         let pills = if look == Look::Browse { vec![Pill { what: "sort".into(), icon: "sort".into(), label: String::new(), dim: String::new() }] } else { vec![] };
         Grid { person: None, tabs: vec![], look, eyebrow: String::new(), title: String::new(), pills, letters: if look == Look::Browse { vec!["All".into(), "#".into()] } else { vec![] }, letter: 0, query: String::new(), words: vec![], awaiting_search: false, note: String::new(), cards: (0..cards).map(card).collect(), more: true, busy: false, error: String::new(), empty: Default::default() }
     }
+    #[test]
+    fn search_keyboard_retries_and_an_edit_removes_old_targets_immediately() {
+        let mut data = wall(Look::Search, 0);
+        data.error = "Failed".into();
+        data.more = false;
+        let mut p = Page::new(data, true);
+        p.key = Act::Go;
+        let now = Instant::now();
+        assert_eq!(p.key(Key::Ok, now), Did::Call(Action::new("gridRetry")));
+        assert_eq!(p.key(Key::Back, now), Did::Moved);
+        assert_eq!(p.key(Key::Ok, now), Did::Call(Action::new("gridRetry")));
+        let mut p = Page::new(wall(Look::Search, 2), true);
+        p.write(Some("new"), true);
+        assert!(!p.zones().contains(&Zone::Cards));
+        assert!(!p.data.more);
+    }
+
     #[test]
     fn quoted_search_text_and_letter_indices_stay_strings() {
         let mut p = Page::new(wall(Look::Search, 0), true);
@@ -474,6 +535,19 @@ mod tests {
         data.cards[0].hold = Some(menu.clone());
         let mut page = Page::new(data, true);
         assert_eq!(page.key(Key::Ok, Instant::now()), Did::Hold(("film".into(), "0".into()), menu));
+    }
+
+    #[test]
+    fn down_retries_an_unchanged_last_row_only_once_until_a_reply() {
+        let now = Instant::now();
+        let mut p = Page::new(wall(Look::Browse, 1),true);
+        for _ in 0..2 {
+            let retry = p.key(Key::Down, now);
+            assert_eq!(retry, Did::Retry(Action::new("gridMore")));
+            assert!(!retry.moves_focus());
+            assert_eq!(p.key(Key::Down,now),Did::Nothing);
+            p.renew(Data::Grid(Box::new(wall(Look::Browse,1))),now);
+        }
     }
 
     #[test]

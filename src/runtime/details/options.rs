@@ -2,6 +2,7 @@
 //! the server and an index sent to the player can be different numbers.
 use super::{binding::Binding, list, playback::{self, audio}, text, Details, Page, Session, Title, Value};
 use crate::runtime::prefs::{labels, settings, subtitles, tracks};
+use crate::localize::Key as K;
 use serde_json::json;
 use std::rc::Rc;
 
@@ -32,9 +33,51 @@ impl Menu {
         self.picks.push(None);
     }
 
-    fn add(&mut self, label: &str, value: &str, on: bool, choices: Value, save: Option<Save>) {
+    fn add(&mut self, label: &str, value: &str, on: bool, choices: Value, save: Option<Save>) -> &mut Value {
         self.lines.push(json!({"label":label,"value":value,"on":on,"round":true}));
         self.picks.push(Some(Pick { choices, save }));
+        self.lines.last_mut().unwrap()
+    }
+}
+
+// Watch can describe copies outside the viewer's visible navigation. Only
+// the current profile's filtered library list can supply a display name.
+fn source_library<'a>(file: &Value, visible: &'a [Value]) -> Option<&'a str> {
+    let raw = &file["library_id"];
+    let id = raw.as_u64().or_else(|| {
+        let digits = raw.as_str()?.trim();
+        if !digits.bytes().all(|b| b.is_ascii_digit()) { return None }
+        digits.parse().ok()
+    })?;
+    if id == 0 { return None }
+    let mut matching = visible.iter().filter(|row| row["id"].as_u64() == Some(id));
+    let row = matching.next()?;
+    if matching.next().is_some() || row["unnamed"] == true { return None }
+    let name = row["name"].as_str()?.trim();
+    // Keep ordinary right-to-left script and joining characters. A library
+    // label must not change the direction of the adjacent version details.
+    let unsafe_mark = |c: char| c.is_control() || matches!(c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    (!name.is_empty() && !name.chars().any(unsafe_mark)).then_some(name)
+}
+
+#[cfg(test)]
+#[test]
+fn library_names_require_a_valid_matching_id_and_an_actual_name() {
+    let rows = json!([{"id":7,"name":"Library"},{"id":8,"name":"Library","unnamed":true}]);
+    for raw in [json!(null), json!(""), json!(0), json!(-1), json!(7.5), json!("+7"), json!("7/8"), json!(8)] {
+        assert_eq!(source_library(&json!({"library_id":raw,"library_name":"ignored"}), list(&rows)), None);
+    }
+    assert_eq!(source_library(&json!({"library_id":"7"}), list(&rows)), Some("Library"));
+    let file = json!({"library_id":7});
+    for mark in ['\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
+                 '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{0007}', '\u{2028}', '\u{2029}'] {
+        let rows = json!([{"id":7,"name":format!("Film{mark} 4K")}]);
+        assert_eq!(source_library(&file, list(&rows)), None, "{mark:?}");
+    }
+    for name in ["أفلام 4K", "סרטים", "فیلم‌ها", "🎞️ Cinema"] {
+        let rows = json!([{"id":7,"name":name}]);
+        assert_eq!(source_library(&file, list(&rows)), Some(name));
     }
 }
 
@@ -73,6 +116,8 @@ impl Title {
 }
 
 fn menu(page: &Page, watch: &Value, now: &Value, cap: u32, series: bool, state: Option<&str>) -> Menu {
+    let lang = page.ui().language();
+    let auto = lang.caption(K::OptionsAuto, "Auto");
     let active = playback::select_playback_version(watch, now, cap);
     let mut menu = Menu { file: active.and_then(file_id), ..Menu::default() };
     let editions = playback::playback_editions(watch, cap);
@@ -86,7 +131,7 @@ fn menu(page: &Page, watch: &Value, now: &Value, cap: u32, series: bool, state: 
     let cut = section.and_then(|file|
         editions.iter().find(|e| list(&e["fileIds"]).contains(&file["file_id"])));
     if different {
-        menu.section("EDITION");
+        menu.section(lang.caption(K::DetailEdition, "EDITION"));
         for edition in &editions {
             let best = edition.get("auto").map(labels::version_short_label).unwrap_or_default();
             let next = update(&unpin, "editionId", Some(edition["id"].clone()));
@@ -100,21 +145,26 @@ fn menu(page: &Page, watch: &Value, now: &Value, cap: u32, series: bool, state: 
         editions.iter().flat_map(|e| list(&e["versions"])).collect()
     };
     if files.len() > 1 || now["pinsVersion"] == true {
-        menu.section("VERSION");
-        menu.add("Auto", "Choose for this TV", now["fileId"].is_null(), unpin, None);
+        let visible = page.ui().library(&page.who).ok().and_then(|library|
+            library.viewer_libraries()?.ready()?.ok());
+        menu.section(lang.caption(K::DetailVersion, "VERSION"));
+        menu.add(auto, "Choose for this TV", now["fileId"].is_null(), unpin, None);
         for file in files {
-            let rate = file["bitrate"].as_f64().filter(|&n| n != 0.0)
-                .map(|n| format!("{:.1} Mbps", (n / 100_000.0).round() / 10.0)).unwrap_or_default();
+            let rate = crate::silo::file_rate(file)
+                .map(|kbps| format!("{:.1} Mbps", kbps / 1_000.0)).unwrap_or_default();
             let mut next = tracks::change_version(now, Some(&file["file_id"]));
             next["pinsVersion"] = true.into();
-            menu.add(&labels::version_short_label(file), &rate, file["file_id"] == now["fileId"], next, None);
+            let line = menu.add(&labels::version_short_label(file), &rate, file["file_id"] == now["fileId"], next, None);
+            if let Some(name) = visible.as_ref().and_then(|rows| source_library(file, list(rows))) {
+                line["under"] = name.into();
+            }
         }
     }
 
-    menu.section("AUDIO");
+    menu.section(lang.caption(K::OptionsTabAudio, "AUDIO"));
     let reset = if series { "Reset series audio" } else { "Reset movie audio" };
     let automatic = now["audioIndex"].is_null();
-    menu.add("Auto", if automatic { state.unwrap_or(reset) } else { reset },
+    menu.add(auto, if automatic { state.unwrap_or(reset) } else { reset },
         automatic && state.is_none(), update(now, "audioIndex", None), Some(Save::Audio(None)));
     let file = active.unwrap_or(&Value::Null);
     for (row, id, track) in super::binding::selectable_audio(file) {
@@ -126,16 +176,17 @@ fn menu(page: &Page, watch: &Value, now: &Value, cap: u32, series: bool, state: 
             update(now, "audioIndex", Some(id.into())), (!saved).then(|| Save::Audio(Some((track.clone(), row as i64)))));
     }
 
-    menu.section("SUBTITLES");
+    menu.section(lang.caption(K::OptionsTabSubtitles, "SUBTITLES"));
     let off = now["subtitleOff"] == true;
     let subtitle = |off: bool, id: Option<i64>| {
         let mut next = update(&cleared, "subtitleIndex", id.map(Value::from));
         next["subtitleOff"] = off.into();
         next
     };
-    menu.add("Auto", "Use subtitle settings", !off && now["subtitleIndex"].is_null() && now["storedSubtitle"].is_null(),
+    menu.add(auto, "Use subtitle settings", !off && now["subtitleIndex"].is_null() && now["storedSubtitle"].is_null(),
         subtitle(false, None), Some(Save::Subtitle(None)));
-    menu.add("Off", "", off, subtitle(true, None), Some(Save::Subtitle(Some(subtitles::catalog_choice(None, -1)))));
+    menu.add(lang.caption(K::OptionsOff, "Off"), "", off, subtitle(true, None),
+        Some(Save::Subtitle(Some(subtitles::catalog_choice(None, -1)))));
     let items = list(&file["subtitle_tracks"]);
     for (row, id) in tracks::combined_subtitle_indexes(items).into_iter().enumerate() {
         let track = &items[row];
@@ -158,18 +209,19 @@ fn menu(page: &Page, watch: &Value, now: &Value, cap: u32, series: bool, state: 
             menu.picks.push(None);
         }
         menu.search = Some(menu.lines.len());
-        menu.lines.push(json!({"label":"Find subtitles","more":true}));
+        menu.lines.push(json!({"label":lang.caption(K::SubtitleSearchFind, "Find subtitles"),"more":true}));
         menu.picks.push(None);
         menu.tools = Some(menu.lines.len());
-        menu.lines.push(json!({"label":"Subtitle tools","more":true}));
+        menu.lines.push(json!({"label":lang.caption(K::WebSubtitlesMenuToolsLabel, "Subtitle tools"),"more":true}));
         menu.picks.push(None);
     }
 
-    menu.section("SLEEP TIMER");
+    menu.section(lang.caption(K::PlayerSleepTimerPickerTitle, "SLEEP TIMER"));
     let mut sleep = |choice: Option<Value>| {
         let label = settings::sleep_choice_label(choice.as_ref());
         let on = now.get("sleep") == choice.as_ref();
-        menu.add(&label, "", on, update(now, "sleep", choice), None);
+        let shown = if choice.is_none() { lang.caption(K::OptionsOff, &label) } else { &label };
+        menu.add(shown, "", on, update(now, "sleep", choice), None);
     };
     sleep(None);
     for minutes in settings::SLEEP_MINUTES { sleep(Some(minutes.into())); }
@@ -234,7 +286,8 @@ impl Page {
         let Menu { file, lines, picks, search, stored, timing, tools } = menu(self, &watch, &now, cap, series, status);
         let page = self.clone();
         let words = if self.title.borrow().stored == super::stored::Status::Lost { super::stored::LOSS } else { "" };
-        let revision = self.ui().panel(json!({"title":"Playback Options","text":words,"lines":lines}), move |i| {
+        let caption = self.ui().language().caption(K::DetailPlaybackOptions, "Playback Options");
+        let revision = self.ui().panel(json!({"title":"Playback Options","caption":caption,"text":words,"lines":lines}), move |i| {
             // Film redraws call again() and therefore advance the page ticket.
             // Retain the panel only for this exact title record and episode.
             if !page.same_title() || page.title.borrow().show.as_ref().and_then(|s| s.on.as_ref()) != episode.as_ref() {

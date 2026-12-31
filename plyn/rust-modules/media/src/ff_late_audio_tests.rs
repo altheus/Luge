@@ -40,7 +40,7 @@
 //! route direct-plays by the part's file NAME, so an MPEG-TS called `.mp4` reaches the demuxer with
 //! start codes in every packet and no avcC record. The same harness pins that its H.264 arrives as
 //! whole access units (SPS, PPS and the IDR slice, not a five-byte delimiter), that a capture cut
-//! mid-GOP starts on its first keyframe, and that HEVC in a transport stream is refused.
+//! mid-GOP starts on its first keyframe, and that HEVC needs complete random-access setup.
 //!
 //! **The fixture.** H.264 from a noise source at 12 Mbit/s: noise is how ~13 MB of video is made
 //! to precede the first audio packet in a few seconds of encoding (the real film got there with
@@ -1288,15 +1288,196 @@ fn a_transport_stream_cut_mid_gop_starts_on_its_first_keyframe() {
     assert!(!FEED_SHARED.demux_failed.load(Ordering::Acquire), "the open must not fail");
 }
 
-/// An HEVC elementary stream in a transport stream has start codes too, and this demuxer has no
-/// in-place framing for it (the DV and HDR10+ rewrites walk NALs by length). It must be REFUSED, as
-/// a codec with no framing is, not fed as the five-byte units the length walk made of it: a failed
-/// open recovers (Auto Original falls back to HLS) where a misframed one is a spinner nobody can leave.
+/// A length-prefixed (avcC) H.264 Matroska file cut mid-GOP with `-copyinkf`: it carries an avcC
+/// configuration record (`extradata_size > 0`), opens on leading P-slices, and reaches its first
+/// IDR keyframe ~0.6 s into the stream.
+fn generate_mkv_cut_mid_gop(dir: &Path) -> PathBuf {
+    let whole = dir.join("whole_h264.mkv");
+    let status = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "color=c=gray:s=640x360:r=25:d=4,noise=alls=60:allf=t+u"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4"])
+        .args(["-map", "0:v", "-map", "1:a"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "25", "-bf", "0"])
+        .args(["-b:v", "2M", "-maxrate", "2M", "-bufsize", "2M"])
+        .args(["-c:a", "aac", "-b:a", "128k"])
+        .args(["-f", "matroska"])
+        .arg(&whole)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg could not write the source Matroska file");
+
+    let out = dir.join("mid_gop.mkv");
+    let status = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y", "-i"])
+        .arg(&whole)
+        .args(["-ss", "0.4", "-c", "copy", "-copyinkf", "-f", "matroska"])
+        .arg(&out)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg could not write the mid-GOP Matroska file");
+    assert_eq!(ffprobe_format_name(&out), "matroska,webm", "fixture: not a Matroska file");
+    let extra = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v", "-show_entries", "stream=extradata_size", "-of", "default=nw=1:nk=1"])
+        .arg(&out)
+        .output()
+        .expect("run ffprobe");
+    assert!(extra.status.success(), "ffprobe could not read extradata_size");
+    let extra_size: usize = String::from_utf8_lossy(&extra.stdout).trim().parse().unwrap_or(0);
+    assert!(extra_size > 0, "fixture: Matroska H.264 stream must carry an avcC record");
+    let packets = video_packet_positions(&out);
+    assert!(
+        packets.first().is_some_and(|p| !p.1),
+        "fixture: the mid-GOP Matroska file must open on a non-keyframe"
+    );
+    assert!(
+        packets.iter().any(|p| p.1),
+        "fixture: the mid-GOP Matroska file must contain a subsequent keyframe"
+    );
+    out
+}
+
+/// **Regression for #1897 through the real `ff::demux` path.** A length-prefixed (`avcC`) H.264
+/// Matroska file that begins mid-GOP must drop its leading dependent slices and queue the first
+/// keyframe carrying the avcC parameter sets (SPS, PPS) and IDR slice.
 #[test]
 #[ignore = "needs the host build of the bundled FFmpeg and the ffmpeg CLI - see the module doc"]
-fn an_annexb_hevc_transport_stream_is_refused_not_misframed() {
+fn a_length_prefixed_h264_mkv_cut_mid_gop_starts_on_its_first_keyframe() {
     let _g = plx_base::testlock::serial();
-    let Some(mut p) = prepare_with_audio("ts-hevc", "aac", generate_hevc_ts) else {
+    let mut p = prepare_with_audio("mkv-mid-gop", "aac", generate_mkv_cut_mid_gop)
+        .expect("ffmpeg and ffprobe required");
+    let (pts, key, au) = first_video_au_bytes(&mut p.run, FIRST_AUDIO_DEADLINE)
+        .expect("no video AU reached the video lane");
+    let types = annexb_nal_types(&au);
+    assert_eq!(key, 1, "the first AU on the lane is a keyframe, not a leading P-slice ({types:?})");
+    assert!(
+        pts >= 500_000_000,
+        "leading dependent slices before the ~0.6 s keyframe must be skipped, got first AU pts={pts} ns"
+    );
+    for nal in [7u8, 8, 5] {
+        assert!(types.contains(&nal), "NAL type {nal} is missing; the AU holds {types:?}");
+    }
+    assert!(!FEED_SHARED.demux_failed.load(Ordering::Acquire), "the open must not fail");
+}
+
+
+#[test]
+#[ignore = "requires host FFmpeg, ffmpeg and ffprobe"]
+fn alac_mkv_equal_packet_times_keep_pcm_and_video_advancing() {
+    check_alac_block(0);
+    check_alac_block(2);
+}
+
+fn check_alac_block(offset_s: i64) {
+    let origin = offset_s * 1_000_000_000;
+    let _g = plx_base::testlock::serial();
+    struct ClearPcm;
+    impl Drop for ClearPcm {
+        fn drop(&mut self) { plx_play_feed::set_pcm_out(None, false); }
+    }
+    let _clear = ClearPcm;
+    plx_play_feed::set_pcm_out(Some(plx_play_feed::ff_pcm::PcmOut::exact(48_000, 16, 2)), false);
+    let mut p = prepare_with_audio("alac-shared-time", "pcm", |dir| {
+        let path = dir.join("shared.mkv");
+        // Force four ALAC packets to carry one timestamp, then restore source time.
+        let generated = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=1"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-g", "25"])
+            .args(["-c:a", "alac", "-sample_fmt", "s16p", "-ac", "2", "-bsf:a", "setts=pts=PTS*gte(N\\,4):dts=DTS*gte(N\\,4)"])
+            .args(["-output_ts_offset", &offset_s.to_string()])
+            .arg(&path).status().expect("create shared-timestamp Matroska");
+        assert!(generated.success());
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+            .arg(&path).output().unwrap();
+        assert!(probe.status.success());
+        let times: Vec<f64> = String::from_utf8_lossy(&probe.stdout).lines()
+            .map(|s| s.trim().parse().unwrap()).collect();
+        assert!(times.len() >= 5 && times[..4] == [offset_s as f64; 4] && (times[4] - offset_s as f64 - 0.341).abs() < 0.001,
+            "fixture must have repeated ALAC timestamps followed by a fresh block, got {times:?}");
+        path
+    }).expect("ffmpeg and ffprobe required");
+    let mut stamps = Vec::new();
+    for _ in 0..5 {
+        let (stamp, bytes) = first_audio_au_bytes(&mut p.run, FIRST_AUDIO_DEADLINE).expect("missing PCM");
+        assert_eq!(bytes.len(), 4096 * 2 * 2);
+        stamps.push(stamp);
+    }
+    for i in 0..12 {
+        let (pts, _, _) = first_video_au_bytes(&mut p.run, FIRST_AUDIO_DEADLINE).expect("missing video");
+        assert_eq!(pts, origin + i * 40_000_000);
+    }
+    assert!(!FEED_SHARED.demux_failed.load(Ordering::Acquire));
+    for (i, &stamp) in stamps.iter().enumerate() {
+        let expected = origin + i as i64 * 4096 * 1_000_000_000 / 48_000;
+        assert!(stamp.abs_diff(expected) <= 1_000_000, "PCM must advance one block at a time: {stamps:?}");
+    }
+}
+
+/// Compare each NAL payload of the first picture with the muxed source. The
+/// player normalizes start-code lengths, so a raw byte count is insufficient.
+#[test]
+#[ignore = "needs the host build of the bundled FFmpeg and the ffmpeg CLI - see the module doc"]
+fn an_annexb_hevc_transport_stream_reaches_the_video_lane_whole() {
+    let _g = plx_base::testlock::serial();
+    let mut reference = Vec::new();
+    let Some(mut p) = prepare_with_audio("ts-hevc", "aac", |dir| {
+        let file = generate_hevc_ts(dir);
+        let raw = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-i"]).arg(&file)
+            .args(["-map", "0:v:0", "-frames:v", "1", "-c:v", "copy", "-f", "hevc", "-"])
+            .output().expect("extract the first HEVC picture");
+        assert!(raw.status.success() && raw.stdout.len() > 1024);
+        reference = raw.stdout;
+        file
+    }) else {
+        return;
+    };
+    fn nals(data: &[u8]) -> Vec<&[u8]> {
+        let mut units = Vec::new();
+        let mut from = 0;
+        while let Some((at, prefix)) = annexb_start(data, from) {
+            from = at + prefix;
+            let end = annexb_start(data, from).map_or(data.len(), |(i, _)| i);
+            assert!(end >= from + 3);
+            units.push(&data[from..end]);
+        }
+        units
+    }
+    let (pts, key, au) = first_video_au_bytes(&mut p.run, FIRST_AUDIO_DEADLINE).expect("no opening HEVC picture");
+    let (audio_pts, audio) = first_audio_au_bytes(&mut p.run, FIRST_AUDIO_DEADLINE).expect("no AAC alongside HEVC");
+    assert!((0..1_000_000_000).contains(&pts) && pts.abs_diff(audio_pts) < 1_000_000_000);
+    assert!(packet_has_adts(&audio) && !packet_has_adts(&audio[7..]));
+    assert_eq!(key, 1);
+    assert!(au.starts_with(&[0, 0, 0, 1]));
+    let actual = nals(&au);
+    let kinds: Vec<_> = actual.iter().map(|n| (n[0] >> 1) & 63).collect();
+    assert!(kinds.starts_with(&[35, 32, 33, 34]) && kinds.iter().any(|k| matches!(k, 19 | 20)), "{kinds:?}");
+    assert!(actual == nals(&reference), "the opening HEVC picture changed in transit: {kinds:?}");
+    assert!(!FEED_SHARED.demux_failed.load(Ordering::Acquire));
+}
+
+/// Keep the same transport, sound and picture packets, but change the VPS
+/// units to filler. No incomplete random access unit can reach the decoder.
+#[test]
+#[ignore = "needs the host build of the bundled FFmpeg and the ffmpeg CLI - see the module doc"]
+fn an_annexb_hevc_transport_stream_without_its_vps_is_refused_before_video() {
+    let _g = plx_base::testlock::serial();
+    let Some(mut p) = prepare_with_audio("ts-hevc-incomplete", "aac", |dir| {
+        let file = generate_hevc_ts(dir);
+        let mut bytes = std::fs::read(&file).unwrap();
+        let mut changed = 0;
+        for i in 0..=bytes.len() - 5 {
+            if bytes[i..i+5] == [0, 0, 1, 32 << 1, 1] {
+                bytes[i+3] = 38 << 1;
+                changed += 1;
+            }
+        }
+        assert!(changed > 0, "missing VPS in the control");
+        std::fs::write(&file, bytes).unwrap();
+        file
+    }) else {
         return;
     };
     let until = Instant::now() + FIRST_AUDIO_DEADLINE;
@@ -1305,9 +1486,8 @@ fn an_annexb_hevc_transport_stream_is_refused_not_misframed() {
     }
     assert!(
         FEED_SHARED.demux_failed.load(Ordering::Acquire),
-        "the open must fail ({} bytes of video queued: {:02x?})",
-        plx_play_feed::aq::aq_bytes(&mut *p.run.video),
-        first_video_au_bytes(&mut p.run, Duration::from_millis(50)).map(|(_, _, au)| au)
+        "the open must fail ({} bytes of video queued)",
+        plx_play_feed::aq::aq_bytes(&mut *p.run.video)
     );
     assert_eq!(plx_play_feed::aq::aq_bytes(&mut *p.run.video), 0, "no misframed unit reaches the video lane");
 }
@@ -1330,6 +1510,119 @@ fn generate_hevc_ts(dir: &Path) -> PathBuf {
     assert!(status.success(), "ffmpeg could not write the HEVC transport stream");
     assert_eq!(ffprobe_format_name(&out), "mpegts", "fixture: not a transport stream");
     out
+}
+
+// Source is synthetic HEVC with a known P8.1 RPU. The remux is a fixture control,
+// never an automatic runtime conversion or evidence of a Dolby Vision display.
+fn dv_transport_control(dir: &Path, remux: bool) -> PathBuf {
+    let raw = dir.join("base.hevc");
+    let ts = dir.join("with-rpu.ts");
+    let run = |cmd: &mut Command| assert!(cmd.status().expect("ffmpeg").success());
+    let ff = || {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-nostdin", "-v", "error", "-y"]);
+        cmd
+    };
+    run(ff().args(["-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=1",
+        "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
+        "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
+        "-x265-params", "aud=1:bframes=0:keyint=25:pools=1:log-level=error", "-f", "hevc"]).arg(&raw));
+    let payload = include_bytes!("../../../tests/fixtures/dovi-p7-mel-to-81-rpu.bin");
+    assert_eq!(&payload[..4], &[0, 0, 0, 1]);
+    let nal = [&[0x7c_u8, 1][..], &payload[4..]].concat();
+    let base = std::fs::read(&raw).unwrap();
+    let mut framed = Vec::new();
+    let mut start = 0;
+    let mut count = 0;
+    for (i, header) in base.windows(5).enumerate() {
+        if header != [0, 0, 1, 0x46, 1] { continue }
+        let at = if i > 0 && base[i-1] == 0 { i-1 } else { i };
+        if count > 0 {
+            framed.extend_from_slice(&base[start..at]);
+            framed.extend_from_slice(&[0, 0, 0, 1]);
+            framed.extend_from_slice(&nal);
+            start = at;
+        }
+        count += 1;
+    }
+    assert_eq!(count, 25, "require an AUD for each real HEVC picture");
+    framed.extend_from_slice(&base[start..]);
+    framed.extend_from_slice(&[0, 0, 0, 1]);
+    framed.extend_from_slice(&nal);
+    std::fs::write(&raw, framed).unwrap();
+    run(ff().args(["-fflags", "+genpts", "-r", "25", "-f", "hevc", "-i"]).arg(&raw)
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+            "-c:v", "copy", "-c:a", "aac", "-f", "mpegts"]).arg(&ts));
+    let path = if remux {
+        let mkv = dir.join("control.mkv");
+        run(ff().arg("-i").arg(&ts).args(["-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-bsf:a", "aac_adtstoasc"]).arg(&mkv));
+        mkv
+    } else { ts };
+    let stream = ff().arg("-i").arg(&path).args(["-map", "0:v:0", "-c:v", "copy", "-f", "hevc", "pipe:1"]).output().unwrap();
+    assert!(stream.status.success());
+    assert_eq!(stream.stdout.windows(nal.len()).filter(|n| *n == nal.as_slice()).count(), 25,
+        "each control must retain all injected RPUs");
+    // Strip only RPU NALs in a disposable control. Decode all 25 base-layer
+    // pictures independently of DV side data, without changing any player policy.
+    let bl = dir.join("base-only.hevc");
+    run(ff().arg("-i").arg(&path).args(["-map", "0:v:0", "-c:v", "copy", "-bsf:v",
+        "hevc_mp4toannexb,filter_units=remove_types=62", "-f", "hevc"]).arg(&bl));
+    assert!(!std::fs::read(&bl).unwrap().windows(nal.len()).any(|n| n == nal.as_slice()));
+    let decoded = ff().args(["-xerror", "-i"]).arg(&bl).args(["-map", "0:v:0",
+        "-fps_mode", "passthrough", "-f", "framecrc", "pipe:1"]).output().unwrap();
+    assert!(decoded.status.success());
+    assert_eq!(String::from_utf8_lossy(&decoded.stdout).lines()
+        .filter(|s| !s.starts_with('#') && !s.is_empty()).count(), 25);
+    let frames = Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-count_frames",
+        "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1:nk=1"]).arg(&path).output().unwrap();
+    assert!(frames.status.success() && String::from_utf8_lossy(&frames.stdout).lines().any(|s| s.trim() == "25"));
+    path
+}
+
+#[test]
+#[ignore = "requires host FFmpeg, 10-bit libx265 and ffprobe"]
+fn dv_ts_has_pictures_but_only_the_hvcc_control_can_feed_them() {
+    let _g = plx_base::testlock::serial();
+    for remux in [false, true] {
+        let mut p = prepare_with_audio("dv-ts-control", "aac", |dir| dv_transport_control(dir, remux))
+            .expect("ffmpeg and ffprobe required");
+        if !remux {
+            let until = Instant::now() + FIRST_AUDIO_DEADLINE;
+            while !p.run.finished() && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+            assert!(p.run.finished() && FEED_SHARED.demux_failed.load(Ordering::Acquire));
+            assert_eq!(plx_play_feed::aq::aq_bytes(&mut *p.run.video), 0);
+        } else {
+            let mut last = None;
+            for _ in 0..5 {
+                let (pts, key, au) = first_video_au_bytes(&mut p.run, FIRST_AUDIO_DEADLINE).expect("no remuxed picture");
+                assert!(last.map_or(key == 1, |prev| pts > prev));
+                let mut from = 0;
+                let mut headers = Vec::new();
+                let mut picture = None;
+                while let Some((at, prefix)) = annexb_start(&au, from) {
+                    let body = at + prefix;
+                    let end = annexb_start(&au, body).map_or(au.len(), |(i, _)| i);
+                    let nal = &au[body..end];
+                    assert!(nal.len() >= 3 && nal[0] & 0x80 == 0 && nal[1] & 7 != 0);
+                    let kind = (nal[0] >> 1) & 63;
+                    if kind <= 31 && nal[2] & 0x80 != 0 {
+                        assert!(picture.replace(kind).is_none(), "multiple first slices");
+                        if last.is_none() {
+                            assert!((16..=21).contains(&kind), "expected an opening IRAP");
+                            for parameter in [32, 33, 34] {
+                                assert!(headers.contains(&parameter), "missing parameter set {parameter}");
+                            }
+                        }
+                    }
+                    headers.push(kind);
+                    from = end;
+                }
+                assert!(picture.is_some(), "no first slice in remuxed access unit");
+                last = Some(pts);
+            }
+            assert!(!FEED_SHARED.demux_failed.load(Ordering::Acquire));
+        }
+    }
 }
 
 /// **A capture's clock starts nowhere near zero (issue #1084's report: first audio at 45171.69 s).**
@@ -1451,6 +1744,45 @@ fn generate_truehd_mp4(dir: &Path) -> PathBuf {
     mp4[second..second + 4].copy_from_slice(b"free");
     std::fs::write(&out, &mp4).expect("rewrite TrueHD MP4 without audio stss");
     out
+}
+
+#[test]
+#[ignore = "requires host FFmpeg, ffmpeg and ffprobe"]
+fn truehd_start_primes_with_contiguous_mat_before_any_skip() {
+    let _g = plx_base::testlock::serial();
+    use plx_playback_contract::feed::ReceiverAudioPlan;
+    use plx_play_feed::native_executor::set_receiver_plan_for_test;
+    use plx_media_codecs::iec61937::{CARRIER_BYTES, FRAME_NS};
+    struct ClearReceiver;
+    impl Drop for ClearReceiver {
+        fn drop(&mut self) { set_receiver_plan_for_test(&ReceiverAudioPlan::Standard); }
+    }
+    let _reset = ClearReceiver;
+    set_receiver_plan_for_test(&ReceiverAudioPlan::HbrTrueHd { output: "external_arc".into() });
+    let mut p = prepare_with_audio("truehd-start", "truehd", generate_truehd_mp4)
+        .expect("ffmpeg and ffprobe required");
+    let (video, key, _) = first_video_au_bytes(&mut p.run, FIRST_AUDIO_DEADLINE).expect("no opening picture");
+    assert_eq!((video, key), (0, 1));
+    let mut carrier = Vec::new();
+    for n in 0..4 {
+        let (pts, au) = first_audio_au_bytes(&mut p.run, FIRST_AUDIO_DEADLINE).expect("missing MAT chunk");
+        carrier.extend_from_slice(&au);
+        assert_eq!(au.len(), CARRIER_BYTES);
+        assert_eq!(pts, n * FRAME_NS);
+    }
+    // A feed chunk can split a Type 22 burst. Validate across those boundaries.
+    let bursts = carrier.chunks_exact(61_440);
+    assert_eq!(bursts.len(), 6);
+    for burst in bursts {
+        assert_eq!(&burst[..8], &[0xf8,0x72,0x4e,0x1f,0,0x16,0xef,0xf0]);
+        assert_eq!(&burst[8..12], &[7,0x9e,0,3]);
+        assert_eq!(&burst[30_716..30_720], &[0xc3,0xc1,0x42,0x49]);
+        assert_eq!(&burst[61_416..61_420], &[0xc3,0xc2,0xc0,0xc4]);
+        assert_eq!(&burst[61_432..], &[0; 8]);
+    }
+    assert!(carrier[..61_440].windows(4).any(|w| w == [0xf8,0x72,0x6f,0xba]));
+    assert_eq!(FEED_SHARED.first_audio_pts.load(Ordering::Acquire), 0);
+    assert!(!FEED_SHARED.demux_failed.load(Ordering::Acquire));
 }
 
 /// **Real FFmpeg `ff::demux` HBR TrueHD seek across pre-major-sync AUs.**

@@ -67,6 +67,12 @@ pub trait Pages: Send {
     fn measuring(&self) -> bool { false }
     /// After a real window swap returns. The panel's presentation time is unknown.
     fn submitted(&mut self, _now: std::time::Instant, _interval: Option<Duration>, _hud_active: bool) {}
+    /// Keep a focused control's progress separate from longer-lived decoration.
+    /// Hosts implementing just the original callback still receive submissions.
+    fn submitted_motion(&mut self, now: std::time::Instant, interval: Option<Duration>,
+                        active: bool, _focus: bool, _picker: bool) {
+        self.submitted(now, interval, active)
+    }
     /// Discard any partial frame on loss or restoration of visibility.
     fn suspended(&mut self, _hidden: bool) {}
     /// The previously drawn player focus was covered or displaced.
@@ -90,7 +96,12 @@ pub trait Pages: Send {
     fn tick(&mut self, front: bool) -> bool;
     fn draw(&mut self);
     /// After drawing, is the host ready to replace the launch artwork?
+    /// The local loading view has no target. Do not pass an unseen press
+    /// through to a later page, even if the animation was never created.
+    fn launch_accepts_input(&self) -> bool { true }
     fn launch_ready(&self) -> bool { true }
+    /// Checked before package defaults are seeded, without a new stored identifier.
+    fn launch_first_visit(&self) -> bool { false }
     /// The first launch frame has been submitted to the window.
     fn launch_presented(&mut self) {}
     /// Only phase timing and aggregate frame counts. No viewer data.
@@ -119,9 +130,14 @@ pub fn set_pages(pages: Box<dyn Pages>) {
 /// loop's own bookkeeping as well.
 pub(super) fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool {
     let Some(spool) = app.spool.as_mut() else { return false };
+    use plx_ui::consts::Key;
+    let key = plx_ui::consts::classify(sym, wcode);
+    if key == Key::Ok && spool.launch_input.ok(state, spool.launch.is_some()) {
+        if let Some(launch) = spool.launch.as_mut() { launch.skip(); }
+        damage(app);
+        return true;
+    }
     if !spool.pages_in_front() {
-        use plx_ui::consts::Key;
-        let key = plx_ui::consts::classify(sym, wcode);
         if spool.recovery.covers() {
             // Back leaves in one press even if the hidden transport was up.
             match key {
@@ -139,20 +155,9 @@ pub(super) fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool 
         }
         return false;
     }
-    use plx_ui::consts::Key;
-    let key = plx_ui::consts::classify(sym, wcode);
-    if key == Key::Ok && spool.skipped_ok {
-        spool.skipped_ok = state & 0x100 != 0;
-        if state & 0x1ff != 1 { return true; }
-    }
-    if state & 0xff == 1 && key != Key::PointerHidden && spool.launch.take().is_some() {
-        // Navigation and Back reach their normal owners. A blind OK
-        // dismisses the animation without selecting an unseen item.
-        spool.skipped_ok = key == Key::Ok;
-        if spool.skipped_ok {
-            damage(app);
-            return true;
-        }
+    // Navigation and Back reach their usual owners during the faster fade.
+    if let Some(launch) = spool.launch.as_mut().filter(|_| state & 0xff == 1 && key != Key::PointerHidden) {
+        launch.skip();
     }
     let Some(edge) = page_edge(&mut spool.held, sym, state) else { return false };
     if sym == plx_ui::consts::SDLK_BACKSPACE {
@@ -179,16 +184,19 @@ fn page_edge(held: &mut Option<u32>, sym: u32, state: u32) -> Option<Edge> {
 
 /// The pointer is the pages'. They say themselves when they have to be drawn again.
 pub(super) fn page_point(app: &mut App, x: f32, y: f32, edge: PointerEdge) -> bool {
+    if let Some(spool) = app.spool.as_mut() {
+        if spool.launch_input.pointer(edge, spool.launch.is_some()) {
+            if let Some(launch) = spool.launch.as_mut() { launch.skip(); }
+            damage(app);
+            return true;
+        }
+    }
     if let Some(spool) = app.spool.as_mut().filter(|s| s.recovery.current.is_some() || s.recovery.covers()) {
         app.ptr.note_cursor_motion(app.platform.shell);
         if edge != PointerEdge::Move {
             let hit = spool.pages.as_ref().is_some_and(|p| p.retry_hit(x, y));
             if spool.recovery.pointer(hit, edge == PointerEdge::Down) { spool.retry_recovery(); }
         }
-        return true;
-    }
-    if edge == PointerEdge::Down && app.spool.as_mut().and_then(|s| s.launch.take()).is_some() {
-        damage(app);
         return true;
     }
     let Some(pages) = app.spool.as_mut().filter(|spool| spool.pages_in_front()).and_then(|spool| spool.pages.as_mut()) else { return false };
@@ -201,7 +209,7 @@ pub(super) fn page_point(app: &mut App, x: f32, y: f32, edge: PointerEdge) -> bo
 }
 
 pub(super) fn page_wheel(app: &mut App, dy: i32) -> bool {
-    launch::cancel(app);
+    if let Some(launch) = app.spool.as_mut().and_then(|s| s.launch.as_mut()) { launch.skip(); }
     if app.spool.as_ref().is_some_and(|s| s.recovery.covers()) { return true }
     let Some(pages) = app.spool.as_mut().filter(|spool| spool.pages_in_front()).and_then(|spool| spool.pages.as_mut()) else { return false };
     app.last_input = super::clock::now();
@@ -223,16 +231,13 @@ pub(super) fn page_text(app: &mut App, text: &str) -> bool {
 
 /// Draws the pages, when they have the screen.
 pub(super) fn draw_pages(spool: &mut Option<Spool>) -> bool {
-    if spool.as_ref().is_some_and(|s| s.pages_in_front() && s.launch.as_ref().is_some_and(launch::Launch::covers_pages)) {
-        return true;
+    let Some(spool) = spool.as_mut().filter(|s| s.pages_in_front()) else { return false };
+    let Some(pages) = spool.pages.as_mut() else { return false };
+    pages.draw();
+    if spool.launch_input.before_page && spool.boot_events.is_empty() && pages.launch_accepts_input() {
+        spool.launch_input.before_page = false;
     }
-    match spool.as_mut().filter(|spool| spool.pages_in_front()).and_then(|spool| spool.pages.as_mut()) {
-        Some(pages) => {
-            pages.draw();
-            true
-        }
-        None => false,
-    }
+    true
 }
 
 /// A local press while an embedded player belongs to a shared session.
@@ -328,6 +333,20 @@ fn why(kind: FailureKind) -> Failure {
     }
 }
 
+/// A precise demux fault takes precedence over the player's generic
+/// interruption. Keep network recovery for actual connection failures.
+fn demux_failure(exit: Option<u8>, surround: bool) -> Option<(Failure, &'static str)> {
+    use plx_telemetry::telemetry::classes::DemuxExitClass;
+    if exit == Some(DemuxExitClass::NoAudioAu.latch()) && surround {
+        // This mix already used the encoder. Re-enter directly in stereo.
+        Some((Failure::Surround, "Dolby Digital encoding unavailable."))
+    } else if exit == Some(DemuxExitClass::SeekUnavailable.latch()) {
+        Some((Failure::Position, "Couldn’t find that position in this file."))
+    } else if exit == Some(DemuxExitClass::NoFraming.latch()) {
+        Some((Failure::Media, "This video stream can’t be read."))
+    } else { None }
+}
+
 // Audio, primary subtitle and the session-only secondary. A change to
 // either subtitle must produce a complete, order-scoped acknowledgement.
 type Tracks = (Option<String>, Option<String>, Option<String>);
@@ -337,6 +356,8 @@ type Tracks = (Option<String>, Option<String>, Option<String>);
 struct Seen {
     /// `None` while the player doesn't know.
     at_ms: Option<u64>,
+    // A terminal decoder clock can reset to zero. Only a viewer seek owns a new position.
+    unconfirmed_seek: bool,
     picture: bool,
     /// `None` when nothing plays.
     state: Option<State>,
@@ -475,11 +496,11 @@ impl Report {
         Event::Progress { order_id: self.id.clone(), at_ms: self.at_ms, state }
     }
 
-    fn fail(&mut self, why: Failure, message: String, renewal_rejected: bool, attempted_audio: Option<String>) -> Option<Event> {
+    fn fail(&mut self, why: Failure, message: String, renewal_rejected: bool, attempted_audio: Option<String>, retry_at_ms: Option<u64>) -> Option<Event> {
         if std::mem::replace(&mut self.failed, true) {
             return None;
         }
-        Some(Event::Failed { order_id: self.id.clone(), at_ms: self.at_ms, why, message, renewal_rejected, attempted_audio })
+        Some(Event::Failed { order_id: self.id.clone(), at_ms: self.at_ms, why, message, renewal_rejected, attempted_audio, retry_at_ms })
     }
 
     /// `None` while the same wish still waits for its answer. The viewer's own doesn't wait for one
@@ -506,19 +527,31 @@ impl Report {
         if self.failed {
             return out;
         }
+        // An unavailable seek never confirms a new clock. Report the last
+        // picture and leave without invoking a connection renewal.
+        if let Some((Failure::Position, message)) = &seen.failure {
+            out.extend(self.fail(Failure::Position, message.clone(), false, None, None));
+            return out;
+        }
+        // A failed range can be retried at the viewer's chosen position.
+        // No picture landed there, so Progress and Closing keep the last one shown.
+        let retry_at_ms = seen.at_ms.filter(|_| self.started && seen.unconfirmed_seek);
         // The accepted replacement could not be spliced into this reader.
-        // Luge owns the new address and reopens it at the last shown position.
+        // Reopen at the pending seek, or the last picture if there was no seek.
         if seen.reopen {
-            out.extend(self.fail(Failure::Network, "The film needs to reopen on the new connection.".into(), true, None));
+            out.extend(self.fail(Failure::Network, "The film needs to reopen on the new connection.".into(), true, None, retry_at_ms));
             return out;
         }
         if let Some((why, message)) = &seen.failure {
-            let attempted = if *why == Failure::Passthrough { seen.tracks.0.clone() } else { None };
-            out.extend(self.fail(*why, message.clone(), false, attempted));
+            let attempted = if matches!(why, Failure::Passthrough | Failure::Surround) { seen.tracks.0.clone() } else { None };
+            out.extend(self.fail(*why, message.clone(), false, attempted, retry_at_ms.filter(|_| *why == Failure::Network)));
             return out;
         }
         // Before the first picture the place is the one the order asked for.
-        if let Some(at) = seen.at_ms.filter(|_| self.started || seen.picture) {
+        // The Feed readout deliberately carries intent while landing. Use
+        // it for an explicit link retry above, but never for periodic
+        // progress, a Position failure or Back before a picture confirms it.
+        if let Some(at) = seen.at_ms.filter(|_| !seen.unconfirmed_seek && (self.started || seen.picture)) {
             self.at_ms = at;
         }
         if (seen.link_refused || seen.node_lost) && self.link.is_none() {
@@ -594,7 +627,7 @@ struct Sentence {
 pub(crate) struct Spool {
     launch: Option<launch::Launch>,
     pub(super) boot_events: Vec<[u8; 128]>,
-    skipped_ok: bool,
+    launch_input: launch::Input,
     /// `None`: nobody to talk to.
     peer: Option<Box<dyn Peer>>,
     server: Option<Server>,
@@ -609,6 +642,7 @@ pub(crate) struct Spool {
     sound: SoundKeeper,
     /// The viewer knows that this film's sound isn't sent as they want.
     sound_told: bool,
+    sound_track: Option<i64>,
     /// When the last order came.
     came: u32,
     order: Option<Box<Order>>,
@@ -668,7 +702,7 @@ impl Start {
         let mut spool = Spool {
             launch: None,
             boot_events: Vec::new(),
-            skipped_ok: false,
+            launch_input: launch::Input::default(),
             peer: None,
             server: None,
             pages: None,
@@ -679,6 +713,7 @@ impl Start {
             retiring: plx_media::spool::Retirement::default(),
             sound: SoundKeeper::default(),
             sound_told: false,
+            sound_track: None,
             came: 0,
             order: None,
             later: Vec::new(),
@@ -690,6 +725,7 @@ impl Start {
         };
         let refusal = match self {
             Start::Pages(mut pages) => {
+                spool.launch_input = launch::Input::embedded();
                 spool.peer = Some(pages.peer());
                 spool.pages = Some(pages);
                 spool.phase = Phase::Pages;
@@ -825,6 +861,7 @@ impl Spool {
     }
 
     fn show_pages(&mut self) {
+        if self.report.started { plx_os::tv::receiver::picture_event(false); }
         self.order = None;
         self.coming = None;
         self.later.clear();
@@ -905,7 +942,7 @@ impl Spool {
             _ => {}
         }
         if matches!(self.phase, Phase::Playing) && plx_media::route::receiver_hbr_admitted(&app.player.session) {
-            self.sound.monitor(std::time::Instant::now());
+            self.sound.monitor(std::time::Instant::now(), &app.player.session);
         }
         self.sound.frame();
         self.start(app, now);
@@ -1004,7 +1041,7 @@ impl Spool {
     /// The film can't go on without the link the web app doesn't have.
     fn no_link(&mut self, app: &mut App, message: String) {
         self.stop(app);
-        if let Some(event) = self.report.fail(Failure::Network, message.clone(), false, None) {
+        if let Some(event) = self.report.fail(Failure::Network, message.clone(), false, None, None) {
             self.emit(event);
         }
         self.sentence = Some(Sentence { text: message, last: false });
@@ -1145,9 +1182,13 @@ impl Spool {
                 self.later.push(command);
             }
             Command::Pause => self.hold(app, true),
-            Command::Resume => self.hold(app, false),
+            Command::Resume => {
+                self.sound.recheck_active();
+                self.hold(app, false);
+            }
             Command::Seek { to_ms } => {
                 if matches!(self.phase, Phase::Playing) {
+                    self.sound.recheck_active();
                     let end = self.order.as_ref().and_then(|o| o.duration_ms).unwrap_or(u64::MAX);
                     let to_ns = to_ms.min(end).min(i64::MAX as u64 / 1_000_000) as i64 * 1_000_000;
                     playback::request_seek(&mut app.player.session, &mut app.adapters.player, to_ns);
@@ -1198,7 +1239,7 @@ impl Spool {
 
     fn refuse_passthrough(&mut self, app: &mut App, order: &Order) {
         self.report = Report::new(order);
-        if let Some(event) = self.report.fail(Failure::Passthrough, "eARC passthrough unavailable.".into(), false, order.selected_audio.clone()) {
+        if let Some(event) = self.report.fail(Failure::Passthrough, "eARC passthrough unavailable.".into(), false, order.selected_audio.clone(), None) {
             self.emit(event);
         }
         self.to_pages(app);
@@ -1215,8 +1256,8 @@ impl Spool {
             AudioStart::Unavailable => return self.refuse_passthrough(app, &order),
             AudioStart::Ready => {}
         }
-        let local = SoundKeeper::default();
-        let sound = if order.local_audio { &local } else { &self.sound };
+        let local = order.local_audio.then(|| self.sound.local_decode(&order));
+        let sound = local.as_ref().unwrap_or(&self.sound);
         let App { player, adapters, pages, runtime, bridge: retained, .. } = &mut *app;
         let (ps, pa) = (&mut player.session, &mut adapters.player);
         playback::close_player_overlays(pages);
@@ -1300,6 +1341,8 @@ impl Spool {
             restoring,
             node_lost,
             at_ms: plx_media::player::intended_pos_known_ns(ps).filter(|_| shown).map(|ns| (ns.max(0) / 1_000_000) as u64),
+            unconfirmed_seek: ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Feed)
+                && ps.readout().unconfirmed_seek_target().is_some(),
             picture,
             state: state_of(plx_media::player::state(ps), held),
             tracks: (
@@ -1311,7 +1354,14 @@ impl Spool {
             failure: if plx_media::route::forced_passthrough_refused(ps) {
                 Some((Failure::Passthrough, "eARC passthrough unavailable.".into()))
             } else {
-                plx_media::route::failure(ps).map(|f| (why(f.kind()), f.shape().readout.to_owned()))
+                plx_media::route::failure(ps).map(|f| {
+                    let exit = ps.attempt_view().facts().demux_exit;
+                    let surround = order.delivery == spool_handoff::Delivery::File
+                        && plx_media::route::stream_surround(ps).is_some();
+                    let (cause, words) = demux_failure(exit, surround)
+                        .unwrap_or_else(|| (why(f.kind()), f.shape().readout));
+                    (cause, words.to_owned())
+                })
             },
             link_refused: plx_media::spool::link_refused() || plx_media::spool::subtitle_refused(),
         };
@@ -1328,7 +1378,10 @@ impl Spool {
             None => {}
         }
         let chosen = seen.tracks.1.clone();
-        let sound = if self.sound_told || !seen.picture { None } else { plx_media::route::not_taken(ps, order, &self.sound, !self.report.started) };
+        // A newly chosen track can lose something the last one didn't.
+        let playing = plx_media::route::cur_audio_sid(ps);
+        if self.sound_track.replace(playing) != Some(playing) { self.sound_told = false; }
+        let sound = if self.sound_told || !seen.picture { None } else { plx_media::route::quality_lost(ps, order, &self.sound, !self.report.started) };
         let secondary_failed = plx_media::player::secondary::take_failure(&order.id, primary);
         if secondary_failed {
             seen.restoring = false;
@@ -1397,6 +1450,7 @@ impl Spool {
             if self.recovery.picture(&self.report.id, reveal) { damage(app); }
         }
         if self.report.started && !was_started {
+            plx_os::tv::receiver::picture_event(true);
             if let Some(message) = self.order.as_mut().filter(|o| !seen.restoring && o.selected_subtitle == chosen && seen.tracks.2.is_none())
                 .and_then(|o| o.subtitle_notice.take()) {
                 plx_media::spool::subtitle_notice(&self.report.id, Some(message));
@@ -1541,6 +1595,20 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_hevc_access_point_uses_media_recovery_even_after_playback_started() {
+        use plx_telemetry::telemetry::classes::DemuxExitClass as Exit;
+        let classify = |exit: Exit, surround| demux_failure(Some(exit.latch()), surround)
+            .map(|pair| pair.0).unwrap_or_else(|| why(FailureKind::PlaybackInterrupted));
+        for surround in [false, true] {
+            assert_eq!(classify(Exit::HttpOpenFailed, surround), Failure::Network);
+            assert_eq!(classify(Exit::SeekUnavailable, surround), Failure::Position);
+            assert_eq!(classify(Exit::NoAudioAu, surround),
+                if surround { Failure::Surround } else { Failure::Network });
+            assert_eq!(classify(Exit::NoFraming, surround), Failure::Media);
+        }
+    }
+
+    #[test]
     fn incoming_order_plans_dolby_vision_independently_of_the_last_film() {
         use DolbyVisionMode::{Auto, Off};
         let _guard = plx_base::testlock::serial();
@@ -1649,7 +1717,8 @@ mod tests {
 
     #[test]
     fn a_queued_audio_reload_cannot_be_acknowledged_by_the_outgoing_frame() {
-        for fail in [true,false] {
+        for failure in [Some(Failure::Passthrough), Some(Failure::Surround), None] {
+            let fail = failure.is_some();
             let mut r = Report::new(&order());
             let mut s = Seen { tracks:r.tracks.clone().unwrap(), ..playing(1) };
             r.frame(0,&s);
@@ -1661,12 +1730,13 @@ mod tests {
             }
             s.state = Some(State::Paused);
             s.audio_pending = false;
-            if fail { s.failure = Some((Failure::Passthrough,"unavailable".into())); }
+            if let Some(why) = failure { s.failure = Some((why,"unavailable".into())); }
             let events = r.frame(2000,&s);
             assert_eq!(events.iter().any(|e| matches!(e, Event::Tracks { audio:Some(a), .. } if a=="a99")),!fail);
             assert_eq!(events.iter().any(|e| matches!(e, Event::Failed { .. })),fail);
             if fail {
-                assert!(matches!(&events[..], [Event::Failed { attempted_audio:Some(id), .. }] if id == "a99"));
+                assert!(matches!(&events[..], [Event::Failed { attempted_audio:Some(id), why, .. }]
+                    if id == "a99" && Some(*why) == failure));
             }
         }
     }
@@ -1828,6 +1898,89 @@ mod tests {
                 [Event::Failed { why: Failure::Network, renewal_rejected: true, at_ms, .. }] if *at_ms == at));
             assert!(report.frame(4, &failed).is_empty());
         }
+    }
+
+    #[test]
+    fn unconfirmed_seek_is_only_a_retry_target_after_a_picture() {
+        for reopen in [false, true] {
+            for (started, pending, position, retry) in [
+                (false, true, Some(415_123), None),
+                (true, false, Some(0), None),
+                (true, false, Some(415_123), None),
+                (true, true, None, None),
+                (true, true, Some(415_123), Some(415_123)),
+                (true, true, Some(0), Some(0)),
+            ] {
+                let expected = if started { 229_000 } else { 1_800_000 };
+                let mut report = Report::new(&order());
+                if started { report.frame(0, &playing(229_000)); }
+                let failed = Seen {
+                    at_ms: position, unconfirmed_seek: pending, reopen,
+                    failure: Some((Failure::Network, "source failed".into())),
+                    ..Seen::default()
+                };
+                assert_eq!(failed.unconfirmed_seek, pending);
+                let events = report.frame(1, &failed);
+                assert!(matches!(&events[..], [Event::Failed { at_ms, renewal_rejected, retry_at_ms, .. }]
+                    if *at_ms == expected && *retry_at_ms == retry && *renewal_rejected == reopen),
+                    "started={started} seek={pending} position={position:?} reopen={reopen} saved={}", report.at_ms);
+                assert_eq!(report.at_ms, expected);
+                assert!(report.frame(2, &playing(9_000)).is_empty());
+                assert!(report.frame(3, &failed).is_empty());
+                assert_eq!(report.at_ms, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_errors_keep_the_picture_without_a_reconnect_target() {
+        for why in [Failure::Media, Failure::Decoder, Failure::Position, Failure::Passthrough] {
+            let mut r = Report::new(&order());
+            r.frame(0, &playing(7_000));
+            let seen = Seen { failure: Some((why, "failed".into())),
+                unconfirmed_seek: true, ..playing(99_000) };
+            assert!(matches!(&r.frame(100, &seen)[..],
+                [Event::Failed { at_ms: 7_000, retry_at_ms: None, .. }]));
+        }
+    }
+
+    #[test]
+    fn pending_seek_ticks_do_not_move_progress_or_close_before_landing() {
+        for target in [0, 99_000, 415_123] {
+            let mut r = Report::new(&order());
+            r.frame(0, &playing(7_000));
+            let jump = Seen {
+                state: Some(State::Buffering), picture: false,
+                unconfirmed_seek: true, ..playing(target)
+            };
+            let updates = r.frame(100, &jump);
+            assert!(matches!(updates.first(), Some(Event::Progress { at_ms: 7_000, state: State::Buffering, .. })));
+            assert_eq!(r.at_ms, 7_000, "Back before the seek completed");
+            let second = jump;
+            r.frame(600, &second);
+            let failure = Seen { failure: Some((Failure::Position, "position".into())), ..second };
+            assert!(matches!(&r.frame(700, &failure)[..],
+                [Event::Failed { at_ms: 7_000, why: Failure::Position, .. }]));
+            assert_eq!(r.at_ms, 7_000);
+
+            let mut r = Report::new(&order());
+            r.frame(0, &playing(7_000));
+            r.frame(100, &Seen { state: Some(State::Buffering), unconfirmed_seek: true, ..playing(target) });
+            let updates = r.frame(600, &playing(target));
+            assert!(matches!(updates.first(), Some(Event::Progress { at_ms, state: State::Playing, .. }) if *at_ms == target));
+            assert_eq!(r.at_ms, target);
+        }
+    }
+
+    #[test]
+    fn invalid_remux_seek_preserves_the_last_confirmed_picture() {
+        let mut report = Report::new(&order());
+        report.frame(0, &playing(7_000));
+        let bad = Seen { failure: Some((Failure::Position, "position".into())),
+            unconfirmed_seek: true, ..playing(99_000) };
+        assert!(matches!(&report.frame(1, &bad)[..],
+            [Event::Failed { at_ms: 7_000, why: Failure::Position, .. }]));
+        assert!(report.frame(2, &bad).is_empty());
     }
 
     #[test]

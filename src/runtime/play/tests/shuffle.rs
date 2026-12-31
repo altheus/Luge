@@ -42,3 +42,46 @@ fn shuffle_zero_start_refresh_and_back_stop_are_run_scoped() {
         assert!(play.playing().is_none());
     }
 }
+
+#[test]
+fn a_shuffle_uses_autoplay_independently_of_the_episode_card() {
+    for auto in [true,false] {
+        let (mut f,play,host,who) = setup();
+        play.ui.begin_page("series","s");
+        let mut detail = watch();
+        detail["content_id"] = "e".into();
+        detail["series_id"] = "s".into();
+        play.start_shuffle(who,fixture_pick(&picks("other")),detail,None);
+        for (id,work) in queued(&mut f) {
+            let Work::Fetch {url,..} = work else {continue};
+            let Some((_,key)) = url.split_once("keys=") else {continue};
+            if matches!(key,"playback.auto_play_next" | "playback.next_up_enabled") {
+                f.answer(id,200,json!({"items":[{"key":key,"value":key=="playback.auto_play_next" && auto}]}));
+            }
+        }
+        assert!(host.all("extras").iter().any(|e| e["extras"]["plays_on"]==auto));
+    }
+}
+
+#[test]
+fn only_transient_shuffle_failures_keep_the_confirmed_next_item() {
+    for (status,expected) in [(503,Some("other")),(403,None),(404,None),(200,None)] {
+        let (mut f,play,_,who)=setup();
+        play.ui.begin_page("series","s");
+        let mut detail=watch();
+        detail["content_id"]="e".into();
+        detail["series_id"]="s".into();
+        play.start_shuffle(who,fixture_pick(&picks("other")),detail,None);
+        let mut wrong=picks("unrelated");
+        wrong["scope"]["id"]="wrong".into();
+        let requests=queued(&mut f);
+        let id=requests.iter().find_map(|(id,work)| match work {
+            Work::Fetch {url,..} if url.ends_with("/shuffles/test-1") => Some(*id),
+            _ => None,
+        }).unwrap();
+        f.answer(id,status,wrong);
+        let run=play.on().unwrap();
+        assert_eq!(run.next.borrow().as_ref().and_then(|item| item["Id"].as_str()),expected,"{status}");
+        assert!(run.previous.borrow().is_none());
+    }
+}

@@ -35,7 +35,7 @@ impl Play {
         Some(Value::Bool(true))
     }
 
-    fn accepts_saved(&self, saved: &Saved, plan: &Value) -> Option<i64> {
+    fn accepts_saved(&self, desk: &Desk, saved: &Saved, plan: &Value) -> Option<i64> {
         let active = self.active.as_ref()?;
         if !self.started || self.ended || self.over || self.advancing || self.failed_meanwhile.is_some()
             || self.recovery.is_some() || self.converting() || self.who.temporary
@@ -44,11 +44,16 @@ impl Play {
             || saved.file != active.file() || saved.file != id(&plan["effective_media_file_id"])
             || saved.session != active.session() || saved.session != id(&plan["session_id"])
             || plan["delivery"] != "original_http" || transcode::hls(plan)
+            || order::needs_another(&self.open, &self.file)
+            || order::needs_another_source(&self.open, &self.file, &plan["source"])
+            || self.order.as_ref()?.video != order::video(plan, &self.file)
+            || active.plan["source"]["dynamic_range"] != plan["source"]["dynamic_range"]
             || text(&plan["stream"]["url"]).is_empty() || self.sound != saved.audio
         { return None }
-        if self.p7() || super::p7::known(&self.file, &plan["source"]) {
+        if self.p7() || super::p7::source7(&self.file, &plan["source"]) {
             let order = self.order.as_ref()?;
-            if !super::p7::compatible(&self.file, plan) || order.local_p81 == super::p7::kept()
+            if !super::p7::compatible(&self.file, plan) || order.local_p81 != self.local_p81(desk, plan)
+                || !order.local_p81 && !super::p7::minimal(&self.file, &plan["source"]) && !super::p7::kept()
                 || order.video.dolby_vision != order::video(plan, &self.file).dolby_vision
                 || !order.local_p81 && plan["transformations"].as_array().is_some_and(|r| !r.is_empty()) {
                 return None
@@ -71,7 +76,7 @@ impl Play {
     pub(super) fn saved_plan(&mut self, desk: &mut Desk, now: u64, mut plan: Value) {
         let origin = self.job.as_ref().is_some_and(|j| j.origin_only);
         if origin && !order::select_origin(&self.way, &mut plan)
-            || self.preview.saved.as_ref().and_then(|s| self.accepts_saved(s, &plan)).is_none() {
+            || self.preview.saved.as_ref().and_then(|s| self.accepts_saved(desk, s, &plan)).is_none() {
             return self.saved_unavailable(desk, now)
         }
         let (Some(saved), Some(job)) = (&mut self.preview.saved, &mut self.job) else { return };
@@ -97,7 +102,7 @@ impl Play {
         let Some(saved) = &self.preview.saved else { return };
         if saved.ready.is_some() { return }
         let Some(plan) = saved.plan.as_ref() else { return self.saved_unavailable(desk, now) };
-        let Some(index) = self.accepts_saved(saved, plan) else { return self.saved_unavailable(desk, now) };
+        let Some(index) = self.accepts_saved(desk, saved, plan) else { return self.saved_unavailable(desk, now) };
         let Some((_, _, tried)) = self.job.as_ref().and_then(|j| j.sent.as_ref()) else {
             return self.saved_unavailable(desk, now)
         };

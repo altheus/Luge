@@ -338,6 +338,11 @@ pub fn is_pcm_codec(codec: &str) -> bool {
     PCM_AUDIO_CODECS.split(',').any(|c| c == id)
 }
 
+/// A separate lossy fallback. Never broaden PCM Load or direct-play limits.
+pub fn downmix_pcm(codec: &str, channels: i64, rate: i64) -> bool {
+    is_pcm_codec(codec) && (3..=8).contains(&channels) && pcm_load_rate(rate).is_some()
+}
+
 /// The sample-rate (and, for PCM, channel) limits of one audio track, on top of the codec rules in
 /// [`Caps::audio_supports`] / [`Caps::forced_feeds_audio`]: the ONE rate-fit predicate for every
 /// route that decides without PMS's `/decision`, mirrored by the transcode profile's
@@ -1005,11 +1010,20 @@ impl Caps {
         !(forced && app_decode_mixes_down(channels)) || self.app_lossy == AppLossy::All
     }
 
-    /// A Spool play's: the app may decode every lossy row, surround mixed down too, but only what the
-    /// set has no decoder for. No server converts there, so the choice is this or no sound at all.
-    pub fn with_app_lossy_as_last_resort(mut self) -> Caps {
+    /// A Spool play can decode a missing codec in the app, including a surround downmix.
+    pub fn with_app_lossy_as_last_resort(self) -> Caps {
+        self.for_spool(crate::tv::device::device())
+    }
+
+    fn for_spool(mut self, tv: &crate::tv::device::Hardware) -> Caps {
         self.app_lossy = AppLossy::All;
-        self
+        // A restored TV decoder can send the DTS core straight to the receiver.
+        // On LM21U even a one-play decoded retry must avoid that decoder.
+        if tv.lm21u {
+            self.with_app_lossy_for("dts")
+        } else {
+            self
+        }
     }
 
     /// The debug form ([`AppLossy::All`], every lossy row in force): even a codec the set decodes
@@ -1238,6 +1252,7 @@ fn ignores_learned(wide: bool, learn: bool) -> bool {
 /// in `plex::session` (`applied_audio_refusals`) owns the list of refusals for the current launch,
 /// and a play start derives its own value from this snapshot and that list ([`start_caps`]).
 struct Boot {
+    declared: crate::tv::receiver::declarations::Formats,
     /// What [`caps`] answers, the same `Arc` for the life of the process.
     caps: std::sync::Arc<Caps>,
     codename: String,
@@ -1257,11 +1272,17 @@ struct Boot {
 impl Boot {
     fn new(caps: Caps, codename: String, build: String, (wide, learn, forget): (bool, bool, bool)) -> Boot {
         let learns = !ignores_learned(wide, learn) && !codename.is_empty();
-        Boot { caps: std::sync::Arc::new(caps), codename, build, learns, forget }
+        Boot { caps: std::sync::Arc::new(caps), codename, build, learns, forget, declared: Default::default() }
     }
 }
 
 /// The boot answer, set once by [`probe`].
+/// Decoder declarations at startup, before app fallbacks, firmware limits
+/// and receiver admission. An absent table never produces assumed entries.
+pub fn declared_audio() -> crate::tv::receiver::declarations::Formats {
+    with_boot(|b| b.declared).unwrap_or_default()
+}
+
 static BOOT: OnceLock<Boot> = OnceLock::new();
 static ASSUMED: OnceLock<std::sync::Arc<Caps>> = OnceLock::new();
 /// Did [`probe`] READ the table, or is [`caps`] returning [`Caps::assumed`]?
@@ -1376,7 +1397,7 @@ impl Drop for CapsGuard {
 pub fn has_dts_extension(codec: &str, profile: &str) -> bool {
     match codec.to_ascii_lowercase().as_str() {
         "dtshd" | "dts-hd" | "dts_hd" | "dtsma" | "dts-ma" | "dts_ma" | "dca-ma" | "dca_ma"
-        | "dts:x" | "dtsx" => true,
+        | "dts_hd_ma" | "dts-hd-ma" | "dts:x" | "dtsx" => true,
         "dts" | "dca" => profile.to_ascii_lowercase()
             .split(|c: char| c.is_whitespace() || matches!(c, '+' | '-' | '/'))
             .any(|tok| matches!(tok, "ma" | "hra" | "dts:x" | "dtsx" | "x" | "hd")),
@@ -1393,7 +1414,7 @@ pub fn audio_codec_id(codec: &str) -> Cow<'_, str> {
         return Cow::Owned(audio_codec_id(&codec.to_ascii_lowercase()).into_owned());
     }
     match codec {
-        "dca" | "dca-ma" | "dca_ma" | "dtshd" | "dts-hd" | "dts_hd" | "dtsma" | "dts-ma" | "dts_ma" | "dts:x" | "dtsx" => Cow::Borrowed("dts"),
+        "dca" | "dca-ma" | "dca_ma" | "dtshd" | "dts-hd" | "dts_hd" | "dtsma" | "dts-ma" | "dts_ma" | "dts_hd_ma" | "dts-hd-ma" | "dts:x" | "dtsx" => Cow::Borrowed("dts"),
         "ec-3" => Cow::Borrowed("eac3"),
         // Every LPCM flavour the bundled FFmpeg decodes is one codec to the planner: PMS names the
         // media's `pcm` and the stream's `pcm_s16le`, `pcm_s24le`, … The flavour is the demuxer's
@@ -1417,14 +1438,22 @@ fn canon(name: &str) -> String {
 /// The table's audio rows verbatim (`NAME/channels`, file order), for the boot log: [`Caps::audio`]
 /// only keeps the [`DP_AUDIO_CODECS`] subset, so without this a row the pipeline does not feed yet
 /// (FLAC, Opus) never shows up anywhere.
+#[cfg(test)]
 fn table_audio_rows(s: &str) -> String {
+    table_summary(s).0
+}
+
+fn table_summary(s: &str) -> (String, crate::tv::receiver::declarations::Formats) {
     serde_json::from_str::<Table>(s)
         .map(|t| {
-            t.audio_codecs
+            let declared = crate::tv::receiver::declarations::Formats::table(
+                t.audio_codecs.iter().map(|r| (r.name.as_str(),r.channels)));
+            let names = t.audio_codecs
                 .iter()
                 .map(|r| format!("{}/{}", r.name, r.channels))
                 .collect::<Vec<_>>()
-                .join(",")
+                .join(",");
+            (names,declared)
         })
         .unwrap_or_default()
 }
@@ -1763,7 +1792,15 @@ impl Drop for AudioStackGuard {
 /// The device table and `gstcool.conf` through `files`, parsed and logged: the caps this set
 /// announces before the firmware exclusions, and whether they were READ ([`MEASURED`]) or are the
 /// assumed fallback. Every failure to read or parse lands on [`Caps::assumed`], with its line.
+#[cfg(test)]
 fn read_caps(files: &Files) -> (Caps, bool) {
+    let (caps, measured, _) = read_table(files);
+    (caps, measured)
+}
+
+fn read_table(files: &Files) -> (Caps, bool, crate::tv::receiver::declarations::Formats) {
+    use crate::tv::receiver::declarations::Formats;
+    let mut declared = Formats::default();
     let mut measured = false;
     let caps = match (files.read)(CAPS_TABLE) {
         Ok(s) => match parse(&s) {
@@ -1780,7 +1817,9 @@ fn read_caps(files: &Files) -> (Caps, bool) {
                     String::new()
                 };
                 let mut c = c;
-                plx_base::eventlog::log(&format!("devcaps: table audio rows: {}", table_audio_rows(&s)));
+                let (names, rows) = table_summary(&s);
+                declared = rows;
+                plx_base::eventlog::log(&format!("devcaps: table audio rows: {names}"));
                 c.vp9_bit_depth = vp9_bit_depth_for(crate::tv::device::info().major);
                 c.dv_matroska = matroska_dolby_vision_for(&crate::tv::device::info().release);
                 // Before the exclusions: a codec the conf lists as switched off is not a candidate to limit.
@@ -1830,7 +1869,7 @@ fn read_caps(files: &Files) -> (Caps, bool) {
             Caps::assumed()
         }
     };
-    (caps, measured)
+    (caps, measured, declared)
 }
 
 fn apply_boot_devtriggers(boot: &mut Caps, app_decode_lossy: bool, dv_first_picture: Option<&str>) {
@@ -1904,7 +1943,7 @@ fn probe_from(
 ) -> (Boot, AudioStack, bool) {
     match source {
         crate::tv::CapsSource::WebosTable => {
-            let (caps, measured) = read_caps(files);
+            let (caps, measured, declared) = read_table(files);
             let (wide, learn, forget) = (triggers.wide, triggers.learn, triggers.forget);
             // The layers in order: the table, minus the codecs gstcool.conf lists as switched off (above), minus
             // [`EXCLUSIONS`]. That is the boot snapshot, and it is final. The refusals this install learned
@@ -1939,7 +1978,9 @@ fn probe_from(
                 },
                 if forget { " (nativeaudioforget: stored refusals ignored this run)" } else { "" },
             ));
-            (Boot::new(boot, info.webos.codename.clone(), info.build.clone(), (wide, learn, forget)), stack, measured)
+            let mut boot = Boot::new(boot, info.webos.codename.clone(), info.build.clone(), (wide, learn, forget));
+            boot.declared = declared;
+            (boot, stack, measured)
         }
         crate::tv::CapsSource::Computed { build, measured } => {
             let mut boot = build();
@@ -1994,6 +2035,23 @@ pub fn measured() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lm21u_decodes_dts_in_the_app_even_with_a_restored_dts_row() {
+        use crate::tv::device::Hardware;
+        let mut caps = Caps::assumed();
+        caps.audio.push_str(",dts");
+        caps.audio_channels.insert("dts".into(), 6);
+        caps.dts_restored = true;
+        let normal = caps.clone().for_spool(&Hardware::default());
+        let guarded = caps.for_spool(&Hardware { lm21u: true, ..Hardware::default() });
+        for codec in ["dts", "dca", "dtsma", "DTS_HD_MA", "dts-hd-ma"] {
+            assert!(normal.native_audio_track(codec, 6, 48_000, true));
+            assert!(!guarded.native_audio_track(codec, 6, 48_000, true));
+            assert!(guarded.app_decodes_lossy_track(codec, 6, 48_000, true));
+        }
+        assert!(guarded.native_audio_track("ac3", 6, 48_000, true));
+    }
 
     fn stack_on(files: &[&str]) -> AudioStack {
         audio_stack_from(|path| files.contains(&path))
@@ -2220,6 +2278,26 @@ mod tests {
   ]
 }"#;
 
+
+    #[test]
+    fn original_decoder_declarations_are_kept_separate_from_pipeline_and_guessed_values() {
+        use crate::tv::receiver::declarations::Codec::*;
+        let files = Files { read: |_| Ok(REAL.to_string()), exists: |_| false };
+        let (caps,valid,table) = read_table(&files);
+        assert!(valid);
+        assert!(caps.audio_has("opus") && caps.audio_has("flac"));
+        assert_eq!(table.get(Aac),Some(6));
+        assert_eq!(table.get(Dd),Some(6));
+        assert_eq!(table.get(Ddp),Some(8));
+        assert_eq!(table.get(Dts),Some(6));
+        assert_eq!(table.get(Flac),Some(6));
+        assert_eq!(table.get(Opus),None);
+        assert_eq!(table.get(Mat),None);
+        let invalid = Files { read: |_| Ok("{}".into()), exists: |_| false };
+        let (fallback,valid,table)=read_table(&invalid);
+        assert!(!valid && fallback.audio_has("aac"));
+        assert_eq!(table.get(Aac),None);
+    }
     #[test]
     fn reads_the_dev_sets_real_table() {
         let c = parse(REAL).expect("the real table parses");

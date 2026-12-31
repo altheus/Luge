@@ -59,6 +59,9 @@ pub struct Sleep { pub at: Option<u64>, pub episode: bool }
 
 #[derive(Default)]
 pub struct Desk {
+    // One local retry can outlive its original Play. Never persist its track.
+    pub(super) retry_caption: Option<super::play::RetryCaption>,
+    pub(super) retry_copy: Option<super::play::RetryCopy>,
     pub app: App,
     pub prompt: crate::prompt::Prompt,
     pub out: VecDeque<Out>,

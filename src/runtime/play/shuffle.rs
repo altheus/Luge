@@ -4,8 +4,8 @@ use crate::runtime::details::shuffle::Shuffle;
 impl Play {
     pub(crate) fn start_shuffle(self: &Rc<Self>, who: Session, pick: Shuffle, watch: Value, count: Option<u64>) {
         if who.temporary() || self.ui.client().check(&who).is_err() || self.active.get().is_some()
-            || self.ui.current_panel() != 0 || !self.ui.at("series", super::text(&pick.current["SeriesId"]))
-            || watch["content_id"] != pick.current["Id"] || watch["series_id"] != pick.current["SeriesId"] {
+            || self.ui.current_panel() != 0 || !pick.at_origin(&self.ui,&who)
+            || !pick.matches_watch(&watch) {
             return
         }
         self.open(who, pick.current.clone(), json!(0), json!({}), Launch {

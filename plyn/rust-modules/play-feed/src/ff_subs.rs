@@ -171,6 +171,7 @@ pub struct SubTracks {
     plan: Vec<DecodeKind>,
     decoders: ImageDecoders,
     held: ImageBacklog,
+    pq_video: bool,
 }
 
 /// The film's track this stream carries for the app to draw: its subtitle inventory is the one text
@@ -207,11 +208,16 @@ impl SubTracks {
             .collect();
         let decoders = ImageDecoders::open(streams, &specs);
         let held = ImageBacklog::new(infos.iter().map(|info| SetFraming::of_codec(&info.codec_name)).collect());
-        Self { infos, plan, decoders, held }
+        Self { infos, plan, decoders, held, pq_video: false }
     }
 
     pub fn empty() -> Self {
-        Self { infos: Vec::new(), plan: Vec::new(), decoders: ImageDecoders::empty(), held: ImageBacklog::new(Vec::new()) }
+        Self { pq_video: false, infos: Vec::new(), plan: Vec::new(), decoders: ImageDecoders::empty(), held: ImageBacklog::new(Vec::new()) }
+    }
+
+    /// The selected video stream's transfer, scoped to this demux open.
+    pub fn set_video_transfer(&mut self, transfer: i32) {
+        self.pq_video = transfer == crate::vp9_hdr::TRC_PQ;
     }
 
     pub fn entries(&self) -> &[TrackInfo] { &self.infos }
@@ -274,7 +280,12 @@ impl SubTracks {
     ) -> Option<RawCue> {
         match self.plan.get(pos)? {
             DecodeKind::Bitmap if decode_image => self.decoders.decode(pos, pkt, bitmap_budget)
-                .map(|display| RawCue::Bitmap { track: pos, pts: pts_ns(pkt, st), display }),
+                .map(|mut display| {
+                    if self.pq_video && self.infos[pos].codec_name == "hdmv_pgs_subtitle" {
+                        lift_pgs_letters(&mut display);
+                    }
+                    RawCue::Bitmap { track: pos, pts: pts_ns(pkt, st), display }
+                }),
             kind @ (DecodeKind::Text { max_bytes } | DecodeKind::Ass { max_bytes }) => {
                 let size = (*pkt).size.max(0) as usize;
                 if size == 0 || size > *max_bytes || (*pkt).data.is_null() { return None; }
@@ -383,6 +394,39 @@ impl SubTracks {
     pub unsafe fn close(&mut self) {
         self.held.clear();
         self.decoders.close();
+    }
+}
+
+// Only consider complete small displays. Check every used entry before
+// touching any rect, including signs sharing a display with dialogue.
+fn lift_pgs_letters(display: &mut plx_playback_contract::subtitle::BitmapDisplay) {
+    use plx_playback_contract::subtitle::BitmapDisplay;
+    let BitmapDisplay::Set { rects, total_rects, .. } = display else { return };
+    if rects.len() != *total_rects { return }
+    let mut left = 1_048_576usize;
+    let mut peak = 0u8;
+    for r in rects.iter() {
+        let Some(rest) = left.checked_sub(r.index.len()) else { return };
+        left = rest;
+        let mut used = [false; 256];
+        for &i in &r.index { used[i as usize] = true; }
+        for (&seen, &[red, green, blue, alpha]) in used.iter().zip(r.palette.iter()) {
+            if !seen || alpha < 32 { continue }
+            if red != green || green != blue { return }
+            if alpha == 255 { peak = peak.max(red); }
+        }
+    }
+    if !(128..220).contains(&peak) { return }
+    for r in rects {
+        let mut used = [false; 256];
+        for &i in &r.index { used[i as usize] = true; }
+        for (&seen, pixel) in used.iter().zip(r.palette.iter_mut()) {
+            let [red, green, blue, alpha] = *pixel;
+            if seen && alpha >= 32 && red == green && green == blue {
+                let value = ((u32::from(red) * 255 + u32::from(peak) / 2) / u32::from(peak)).min(255) as u8;
+                *pixel = [value, value, value, alpha];
+            }
+        }
     }
 }
 

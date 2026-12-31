@@ -95,7 +95,10 @@ pub fn capture_session_open(ps: &route::PlaybackSession, rate_permille: i32) -> 
         } else {
             route::stream_achannels(ps)
         };
-        let kind = if receiver.is_passthrough() {
+        let surround = route::stream_surround(ps).filter(|_| rate_permille == 1000);
+        let kind = if let Some(target) = surround {
+            RouteAudioKind::Codec(target.into())
+        } else if receiver.is_passthrough() {
             RouteAudioKind::Iec61937(receiver)
         } else if let Some(p) = pcm {
             RouteAudioKind::Pcm(p.map(Into::into))
@@ -105,8 +108,8 @@ pub fn capture_session_open(ps: &route::PlaybackSession, rate_permille: i32) -> 
         Some(RouteAudio {
             kind,
             codec: audio_codec,
-            channels,
-            atmos: route::stream_immersive(ps),
+            channels: if surround.is_some() { 6 } else { channels },
+            atmos: surround.is_none() && route::stream_immersive(ps),
             pcm_is_lossy: route::stream_pcm_is_lossy(ps),
         })
     };

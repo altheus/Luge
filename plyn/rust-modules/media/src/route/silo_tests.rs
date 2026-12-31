@@ -22,6 +22,53 @@ fn planned(order: &Order) -> Plan {
 }
 
 #[test]
+fn a_declared_avi_file_cannot_reach_the_elementary_stream_probe() {
+    let mut film = order();
+    film.video.dolby_vision = None;
+    film.video.hdr = false;
+    film.video.codec = "h264".into();
+    for name in ["avi", "AVI"] {
+        film.container = name.into();
+        assert!(planned(&film).url.is_empty());
+    }
+    film.container = "mkv".into();
+    assert!(!planned(&film).url.is_empty(), "legacy VFW in Matroska is a separate format");
+}
+
+#[test]
+fn webm_preserves_opus_and_obeys_the_measured_video_decoder() {
+    let mut film = order();
+    film.container = "webm".into();
+    film.video.dolby_vision = None;
+    film.video.hdr = false;
+    film.video.width = 1280;
+    film.video.height = 720;
+    film.audio = vec![Audio { id:"a0".into(), codec:"opus".into(), channels:2, sample_rate:48_000, ..Default::default() }];
+    film.selected_audio = Some("a0".into());
+    for codec in ["vp9", "av1"] {
+        film.video.codec = codec.into();
+        let mut caps = television();
+        // The conservative fallback table grants neither Opus nor a
+        // WebM decoder. A read table includes the pipeline Opus entry.
+        caps.vp9 = codec == "vp9";
+        caps.av1 = codec == "av1";
+        assert!(plan_on(&film, &caps).url.is_empty(), "no Opus path on an unread table");
+        caps.audio.push_str(",opus");
+        for enabled in [false, true] {
+            caps.vp9 = enabled && codec == "vp9";
+            caps.av1 = enabled && codec == "av1";
+            let p = plan_on(&film, &caps);
+            assert_eq!(!p.url.is_empty(), enabled, "{codec}");
+            if enabled {
+                assert_eq!(p.vcodec, codec);
+                assert_eq!(p.acodec, "opus");
+                assert_eq!(p.feed_audio_ordinal, Some(0));
+            }
+        }
+    }
+}
+
+#[test]
 fn an_order_is_the_original_file_and_its_address_stays_out_of_the_plan() {
     let order = order();
     let p = planned(&order);

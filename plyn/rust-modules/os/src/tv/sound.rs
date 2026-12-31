@@ -153,8 +153,8 @@ pub const EARC_ROUTE_DEV: &str = "/dev/earc_route";
 /// Jail-aware validation result for `/dev/earc_route` and its module parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EarcRouteStatus {
-    /// Valid device identity. A current configuration requires all three
-    /// high-bitrate parameters and enabled=1, with arc_type=6 where exposed.
+    /// Valid device identity, and no setting read back wrong. webOS app sandboxes hide
+    /// the driver's settings, so `params_verified` is false on an ordinary, working C1.
     Ready { params_verified: bool },
     /// `/dev/earc_route` is absent, not a char device, or does not identify as `earc_route` in sysfs.
     NodeInvalid(String),
@@ -168,7 +168,7 @@ pub enum EarcRouteStatus {
 
 impl EarcRouteStatus {
     pub fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready { params_verified: true })
+        matches!(self, Self::Ready { .. })
     }
 }
 
@@ -180,8 +180,8 @@ fn uevent_names_earc_route(text: &str) -> bool {
 ///
 /// Checks `{sys_root}/dev/char/{major}:{minor}/uevent` first (mounted in `jail_native_devmode.conf`),
 /// falling back to `{sys_root}/devices/virtual/misc/earc_route/{dev,uevent}` when `/sys/dev` is not
-/// mounted (`jail_native.conf`). A sandbox that hides the parameters only
-/// establishes identity. It needs a new, consented check before a lease.
+/// mounted (`jail_native.conf`). A sandbox hides the parameters even when the driver is
+/// set correctly. Only a value read back wrong is evidence against the route.
 pub fn validate_earc_route_sysfs(sys_root: &std::path::Path, major: u32, minor: u32) -> EarcRouteStatus {
     let dev_id = format!("{major}:{minor}");
     let dev_char_uevent = sys_root.join("dev").join("char").join(&dev_id).join("uevent");
@@ -282,10 +282,10 @@ pub fn probe_earc_route_logged() -> bool {
         EarcRouteStatus::Ready { params_verified: false } => {
             if !LOGGED_SANDBOX_ES_PARAMS.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 plx_base::eventlog::log(
-                    "receiver passthrough: driver settings hidden, current provider confirmation required",
+                    "receiver passthrough: driver settings hidden by the app sandbox, proceeding",
                 );
             }
-            super::lossless::can_check()
+            true
         }
         EarcRouteStatus::NodeInvalid(why) => {
             plx_base::eventlog::log(&format!(
@@ -302,6 +302,20 @@ pub fn probe_earc_route_logged() -> bool {
     }
 }
 
+/// Why the last access check failed, for Settings. It never grants access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RouteProblem { None, Device, Settings }
+static ROUTE_PROBLEM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn route_problem() -> RouteProblem {
+    match ROUTE_PROBLEM.load(std::sync::atomic::Ordering::Acquire) {
+        1 => RouteProblem::Device,
+        2 => RouteProblem::Settings,
+        _ => RouteProblem::None,
+    }
+}
+
 /// Check the real app's access, never the installer’s. The driver takes a lease only
 /// on write. Opening and immediately closing it leaves an existing lease alone.
 pub fn earc_route_writable() -> bool {
@@ -309,29 +323,46 @@ pub fn earc_route_writable() -> bool {
     if let Some(mock) = earc_test_support::try_probe() {
         return mock.is_ready();
     }
-    access_with_confirmation(super::lossless::can_check())
+    let opened = open_route();
+    let problem = match &opened {
+        Ok(_) => RouteProblem::None,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => RouteProblem::Settings,
+        Err(_) => RouteProblem::Device,
+    };
+    ROUTE_PROBLEM.store(problem as u8, std::sync::atomic::Ordering::Release);
+    opened.is_ok()
 }
 
-/// Only a positive setup response or an approved local playback scope
-/// can supply the missing evidence. Neither replaces the app's own open.
-pub(super) fn access_with_confirmation(confirmed: bool) -> bool {
-    open_route().is_ok_and(|(_, local)| local || confirmed)
+/// Revalidate a live carrier without opening a second device or writing to it.
+/// This is a withdrawal signal only. Each new lease checks its own opened fd.
+pub fn route_failure() -> Option<&'static str> {
+    if !kadp_feed_available() { return Some("carrier hook") }
+    match probe_earc_route() {
+        EarcRouteStatus::NodeInvalid(_) => return Some("node"),
+        EarcRouteStatus::WrongParams { param, .. } => return Some(param),
+        EarcRouteStatus::Ready { .. } => {}
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if earc_test_support::try_probe().is_some() { return None }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the string is a static, nul-terminated Linux device path.
+        (unsafe { libc::access(c"/dev/earc_route".as_ptr(), libc::W_OK) } != 0).then_some("access")
+    }
+    #[cfg(not(target_os = "linux"))]
+    Some("access")
 }
 
 /// Only playback can take the lease. Dropping this file releases it.
-pub fn hbr_lease() -> std::io::Result<std::fs::File> {
+pub fn hbr_lease(active: impl Fn() -> bool) -> std::io::Result<std::fs::File> {
     use std::io::Write;
-    if !super::receiver::verified_for_load() { return Err(std::io::ErrorKind::PermissionDenied.into()) }
-    let (mut file, local) = open_route()?;
-    if !local && !super::lossless::check_now() {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
-    }
-    if super::receiver::held() { return Err(std::io::ErrorKind::PermissionDenied.into()) }
+    if !super::receiver::verified_for_load(&active) || !active() { return Err(std::io::ErrorKind::PermissionDenied.into()) }
+    let mut file = open_route()?;
     file.write_all(b"2")?;
     Ok(file)
 }
 
-fn open_route() -> std::io::Result<(std::fs::File, bool)> {
+fn open_route() -> std::io::Result<std::fs::File> {
     match probe_earc_route() {
         EarcRouteStatus::Ready { .. } => {}
         EarcRouteStatus::NodeInvalid(why) => {
@@ -359,8 +390,8 @@ fn open_route() -> std::io::Result<(std::fs::File, bool)> {
             ));
         }
         let (major, minor) = linux_major_minor(meta.rdev());
-        let local = match validate_earc_route_sysfs(std::path::Path::new("/sys"), major, minor) {
-            EarcRouteStatus::Ready { params_verified } => params_verified,
+        match validate_earc_route_sysfs(std::path::Path::new("/sys"), major, minor) {
+            EarcRouteStatus::Ready { .. } => {}
             EarcRouteStatus::NodeInvalid(why) => {
                 return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why));
             }
@@ -370,8 +401,8 @@ fn open_route() -> std::io::Result<(std::fs::File, bool)> {
                     format!("earc_route {param}={actual}, expected {expected}"),
                 ));
             }
-        };
-        Ok((file, local))
+        }
+        Ok(file)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -806,14 +837,14 @@ mod tests {
             EarcRouteStatus::NodeInvalid(_)
         ));
 
-        // 3. Identity, and even all the es_* fields, cannot establish enabled.
-        assert!(!validate_earc_route_sysfs(&root,10,53).is_ready());
+        // 3. Hidden settings are normal in the sandbox. Never call them verified.
+        assert!(validate_earc_route_sysfs(&root,10,53).is_ready());
         let params = root.join("module/earc_route/parameters");
         std::fs::create_dir_all(&params).unwrap();
         std::fs::write(params.join("es_ch"), "8\n").unwrap();
         std::fs::write(params.join("es_rate"), "192000\n").unwrap();
         std::fs::write(params.join("es_out"), "1\n").unwrap();
-        assert!(!validate_earc_route_sysfs(&root,10,53).is_ready());
+        assert_eq!(validate_earc_route_sysfs(&root,10,53), EarcRouteStatus::Ready { params_verified: false });
         std::fs::write(params.join("enabled"), "1\n").unwrap();
         assert_eq!(
             validate_earc_route_sysfs(&root, 10, 53),

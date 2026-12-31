@@ -3477,6 +3477,42 @@ mod flight_tests {
         );
     }
 
+    #[test]
+    fn second_feed_seek_survives_terminal_error_for_report_and_retry() {
+        let mut rig = Rig::direct(0);
+        FEED_SHARED.file_size.store(50_000_000_000, Relaxed);
+        rig.pa.host_sink().set_clock_position_ns(60_000_000_000);
+        rig.pa.host_sink().freeze_clock();
+        FEED_SHARED.frames.store(10, Relaxed);
+        FEED_SHARED.seen_frame.store(true, Release);
+        rig.pa.publish_feed_attempt_view(&mut rig.ps);
+        rig.frame();
+
+        let first = 229_000_000_000;
+        let latest = 415_123_000_000;
+        crate::player::request_seek(&mut rig.ps, &mut rig.pa, first);
+        for _ in 0..20 {
+            rig.frame();
+            if rig.pa.engine().is_some_and(|e| e.flushed) { break }
+        }
+        assert!(rig.pa.engine().is_some_and(|e| e.flushed));
+        crate::player::request_seek(&mut rig.ps, &mut rig.pa, latest);
+        assert_eq!(rig.ps.readout().pending_seek(), Some(latest));
+        assert_eq!(FEED_SHARED.playpos_ns.load(Relaxed), first);
+
+        FEED_SHARED.demux_io_failed.store(true, Release);
+        rig.pa.publish_feed_attempt_view(&mut rig.ps);
+        rig.frame();
+        assert_eq!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error);
+        // Same measurement as the visible player hands to Spool, before Engine release.
+        let report_ms = crate::player::intended_pos_known_ns(&rig.ps)
+            .map(|ns| (ns.max(0) / 1_000_000) as u64);
+        rig.frame();
+        assert!(!rig.pa.is_live());
+        let retry = crate::route::unpresented_resume_ns(&rig.ps);
+        assert_eq!((report_ms, retry), (Some(415_123), latest));
+    }
+
     /// 0.11.0-rc.3 (`rk=3101`): a Pause pressed after a terminal source failure on a kept
     /// pre-picture Engine must not open a paused-seek preroll on the dead pipeline, and
     /// `player::state` must keep reporting `Error` over the interrupted seek.

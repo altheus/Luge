@@ -13,8 +13,10 @@ pub(crate) mod playback;
 pub(crate) mod render;
 mod search;
 mod series;
+mod season_request;
 pub(crate) mod shuffle;
 mod stored;
+mod translation;
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +54,7 @@ struct Title {
     marks: Vec<(Rc<episodes::WatchMark>, Shared<()>)>,
     // Only the opening reads for this visit can still return pre-write data.
     confirmed: Vec<Rc<episodes::WatchMark>>,
+    translation: Option<String>,
     rated: bool,
     film: Film,
     franchise: Option<franchise::BoxSet>,
@@ -118,6 +121,7 @@ impl Cache {
 #[derive(Clone)]
 pub(crate) struct Details {
     ui: Ui,
+    browse: crate::runtime::browse::Browse,
     pages: Rc<RefCell<Cache>>,
     play_revision: Rc<Cell<u64>>,
     shuffle_panel: Rc<Cell<u64>>,
@@ -137,7 +141,12 @@ struct Page {
 }
 
 impl Details {
+    #[cfg(test)]
     pub(crate) fn new(ui: Ui) -> Self {
+        Self::with_browse(ui.clone(), crate::runtime::browse::Browse::new(ui))
+    }
+
+    pub(crate) fn with_browse(ui: Ui, browse: crate::runtime::browse::Browse) -> Self {
         let pages = Rc::new(RefCell::new(Cache::default()));
         let weak = Rc::downgrade(&pages);
         ui.on_watched(move |who, change| {
@@ -170,7 +179,7 @@ impl Details {
                 }
             }))
         });
-        Self { ui, pages, shuffle_panel: Rc::default(), play_revision: Rc::default(), focus: Rc::default(), captions: Rc::default(),
+        Self { ui, browse, pages, shuffle_panel: Rc::default(), play_revision: Rc::default(), focus: Rc::default(), captions: Rc::default(),
             aligning: Rc::default() }
     }
 
@@ -272,7 +281,7 @@ impl Details {
                 Rc::new(RefCell::new(Title {
                     owner: who.clone(), visit: self.ui.visit(), marks: Vec::new(),
                     franchise: None, box_pending: false,
-                    confirmed: Vec::new(), rated: false, track_file: None,
+                    confirmed: Vec::new(), translation: None, rated: false, track_file: None,
                     stored: stored::Status::None, options_revision: None,
                     film: Film { detail, watch: None, extras: None, similar: vec![], listed: false, choices: json!({}) },
                     show: (kind == "series").then(series::Show::default),
@@ -293,6 +302,7 @@ impl Details {
                     else { stored::Status::None };
             }
             active.visit = self.ui.visit();
+            active.translation = None;
             active.marks.clear();
             active.confirmed.clear();
             // Back restores the cursor by identity, never stale movie data.
@@ -367,6 +377,7 @@ impl Page {
                         data["item"]["Type"] == "Movie" && data["item"]["Id"] == page.id);
                     if !movie { page.title.borrow_mut().box_pending = false; }
                     if let Ok(data) = read {
+                        page.offer_translation(&data);
                         page.merge(data);
                         page.draw();
                     } else if page.kind == "film" {

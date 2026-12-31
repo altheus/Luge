@@ -204,16 +204,32 @@ pub(crate) fn enabled() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
+// A single overlay owns the screen. The feed only needs the existing
+// sampling flag, so no additional input route or persistent setting is needed.
+static SIGNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn stats_enabled() -> bool { enabled() && !SIGNAL.load(Ordering::Relaxed) }
+pub(crate) fn signal_enabled() -> bool { enabled() && SIGNAL.load(Ordering::Relaxed) }
+
+pub(crate) fn toggle_signal() {
+    let show = !signal_enabled();
+    SIGNAL.store(show, Ordering::Relaxed);
+    ON.store(show, Ordering::Relaxed);
+}
+
 /// Flip the readout. Deliberately NOT persisted across launches: the reviewer flow is "open the
 /// menu, turn it on, reproduce, photograph" inside one session, and a diagnostic overlay that
 /// survives a restart is one a user can strand themselves with.
 pub(crate) fn toggle() {
-    ON.fetch_xor(true, Ordering::Relaxed);
+    let show = !stats_enabled();
+    SIGNAL.store(false, Ordering::Relaxed);
+    ON.store(show, Ordering::Relaxed);
 }
 
 /// Force it on for an automated playback run. Unlike [`toggle`], this is idempotent so an already
 /// visible read-out keeps its sample cadence and does not reset the panel's clock.
 pub(crate) fn open() {
+    SIGNAL.store(false, Ordering::Relaxed);
     ON.store(true, Ordering::Relaxed);
 }
 
@@ -221,9 +237,10 @@ pub(crate) fn open() {
 /// into the next session would be a bug in the feature built to find bugs.
 pub(crate) fn close() {
     ON.store(false, Ordering::Relaxed);
+    SIGNAL.store(false, Ordering::Relaxed);
 }
 
-// Toggle callers mutate only ON. The App-owned observer reports visible edges from update.
+// Toggle callers select one readout. The App-owned observer reports visible edges from update.
 
 // ---- the snapshot -----------------------------------------------------------------------------
 

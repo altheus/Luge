@@ -17,7 +17,7 @@ fn home_copies(tv: &mut Tv, played: bool, at: i64) {
 
 fn pending_home_mark(tv: &mut Tv, watched: bool) -> (crate::runtime::details::Details, u64) {
     let ui = tv.app.ui.clone();
-    let details = crate::runtime::details::Details::new(ui.clone());
+    let details = crate::runtime::details::Details::with_browse(ui.clone(),tv.app.clone());
     tv.show("rails", "home");
     tv.answer("/images/capabilities", json!({}));
     home_copies(tv, !watched, if watched { 0 } else { 64 });
@@ -217,7 +217,7 @@ fn late_home_mark_cannot_repaint_after_the_same_profile_becomes_restricted() {
 // Only the global copy of e is on Home, so Back really changes scope.
 fn late_global_unwatch(tv: &mut Tv, from_title: bool) -> (crate::runtime::details::Details, u64, u64) {
     let ui = tv.app.ui.clone();
-    let details = crate::runtime::details::Details::new(ui.clone());
+    let details = crate::runtime::details::Details::with_browse(ui.clone(),tv.app.clone());
     tv.show("rails", "home");
     tv.answer("/images/capabilities", json!({}));
     tv.answer("/home/layout", json!({"sections":[
@@ -384,7 +384,7 @@ fn late_home_mark_play_global_title_after_visiting_another_film() {
     for confirmed in [false, true] {
         let mut tv = Tv::new();
         let ui = tv.app.ui.clone();
-        let details = crate::runtime::details::Details::new(ui.clone());
+        let details = crate::runtime::details::Details::with_browse(ui.clone(),tv.app.clone());
         tv.show("rails", "home");
         tv.answer("/images/capabilities", json!({}));
         tv.answer("/home/layout", json!({"sections":[{"id":"recent","title":"Recent","section_type":"latest"}]}));
@@ -468,7 +468,7 @@ fn late_home_mark_play_library_card_menu_on_home_repaints_once_after_search() {
 fn late_home_mark_play_after_returning_to_the_same_global_rail() {
     for confirmed in [true, false] {
         let mut tv = Tv::new();
-        let details = crate::runtime::details::Details::new(tv.app.ui.clone());
+        let details = crate::runtime::details::Details::with_browse(tv.app.ui.clone(),tv.app.clone());
         show_rewatch(&mut tv, 64, true);
         let write = tv.request_unwatch("e");
         tv.show("grid", "search");
@@ -513,7 +513,7 @@ fn visit_global_and_back(tv: &mut Tv, details: &crate::runtime::details::Details
 fn late_home_mark_play_reconciles_the_original_popped_title() {
     for (confirmed, position, expected) in [(false, None, 64.0), (true, Some(93), 93.0), (true, None, 0.0)] {
         let mut tv = Tv::new();
-        let details = crate::runtime::details::Details::new(tv.app.ui.clone());
+        let details = crate::runtime::details::Details::with_browse(tv.app.ui.clone(),tv.app.clone());
         show_rewatch(&mut tv, 64, true);
         visit_global_and_back(&mut tv, &details, 64);
         let write = tv.request_unwatch("e");
@@ -537,7 +537,7 @@ fn late_home_mark_play_reconciles_the_original_popped_title() {
 #[test]
 fn late_home_mark_play_protects_a_newer_popped_title() {
     let mut tv = Tv::new();
-    let details = crate::runtime::details::Details::new(tv.app.ui.clone());
+    let details = crate::runtime::details::Details::with_browse(tv.app.ui.clone(),tv.app.clone());
     show_rewatch(&mut tv, 64, true);
     visit_global_and_back(&mut tv, &details, 64);
     let write = tv.request_unwatch("e");

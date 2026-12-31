@@ -187,7 +187,7 @@ impl Entry {
             actions.push(["Manage", "manageProfiles"]);
         }
         actions.extend([["Change account", "changeAccount"], ["Sign out", "signOut"]]);
-        let page = json!({"kind":"profiles","title":"Who's watching?",
+        let page = json!({"kind":"profiles","title":"Who's watching?","prompt":"viewer",
             "text":format!("Signed in as {}",text(who.fields(),"username")),"error":message,
             "people":tiles(who.server(), &people),"actions":actions});
         self.ui.saved().edit(|reg,s| reg.remember_profiles(s, &account, &people));
@@ -216,7 +216,7 @@ impl Entry {
             s.chooser_owner = None;
             s.managing = Default::default();
         }
-        self.draw(json!({"kind":"profiles","title":"Who's watching?","text":"","error":words,
+        self.draw(json!({"kind":"profiles","title":"Who's watching?","prompt":"viewer","text":"","error":words,
             "people":[],"actions":[["Try again","profiles"],["Change account","changeAccount"],["Sign out","signOut"]]}));
     }
 

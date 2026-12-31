@@ -7,6 +7,7 @@
 /// The app's name; it and every picture of it are in brand/ (brand/make.sh).
 pub const APP: &str = include_str!("../brand/name");
 mod action;
+mod localize;
 mod arrange;
 mod bar;
 mod calendar;
@@ -171,6 +172,7 @@ pub fn main() {
         for m in messages.try_iter().collect::<Vec<_>>() { app.take(m, now); dirty = true }
         dirty |= app.held(now) | app.hear(now);
         ui.now = now;
+        app.prepare_art(&mut ui);
         ui.art.begin(now);
         let moving = app.moving(now) || ui.art.busy || draw::another_frame();
         // The clock on Home.
@@ -209,7 +211,7 @@ pub fn main() {
         frames.push(at.elapsed().as_secs_f64() * 1e3);
         if let Some(f) = save { shot(&f) }
         win.swap();
-        if perf::ticket() != 0 { perf::submitted(Instant::now(), None, false) }
+        if perf::ticket() != 0 { perf::submitted(Instant::now(), None, false, false, false) }
         if let Some(p) = pressed.take() { say(&format!("key answered in {:.1} ms", p.elapsed().as_secs_f64() * 1e3)) }
         if app.mark_home(&mut whole) { say(&format!("Home drawn after {:.0} ms", began.elapsed().as_secs_f64() * 1e3)) }
         // Where the swap doesn't wait for a display.

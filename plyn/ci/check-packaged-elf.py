@@ -12,9 +12,11 @@ spec = importlib.util.spec_from_file_location('evidence', Path(__file__).with_na
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
-# DTS Enabler's FEL parser is prebuilt (native-player/build/plugin.py), so it has no link receipt.
-# This exact file is accepted instead.
-PREBUILT = {'libgstdovifel.so': '4d99b393c1c2960c19ca89a77675d1c3302f77651c33edda9789de7e93302407'}
+# Both parsers have the same filename. Bind each to its location and exact bytes.
+PREBUILT = {
+    'libgstdovifel.so': 'a37913934b455246b424b20610e67d9b070f2a5c58d39ca0483e13a7e5433684',
+    'fel/gst124/libgstdovifel.so': '03cd876e6d786dff068ffdbfaf4472bae77289462523b77006e6e170df721dbb',
+}
 
 def check(ipk, evidence):
     raw = ipk.read_bytes()
@@ -35,19 +37,31 @@ def check(ipk, evidence):
         pos += 60 + size + size % 2
     if data is None: raise ValueError('missing data archive')
     found = set()
+    parsers = set()
+    has_luge = False
     with tempfile.TemporaryDirectory() as d, tarfile.open(fileobj=io.BytesIO(data)) as t:
         for member in t:
             if not member.isfile(): continue
             blob = t.extractfile(member).read()
-            if blob[:4] != b'\x7fELF': continue
-            name = Path(member.name).name
-            if name in found: raise ValueError('duplicate ELF basename')
-            if name in PREBUILT:
-                if hashlib.sha256(blob).hexdigest() != PREBUILT[name]: raise ValueError(f'{name}: not the expected build')
+            path = Path(member.name)
+            name = path.name
+            app = path.parts[:4] == ('usr', 'palm', 'applications', 'io.github.altheus.luge')
+            has_luge |= app
+            if name == 'libgstdovifel.so':
+                if not app:
+                    raise ValueError('unexpected parser location')
+                rel = '/'.join(path.parts[4:])
+                if rel in parsers or hashlib.sha256(blob).hexdigest() != PREBUILT.get(rel):
+                    raise ValueError(f'{rel}: unexpected parser or duplicate')
+                parsers.add(rel)
                 continue
+            if blob[:4] != b'\x7fELF': continue
+            if name in found: raise ValueError('duplicate ELF basename')
             found.add(name)
             elf = Path(d) / name; elf.write_bytes(blob)
             m.check_elf(elf, evidence / name)
+    if has_luge and parsers != PREBUILT.keys():
+        raise ValueError('incomplete Luge parser pair')
     expected = {p.name[:-len('.link.json')] for p in evidence.glob('*.link.json')}
     if not found or found != expected:
         raise ValueError(f'ELF closure mismatch: actual {sorted(found)}, receipts {sorted(expected)}')

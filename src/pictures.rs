@@ -4,7 +4,7 @@ use crate::{http, perf};
 use image::{imageops, RgbaImage};
 use plx_gfx::gfx;
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,7 +62,7 @@ enum Key {
     Settings,
 }
 enum State {
-    Asked(Reveal),
+    Asked { reveal: Reveal, origin: u64, optional: bool, cancel: Arc<AtomicBool> },
     Failed,
     Ready { tex: u32, w: u32, h: u32, since: Instant, reveal: Reveal, ambient: Option<[f32; 3]> },
 }
@@ -78,80 +78,340 @@ pub struct Picture {
     /// 0..1 since it came.
     pub shown: f32,
 }
+// Keep the worker ticket immutable. A later hero can join even unmeasured work.
+fn reused_ticket(origin: u64, current: u64) -> Option<u64> {
+    (current != 0 && current != origin).then_some(current)
+}
+
+impl Key {
+    fn home(&self) -> bool { matches!(self, Self::Remote(_, _, _, Fit::Home)) }
+
+    fn bytes(&self) -> u64 {
+        let (w, h) = match self {
+            Self::Remote(_, w, h, _) => (*w, *h),
+            Self::Settings => (1920, 1080),
+        };
+        (w as u64 * h as u64).saturating_mul(4)
+    }
+}
+
 struct Wish {
     key: Key,
     run: u64,
     queued: Option<Instant>,
+    speculative: bool,
+    cancel: Arc<AtomicBool>,
 }
 
-type Done = (Key, u64, Option<RgbaImage>, Option<[f32; 3]>);
+impl Wish {
+    fn cancelled(&self) -> bool { self.cancel.load(Relaxed) }
+}
+
+struct Done {
+    job: Wish,
+    made: Option<RgbaImage>,
+    ambient: Option<[f32; 3]>,
+}
+
+// Reserve the maximum transformed RGBA size before starting any I/O. The
+// reservation covers active, completed and uploading work, not decoder scratch.
+const OUTPUT_BYTES: u64 = 24 << 20;
+const MAX_PENDING: usize = 64;
+const MAX_RESULTS: usize = 12;
+const UPLOAD_BUDGET: Duration = Duration::from_millis(3);
+
+#[derive(Default)]
+struct Queue {
+    pending: Vec<Wish>,
+    done: Vec<Done>,
+    reserved: u64,
+    active: usize,
+    closed: bool,
+}
+
+impl Queue {
+    fn take(&mut self) -> Option<Wish> {
+        if self.active == MAX_RESULTS { return None }
+        let job = self.pending.last()?;
+        if job.key.bytes() > OUTPUT_BYTES - self.reserved { return None }
+        self.reserved += job.key.bytes();
+        self.active += 1;
+        self.pending.pop()
+    }
+
+    fn release(&mut self, job: &Wish) {
+        self.reserved -= job.key.bytes();
+        self.active -= 1;
+    }
+
+    fn finish(&mut self, job: Wish, made: Option<RgbaImage>, ambient: Option<[f32; 3]>) {
+        if job.cancelled() || self.closed {
+            self.release(&job);
+        } else {
+            self.done.push(Done { job, made, ambient });
+        }
+    }
+
+    fn cancel(&mut self, key: &Key) {
+        self.pending.retain(|w| &w.key != key);
+        if let Some(i) = self.done.iter().position(|d| &d.job.key == key) {
+            let done = self.done.remove(i);
+            self.release(&done.job);
+        }
+    }
+}
 
 fn stage(run: u64, phase: perf::Phase, start: Option<Instant>) {
     if let Some(start) = start { perf::stage(run, phase, Instant::now() - start) }
 }
 
+/// Only artwork that a visible Home card asked to paint in this frame.
+/// A missing URL, a failed fetch, an avatar or an offscreen prefetch cannot
+/// delay the first usable page. The window owner also enforces a deadline.
+#[derive(Default)]
+pub(crate) struct LaunchPosters {
+    left: u8,
+    waiting: Vec<Key>,
+    revealing: bool,
+}
+
+impl LaunchPosters {
+    pub fn begin(&mut self, home: bool) {
+        self.left = if home { 10 } else { 0 };
+        self.waiting.clear();
+        self.revealing = false;
+    }
+
+    pub fn observe(&mut self, art: &Pictures, url: &str, size: (u32, u32),
+                   (x, y, w, h): (f32, f32, f32, f32), got: Option<Picture>) {
+        if self.left == 0 || url.is_empty() || x >= 1920. || y >= 1080. || x + w <= 0. || y + h <= 0. {
+            return;
+        }
+        self.left -= 1;
+        if let Some(pic) = got {
+            self.revealing |= pic.shown < 1.;
+        } else {
+            let key = Key::Remote(url.to_owned(), size.0, size.1, Fit::Cover);
+            if matches!(art.all.get(&key).map(|e| &e.state), Some(State::Asked { .. })) {
+                self.waiting.push(key);
+            }
+        }
+    }
+
+    pub fn ready(&self) -> bool { !self.revealing && self.waiting.is_empty() }
+
+    // Workers take the last entry. Move visible covers above cache warming,
+    // preserving the usual newest-first policy for everything else.
+    pub fn prioritise(&self, art: &Pictures) {
+        if self.waiting.is_empty() { return; }
+        let mut queue = art.wishes.0.lock().unwrap();
+        queue.pending.sort_by_key(|wish| self.waiting.iter().position(|k| k == &wish.key)
+            .map_or(0, |i| self.waiting.len() - i));
+    }
+}
+
 pub struct Pictures {
     all: HashMap<Key, Entry>,
+    /// One resident opener, still counted in KEEP and evictable as a last resort.
+    pub(crate) return_card: Option<u32>,
     /// Newest wish first: what is on the screen now goes before what was passed.
-    wishes: Arc<(Mutex<Vec<Wish>>, Condvar)>,
-    done: Receiver<Done>,
+    wishes: Arc<(Mutex<Queue>, Condvar)>,
     frame: u64,
     animating: bool,
     /// Something is still coming or appearing.
     pub busy: bool,
 }
 
+impl Drop for Pictures {
+    fn drop(&mut self) {
+        let mut q = self.wishes.0.lock().unwrap();
+        q.closed = true;
+        for e in self.all.values() {
+            if let State::Asked { cancel, .. } = &e.state { cancel.store(true, Relaxed); }
+        }
+        self.wishes.1.notify_all();
+    }
+}
+
 impl Pictures {
     pub fn start() -> Pictures {
-        let wishes: Arc<(Mutex<Vec<Wish>>, Condvar)> = Arc::default();
-        let (tx, done) = channel();
+        let wishes: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
         for n in 0..WORKERS {
-            let (wishes, tx) = (wishes.clone(), tx.clone());
+            let wishes = wishes.clone();
             let work = move || loop {
-                let Wish { key, run, queued } = {
-                    let mut list = wishes.0.lock().unwrap();
+                let job = {
+                    let mut q = wishes.0.lock().unwrap();
                     loop {
-                        if let Some(k) = list.pop() { break k }
-                        list = wishes.1.wait(list).unwrap();
+                        if q.closed { return }
+                        if let Some(job) = q.take() { break job }
+                        q = wishes.1.wait(q).unwrap();
                     }
                 };
-                stage(run, perf::Phase::Queue, queued);
+                stage(job.run, perf::Phase::Queue, job.queued);
                 let mut ambient = None;
-                let made = make(&key, run, &mut ambient);
-                if tx.send((key, run, made, ambient)).is_err() { return }
+                let made = make(&job, &mut ambient);
+                wishes.0.lock().unwrap().finish(job, made, ambient);
+                wishes.1.notify_all();
             };
             std::thread::Builder::new().name(format!("art{n}")).stack_size(1 << 20).spawn(work).expect("a picture thread");
         }
-        Pictures { all: HashMap::new(), wishes, done, frame: 0, animating: false, busy: false }
+        Pictures { all: HashMap::new(), return_card: None, wishes, frame: 0, animating: false, busy: false }
+    }
+
+    // Retire the cache entry together with the job. A cancelled worker can
+    // finish after the same URL is requested again, even on a different profile.
+    fn retire(&mut self, key: &Key) {
+        if let Some(Entry { state: State::Asked { cancel, .. }, .. }) = self.all.remove(key) {
+            cancel.store(true, Relaxed);
+            self.wishes.0.lock().unwrap().cancel(key);
+            self.wishes.1.notify_all();
+        }
+    }
+
+    pub(crate) fn leave_home(&mut self) { self.select_home("", None); }
+
+    pub(crate) fn select_home(&mut self, url: &str, neighbour: Option<&str>) {
+        let mut stale = Vec::new();
+        for (key, e) in &mut self.all {
+            let Key::Remote(name, _, _, Fit::Home) = key else { continue };
+            if let State::Asked { optional, .. } = &mut e.state {
+                if name == url {
+                    if *optional {
+                        let mut q = self.wishes.0.lock().unwrap();
+                        if let Some(i) = q.pending.iter().position(|job| &job.key == key) {
+                            let job = q.pending.remove(i);
+                            q.pending.push(job);
+                        }
+                    }
+                    *optional = false;
+                } else if !*optional || Some(name.as_str()) != neighbour {
+                    stale.push(key.clone());
+                    continue;
+                }
+                e.used = self.frame;
+            }
+        }
+        // A rapid reversal can return to an already resident image while
+        // the next one is in flight. Let one started fetch finish in the
+        // spare slot. Never keep queued work, compete with a cold target,
+        // or carry a pending reply beyond Home or a profile change.
+        let mut spare = !url.is_empty();
+        for key in stale {
+            if let Key::Remote(_, w, h, Fit::Home) = &key {
+                let ready = |name: &str| self.there(name, *w, *h, Fit::Home).is_some();
+                if spare && ready(url) && neighbour.is_none_or(ready)
+                    && !self.wishes.0.lock().unwrap().pending.iter().any(|job| job.key == key)
+                {
+                    if let Some(Entry { state: State::Asked { optional, .. }, used }) = self.all.get_mut(&key) {
+                        *optional = true;
+                        *used = self.frame;
+                        spare = false;
+                        continue;
+                    }
+                }
+            }
+            self.retire(&key);
+        }
+    }
+
+    pub(crate) fn warm_home(&mut self, url: &str, w: u32, h: u32) -> bool {
+        let key = Key::Remote(url.into(), w, h, Fit::Home);
+        if url.is_empty() || self.all.contains_key(&key) { return true }
+        self.enqueue(key, Reveal::Immediate, true)
+    }
+
+    fn oldest_ready(&self) -> Option<Key> {
+        self.all.iter().filter_map(|(key, entry)| {
+            let State::Ready { tex, .. } = entry.state else { return None };
+            (entry.used + 1 < self.frame).then_some((key, tex, entry.used))
+        }).min_by_key(|(_, tex, used)| (Some(*tex) == self.return_card, *used))
+            .map(|(key, _, _)| key.clone())
     }
 
     pub fn begin(&mut self, now: Instant) {
         self.frame += 1;
         // Standalone checks busy after begin, embedded checks it before begin.
-        // Present the last reveal frame and any completion (including a fallback) once.
         self.busy = std::mem::take(&mut self.animating);
-        for (key, run, made, ambient) in self.done.try_iter().take(PER_FRAME).collect::<Vec<_>>() {
-            let Some(e) = self.all.get_mut(&key) else { continue };
-            let State::Asked(reveal) = e.state else { continue };
+        // Keep a failed URL only while its fallback is visible. A new visit can
+        // retry after an outage without waking the UI or polling a broken URL.
+        let stale: Vec<_> = self.all.iter().filter(|(key, e)| e.used + 1 < self.frame
+            && (matches!(e.state, State::Asked { .. })
+                || matches!((key, &e.state), (Key::Remote(..), State::Failed))))
+            .map(|(k, _)| k.clone()).collect();
+        for key in stale { self.retire(&key); }
+        let start = Instant::now();
+        for _ in 0..PER_FRAME {
+            let Done { job, made, ambient } = {
+                let mut q = self.wishes.0.lock().unwrap();
+                let index = self.upload_index(&q.done, start.elapsed());
+                let Some(i) = index else { break };
+                q.done.remove(i)
+            };
             self.busy = true;
-            e.state = made.map_or(State::Failed, |m| {
-                let start = (run != 0).then(Instant::now);
-                let tex = gfx::upload_rgba(0, m.width() as i32, m.height() as i32, m.as_raw().as_ptr());
-                stage(run, perf::Phase::Upload, start);
-                if tex == 0 { return State::Failed }
-                State::Ready { tex, w: m.width(), h: m.height(), since: now, reveal, ambient }
-            });
+            self.upload(&job, made, ambient, now);
+            self.wishes.0.lock().unwrap().release(&job);
+            self.wishes.1.notify_all();
         }
         let size = |e: &Entry| if let State::Ready { w, h, .. } = e.state { w as u64 * h as u64 * 4 } else { 0 };
         let mut total: u64 = self.all.values().map(size).sum();
         while total > KEEP {
-            let frame = self.frame;
-            let old = self.all.iter().filter(|(_, e)| e.used + 1 < frame && matches!(e.state, State::Ready { .. })).min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone());
-            let Some(e) = old.and_then(|k| self.all.remove(&k)) else { break };
+            let Some(key) = self.oldest_ready() else { break };
+            let Some(e) = self.all.remove(&key) else { break };
             total -= size(&e);
-            if let State::Ready { tex, .. } = e.state { gfx::delete_tex(tex) }
+            if let State::Ready { tex, .. } = e.state {
+                if self.return_card == Some(tex) { self.return_card = None; }
+                gfx::delete_tex(tex)
+            }
         }
-        self.busy |= self.all.values().any(|e| matches!(e.state, State::Asked(_)));
+        self.busy |= self.all.values().any(|e| matches!(e.state, State::Asked { .. }));
+    }
+
+    // Current hero first, then ordinary work, then speculation. The deadline
+    // limits starting another upload. A GL call already issued cannot be preempted.
+    fn upload_index(&self, done: &[Done], elapsed: Duration) -> Option<usize> {
+        done.iter().position(|d| d.job.key.home() && !self.optional(&d.job.key)).or_else(|| {
+            if elapsed >= UPLOAD_BUDGET || done.is_empty() { return None }
+            done.iter().position(|d| !self.optional(&d.job.key)).or(Some(0))
+        })
+    }
+
+    fn optional(&self, key: &Key) -> bool {
+        matches!(self.all.get(key).map(|e| &e.state), Some(State::Asked { optional: true, .. }))
+    }
+
+    fn upload(&mut self, job: &Wish, made: Option<RgbaImage>, ambient: Option<[f32; 3]>, now: Instant) {
+        let Some(e) = self.all.get_mut(&job.key) else { return };
+        let State::Asked { reveal, .. } = e.state else { return };
+        let run = job.run;
+        e.state = made.map_or(State::Failed, |m| {
+            let start = (run != 0).then(Instant::now);
+            let tex = gfx::upload_rgba(0, m.width() as i32, m.height() as i32, m.as_raw().as_ptr());
+            stage(run, perf::Phase::Upload, start);
+            if tex == 0 { return State::Failed }
+            State::Ready { tex, w: m.width(), h: m.height(), since: now, reveal, ambient }
+        });
+        // A speculative failure must never suppress a later visible request.
+        if job.speculative && matches!(e.state, State::Failed) { self.all.remove(&job.key); }
+    }
+
+    fn enqueue(&mut self, key: Key, reveal: Reveal, speculative: bool) -> bool {
+        if key.bytes() > OUTPUT_BYTES { return false }
+        let mut q = self.wishes.0.lock().unwrap();
+        if speculative && (q.active != 0 || !q.pending.is_empty()) { return false }
+        self.busy = true;
+        // Keep a slot for a visible backdrop. Rejected keys have no Asked
+        // entry, so the next draw can try again after workers make room.
+        if q.pending.len() >= MAX_PENDING - usize::from(!key.home()) { return false }
+        let run = if key.home() && !speculative { perf::artwork_ticket() } else { 0 };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let state = State::Asked { reveal, origin: run, optional: speculative, cancel: cancel.clone() };
+        self.all.insert(key.clone(), Entry { state, used: self.frame });
+        let job = Wish { key, run, queued: (run != 0).then(Instant::now), speculative, cancel };
+        let at = if job.key.home() { q.pending.len() }
+            else { q.pending.iter().rposition(|w| w.key.home() && !w.speculative).unwrap_or(q.pending.len()) };
+        q.pending.insert(at, job);
+        self.wishes.1.notify_one();
+        true
     }
 
     /// Only visual work requested during this draw, never pending I/O.
@@ -166,12 +426,40 @@ impl Pictures {
     /// Cache warming and callers that supply their own opacity.
     pub fn ready(&mut self, url: &str, w: u32, h: u32, fit: Fit, now: Instant) -> Option<Picture> {
         if url.is_empty() { return None }
+        if fit == Fit::Whole {
+            return self.logo(url, w, h, now, Reveal::Immediate)
+        }
         self.ask(Key::Remote(url.to_string(), w, h, fit), now, Reveal::Immediate)
     }
 
     pub fn detail_logo(&mut self, url: &str, w: u32, h: u32, now: Instant) -> Option<Picture> {
         if url.is_empty() { return None }
-        self.ask(Key::Remote(url.to_string(), w, h, Fit::Whole), now, Reveal::Logo)
+        self.logo(url, w, h, now, Reveal::Logo)
+    }
+
+    fn logo(&mut self, url: &str, w: u32, h: u32, now: Instant, reveal: Reveal) -> Option<Picture> {
+        let mut key = Key::Remote(url.to_string(), w, h, Fit::Whole);
+        // Keep a resident detail texture stable. Otherwise borrow Home's texture
+        // directly, with one owner for eviction and one entry in the byte budget.
+        if w == 500 && matches!(h, 120 | 156)
+            && !matches!(self.all.get(&key), Some(Entry { state: State::Ready { .. }, .. })) {
+            // Reuse the lookup string on every frame.
+            if let Key::Remote(_, x, y, _) = &mut key { (*x, *y) = (880, 162) }
+            let home = self.all.get_mut(&key);
+            if let Key::Remote(_, x, y, _) = &mut key { (*x, *y) = (w, h) }
+            if let Some(Entry { state: State::Ready { tex, w: tw, h: th, .. }, used }) = home {
+                *used = self.frame;
+                let scale = (w as f64 / *tw as f64).min(h as f64 / *th as f64);
+                let fit = |v: u32| (v as f64 * scale).round().max(1.0) as f32;
+                let picture = Picture { tex: *tex, w: fit(*tw), h: fit(*th), shown: 1.0 };
+                // A previously queued detail decode must not fade over visible art.
+                if let Some(Entry { state: State::Asked { reveal, .. }, .. }) = self.all.get_mut(&key) {
+                    *reveal = Reveal::Immediate;
+                }
+                return Some(picture)
+            }
+        }
+        self.ask(key, now, reveal)
     }
 
     pub fn settings(&mut self, now: Instant) -> Option<Picture> { self.ask(Key::Settings, now, Reveal::Regular) }
@@ -190,18 +478,18 @@ impl Pictures {
                     }
                     Some(Picture { tex: *tex, w: *w as f32, h: *h as f32, shown })
                 }
-                State::Asked(reveal) => { *reveal = requested; None }
+                State::Asked { reveal, origin, optional, .. } => {
+                    *reveal = requested;
+                    *optional = false;
+                    if matches!(key, Key::Remote(_, _, _, Fit::Home)) {
+                        if let Some(id) = reused_ticket(*origin, perf::artwork_ticket()) { perf::hero_reused(id) }
+                    }
+                    None
+                }
                 State::Failed => None,
             };
         }
-        self.busy = true;
-        self.all.insert(key.clone(), Entry { state: State::Asked(requested), used: frame });
-        {
-            let mut list = self.wishes.0.lock().unwrap();
-            let run = if matches!(key, Key::Remote(_, _, _, Fit::Home)) { perf::artwork_ticket() } else { 0 };
-            list.push(Wish { key, run, queued: (run != 0).then(Instant::now) });
-        }
-        self.wishes.1.notify_one();
+        self.enqueue(key, requested, false);
         None
     }
 
@@ -216,9 +504,13 @@ impl Pictures {
     pub fn there(&self, url: &str, w: u32, h: u32, fit: Fit) -> Option<(u32, f32, f32)> {
         match self.all.get(&Key::Remote(url.to_string(), w, h, fit))?.state { State::Ready { tex, w, h, .. } => Some((tex, w as f32, h as f32)), _ => None }
     }
-    /// Whether it can never come, so words may take its place.
-    pub fn failed(&self, url: &str, w: u32, h: u32, fit: Fit) -> bool {
-        matches!(self.all.get(&Key::Remote(url.to_string(), w, h, fit)), Some(Entry { state: State::Failed, .. }))
+    /// A page drawing fallback text may skip the regular image lookup.
+    pub fn failed(&mut self, url: &str, w: u32, h: u32, fit: Fit) -> bool {
+        if let Some(Entry { state: State::Failed, used }) = self.all.get_mut(&Key::Remote(url.to_string(), w, h, fit)) {
+            *used = self.frame;
+            return true;
+        }
+        false
     }
     /// Pictures and their bytes on the graphics side.
     pub fn held(&self) -> (usize, u64) {
@@ -236,7 +528,9 @@ fn average(art: &RgbaImage) -> [f32; 3] {
     sum.map(|v| v as f32 / scale)
 }
 
-fn make(key: &Key, run: u64, ambient: &mut Option<[f32; 3]>) -> Option<RgbaImage> {
+fn make(job: &Wish, ambient: &mut Option<[f32; 3]>) -> Option<RgbaImage> {
+    if job.cancelled() { return None }
+    let (key, run) = (&job.key, job.run);
     let Key::Remote(url, w, h, fit) = key else {
         let pixels = plx_gfx::svg::rasterize(include_str!("settings.svg"), 1920, 1080)?;
         return RgbaImage::from_raw(1920, 1080, pixels);
@@ -244,12 +538,14 @@ fn make(key: &Key, run: u64, ambient: &mut Option<[f32; 3]>) -> Option<RgbaImage
     let start = (run != 0).then(Instant::now);
     let response = http::ask("GET", url, "", "");
     stage(run, perf::Phase::Fetch, start);
+    if job.cancelled() { return None }
     let got = response.filter(|a| a.status == 200)?;
     let at = Instant::now();
     let Some(raw) = decoded(&got.body) else {
         stage(run, perf::Phase::Decode, (run != 0).then_some(at));
         return None;
     };
+    if job.cancelled() { return None }
     let read = at.elapsed();
     let made = match fit {
         Fit::Cover => cover(raw, *w as f32, *h as f32, *w, *h, 0.5),
@@ -258,13 +554,14 @@ fn make(key: &Key, run: u64, ambient: &mut Option<[f32; 3]>) -> Option<RgbaImage
             let to = |v: u32| ((v as f32 * s).round() as u32).max(1);
             scaled(raw.to_rgba8(), to(raw.width()), to(raw.height()))
         }
-        Fit::Home => shaded(cover(raw, *w as f32, *h as f32, *w, *h, 0.5), 1.0, |x, y| home_shade(x + 692.0, y)),
+        Fit::Home => home_image(raw, *w, *h),
         Fit::Series => shaded(cover(raw, *w as f32, *h as f32, *w, *h, 0.35), 1.0, series_shade),
         Fit::Film => shaded(cover(raw, *w as f32 * 1.03, *h as f32 * 1.03, *w, *h, 0.5), 0.72, film_shade),
     };
     let elapsed = at.elapsed();
     if run != 0 { perf::stage(run, perf::Phase::Decode, elapsed) }
     crate::STATS.picture(read, elapsed);
+    if job.cancelled() { return None }
     if *fit == Fit::Home { *ambient = Some(average(&made)) }
     Some(made)
 }
@@ -289,13 +586,27 @@ fn scaled(raw: RgbaImage, w: u32, h: u32) -> RgbaImage {
     if raw.dimensions() == (w, h) { raw } else { imageops::resize(&raw, w, h, imageops::FilterType::Triangle) }
 }
 
+// Sample the shade in screen coordinates even when the GPU stretches
+// a small crop. Keep enough samples for the shade on thumbnail originals.
+fn home_image(raw: image::DynamicImage, w: u32, h: u32) -> RgbaImage {
+    let factor = (raw.width() as f32 / w as f32).min(raw.height() as f32 / h as f32).clamp(0.25, 1.0);
+    let tw = (w as f32 * factor).round().max(1.0) as u32;
+    let th = (h as f32 * factor).round().max(1.0) as u32;
+    let art = scaled(centre_crop(raw, w as f32, h as f32, w, h, 0.5), tw, th);
+    shaded(art, 1.0, |x, y| home_shade(692.0 + x * w as f32 / tw as f32, y * h as f32 / th as f32))
+}
+
 /// The middle `w` x `h` of the picture made to fill `full_w` x `full_h`; `down`: how far down it is taken from.
 fn cover(raw: image::DynamicImage, full_w: f32, full_h: f32, w: u32, h: u32, down: f32) -> RgbaImage {
+    scaled(centre_crop(raw, full_w, full_h, w, h, down), w, h)
+}
+
+fn centre_crop(raw: image::DynamicImage, full_w: f32, full_h: f32, w: u32, h: u32, down: f32) -> RgbaImage {
     let (rw, rh) = (raw.width() as f32, raw.height() as f32);
     let s = (full_w / rw).max(full_h / rh);
     let (cw, ch) = ((w as f32 / s).min(rw), (h as f32 / s).min(rh));
     let part = raw.crop_imm(((rw - cw) / 2.0).round() as u32, ((rh - ch) * down).round() as u32, (cw.round() as u32).max(1), (ch.round() as u32).max(1));
-    scaled(part.to_rgba8(), w, h)
+    part.into_rgba8()
 }
 
 /// The value at `at` of a line through `stops`.
@@ -347,6 +658,124 @@ fn shaded(mut art: RgbaImage, strength: f32, shade: impl Fn(f32, f32) -> (f32, f
 #[cfg(test)]
 mod tests {
     use super::*;
+    pub(super) fn logo_cache(now: Instant, w: u32, h: u32) -> Pictures {
+        let mut art = Pictures { all: HashMap::new(), return_card: None, wishes: Arc::default(), frame: 7, animating: false, busy: false };
+        let state = State::Ready { tex: 9, w, h, since: now, reveal: Reveal::Immediate, ambient: None };
+        art.all.insert(Key::Remote("logo".into(), 880, 162, Fit::Whole), Entry { state, used: 1 });
+        art
+    }
+
+    #[test]
+    fn return_card_has_last_priority_for_eviction_but_still_counts_against_the_limit() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 300, 90);
+        let opener = art.oldest_ready().unwrap();
+        let other = Key::Remote("other".into(), 176, 264, Fit::Cover);
+        let state = State::Ready { tex: 10, w: 176, h: 264, since: now, reveal: Reveal::Immediate, ambient: None };
+        art.all.insert(other.clone(), Entry { state, used: 2 });
+        assert!(art.oldest_ready() == Some(opener.clone()));
+        art.return_card = Some(9);
+        assert_eq!(art.held(), (2, (300 * 90 + 176 * 264) * 4));
+        assert!(art.oldest_ready() == Some(other.clone()));
+        art.all.get_mut(&other).unwrap().used = art.frame - 1;
+        assert!(art.oldest_ready() == Some(opener.clone()));
+        art.all.get_mut(&opener).unwrap().used = art.frame;
+        assert!(art.oldest_ready().is_none());
+    }
+
+    #[test]
+    fn launch_posters_prioritise_the_first_visible_row_and_reset_on_navigation() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 300, 90);
+        let mut row = LaunchPosters::default();
+        let rect = (88., 550., 176., 264.);
+        let size = (176, 264);
+        row.begin(true);
+        for (url, x) in [("card", 88.), ("outside", 1920.), ("empty", -176.), ("second", 304.)] {
+            let got = art.get(url, size.0, size.1, Fit::Cover, now);
+            row.observe(&art, url, size, (x, rect.1, rect.2, rect.3), got);
+        }
+        art.ready("prefetch", 176, 264, Fit::Cover, now);
+        assert_eq!(row.waiting.len(), 2);
+        row.prioritise(&art);
+        let mut queue = art.wishes.0.lock().unwrap();
+        for url in ["card", "second", "prefetch"] {
+            assert!(queue.pending.pop().unwrap().key == Key::Remote(url.to_owned(), 176, 264, Fit::Cover));
+        }
+        drop(queue);
+        assert!(!row.ready());
+        row.begin(false);
+        row.observe(&art, "card", size, rect, None);
+        assert!(row.ready());
+    }
+
+    #[test]
+    fn launch_posters_ignore_fallbacks_but_await_the_last_visible_upload() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 300, 90);
+        let mut row = LaunchPosters::default();
+        let rect = (88., 550., 176., 264.);
+        let size = (176, 264);
+        let broken = Key::Remote("broken".to_owned(), 176, 264, Fit::Cover);
+        art.all.insert(broken, Entry { state: State::Failed, used: 0 });
+        row.begin(true);
+        row.observe(&art, "", size, rect, None);
+        row.observe(&art, "broken", size, rect, None);
+        assert!(row.ready());
+        let pic = Picture { tex: 1, w: 176., h: 264., shown: 0.3 };
+        row.observe(&art, "card", size, rect, Some(pic));
+        assert!(!row.ready());
+        row.begin(true);
+        row.observe(&art, "card", size, rect, Some(Picture { shown: 1., ..pic }));
+        assert!(row.ready());
+    }
+
+    #[test]
+    fn home_logo_is_borrowed_at_integer_detail_sizes_without_a_second_texture() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 405, 162);
+        for (height, width) in [(120, 300.0), (156, 390.0)] {
+            let p = art.detail_logo("logo", 500, height, now).unwrap();
+            assert_eq!((p.tex, p.w, p.h, p.shown), (9, width, height as f32, 1.0));
+        }
+        assert_eq!(art.all.values().next().unwrap().used, art.frame);
+        assert_eq!(art.held(), (1, 405 * 162 * 4));
+        assert!(art.wishes.0.lock().unwrap().pending.is_empty());
+        assert!(!art.busy && !art.animating());
+        let mut wide = logo_cache(now, 880, 162);
+        let p = wide.ready("logo", 500, 120, Fit::Whole, now).unwrap();
+        assert_eq!((p.w, p.h, p.shown), (500.0, 92.0, 1.0));
+        assert!(wide.detail_logo("other", 500, 120, now).is_none());
+        assert!(wide.detail_logo("logo", 500, 121, now).is_none());
+        assert_eq!(wide.wishes.0.lock().unwrap().pending.len(), 2);
+    }
+
+    #[test]
+    fn late_home_hit_settles_pending_detail_and_existing_detail_wins() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 405, 162);
+        let key = Key::Remote("logo".into(), 500, 120, Fit::Whole);
+        let state = State::Asked { reveal: Reveal::Logo, origin: 0, optional: false, cancel: Arc::default() };
+        art.all.insert(key.clone(), Entry { state, used: 6 });
+        assert_eq!(art.detail_logo("logo", 500, 120, now).unwrap().tex, 9);
+        let State::Asked { reveal, .. } = art.all[&key].state else { panic!() };
+        assert!(reveal == Reveal::Immediate);
+        art.all.get_mut(&key).unwrap().state = State::Ready { tex: 4, w: 300, h: 120, since: now, reveal, ambient: None };
+        let p = art.detail_logo("logo", 500, 120, now).unwrap();
+        assert_eq!((p.tex, p.shown), (4, 1.0));
+        assert!(art.wishes.0.lock().unwrap().pending.is_empty());
+        assert!(!art.animating());
+    }
+
+    #[test]
+    fn returning_to_an_inflight_hero_reports_only_a_different_active_ticket() {
+        assert_eq!(reused_ticket(7, 7), None);
+        assert_eq!(reused_ticket(7, 0), None);
+        assert_eq!(reused_ticket(0, 0), None);
+        assert_eq!(reused_ticket(0, 9), Some(9));
+        assert_eq!(reused_ticket(7, 9), Some(9));
+    }
+
     #[test]
     fn new_art_eases_out_and_detail_logos_ease_both_ways() {
         let ms = Duration::from_millis;
@@ -375,15 +804,66 @@ mod tests {
     }
 
     #[test]
+    fn visible_failure_waits_for_a_new_visit_before_loading_the_same_url() {
+        let now = Instant::now();
+        for fit in [Fit::Home, Fit::Cover, Fit::Whole, Fit::Series, Fit::Film] {
+            let mut art = logo_cache(now, 300, 90);
+            art.get("offline", 8, 4, fit, now);
+            {
+                let mut queue = art.wishes.0.lock().unwrap();
+                let job = queue.take().unwrap();
+                queue.finish(job, None, None);
+            }
+            art.begin(now);
+            for _ in 0..15 {
+                // Some callers draw the fallback immediately, without asking for the texture.
+                assert!(art.failed("offline", 8, 4, fit));
+                art.begin(now);
+            }
+            assert!(art.wishes.0.lock().unwrap().pending.is_empty());
+            assert!(!art.busy && !art.animating());
+            // A complete frame without this picture ends the visit.
+            art.begin(now);
+            assert!(!art.failed("offline", 8, 4, fit));
+            art.get("offline", 8, 4, fit, now);
+            art.get("offline", 8, 4, fit, now);
+            assert_eq!(art.wishes.0.lock().unwrap().pending.len(), 1);
+            assert!(art.there("logo", 880, 162, Fit::Whole).is_some());
+        }
+    }
+
+    #[test]
+    fn a_failed_image_does_not_accumulate_urls_on_long_outages() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 300, 90);
+        for n in 0..200 {
+            let url = format!("unavailable-{n}");
+            art.get(&url, 12, 12, Fit::Cover, now);
+            {
+                let mut queue = art.wishes.0.lock().unwrap();
+                let job = queue.take().unwrap();
+                queue.finish(job, None, None);
+            }
+            art.begin(now);
+            assert!(art.failed(&url, 12, 12, Fit::Cover));
+            assert!(art.all.len() <= 3);
+            assert_eq!(art.wishes.0.lock().unwrap().reserved, 0);
+        }
+    }
+
+    #[test]
     fn waiting_failure_and_hidden_art_do_not_count_as_motion() {
-        let (tx, done) = channel();
-        let mut art = Pictures { all: HashMap::new(), wishes: Arc::default(), done, frame: 0, animating: false, busy: false };
+        let mut art = Pictures { all: HashMap::new(), return_card: None, wishes: Arc::default(), frame: 0, animating: false, busy: false };
         let now = Instant::now();
         for _ in 0..2 { assert!(art.detail_logo("test", 4, 2, now).is_none()) }
-        assert_eq!(art.wishes.0.lock().unwrap().len(), 1);
+        assert_eq!(art.wishes.0.lock().unwrap().pending.len(), 1);
         assert!(art.busy && !art.animating());
         let key = Key::Remote("test".into(), 4, 2, Fit::Whole);
-        assert!(tx.send((key.clone(), 0, None, None)).is_ok());
+        {
+            let mut queue = art.wishes.0.lock().unwrap();
+            let job = queue.take().unwrap();
+            queue.finish(job, None, None);
+        }
         art.begin(now);
         assert!(art.failed("test", 4, 2, Fit::Whole) && art.busy && !art.animating());
         art.begin(now);
@@ -434,4 +914,156 @@ mod tests {
         let art = shaded(RgbaImage::from_pixel(4, 4, image::Rgba([255; 4])), 1.0, |x, y| home_shade(x, y));
         assert_eq!(art.get_pixel(0, 0).0, [7, 8, 9, 255]);
     }
+}
+
+#[cfg(test)]
+mod home_work_tests {
+    use super::*;
+
+    fn home(url: &str) -> Key { Key::Remote(url.into(), 1228, 626, Fit::Home) }
+
+    #[test]
+    fn warm_reversal_reuses_the_running_neighbour_but_exit_or_a_cold_target_cancels() {
+        let now = Instant::now();
+        for next in ["", "cold"] {
+            let mut art = super::tests::logo_cache(now, 300, 90);
+            let (_, entry) = art.all.drain().next().unwrap();
+            art.all.insert(home("warm"), entry);
+            art.warm_home("next", 1228, 626);
+            let job = art.wishes.0.lock().unwrap().take().unwrap();
+            art.select_home("warm", None);
+            art.begin(now);
+            art.select_home("next", None);
+            art.get("next", 1228, 626, Fit::Home, now);
+            art.select_home("warm", None);
+            assert!(!job.cancelled() && art.optional(&home("next")));
+            assert!(art.wishes.0.lock().unwrap().pending.is_empty());
+            art.select_home(next, None);
+            assert!(job.cancelled());
+            assert!(!art.all.contains_key(&home("next")));
+            art.wishes.0.lock().unwrap().finish(job, None, None);
+            assert_eq!(art.wishes.0.lock().unwrap().reserved, 0);
+        }
+    }
+
+    #[test]
+    fn warm_reversal_never_keeps_queued_work_or_delays_a_new_neighbour() {
+        let mut art = super::tests::logo_cache(Instant::now(), 300, 90);
+        let (_, entry) = art.all.drain().next().unwrap();
+        art.all.insert(home("warm"), entry);
+        art.warm_home("next", 1228, 626);
+        art.select_home("warm", None);
+        assert!(art.wishes.0.lock().unwrap().pending.is_empty());
+        art.warm_home("next", 1228, 626);
+        let job = art.wishes.0.lock().unwrap().take().unwrap();
+        art.select_home("warm", Some("new"));
+        assert!(job.cancelled());
+        art.wishes.0.lock().unwrap().finish(job, None, None);
+        assert!(art.warm_home("new", 1228, 626));
+    }
+
+    #[test]
+    fn full_queue_keeps_visible_home_and_retries_rejected_cards() {
+        let now = Instant::now();
+        let mut art = super::tests::logo_cache(now, 300, 90);
+        for n in 0..100 { art.get(&n.to_string(), 176, 264, Fit::Cover, now); }
+        art.get("current", 1228, 626, Fit::Home, now);
+        assert!(art.all.len() <= 65);
+        assert!(art.all.contains_key(&home("current")));
+        let last = Key::Remote("99".into(), 176, 264, Fit::Cover);
+        assert!(!art.all.contains_key(&last));
+        art.begin(now);
+        art.begin(now);
+        art.get("99", 176, 264, Fit::Cover, now);
+        assert!(art.all.contains_key(&last));
+        assert!(!art.all.contains_key(&home("current")));
+    }
+
+    #[test]
+    fn focus_promotes_one_neighbour_and_exit_retires_inflight_work() {
+        let now = Instant::now();
+        let mut art = super::tests::logo_cache(now, 300, 90);
+        art.warm_home("next", 1228, 626);
+        art.warm_home("other", 1228, 626);
+        assert!(!art.all.contains_key(&home("other")));
+        let job = art.wishes.0.lock().unwrap().take().unwrap();
+        assert!(job.speculative);
+        art.select_home("next", None);
+        art.get("next", 1228, 626, Fit::Home, now);
+        assert!(!job.cancelled());
+        assert!(art.wishes.0.lock().unwrap().pending.is_empty());
+        art.leave_home();
+        assert!(job.cancelled());
+        art.get("next", 1228, 626, Fit::Home, now);
+        art.wishes.0.lock().unwrap().finish(job, None, None);
+        art.begin(now);
+        assert!(!art.failed("next", 1228, 626, Fit::Home));
+        assert!(art.all.contains_key(&home("next")));
+        assert_eq!(art.wishes.0.lock().unwrap().reserved, 0);
+    }
+
+    #[test]
+    fn backpressure_counts_active_and_completed_pixels_until_consumed() {
+        let now = Instant::now();
+        let mut art = super::tests::logo_cache(now, 300, 90);
+        for url in ["a", "b", "c", "d"] { art.get(url, 1920, 1080, Fit::Film, now); }
+        let mut q = art.wishes.0.lock().unwrap();
+        for _ in 0..3 {
+            let job = q.take().unwrap();
+            q.finish(job, None, None);
+        }
+        assert_eq!(q.reserved, 3 * 1920 * 1080 * 4);
+        assert!(q.take().is_none());
+        drop(q);
+        art.begin(now);
+        assert!(art.wishes.0.lock().unwrap().take().is_some());
+    }
+
+    #[test]
+    fn tiny_home_preserves_centre_crop_and_opaque_shade() {
+        let raw = image::DynamicImage::new_rgb8(640, 360);
+        let made = home_image(raw, 1228, 626);
+        assert_eq!(made.dimensions(), (640, 326));
+        assert_eq!(made.get_pixel(0, 0).0, [7, 8, 9, 255]);
+        assert_eq!(made.get_pixel(639, 325).0, [7, 8, 9, 255]);
+    }
+}
+
+#[test]
+fn visible_hero_bypasses_optional_upload_deadline() {
+    let now = Instant::now();
+    let mut art = tests::logo_cache(now, 300, 90);
+    art.get("poster", 176, 264, Fit::Cover, now);
+    art.warm_home("idle-only", 1228, 626);
+    assert_eq!(art.all.len(), 2);
+    art.get("main", 1228, 626, Fit::Home, now);
+    let mut q = art.wishes.0.lock().unwrap();
+    let visible = q.take().unwrap();
+    assert!(visible.key.home());
+    let card = q.take().unwrap();
+    q.finish(card, None, None);
+    q.finish(visible, None, None);
+    assert_eq!(art.upload_index(&q.done, UPLOAD_BUDGET), Some(1));
+    q.done.pop();
+    assert_eq!(art.upload_index(&q.done, UPLOAD_BUDGET), None);
+    assert_eq!(art.upload_index(&q.done, Duration::ZERO), Some(0));
+}
+
+#[test]
+fn reversing_direction_discards_completed_speculation_and_failed_warm_can_retry_visible() {
+    let now = Instant::now();
+    let mut art = tests::logo_cache(now, 300, 90);
+    for url in ["abandoned", "retry"] {
+        art.warm_home(url, 1228, 626);
+        let mut q = art.wishes.0.lock().unwrap();
+        let job = q.take().unwrap();
+        q.finish(job, None, None);
+        drop(q);
+        if url == "abandoned" { art.select_home("different", None); }
+        else { art.begin(now); }
+        assert_eq!(art.wishes.0.lock().unwrap().reserved, 0);
+        assert!(!art.failed(url, 1228, 626, Fit::Home));
+    }
+    art.get("retry", 1228, 626, Fit::Home, now);
+    assert_eq!(art.wishes.0.lock().unwrap().pending.len(), 1);
 }

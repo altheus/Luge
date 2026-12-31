@@ -177,7 +177,7 @@ impl Player {
             // Bound local decoder stalls only. A ready viewer can wait for
             // another member or the host for as long as the room needs.
             if c.state != "playing" && waiting > 30_000 { return Err("The player couldn’t prepare the room position.") }
-            if r["playback_state"] == "playing" && !self.stalled && waiting > 1200 {
+            if s["localRetry"] != true && r["playback_state"] == "playing" && !self.stalled && waiting > 1200 {
                 self.stalled = true;
                 link.send(json!({"type": "buffering", "session_id": session, "position_seconds": at, "is_paused": paused }))
             }
@@ -527,5 +527,38 @@ mod tests {
         assert!(intent(&r,&toggle,9.0,false).is_none());
         r["up_next"]=json!({});
         assert!(intent(&r,&seek,9.0,false).is_none());
+    }
+}
+
+#[cfg(test)]
+mod bookmark_stall {
+    use super::*;
+
+    #[test]
+    fn slow_local_load_does_not_buffer_the_group_or_time_out_while_playing() {
+        let (ui, play, who) = crate::runtime::play::room_fixture();
+        let owner = Owner { mix:None, ui, who, play, viewer:0, visit:0, epoch:0,
+            panel:Cell::new(0), run:Cell::new(Some(1)), base:Cell::new(1) };
+        let mut link = wire::offline();
+        let mut player = Player { session:"mine".into(), attach:1, command:Some(Command {
+            key:"play".into(), issued:0, at:1, seconds:10.0, state:"playing".into()
+        }), ..Default::default() };
+        let room = json!({"selected_file_id":8,"attached_session_id":"mine","playback_state":"playing"});
+        let mut sample = json!({"session":"mine","file":8,"at":10,"ready":false,"localRetry":true});
+        for now in [100, 98_100] {
+            player.drive(&owner, 1, &room, &sample, &mut link, now).unwrap();
+            assert!(!player.stalled);
+        }
+        sample["localRetry"] = false.into();
+        player.drive(&owner, 1, &room, &sample, &mut link, 100_000).unwrap();
+        assert!(player.stalled);
+        player.command.as_mut().unwrap().state = "paused".into();
+        let mut paused = room;
+        paused["playback_state"] = "paused".into();
+        sample["localRetry"] = true.into();
+        player.stall = None;
+        player.drive(&owner, 1, &paused, &sample, &mut link, 101_000).unwrap();
+        assert_eq!(player.drive(&owner, 1, &paused, &sample, &mut link, 131_001),
+            Err("The player couldn’t prepare the room position."));
     }
 }

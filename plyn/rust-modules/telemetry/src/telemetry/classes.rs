@@ -782,9 +782,8 @@ pub enum DemuxExitClass {
     FindStreamInfoFailed = 5,
     /// The container has no video stream (an audio-only stream included).
     NoVideoStream = 6,
-    /// The video stream has no framing the pipeline can be fed: its codec has none, or it is HEVC
-    /// whose packets carry start codes with no hvcC record (a transport or raw stream under a
-    /// `.mp4` name, #1084). A `no_framing` on an HEVC title is the second case, not a lost codec.
+    /// The video codec has no supported framing, or the HEVC access unit
+    /// is incomplete or layered and cannot be fed to the decoder safely.
     NoFraming = 7,
     /// The Load declared a different video codec than the file carries.
     LoadMismatch = 8,
@@ -812,10 +811,12 @@ pub enum DemuxExitClass {
     ReceiverLeaseRefused = 19,
     /// `KADP_AUDIO_FeedRenderer` interposer seam could not resolve `libkadaptor.so.2`.
     ReceiverSeamUnavailable = 20,
+    /// The bounded file seek could not confirm a random access point.
+    SeekUnavailable = 21,
 }
 
 impl DemuxExitClass {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::None,
         Self::HttpsReserveFailed,
         Self::HttpsOpenFailed,
@@ -837,6 +838,7 @@ impl DemuxExitClass {
         Self::ReceiverPackRefused,
         Self::ReceiverLeaseRefused,
         Self::ReceiverSeamUnavailable,
+        Self::SeekUnavailable,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -862,6 +864,7 @@ impl DemuxExitClass {
             Self::ReceiverPackRefused => "receiver_pack_refused",
             Self::ReceiverLeaseRefused => "receiver_lease_refused",
             Self::ReceiverSeamUnavailable => "receiver_seam_unavailable",
+            Self::SeekUnavailable => "seek_unavailable",
         }
     }
 
@@ -894,6 +897,7 @@ impl DemuxExitClass {
             18 => Self::ReceiverPackRefused,
             19 => Self::ReceiverLeaseRefused,
             20 => Self::ReceiverSeamUnavailable,
+            21 => Self::SeekUnavailable,
             _ => Self::Other,
         }
     }

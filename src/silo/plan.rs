@@ -1,6 +1,6 @@
 //! What we tell Silo about the player, what we ask, and what its answers mean. Original delivery is the default.
-//! Only a separate, viewer-approved play can replace that request.
-use super::{id, list, num, text};
+//! Compatible delivery can be requested for the same file after a failure.
+use super::{id, list, low, num, text};
 use serde_json::{json, Map, Value};
 
 /// The server's own bounds for what a replan lists.
@@ -68,8 +68,16 @@ fn deliveries(server: &Server, sound: &[&str]) -> Value {
 
 /// The part a start and a replan share. Dolby Vision 7 is claimed twice: servers that don't know the claim that this player
 /// manages the picture's range itself go by the conversions, which never touch the file either.
-fn request(server: &Server, app: &App, channels: f64) -> Map<String, Value> {
-    let sound: Vec<&str> = SOUND.iter().chain(if channels <= 2.0 { &STEREO[..] } else { &[] }).copied().collect();
+fn request(server: &Server, app: &App, file: &Value, requested: Option<i64>) -> Map<String, Value> {
+    let channels = channels(file, requested);
+    let mut sound: Vec<&str> = SOUND.iter().chain(if channels <= 2.0 { &STEREO[..] } else { &[] }).copied().collect();
+    // Declare a chosen extra codec only when the original can travel
+    // through the existing pipeline. Conversion replaces both lists.
+    if let Some((_,track)) = requested.and_then(|id| super::pick::audio_row(file,id))
+        .filter(|(_,track)| super::pick::candidate_codec(track) || super::pick::downmix(track)) {
+        let codec = text(&track["codec"]);
+        if !sound.iter().any(|name| name.eq_ignore_ascii_case(codec)) { sound.push(codec); }
+    }
     let range = json!({ "hdr10": true, "hdr10_plus": false, "hlg": true, "dolby_vision_profiles": [5, 7, 8] });
     let features: Vec<&str> = FEATURES.into_iter().chain(LATER.into_iter().filter(|f| server.has(f))).collect();
     let mut all = json!({
@@ -81,6 +89,20 @@ fn request(server: &Server, app: &App, channels: f64) -> Map<String, Value> {
         },
     });
     // What it learned of the connection is no reason to send less than the file.
+    // A transport claim belongs to this file only. No raw elementary
+    // stream or unverified Dolby Vision transport is advertised.
+    let container = low(&file["container"]);
+    if matches!(container.as_str(), "ts" | "mpegts" | "m2ts" | "mts")
+        && matches!(super::play::picture::codec(file).to_ascii_lowercase().as_str(), "h264" | "hevc")
+        && !num(&file["video_tracks"][0]["dv_profile"]).is_some_and(|p| p > 0.0)
+        && file["dynamic_range"] != "dolby_vision" {
+        for path in ["/client_capabilities/containers","/client_playback_context/deliveries/original_http/containers"] {
+            if let Some(items) = all.pointer_mut(path).and_then(Value::as_array_mut) {
+                items.push(container.clone().into());
+                if container != "mpegts" { items.push("mpegts".into()); }
+            }
+        }
+    }
     if server.has("buffering_quality_v1") { all["learned_limit"] = "ignore".into() }
     match all { Value::Object(all) => all, _ => Map::new() }
 }
@@ -98,7 +120,7 @@ fn channels(file: &Value, sound: Option<i64>) -> f64 {
 /// `/playback/start`. Never with a subtitle: the player draws them, and a plan that carries one could draw it into the picture.
 pub fn start(server: &Server, app: &App, profile: &str, attempt: &str, file: &Value, sound: Option<i64>, at: f64) -> Value {
     let name = id(&file["file_id"]);
-    let mut all = with(request(server, app, channels(file, sound)), json!({
+    let mut all = with(request(server, app, file, sound), json!({
         "file_id": name, "profile_id": profile, "playback_attempt_id": attempt, "subtitle_fidelity_preference": "compatible", "progress_persistence": "server", "start_position": at,
     }));
     if let Some(at) = sound { all["audio_track_id"] = track(&name, at).into(); all["audio_track_index"] = at.into() }
@@ -133,7 +155,7 @@ impl Active {
         // The same plan is wanted again, only from the main server: naming it would rule it out.
         let tried = if node.is_some() { self.tried.clone() } else { vec![key.clone()] };
         let selected = sound.map_or_else(|| self.plan["selected_tracks"]["audio"].clone(), |at| json!({ "id": track(&id(&file["file_id"]), at), "index": at }));
-        let mut all = with(request(server, app, channels(file, sound)), json!({
+        let mut all = with(request(server, app, file, sound), json!({
             "operation": if node.is_some() { "failure_recovery" } else { "track_change" }, "playback_attempt_id": self.attempt, "replan_request_id": request_id, "failed_plan_id": self.plan["plan_id"],
             "plan_attempt_id": self.step, "plan_attempt_key": key, "attempted_plan_keys": tried, "attempt_count": tried.len().clamp(1, MOST_COUNTED), "position_seconds": at,
             "selected_tracks": if selected.is_null() { json!({}) } else { json!({ "audio": selected }) }, "local_mutations": [],
@@ -150,8 +172,9 @@ impl Active {
         body["attempt_count"] = self.tried.len().clamp(1, MOST_COUNTED).into();
         (body, self.tried.clone())
     }
-    /// Unlike a delivery node failure, a withdrawal rules out the route itself.
-    pub fn withdraw(&self, server: &Server, app: &App, request_id: &str, file: &Value, sound: Option<i64>, at: f64, reason: &str) -> (Value, Vec<String>) {
+    /// Unlike a delivery node failure, a withdrawal or failed decoder rules
+    /// out this route. Keep the failed keys in the same playback attempt.
+    pub fn failed_route(&self, server: &Server, app: &App, request_id: &str, file: &Value, sound: Option<i64>, at: f64, failure: (&str, &str)) -> (Value, Vec<String>) {
         let (mut body, _) = self.replan(server, app, request_id, file, sound, at, None);
         let key = id(&self.plan["plan_attempt_key"]);
         let mut tried = self.tried.clone();
@@ -159,7 +182,7 @@ impl Active {
         tried.push(key);
         tried.drain(..tried.len().saturating_sub(MOST_TRIED));
         body["operation"] = "failure_recovery".into();
-        body["failure"] = json!({ "classification": reason, "message": "The server invalidated this plan." });
+        body["failure"] = json!({ "classification": failure.0, "message": failure.1 });
         body["attempted_plan_keys"] = json!(tried);
         body["attempt_count"] = tried.len().min(MOST_COUNTED).into();
         (body, tried)

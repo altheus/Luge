@@ -63,6 +63,9 @@ impl Editor {
             Row::value("change-account", "Change Account", "", Action::Navigate("changeAccount")),
             Row::value("change-server", "Manage Servers", "", Action::Navigate("changeServer")),
         ]));
+        if devices::allowed(&self.who, s) {
+            groups.push(devices::group());
+        }
         if s.adult && self.who.fields()["profileIsChild"] == false {
             let mut rows = vec![];
             if child::pin_set(&saved.store.borrow()) {

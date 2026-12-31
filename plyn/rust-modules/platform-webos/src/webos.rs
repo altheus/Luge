@@ -50,33 +50,6 @@ pub mod sound_watch;
 pub mod updater;
 pub mod caps;
 
-pub fn lossless(req: &plx_os::tv::lossless::Request) -> Result<String, plx_os::tv::lossless::Problem> {
-    use plx_os::tv::lossless::Problem;
-    #[cfg(all(not(test), not(feature = "hosted-entry"), target_arch = "arm", target_os = "linux"))]
-    {
-        use std::time::Duration;
-        let bus = ls2::register().map_err(|_| Problem::Unavailable)?;
-        match req.command() {
-            None if req.checks_root() => bus.call("luna://org.webosbrew.hbchannel.service/checkRoot",
-                "{}", Duration::from_secs(2)).map_err(|_| Problem::Unavailable),
-            None => bus.call("luna://com.webos.service.tv.systemproperty/getSystemInfo",
-                r#"{"keys":["modelName","firmwareVersion","sdkVersion"]}"#, Duration::from_secs(2))
-                .map_err(|_| Problem::Unsupported),
-            Some(command) => {
-                let payload = serde_json::json!({ "command": command }).to_string();
-                let timeout = if req.status_only() { Duration::from_millis(650) } else { Duration::from_secs(20) };
-                bus.call("luna://org.webosbrew.hbchannel.service/exec", &payload, timeout)
-                    .map_err(|error| match error {
-                        ls2::Fail::Timeout => Problem::Unconfirmed,
-                        ls2::Fail::Setup { .. } => Problem::Unavailable,
-                    })
-            }
-        }
-    }
-    #[cfg(any(test, feature = "hosted-entry", not(target_arch = "arm"), not(target_os = "linux")))]
-    { let _ = req; Err(Problem::Unsupported) }
-}
-
 pub fn receiver_info() -> plx_os::tv::receiver::Link {
     #[cfg(not(test))]
     if let Ok(bus) = ls2::register() {
@@ -95,6 +68,50 @@ pub fn receiver_info() -> plx_os::tv::receiver::Link {
     }
     plx_os::tv::receiver::Link::default()
 }
+/// Lazy, read-only snapshot for an open information panel. Called on a worker only.
+pub fn signal_info() -> Option<plx_os::tv::signal::Picture> {
+    #[cfg(not(test))]
+    if plx_base::flavor::SPOOL_ONLY {
+        use std::time::{Duration, Instant};
+        let until = Instant::now() + Duration::from_millis(1200);
+        return ls2::with_signal(|call| {
+            plx_os::tv::signal::sample(plx_base::paths::app_id(), |uri, body| {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining < Duration::from_millis(5) {
+                    return serde_json::Value::Null;
+                }
+                call(uri, body, remaining.min(Duration::from_millis(180)))
+                    .filter(|s| s.len() <= 65536 && Instant::now() <= until)
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+            })
+        });
+    }
+    None
+}
+
+/// Called off the UI thread, only from the open audio report. The shared
+/// diagnostics registration gate covers failures and stalled service calls.
+#[cfg(feature = "spool-only")]
+pub fn audio_report() -> Option<plx_os::tv::receiver::declarations::Report> {
+    #[cfg(not(test))]
+    {
+        use std::time::{Duration, Instant};
+        let until = Instant::now() + Duration::from_millis(1200);
+        ls2::with_signal(|call| {
+            let info = plx_os::tv::receiver::declarations::collect(plx_os::tv::device::device(), |uri,body| {
+                let left = until.saturating_duration_since(Instant::now());
+                if left < Duration::from_millis(5) { return serde_json::Value::Null }
+                call(uri,body,left.min(Duration::from_millis(180)))
+                    .filter(|s| s.len() <= 65536 && Instant::now() <= until)
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+            });
+            (Instant::now() <= until).then_some(info)
+        })
+    }
+    #[cfg(test)]
+    { None }
+}
+
 pub mod toast;
 #[cfg(not(test))]
 pub mod video_sink;
@@ -229,6 +246,7 @@ fn parse_hw(s: &str) -> Hardware {
         model: first(&["modelName", "model_name", "device_name"]),
         board: first(&["boardType", "board_type", "platform_code", "chip_name"]),
         hw_revision: first(&["hardware_revision", "hardwareRevision", "hardware_version"]),
+        ..Hardware::default()
     }
 }
 
@@ -333,15 +351,41 @@ fn soc_from_machine_name(machine_name: &str) -> String {
     }
 }
 
+// DTS Enabler #130 reports noise on the W21U family. NYX can name a
+// generic board even when its hardware ID identifies the chip. Limit
+// model-based matching to the two products in that report.
+fn lm21u(text: Option<&str>, machine: &str) -> bool {
+    fn chip(value: &str) -> bool {
+        let name = value.trim().to_ascii_uppercase();
+        let family = name.split(['.', '-']).next().unwrap_or_default();
+        matches!(family, "LM21U" | "W21U" | "HE_DTV_W21U") || family.starts_with("HE_DTV_W21U_")
+    }
+    if chip(machine) {
+        return true;
+    }
+    let Some(tv) = text.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) else {
+        return false;
+    };
+    let chip_keys = ["hardware_id", "hardwareId", "board_type", "boardType", "platform_code", "chip_name"];
+    let model_keys = ["product_id", "productId", "modelName", "model_name", "device_name"];
+    chip_keys.iter().filter_map(|k| tv[*k].as_str()).any(chip)
+        || model_keys.iter().filter_map(|k| tv[*k].as_str()).any(|model| {
+            let name = model.trim().to_ascii_uppercase();
+            matches!(name.split('.').next(), Some("OLED55B16LA" | "86QNED919PA"))
+        })
+}
+
 /// PURE: [`parse_hw`] plus what the read said, with the SoC taken from the machine name when
 /// `device_info.json` gave none. The status describes the FILE, so a set whose soc was recovered
 /// from the machine name still reads `no_keys`.
 fn hardware_from(text: Option<&str>, machine_name: &str) -> (Hardware, NyxFile) {
+    let lm21u = lm21u(text, machine_name);
     let Some(text) = text else {
-        let hw = Hardware { board: soc_from_machine_name(machine_name), ..Hardware::default() };
+        let hw = Hardware { board: soc_from_machine_name(machine_name), lm21u, ..Hardware::default() };
         return (hw, NyxFile::Unreadable);
     };
     let mut hw = parse_hw(text);
+    hw.lm21u = lm21u;
     let answered = !hw.model.is_empty() || !hw.board.is_empty() || !hw.hw_revision.is_empty();
     if hw.board.is_empty() {
         hw.board = soc_from_machine_name(machine_name);
@@ -1037,7 +1081,6 @@ pub mod ls2 {
             match self { Self::Setup {stage, code, ..} => (*stage, *code) }
         }
 
-        #[cfg(feature = "uri-transport")]
         fn release_confirmed(&self) -> bool {
             !matches!(self, Self::Setup { stage: "attach-unregister" | "register-unregister", .. })
         }
@@ -1174,6 +1217,10 @@ pub mod ls2 {
         /// `Err` never means "the method said no" — a refusal comes back as the platform's own JSON
         /// in the `Ok`, for the caller to grade.
         pub fn call(&self, uri: &str, payload: &str, budget: Duration) -> Result<String, Fail> {
+            self.call_tracked(uri, payload, budget, &mut false)
+        }
+
+        fn call_tracked(&self, uri: &str, payload: &str, budget: Duration, retained: &mut bool) -> Result<String, Fail> {
             let _block = plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("LS2 round trip") });
             let setup = |stage| Fail::Setup {
                 stage,
@@ -1218,17 +1265,16 @@ pub mod ls2 {
                 std::thread::sleep(Duration::from_millis(2));
             }
             let mut owned = true;
-            if unsafe { (*slot).is_none() } && token != 0 {
+            if unsafe { (*slot).is_none() } {
                 reset(&mut error);
                 // A successful cancel removes the callback; a REFUSED one leaves it registered,
                 // and then the slot has to stay valid for as long as this handle might dispatch
                 // into it — which is the registration's lifetime, so it is leaked (Codex review,
                 // 2026-09-04: dropping it regardless was a use-after-free on a retained handle).
-                if !unsafe { LSCallCancel(self.handle, token, &mut error) } {
-                    plx_base::eventlog::log(&format!(
-                        "ls2: cancel refused after a timeout — leaking the reply slot ({})",
-                        error_text(&error)
-                    ));
+                if token == 0 || !unsafe { LSCallCancel(self.handle, token, &mut error) } {
+                    // Neither a missing token nor a refused cancel proves the callback is gone.
+                    *retained = true;
+                    plx_base::eventlog::log("ls2: timeout cleanup unconfirmed, retaining the reply slot");
                     owned = false;
                 }
             }
@@ -1239,6 +1285,38 @@ pub mod ls2 {
             let reply = unsafe { Box::from_raw(slot) };
             reply.ok_or(Fail::Timeout)
         }
+    }
+
+    /// A failed teardown must not leave one more handle or callback behind on
+    /// every refresh. Keep this gate closed until the hub confirms cleanup,
+    /// even if the viewer dismisses the panel or moves to a different film.
+    /// It applies only to optional signal reads. Playback has its own clients.
+    pub(super) fn with_signal<T>(
+        read: impl FnOnce(&mut dyn FnMut(&str, &str, Duration) -> Option<String>) -> Option<T>,
+    ) -> Option<T> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static AVAILABLE: AtomicBool = AtomicBool::new(true);
+        if !AVAILABLE.swap(false, Ordering::AcqRel) { return None }
+        let mut bus = match register() {
+            Ok(bus) => bus,
+            Err(error) => {
+                AVAILABLE.store(error.release_confirmed(), Ordering::Release);
+                return None;
+            }
+        };
+        let mut retained = false;
+        let reply = read(&mut |uri, body, wait| {
+            if retained { return None }
+            bus.call_tracked(uri, body, wait, &mut retained).ok()
+        });
+        if !bus.unregister() {
+            // The context still belongs to the hub. Do not retry during Drop.
+            std::mem::forget(bus);
+            return None;
+        }
+        if retained { return None }
+        AVAILABLE.store(true, Ordering::Release);
+        reply
     }
 
     /// Register, call, wait up to [`BUDGET`], unregister — the main-thread shape.
@@ -1402,6 +1480,38 @@ mod tests {
         ] {
             assert_eq!(field(bad, "webos_release"), None, "input {bad:?}");
         }
+    }
+
+    #[test]
+    fn lm21u_is_identified_without_exposing_the_hardware_id() {
+        let w21u = r#"{"board_type":"other","hardware_id":"HE_DTV_W21U_AFADATAA"}"#;
+        let hw = hardware_from(Some(w21u), "").0;
+        assert!(hw.lm21u);
+        assert_eq!(hw.set_line(), "other");
+        for data in [
+            r#"{"boardType":"LM21U"}"#,
+            r#"{"hardwareId":"HE_DTV_W21U_OTHER"}"#,
+            r#"{"product_id":"OLED55B16LA"}"#,
+            r#"{"modelName":"86QNED919PA"}"#,
+            r#"{"model_name":"oled55b16la.aeu"}"#,
+            r#"{"boardType":"other","chip_name":"lm21u"}"#,
+        ] {
+            assert!(hardware_from(Some(data), "").0.lm21u, "{data}");
+        }
+        assert!(hardware_from(None, "lm21u.grampians").0.lm21u);
+        assert!(hardware_from(Some(r#"{"boardType":"other"}"#), "LM21U-rev2").0.lm21u);
+        for data in [
+            r#"{"modelName":"OLED65C14LB","hardware_id":"HE_DTV_W21O_AFADATAA"}"#,
+            r#"{"hardware_id":"HE_DTV_W21UX_AFADATAA"}"#,
+            r#"{"product_id":"86QNED91TUA"}"#,
+            r#"{"modelName":"OLED55B16LAX"}"#,
+            r#"{"hardware_id":null,"modelName":42}"#,
+            r#"{"comment":"HE_DTV_W21U_AFADATAA"}"#,
+            "{}",
+        ] {
+            assert!(!hardware_from(Some(data), "o20n").0.lm21u, "{data}");
+        }
+        assert!(!hardware_from(None, "lm21ultra").0.lm21u);
     }
 
     /// Both spellings of the hardware keys resolve, because we have one television to check

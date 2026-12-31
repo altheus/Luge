@@ -54,7 +54,7 @@ impl Measurement {
         let displaced = moves.saturating_sub(u32::from(input.is_some()));
         let interrupted = input.is_none() && (displaced > 0 || (self.last.is_some() && self.last != drawn));
         self.last = drawn;
-        Frame { input, active, interrupted, displaced }
+        Frame { input, active, focus: false, picker: false, interrupted, displaced }
     }
 }
 
@@ -139,6 +139,8 @@ pub(in crate::app) fn direction(app: &mut App, received: Option<Instant>, ms: u3
 pub(in crate::app) struct Frame {
     input: Option<Instant>,
     active: bool,
+    focus: bool,
+    picker: bool,
     interrupted: bool,
     displaced: u32,
 }
@@ -159,12 +161,17 @@ pub(in crate::app) fn after_draw(app: &mut App, player_route: bool, now: u32) ->
         return None;
     }
     let mut drawn = None;
-    let mut active = false;
+    let (mut active, mut focus_active, mut in_picker) = (false, false, false);
     if player_route && playing(spool) && !app.pages.surface_up() {
         if let Some(player) = crate::app::bridge::player(&app.pages) {
-            if player.hud_up(&app.player.session, now) {
-                drawn = Some(focus(player));
-                active = player.row.visual_motion_active(now);
+            match player.painted_controls(now) {
+                Some(true) => {
+                    drawn = Some(focus(player));
+                    focus_active = player.shelf_focus_active(now) || player.row.focus_motion_active(now);
+                    active = focus_active || player.row.visual_motion_active(now);
+                }
+                Some(false) => active = true, // backing only, no input owner
+                None => {}
             }
         }
     }
@@ -179,12 +186,17 @@ pub(in crate::app) fn after_draw(app: &mut App, player_route: bool, now: u32) ->
                     .filter(|p| p.picker_visible())
                 {
                     drawn = page.picker_cursor().map(|(entry, cursor)| Focus::Picker(entry, cursor));
-                    active = surface.motion.picker_motion_active() || page.picker_focus_active();
+                    in_picker = true;
+                    focus_active = page.picker_focus_active();
+                    active = surface.motion.picker_motion_active() || focus_active;
                 }
             }
         }
     }
-    Some(spool.measurement.measured(drawn, active))
+    let mut frame = spool.measurement.measured(drawn, active);
+    frame.focus = focus_active;
+    frame.picker = in_picker;
+    Some(frame)
 }
 
 pub(in crate::app) fn submitted(app: &mut App, frame: Frame, now: Instant) {
@@ -200,7 +212,7 @@ fn deliver(pages: &mut dyn Pages, frame: Frame, now: Instant) {
         pages.player_direction(at);
     }
     // SDL's void swap and the requested vsync setting provide no measured display period.
-    pages.submitted(now, None, frame.active);
+    pages.submitted_motion(now, None, frame.active, frame.focus, frame.picker);
 }
 
 #[cfg(test)]
@@ -378,6 +390,7 @@ mod tests {
 
     #[derive(Default)]
     struct Probe {
+        interrupted: u32,
         direction: Option<Instant>,
         sample: Option<(Option<Instant>, Instant, Option<Duration>, bool)>,
     }
@@ -392,8 +405,25 @@ mod tests {
         fn still(&self) -> Option<plx_media::spool::Still> { None }
         fn settled(&self) -> bool { true }
         fn player_direction(&mut self, at: Instant) { self.direction = Some(at); }
+        fn player_interrupted(&mut self) { self.interrupted += 1; }
         fn submitted(&mut self, now: Instant, interval: Option<Duration>, active: bool) {
             self.sample = Some((self.direction.take(), now, interval, active));
+        }
+    }
+
+    #[test]
+    fn departing_backing_interrupts_focus_once_and_keeps_visual_intervals() {
+        let mut host = Probe::default();
+        let mut m = Measurement { last: Some(Focus::Hud(GroupId(1), 0, 0)), ..Measurement::default() };
+        let at = Instant::now();
+        for (i, active) in [true, true, false].into_iter().enumerate() {
+            let frame = m.measured(None, active);
+            assert!(frame.input.is_none() && !frame.focus && !frame.picker);
+            assert_eq!(frame.interrupted, i == 0);
+            let swap = at + Duration::from_millis(17 * i as u64);
+            deliver(&mut host, frame, swap);
+            assert_eq!(host.sample, Some((None, swap, None, active)));
+            assert_eq!(host.interrupted, 1);
         }
     }
 
@@ -403,9 +433,9 @@ mod tests {
         assert!(!host.measuring());
         let at = Instant::now();
         let swap = at + Duration::from_millis(23);
-        deliver(&mut host, Frame { input: Some(at), active: true, interrupted: false, displaced: 0 }, swap);
+        deliver(&mut host, Frame { input: Some(at), active: true, focus: false, picker: true, interrupted: false, displaced: 0 }, swap);
         assert_eq!(host.sample, Some((Some(at), swap, None, true)));
-        deliver(&mut host, Frame { input: None, active: false, interrupted: false, displaced: 0 }, swap);
+        deliver(&mut host, Frame { input: None, active: false, focus: false, picker: false, interrupted: false, displaced: 0 }, swap);
         assert_eq!(host.sample, Some((None, swap, None, false)));
     }
 }

@@ -1187,16 +1187,23 @@ enum Link {
     /// The bundled `appfont-hebrew.ttf` / `appfont-hebrew-bold.ttf` (Noto Sans Hebrew), shaped
     /// the same way as [`Link::Arabic`].
     Hebrew = 5,
+    // These LTR scripts have contextual forms and combining marks too.
+    // Reuse the two OFL faces already shipped alongside the subtitle engine.
+    Thai = 6,
+    Devanagari = 7,
 }
 /// After `Emoji` on purpose: Noto Kufi maps U+200D, and ahead of the emoji face it would claim the
 /// zero-width joiner inside every emoji sequence, splitting 👨‍👩‍👧 into runs and loading the
 /// shaping library for a string with no Arabic in it.
-const CHAIN: [Link; 6] = [Link::Base, Link::Cjk, Link::Emoji, Link::Arabic, Link::Hebrew, Link::Sys];
+const CHAIN: [Link; 8] = [
+    Link::Base, Link::Cjk, Link::Emoji, Link::Arabic, Link::Hebrew,
+    Link::Thai, Link::Devanagari, Link::Sys,
+];
 
 impl Link {
     /// Shaped by [`crate::rtl`] rather than drawn by SDL2_ttf.
     fn shaped(self) -> bool {
-        matches!(self, Link::Arabic | Link::Hebrew)
+        matches!(self, Link::Arabic | Link::Hebrew | Link::Thai | Link::Devanagari)
     }
 }
 
@@ -1225,6 +1232,10 @@ static FACES_ARABIC_B: [AtomicPtr<c_void>; FONT_SLOTS] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS];
 static FACES_HEBREW: [AtomicPtr<c_void>; FONT_SLOTS] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS];
+static FACES_THAI: [AtomicPtr<c_void>; FONT_SLOTS] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS];
+static FACES_DEVANAGARI: [AtomicPtr<c_void>; FONT_SLOTS] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS];
 static FACES_HEBREW_B: [AtomicPtr<c_void>; FONT_SLOTS] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; FONT_SLOTS];
 /// Per-link coverage, read from the file's cmap on FIRST NEED and never again. A slot holding
@@ -1234,8 +1245,8 @@ static FACES_HEBREW_B: [AtomicPtr<c_void>; FONT_SLOTS] =
 /// load serves every thread (a per-thread table would read the 44k-codepoint cmap once per thread
 /// for nothing), and `get_or_init` runs the load exactly once even when two threads ask for the
 /// same link first.
-static COV: [std::sync::OnceLock<Option<plx_base::fontcov::Coverage>>; 6] =
-    [const { std::sync::OnceLock::new() }; 6];
+static COV: [std::sync::OnceLock<Option<plx_base::fontcov::Coverage>>; CHAIN.len()] =
+    [const { std::sync::OnceLock::new() }; CHAIN.len()];
 
 /// The ONE place a link's file is named — both the coverage read and the `TTF_OpenFont` go
 /// through it, so the two can never disagree about which file a link is.
@@ -1247,6 +1258,8 @@ fn link_file(link: Link) -> std::path::PathBuf {
         Link::Emoji => plx_base::paths::in_app_dir(EMOJI_FONT),
         Link::Arabic => plx_base::paths::in_app_dir(ARABIC_FONT),
         Link::Hebrew => plx_base::paths::in_app_dir(HEBREW_FONT),
+        Link::Thai => plx_base::paths::in_app_dir("fonts/subs/NotoSansThai-Bold.ttf"),
+        Link::Devanagari => plx_base::paths::in_app_dir("fonts/subs/NotoSansDevanagari-Bold.ttf"),
         Link::Sys => plx_base::paths::system_cjk_font().to_path_buf(),
     }
 }
@@ -1326,6 +1339,8 @@ fn open_cached_font<T>(slot: &AtomicPtr<T>, open: impl FnOnce() -> *mut T) -> *m
 unsafe fn shaped_face(link: Link, sz: c_int, bold: c_int) -> Option<std::mem::ManuallyDrop<crate::rtl::Face>> {
     let sz = fit::px(sz).clamp(8, FONT_SLOTS as c_int - 1) as usize;
     let slot = match (link, bold != 0) {
+        (Link::Thai, _) => &FACES_THAI[sz],
+        (Link::Devanagari, _) => &FACES_DEVANAGARI[sz],
         (Link::Hebrew, false) => &FACES_HEBREW[sz],
         (Link::Hebrew, true) => &FACES_HEBREW_B[sz],
         (_, false) => &FACES_ARABIC[sz],
@@ -1775,7 +1790,7 @@ fn layout(s: &str, sz: c_int) -> Option<Layout> {
 /// which would print right-to-left text backwards and Arabic unjoined, so a string with any
 /// right-to-left character is drawn untracked; widths, draws and prewarms all ask this.
 fn effective_tracking(s: &str, letter_spacing: f32) -> f32 {
-    if letter_spacing != 0.0 && s.chars().any(|c| crate::rtl::may_be_rtl(c as u32)) {
+    if letter_spacing != 0.0 && s.chars().any(|c| crate::rtl::needs_shaping(c as u32)) {
         0.0
     } else {
         letter_spacing
@@ -2276,6 +2291,34 @@ unsafe fn glyph_band(s: &CStr, sz: c_int, bold: c_int) -> (c_int, c_int, c_int) 
     (h, ink_t, ink_b)
 }
 
+// Inter UI coverage only. Keep the original bounds, advances and kerning.
+// Evaluate B once at compile time. Keep even the faintest nonzero sample.
+const UI_EDGE: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 1;
+    while i < 256 {
+        let x = i as f64 / 255.0;
+        let y = x + 0.68 * x * (1.0 - x) * (2.0 * x - 0.8);
+        let value = (255.0 * y + 0.5) as u8;
+        // Preserve the half-coverage contour, including the gap in bold “vi”.
+        table[i] = if value == 0 {
+            1
+        } else if i < 128 && value >= 128 {
+            127
+        } else {
+            value
+        };
+        i += 1;
+    }
+    table
+};
+
+fn strengthen_ui_edges(row: &mut [u8]) {
+    for pixel in row.chunks_exact_mut(4) {
+        pixel[3] = UI_EDGE[pixel[3] as usize];
+    }
+}
+
 /// [`text_tex`]'s miss: render, upload and store one string.
 unsafe fn text_tex_miss(
     s_bytes: &[u8],
@@ -2321,6 +2364,14 @@ unsafe fn text_tex_miss(
     // The copy runs only when the stride is actually padded, so the device path is unchanged.
     let stride = (*surf).pitch as isize;
     let tight = sw as isize * 4;
+    // Process only new, uncomposed Inter UI textures. The same surface is
+    // consumed by either upload path below. Never touch SDL row padding.
+    if fit::is(sz) && (12..=40).contains(&fit::px(sz)) && tight > 0 && stride >= tight {
+        for y in 0..sh as isize {
+            let start = (pixels as *mut u8).offset(y * stride);
+            strengthen_ui_edges(std::slice::from_raw_parts_mut(start, tight as usize));
+        }
+    }
     let tex = if stride == tight {
         crate::gfx::upload_rgba(0, sw, sh, pixels as *const u8)
     } else {
@@ -3954,7 +4005,7 @@ mod tests {
     /// The real shipped cmaps, parsed once for the whole test binary (see `fontcov::shipped`).
     /// `Link::Sys` is `None` on purpose: the television's DroidSansFallback does not exist on a
     /// build host, so this is also the "the chain is SHORT" configuration under test.
-    fn chain() -> [Option<&'static fontcov::Coverage>; 6] {
+    fn chain() -> [Option<&'static fontcov::Coverage>; CHAIN.len()] {
         [
             fontcov::shipped("inter-regular.otf").as_ref().ok(),
             fontcov::shipped("appfont-cjk.ttf").as_ref().ok(),
@@ -3962,6 +4013,8 @@ mod tests {
             fontcov::shipped("appfont-emoji.ttf").as_ref().ok(),
             fontcov::shipped("appfont-arabic.ttf").as_ref().ok(),
             fontcov::shipped("appfont-hebrew.ttf").as_ref().ok(),
+            fontcov::shipped("fonts/subs/NotoSansThai-Bold.ttf").as_ref().ok(),
+            fontcov::shipped("fonts/subs/NotoSansDevanagari-Bold.ttf").as_ref().ok(),
         ]
     }
 
@@ -4188,6 +4241,8 @@ mod rtl_layout_tests {
             Link::Emoji => "appfont-emoji.ttf",
             Link::Arabic => "appfont-arabic.ttf",
             Link::Hebrew => "appfont-hebrew.ttf",
+            Link::Thai => "fonts/subs/NotoSansThai-Bold.ttf",
+            Link::Devanagari => "fonts/subs/NotoSansDevanagari-Bold.ttf",
             Link::Sys => return false, // absent on a build host, as in `tests::chain`
         };
         fontcov::shipped(name).as_ref().is_ok_and(|c| c.contains(cp))
@@ -4273,6 +4328,34 @@ mod rtl_layout_tests {
             let want = if is_bidi_control(c as u32) { seen[i] <= 1 } else { seen[i] == 1 };
             assert!(want, "{c:?} at byte {i} of {s:?} is in {} spans", seen[i]);
         }
+    }
+
+
+    #[test]
+    fn translated_indic_and_thai_clusters_use_one_shaped_left_to_right_run() {
+        for s in ["खोजें", "प्रोफ़ाइल", "लाइब्रेरी", "เข้าสู่ระบบ", "การตั้งค่า"] {
+            let count = s.chars().count();
+            let b = Bidi {
+                levels: vec![0; count],
+                visual: (0..count).collect(),
+                mirrored: s.chars().collect(),
+            };
+            let runs = spans(s, &b);
+            assert_eq!(runs.len(), 1, "{s} {runs:?}");
+            assert!(runs[0].0.shaped(), "{s} {runs:?}");
+            assert!(!runs[0].2);
+            assert_eq!(drawn(s, &b), vec![s.to_string()]);
+            assert_covers_once(s, &b);
+        }
+    }
+
+    #[test]
+    fn translated_indic_and_thai_marks_keep_their_spacing_and_direction() {
+        for s in ["पसंदीदा", "लाइब्रेरी", "ตัวเลือก", "Hindi हिन्दी 25", "ไทย (2026)"] {
+            assert_eq!(effective_tracking(s, 2.0), 0.0, "{s}");
+            assert!(!is_rtl_paragraph(s));
+        }
+        assert_eq!(effective_tracking("日本語 Luge", 2.0), 2.0);
     }
 
     #[test]

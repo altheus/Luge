@@ -409,6 +409,41 @@ fn downloaded_choice() -> Value {
 }
 
 #[test]
+fn original_before_picture_keeps_committed_caption_or_off_on_node_retry() {
+    for off in [false, true] {
+        let mut t = Trial::new();
+        let choices = if off { json!({"subtitleOff":true}) } else {
+            json!({"storedSubtitle":downloaded_choice(),"subtitleIndex":1})
+        };
+        t.open(1, json!({"choices":choices}));
+        t.server();
+        t.watch(1);
+        let ask = t.asked("/start");
+        let answer = |url: &str, first, second| {
+            let mut reply = plan("s1", 8, url);
+            reply["playback_plan"]["subtitle"] = json!({"inventory":[
+                pinned_download(0, first), pinned_download(1, second)
+            ]});
+            reply
+        };
+        t.answer(&ask, 200, answer("https://node.test/f", 41, 40));
+        start(&mut t, 0);
+        let old = t.order().id.clone();
+        assert_eq!(t.order().selected_subtitle.as_deref(), (!off).then_some("s1"));
+        // No picture or Tracks echo. The main server swaps the download rows.
+        t.fails(Failure::Media);
+        let retry = t.asked("/replan");
+        assert_eq!(retry["body"]["quality_preference"], "original");
+        t.answer(&retry, 200, answer("/main", 40, 41));
+        t.tell(json!({"do":"dress","n":1,"dress":{"title":{"main":"A"},"subtitle":1}}));
+        assert_eq!(t.orders(), 2);
+        assert_ne!(t.order().id, old);
+        assert_eq!(t.order().selected_subtitle.as_deref(), (!off).then_some("s0"));
+        assert!(t.quiet("/start") && t.quiet("/replan"));
+    }
+}
+
+#[test]
 fn stored_pick_follows_identity_on_reorder_and_stays_off_after_loss() {
     let mut t = prepared(json!({"storedSubtitle":downloaded_choice(),"subtitleIndex":0}), 8,
         json!([pinned_download(0,41),pinned_download(1,40)]));

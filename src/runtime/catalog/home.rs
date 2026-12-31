@@ -15,6 +15,7 @@ struct Snapshot {
     owner: String,
     rows: Vec<Value>,
     read_ms: Option<i64>,
+    partial: bool,
     pending_marks: Vec<PendingMark>,
     marked_during: Option<u64>,
 }
@@ -41,6 +42,11 @@ impl HomeCache {
     }
 
     pub(crate) fn recent(&self, who: &Value, now_ms: i64) -> Option<&[Value]> {
+        if self.0.as_ref()?.partial { return None }
+        self.recoverable(who, now_ms)
+    }
+
+    pub(crate) fn recoverable(&self, who: &Value, now_ms: i64) -> Option<&[Value]> {
         let read = self.0.as_ref()?.read_ms?;
         if now_ms.saturating_sub(read) >= 600_000 { return None }
         self.cached(who)
@@ -143,10 +149,20 @@ impl HomeCache {
     pub(crate) fn store(
         &mut self, store: &Store, who: &Value, incoming: Vec<Value>, now_ms: i64,
     ) -> Vec<Value> {
+        self.store_refresh(store, who, incoming, now_ms, false)
+    }
+
+    pub(crate) fn store_refresh(
+        &mut self, store: &Store, who: &Value, incoming: Vec<Value>, now_ms: i64, partial: bool,
+    ) -> Vec<Value> {
         if temporary(who) { return incoming }
         let rows = layout::arrange_home_rails(&incoming, &layout::read_local(store, who), false);
+        // A retry never extends the lifetime of progress used for playback.
+        let read_ms = if !partial { Some(now_ms) } else if self.owns(who) {
+            self.0.as_ref().and_then(|s| s.read_ms)
+        } else { None };
         self.0 = Some(Snapshot {
-            owner: home_rails_key(who), rows: rows.clone(), read_ms: Some(now_ms),
+            owner: home_rails_key(who), rows: rows.clone(), read_ms, partial,
             pending_marks: Vec::new(), marked_during: None,
         });
         rows
@@ -243,6 +259,17 @@ impl Dismissals {
             cache.update(who, |rows| without_removed(rows, &[&entry.item]));
         } else {
             self.history.remove(&key);
+        }
+    }
+
+    pub(crate) fn can_undo(&self, who: &Value, action: &Value) -> bool {
+        let key = (home_rails_key(who), text(&action["id"]).to_owned());
+        self.history.get(&key).is_some_and(|entry| entry.at.is_some() && action["ticket"] == entry.ticket)
+    }
+
+    pub(crate) fn undo(&mut self, who: &Value, action: &Value) {
+        if self.can_undo(who, action) {
+            self.history.remove(&(home_rails_key(who), text(&action["id"]).to_owned()));
         }
     }
 

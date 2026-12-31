@@ -40,7 +40,7 @@ impl Driver {
         let owners = Rc::new_cyclic(|weak| {
             let entry = Entry::new(ui.clone());
             let browse = Browse::new(ui.clone());
-            let details = Details::new(ui.clone());
+            let details = Details::with_browse(ui.clone(),browse.clone());
             let links = Rc::new(Links {
                 owners: weak.clone(), ui: ui.clone(), native,
                 entry: entry.clone(), browse: browse.clone(), details: details.clone(),
@@ -104,7 +104,11 @@ impl Driver {
         }
     }
 
-    pub fn background(&self) { self.ui.cancel_room(); }
+    pub fn background(&self) {
+        self.ui.cancel_room();
+        #[cfg(feature = "player")]
+        self.owners.settings.cancel_homebrew();
+    }
 
     pub fn wire(&self, message: &Value) { self.owners.phone.wire(message); }
 
@@ -147,7 +151,9 @@ impl Driver {
             Effect::Play(who, item, start, choices) => c.play.start(who, item, start, choices),
             Effect::PlayReady(who, item, start, choices, watch) => c.play.start_ready(who, item, start, choices, watch),
             Effect::ShuffleReady(who, pick, watch, count) => c.play.start_shuffle(who, pick, watch, count),
+            Effect::Language(choice) => { let _ = self.out.send(Message::Language(choice)); }
             Effect::Forget => {
+                let _ = self.out.send(Message::Language(None));
                 self.ui.cancel_room();
                 c.entry.forget();
                 c.phone.forget();

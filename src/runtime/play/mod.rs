@@ -10,8 +10,6 @@ mod phone;
 mod title;
 mod upper;
 mod captions;
-#[cfg(feature = "player")]
-mod lossless;
 #[cfg(test)]
 mod tests;
 
@@ -43,8 +41,6 @@ fn list(v: &Value) -> &[Value] { v.as_array().map(Vec::as_slice).unwrap_or_defau
 type Reading = Shared<Option<Rc<Value>>>;
 
 struct Run {
-    #[cfg(feature = "player")]
-    driver_check: RefCell<Option<plx_os::tv::lossless::Viewing>>,
     shuffle: Option<super::details::shuffle::Shuffle>,
     room: Option<u64>,
     press: RefCell<std::collections::VecDeque<Value>>,
@@ -73,15 +69,20 @@ impl Run {
 
 #[derive(Default)]
 struct Launch {
+    bound_retry: bool,
+    copy_from: Option<u64>,
+    recovery_used: bool,
+    stereo_only: bool,
+    retry_paused: bool,
+    retry_bookmark: Option<f64>,
     shuffle: Option<super::details::shuffle::Shuffle>,
     room: Option<u64>,
     convert: bool,
-    local_audio: Option<(String, Value)>,
+    conversion_mix: Option<Value>,
+    retry_caption: Option<u64>,
+    local_audio: Option<(String, Value, Option<u64>)>,
     local_p81: Option<(String, Value)>,
     watch: Option<Value>,
-    // A local lossless setup offer can need the exact mix before opening.
-    // Consume that same answer once when handing Watch to the player.
-    resolved_audio: Option<client::Result<Option<i64>>>,
     remote: Option<Value>,
     played: u64,
     goes_on: bool,
@@ -141,8 +142,6 @@ impl Play {
     // Title pages already resolved the Watch used for the numeric position.
     // Re-reading it here could attach that position to a different copy.
     pub(crate) fn start_ready(self: &Rc<Self>, who: Session, item: Value, start: Value, choices: Value, watch: Value) {
-        #[cfg(feature = "player")]
-        if self.offer_audio(&who, &item, &start, &choices, &watch) { return }
         self.open(who, item, start, choices, Launch { watch: Some(watch), ..Launch::default() });
     }
 
@@ -154,7 +153,7 @@ impl Play {
         let Ok(cards) = self.ui.cards(&who) else { return };
         let Ok(heads) = self.host.account_headers(&who) else { return };
         // Direct starts, Next and remote launches can bypass the title page.
-        if self.ui.watches().audio_blocked(&self.ui, &who, &item) { return }
+        if !launch.bound_retry && self.ui.watches().audio_blocked(&self.ui, &who, &item) { return }
         let display = cards.borrow().for_display(&item);
         let Some(mut title) = self.title(&who, &item, &Value::Null) else { return };
         title["backdrop"] = match order_picture(&display, &Value::Null) {
@@ -192,8 +191,6 @@ impl Play {
         self.count.set(n);
         let info = phone::Info::new(&who, &item, self.ui.now());
         let run = Rc::new(Run {
-            #[cfg(feature = "player")]
-            driver_check: RefCell::default(),
             room: launch.room, press: RefCell::default(),
             n, cap: self.ui.resolution_for(&who), who, item, choices, viewer: self.ui.viewer(),
             shuffle: launch.shuffle, captions: RefCell::default(),
@@ -207,19 +204,14 @@ impl Play {
         self.cancel_pending();
         self.runs.borrow_mut().insert(n, run.clone());
         self.active.set(Some(n));
-        // Only a local Details start can use an approved, read-only
-        // driver check. Never transfer one across runs or to a phone.
-        #[cfg(feature = "player")]
-        if launch.watch.is_some() && launch.remote.is_none() && launch.room.is_none()
-            && run.shuffle.is_none() && !launch.convert && launch.local_audio.is_none() && launch.local_p81.is_none() {
-            run.driver_check.replace(self.ui.lossless().local_viewing(&self.ui,&run.who));
-        }
         let fields = run.who.fields();
         let explicit = start.is_object();
         let reduced = local::motion_reduced(&self.ui.saved().store.borrow());
-        let video = self.ui.video_settings(&run.who);
+        let mut video = super::picture::selection(self.ui.video_settings(&run.who));
+        if local::profile7_always(&self.ui.saved().store.borrow()) { video["always7"] = true.into(); }
         let mut message = json!({
-            "video":{"hdr":video.hdr,"dolbyVision":video.dolby_vision},
+            "video":video,
+            "directOnly":local::local_direct_play(&self.ui.saved().store.borrow()) == "only",
             "do":"open", "n":n, "item":run.id(), "kind":run.item["Type"], "user":fields["userId"],
             "temporary":run.who.temporary(), "server":run.who.server(), "heads":heads,
             "app":{"version":include_str!("../../../brand/version").trim(), "agent":crate::APP.trim()},
@@ -231,22 +223,39 @@ impl Play {
         message["upperPrefs"] = self.upper_seed(&run);
         if run.shuffle.is_some() { message["shuffle"] = true.into(); }
         if let Some(rev) = launch.room { message["room"] = rev.into(); }
-        if let Some((file, mix)) = launch.local_audio {
+        if let Some((file, mix, caption)) = launch.local_audio {
             message["localAudio"] = file.into();
             message["audioMix"] = mix;
+            if let Some(n) = launch.copy_from { message["copyFrom"] = n.into(); }
+            if launch.stereo_only { message["stereoOnly"] = true.into(); }
+            if let Some(from) = caption { message["captionFrom"] = from.into(); }
         }
+        if launch.recovery_used { message["recoveryUsed"] = true.into(); }
+        if let Some(at) = launch.retry_bookmark { message["retryBookmark"] = at.into(); }
+        if launch.retry_paused { message["retryPaused"] = true.into(); }
         if let Some((file, mix)) = launch.local_p81 {
             message["localP81"] = file.into();
             message["p81Mix"] = mix;
         }
-        if launch.convert { message["convert"] = true.into(); }
+        if let Some(from) = launch.retry_caption { message["captionFrom"] = from.into(); }
+        if launch.convert {
+            message["convert"] = true.into();
+            if let Some(mix) = launch.conversion_mix { message["conversionMix"] = mix; }
+        }
         if !start.is_null() { message["start"] = if explicit { start["seek"].clone() } else { start }; }
-        let local_audio = (launch.remote.is_none() || run.room.is_some()) && !launch.convert;
+        let local_audio = !launch.bound_retry && (launch.remote.is_none() || run.room.is_some()) && !launch.convert;
         if let Some(remote) = launch.remote { message["remote"] = remote; }
         for (key, value) in [("series_id", run.item.get("SeriesId")), ("profile", fields.get("profileId")),
             ("sleep", run.choices.get("sleep")), ("wash", display.get("BackdropThumbhash"))] {
             if let Some(value) = value { message[key] = value.clone(); }
         }
+        // Resolve preferences against the very same opening rules as the
+        // player. Keep account headers and private links out of this copy.
+        let mut selection = json!({});
+        for key in ["video", "cap", "room", "shuffle", "localAudio", "localP81", "convert"] {
+            if let Some(value) = message.get(key) { selection[key] = value.clone(); }
+        }
+        if message["remote"].is_object() { selection["remote"] = json!({}); }
         self.host.film(message);
         if !self.current(&run) { return }
         let snapshot = self.native_snapshot(&run);
@@ -256,6 +265,7 @@ impl Play {
         self.during(&run, async move {
             let watch = if !play.current(&mine) { None }
                 else if let Some(ready) = launch.watch { Some(ready) }
+                else if launch.bound_retry { playback::retry_watch(&play.ui, &mine.who, &mine.item).await.ok() }
                 else { playback::get_watch_detail(&play.ui, &mine.who, &mine.item, false).await.ok() };
             let watch = watch.filter(|_| play.current(&mine)).map(Rc::new);
             mine.watch.finish(watch.clone());
@@ -263,15 +273,20 @@ impl Play {
             if let Some(detail) = watch.as_deref() { mine.facts.replace(title::facts(detail, &mine)); }
             let mut message = json!({"do":"watch", "n":n, "watch":watch.as_deref()});
             if let Some(detail) = watch.as_deref().filter(|_| local_audio) {
-                let saved = match launch.resolved_audio {
-                    Some(saved) => saved,
-                    None => playback::audio::replay(&play.ui, &mine.who, &mine.item, detail, &mine.choices, mine.cap).await,
-                };
+                let saved = playback::audio::replay(&play.ui, &mine.who, &mine.item, detail, &mine.choices, &selection).await;
                 if !play.current(&mine) { return }
                 match saved {
-                    Ok(Some(at)) => message["savedAudio"] = at.into(),
+                    Ok(playback::audio::Replay::Saved(file, at)) => {
+                        message["savedAudioFile"] = file;
+                        message["savedAudio"] = at.into();
+                    }
                     Err(_) => message["audioUnavailable"] = true.into(),
-                    Ok(None) => {}
+                    Ok(playback::audio::Replay::Fallback { file, track, notice }) => {
+                        message["fallbackFile"] = file;
+                        message["fallbackAudio"] = track.into();
+                        message["audioFallback"] = notice.into();
+                    }
+                    Ok(playback::audio::Replay::Auto) => {}
                 }
             }
             play.host.film(message);
@@ -282,8 +297,6 @@ impl Play {
     fn close(&self, run: &Run) {
         if self.active.get() != Some(run.n) { return }
         self.active.set(None);
-        #[cfg(feature = "player")]
-        run.driver_check.take();
         run.closed.finish(());
         // Unblock a pending choice and retire signed artwork on close.
         // Only native cleanup and viewer-scoped settlement still need the run.
@@ -327,3 +340,8 @@ impl Play {
         self.drop_play(false);
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::{recovery_launch, bookmark_page, borrowed_launch, saving_page};
+#[cfg(test)]
+pub(super) use tests::room_fixture;

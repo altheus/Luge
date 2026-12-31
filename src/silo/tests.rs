@@ -1,4 +1,5 @@
 //! Whole plays against a pretend server, pages and player: what goes out for what comes in.
+mod ladder;
 mod p7_consent;
 mod captions;
 mod control;
@@ -25,7 +26,16 @@ impl Trial {
             match out {
                 Out::Page(p) if p["is"] == "ask" => self.asks.push(p),
                 Out::Page(p) => self.pages.push(p),
-                Out::Player(c) => self.player.push(c),
+                Out::Player(c) => {
+                    // plx_fel_check clears a failed parser on every non-P7 Load.
+                    // An 8.1 order retains the encoded P7 metadata for demux.
+                    if let Command::Play { order } = &c {
+                        if order.local_p81 || order.video.dolby_vision.is_none_or(|dv| dv.profile != 7) {
+                            super::play::p7::TEST_FAILED.with(|p| p.set(false));
+                        }
+                    }
+                    self.player.push(c);
+                }
                 Out::Socket(c) => self.sockets.push(c),
                 Out::Keep(LEFT, v) => self.kept = v,
                 _ => {}
@@ -84,10 +94,27 @@ impl Trial {
         t.extras(1, json!({ "plays_on": true, "next": { "main": "B" } }));
         t
     }
+    fn renew_base(&mut self, session: &str, track: i64) {
+        assert!(self.order().local_p81);
+        assert!(!super::play::p7::TEST_FAILED.with(|p| p.get()));
+        let order_id = self.order().id.clone();
+        let at_ms = self.order().start_ms;
+        self.event(Event::Wanted { order_id:order_id.clone(), at_ms, what:Want::NewLink, auto:false, reason:None });
+        let ask = self.asked(&format!("/playback/{session}/replan"));
+        let who = &self.films.play.as_ref().unwrap().who;
+        let mut reply = plan(session, 8, "/renewed");
+        reply["playback_plan"]["selected_tracks"]["audio"]["index"] = track.into();
+        self.tell(json!({"do":"answer","id":ask["id"],"status":200,"body":reply.to_string(),
+            "server":who.server,"profile":who.profile}));
+        assert!(matches!(self.player.last(), Some(Command::Renew { order_id:id, media, .. })
+            if *id == order_id && media.url.0.ends_with("/renewed")));
+        assert!(self.quiet("/start") && self.quiet(&format!("/playback/{session}")));
+    }
+
     fn picture(&mut self) { let order_id = self.order().id.clone(); self.event(Event::Started { order_id, at_ms: 43_000, took: Default::default() }) }
     fn progress(&mut self, at_ms: u64, state: State) { let order_id = self.order().id.clone(); self.event(Event::Progress { order_id, at_ms, state }) }
     fn wants(&mut self, what: Want, auto: bool) { let order_id = self.order().id.clone(); self.event(Event::Wanted { order_id, at_ms: 100_000, what, auto, reason: None }) }
-    fn fails(&mut self, why: Failure) { let order_id = self.order().id.clone(); self.event(Event::Failed { order_id, at_ms: 0, why, attempted_audio: None, renewal_rejected: false, message: String::new() }) }
+    fn fails(&mut self, why: Failure) { let order_id = self.order().id.clone(); self.event(Event::Failed { order_id, at_ms: 0, why, attempted_audio: None, retry_at_ms: None, renewal_rejected: false, message: String::new() }) }
 }
 fn file(id: u64, resolution: &str) -> Value { json!({ "file_id": id.to_string(), "resolution": resolution, "codec_video": "hevc", "audio_tracks": [{ "language": "en", "codec": "ac3" }, { "language": "de", "codec": "ac3" }] }) }
 fn plan(session: &str, file: u64, url: &str) -> Value {
@@ -100,7 +127,7 @@ fn passthrough_refusal_stops_once_and_never_asks_the_server_to_convert() {
     let mut t = Trial::playing("/file");
     let old = t.order().id.clone();
     t.event(Event::Failed { order_id: "stale".into(), at_ms: 0, why: Failure::Passthrough,
-        attempted_audio: None, renewal_rejected: false, message: String::new() });
+        attempted_audio: None, retry_at_ms: None, renewal_rejected: false, message: String::new() });
     assert!(t.quiet("/playback/s1"));
     t.fails(Failure::Passthrough);
     let offer = t.over().clone();
@@ -110,7 +137,7 @@ fn passthrough_refusal_stops_once_and_never_asks_the_server_to_convert() {
     assert_eq!(offer["at"], 43.0);
     assert!(offer.get("offerConversion").is_none() && offer.get("offerP81").is_none());
     t.event(Event::Failed { order_id: old, at_ms: 0, why: Failure::Passthrough,
-        attempted_audio: None, renewal_rejected: false, message: String::new() });
+        attempted_audio: None, retry_at_ms: None, renewal_rejected: false, message: String::new() });
     assert_eq!(t.player.iter().filter(|c| matches!(c, Command::Stop)).count(), 1);
     assert_eq!(t.asked("/playback/s1")["method"], "DELETE");
     assert!(t.quiet("/playback/s1"));
@@ -265,9 +292,11 @@ fn check_node_replacement(after_picture: bool) {
         t.answer(&again, 200, accepted("/f"));
         t.dress(1);
         check(t.order());
-        // A terminal TV pipeline failure comes through the bridge as Decoder.
-        // No third order, no further start or replan, no converted replacement.
-        t.fails(Failure::Decoder);
+        // Once the origin also fails, offer its base to the page without
+        // another node attempt, a sound change or a server conversion.
+        t.fails(if after_picture { Failure::Decoder } else { Failure::Media });
+        assert_eq!(t.over()["offerP81"], "416");
+        assert_eq!(t.over()["sound"], n);
         assert_eq!(t.orders(), 2);
         assert!(t.quiet("/replan") && t.quiet("/start") && t.player.contains(&Command::Stop));
         assert_eq!(t.over()["how"], "back");
@@ -355,7 +384,7 @@ fn a_new_installation_or_a_retryable_no_gets_one_new_attempt() {
     }
 }
 #[test]
-fn a_refused_file_is_told_and_a_4k_one_never_converted() {
+fn an_original_refusal_can_retry_the_same_file_but_unsolicited_hls_is_retired() {
     let terminal = json!({ "outcome": "terminal", "terminal": { "reason": "no_playable_file" } });
     let mut hls = plan("s1", 8, "/f");
     hls["playback_plan"]["delivery"] = "server_hls".into();
@@ -368,6 +397,14 @@ fn a_refused_file_is_told_and_a_4k_one_never_converted() {
         t.answer(&start, 200, answer.clone());
         assert_eq!(t.over()["how"], how);
         assert_eq!(!t.quiet("/playback/s1"), answer["outcome"] == "playable", "a converted session is stopped");
+        if answer["outcome"] == "playable" {
+            assert_ne!(t.over()["autoConvert"], true);
+            assert_eq!(t.over()["notice"], "Silo couldn’t send the original 4K file.");
+        } else {
+            assert_eq!(t.over()["autoConvert"], true);
+            assert_eq!(t.over()["offerConversion"], if cap == 2160 { "8" } else { "7" });
+            assert!(t.over()["notice"].is_null());
+        }
         assert_eq!(t.orders(), 0);
     }
 }
@@ -901,7 +938,7 @@ fn a_phone_sees_and_changes_what_plays() {
 fn what_another_film_still_says_is_not_heard() {
     let mut t = Trial::playing("/f");
     t.event(Event::Closing { order_id: Some("old".into()), at_ms: 1, exit_app: false });
-    t.event(Event::Failed { order_id: "old".into(), at_ms: 1, why: Failure::Decoder, attempted_audio: None, renewal_rejected: false, message: String::new() });
+    t.event(Event::Failed { order_id: "old".into(), at_ms: 1, why: Failure::Decoder, attempted_audio: None, retry_at_ms: None, renewal_rejected: false, message: String::new() });
     assert!(!t.pages.iter().any(|p| p["is"] == "over"));
 }
 
@@ -1303,3 +1340,64 @@ fn an_unrequested_conversion_on_renewal_leaves_the_original_in_control() {
 }
 
 mod audio_round;
+
+#[test]
+fn a_missing_next_up_answer_cannot_advance_at_the_deadline() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    t.films.play.as_mut().unwrap().extras["plays_on"] = Value::Null;
+    let order_id = t.order().id.clone();
+    t.event(Event::Ended {order_id, at_ms:120_000});
+    assert_eq!(t.over()["how"], "ended");
+}
+
+#[test]
+fn next_up_visibility_is_independent_of_manual_and_automatic_advance() {
+    for (show,auto,shuffle,held,card,advance) in [
+        (false,false,false,false,None,false), (true,false,false,false,Some(false),false),
+        (true,true,false,false,Some(true),true), (false,true,true,false,Some(true),true),
+        (false,true,true,true,Some(false),false),
+    ] {
+        let mut t = Trial::new();
+        t.open(1,json!({"kind":"Episode","shuffle":shuffle,"guided":held}));
+        t.server();
+        t.watch(1);
+        let start = t.asked("/start");
+        t.answer(&start,200,plan("s1",8,"/f"));
+        t.dress(1);
+        t.extras(1,json!({"show_next":show,"plays_on":auto,"next":{"main":"B"}}));
+        assert_eq!(t.order().up_next.as_ref().map(|rule| rule.auto),card);
+        t.picture();
+        let order_id = t.order().id.clone();
+        t.event(Event::Ended {order_id,at_ms:120_000});
+        assert_eq!(t.over()["how"] == "next",advance);
+    }
+}
+
+mod quality;
+mod remux;
+mod local_recovery;
+mod bookmark_stall;
+
+impl Trial {
+    fn layer_then_sound(&mut self, seen: bool, paused: bool, session: &str, track: i64) {
+        let state = if paused { State::Paused } else { State::Playing };
+        let start = self.order().start_ms;
+        assert!(!self.order().local_p81);
+        if seen { self.picture(); self.progress(47_123, state); }
+        super::play::p7::TEST_FAILED.with(|p| p.set(true));
+        self.fails(Failure::Decoder);
+        assert!(self.order().local_p81 && !self.order().local_audio);
+        assert!(!super::play::p7::TEST_FAILED.with(|p| p.get()));
+        if seen { self.picture(); self.progress(55_123, state); }
+        let audio = format!("a{track}");
+        self.event(Event::Failed { order_id:self.order().id.clone(), at_ms:0, why:Failure::Passthrough,
+            attempted_audio:Some(audio.clone()), retry_at_ms:None, renewal_rejected:false, message:String::new() });
+        assert_eq!(self.orders(), 3);
+        assert!(self.order().local_p81 && self.order().local_audio);
+        assert_eq!(self.order().selected_audio.as_ref(), Some(&audio));
+        assert_eq!(self.order().start_ms, if seen { 55_123 } else { start });
+        assert_eq!(matches!(self.player.last(), Some(Command::Pause)), paused);
+        self.renew_base(session, track);
+    }
+}

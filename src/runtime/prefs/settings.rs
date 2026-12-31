@@ -9,6 +9,8 @@ pub(crate) const CONTRACT: &str = "/settings/contract";
 pub(crate) const ACCOUNT: &str = "/account/me";
 pub(crate) const METADATA_AI: &str = "/capabilities/metadata-ai";
 pub(crate) const OVERLAY_CONFIG: &str = "/settings/overlay-config";
+pub(crate) const OVERLAYS: &str = "ui.card_overlays";
+pub(crate) const CUSTOM: &str = "ui.custom_card_overlays";
 pub(crate) const OVERLAY_KEY: &str = "ui.card_overlays_enabled";
 const DEVICE_STYLE: &str = "/settings/device/subtitle-appearance";
 const PROFILE_STYLE: &str = "playback.subtitle_appearance";
@@ -19,7 +21,8 @@ pub(crate) fn account_role(reply: &Value) -> &str {
 }
 
 pub(crate) fn metadata_ai_available(info: &Value) -> bool {
-    info["state"] == "available" && info["on_view"] != "off"
+    info["state"] == "available" && info["allowed"] != false
+        && matches!(info["on_view"].as_str(), Some("button" | "auto"))
 }
 
 pub(crate) fn card_overlay_settings(rows: &Value, config: &Value) -> Value {
@@ -228,4 +231,67 @@ pub(crate) fn sleep_choice_label(choice: Option<&Value>) -> String {
         Some(v) if v.as_f64().is_some_and(|n| n != 0.0) => format!("{v} min"),
         _ => "Off".into(),
     }
+}
+
+pub(crate) const TECHNICAL: &[(&str, &str, u64)] = &[
+    ("resolution", "Resolution", 1), ("hdr", "HDR", 1),
+    ("resolution_hdr", "Resolution and HDR", 1), ("resolution_hdr_audio", "Resolution, HDR and audio", 26),
+    ("audio", "Audio format", 1), ("audio_channels", "Audio channels", 1),
+    ("video_codec", "Video codec", 1), ("container", "Container", 1), ("aspect_ratio", "Aspect ratio", 1),
+    ("release_type", "Release type", 1), ("edition", "Edition", 1),
+    ("multi_audio", "Multiple languages", 1), ("multi_sub", "Subtitles", 1),
+    ("rating_imdb", "IMDb", 1), ("rating_tmdb", "TMDB", 1),
+    ("rating_rt", "Rotten Tomatoes critics", 1), ("rating_rt_audience", "Rotten Tomatoes audience", 1),
+    ("content_rating", "Content rating", 1), ("advisory_age", "Advisory age", 13),
+    ("year", "Year", 1), ("runtime", "Runtime", 1), ("original_language", "Original language", 1),
+    ("studio", "Studio", 1), ("network", "Network", 1), ("show_status", "Series status", 1),
+    ("request_status", "Request status", 15), ("availability", "Availability", 29),
+];
+
+/// Local poster layout, used only when neither profile nor server supplies one.
+/// The list controls visibility, order and placement. Remove the rating row
+/// for artwork-only lower corners, or change its ID to another rating source.
+pub(crate) fn tv_badge_defaults() -> Value {
+    const LAYOUT: &[(&str, &str)] = &[
+        ("resolution_hdr_audio", "top-left"),
+        ("audio_channels", "top-left"),
+        ("rating_rt", "bottom-right"),
+        ("request_status", "top-left"),
+    ];
+    let mut doc = json!({
+        "version":2, "preset":"square",
+        "style":{"size":0.75,"shape":"pill","fontWeight":"regular","uppercase":false,
+            "background":"#00000000","borderWidth":0,"textColor":"#FFFFFF","shadow":true},
+        "order":LAYOUT.iter().map(|&(id,_)| id).collect::<Vec<_>>(),
+        "items":{}
+    });
+    // The Silo reader implicitly enables some missing keys. Make those
+    // switches explicit so changing LAYOUT cannot resurrect an old badge.
+    for &(id,_,_) in TECHNICAL {
+        if badge_on(&Value::Null,id) {
+            doc["items"][id] = json!({"enabled":false,"position":badge_position(id)});
+        }
+    }
+    for &(id,position) in LAYOUT {
+        doc["items"][id] = json!({"enabled":true,"position":position});
+    }
+    doc
+}
+
+pub(crate) fn badge_position(id: &str) -> &'static str {
+    match id {
+        "container" | "release_type" | "edition" | "year" | "runtime" | "original_language" => "bottom-left",
+        "aspect_ratio" | "multi_audio" | "multi_sub" | "content_rating" | "advisory_age" | "studio" | "network" => "bottom-right",
+        "show_status" => "right-edge",
+        id if id.starts_with("rating_") => "left-edge",
+        _ => "top-left",
+    }
+}
+
+pub(crate) fn badge_item<'a>(doc: &'a Value, id: &str) -> &'a Value {
+    if doc["items"].is_object() { &doc["items"][id] } else { &doc[id] }
+}
+
+pub(crate) fn badge_on(doc: &Value, id: &str) -> bool {
+    badge_item(doc, id)["enabled"].as_bool().unwrap_or(matches!(id, "resolution" | "hdr" | "audio" | "release_type" | "request_status"))
 }

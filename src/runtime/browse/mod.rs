@@ -28,6 +28,7 @@ struct State {
     bar: bar::Bar,
     rails: rails::Rails,
     grids: HashMap<String, grid::Handle>,
+    removing_history: bool,
     search: grid::Search,
     pick: pick::Pick,
     requests: requests::Requests,
@@ -37,6 +38,32 @@ struct State {
 pub(crate) struct Browse {
     ui: Ui,
     state: Rc<RefCell<State>>,
+}
+
+/// Season offers use a separate catalog mapping. A status refusal still
+/// applies to every Requests surface for this viewer and permission epoch.
+#[derive(Clone)]
+pub(crate) struct SeasonAccess {
+    owner: Browse,
+    page: Page,
+    epoch: u64,
+}
+
+impl SeasonAccess {
+    pub(crate) fn current(&self) -> bool {
+        self.owner.current(&self.page) && self.owner.request_epoch() == self.epoch
+            && !self.owner.requests_denied()
+    }
+
+    pub(crate) fn check_status(&self, reply: &Result<Value>) {
+        if requests::denied(reply) { self.owner.revoke_requests(&self.page,self.epoch); }
+    }
+
+    pub(crate) fn check_write(&self, reply: &Result<()>) {
+        if reply.as_ref().is_err_and(|e| e.status() == Some(403)) {
+            self.owner.revoke_requests(&self.page,self.epoch);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -106,6 +133,14 @@ impl Browse {
             owner.as_ref().is_none_or(|old| !who.same_page_scope(old) || self.ui.client().check(old).is_err()) {
             self.state.replace(State { owner:Some(who.clone()), generation, ..State::default() });
         }
+    }
+
+    pub(crate) fn season_access(&self, who: &Session) -> Option<SeasonAccess> {
+        let page = self.page().ok()?;
+        if !page.who.same_page_scope(who) || childs_app(page.who.fields()) || self.requests_denied() {
+            return None
+        }
+        Some(SeasonAccess { owner:self.clone(), page, epoch:self.request_epoch() })
     }
 
     fn page(&self) -> Result<Page> {

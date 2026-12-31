@@ -14,7 +14,7 @@ pub(crate) use order::catalog_caption_supported;
 mod parts;
 mod phone;
 mod pick;
-pub(crate) use pick::{needs_audio_preference, saved_sound, setup_audio};
+pub(crate) use pick::{fallback_sound, file_rate, needs_audio_preference, saved_sound, valid_signature};
 mod plan;
 mod transcode;
 mod play;
@@ -22,6 +22,8 @@ mod play;
 mod tests;
 pub use desk::{Out, LEFT};
 pub use play::{Films, Kept};
+#[cfg(feature = "player")]
+pub(crate) use play::picture::version as automatic_version;
 mod catalog;
 mod household;
 mod library;

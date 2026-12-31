@@ -6,6 +6,7 @@
 use super::{index, list, low, num, pick, plan::Active, sound, text, yes};
 use serde_json::Value;
 use spool_handoff::*;
+mod signal;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod paired;
@@ -198,6 +199,8 @@ pub(super) struct CaptionKey {
     stored: Option<stored::Binding>,
     sync: Option<String>,
     stream: Option<u64>,
+    unique_sync: bool,
+    embedded_ambiguous: bool,
     sidecar: Option<[u8; 32]>,
     // Part of fast-renewal equality. A changed binding invalidates the open menu.
     pair_link: bool,
@@ -231,14 +234,22 @@ impl CaptionKey {
             let c = next.iter().find(|c| c.stored == Some(binding))?;
             return c.same_dialogue(was, &was["label"]).then(|| c.index())
         }
+        if same_file && self.embedded_ambiguous { return None }
         if same_file && next.contains(self) { return Some(self.index()) }
         if !same_file && pick::language(&was["language"]).is_none() { return None }
         next.iter().filter(|c| {
             if !c.same_dialogue(was, &was["label"]) { return false }
             if !same_file { return true }
-            if c.row["source"] != was["source"] { return false }
+            if c.row["source"] != was["source"] || c.embedded_ambiguous { return false }
+            // A server can add or omit a stream number on refresh. Only a
+            // unique key on both sides can bridge that gap. Two different
+            // known streams are always different tracks in the same file.
+            if self.stream != c.stream {
+                return (self.stream.is_none() || c.stream.is_none())
+                    && self.unique_sync && c.unique_sync && self.sync == c.sync
+            }
             if self.sync.is_some() { return self.sync == c.sync }
-            if self.stream.is_some() { return self.stream == c.stream }
+            if self.stream.is_some() { return true }
             self.ordinal == c.ordinal && self.format == c.format && c.row["label"] == was["label"]
         }).min_by_key(|c| (
             pick::variant(&c.row["language"]) != pick::variant(&was["language"]),
@@ -312,13 +323,25 @@ pub(super) fn caption_keys(plan: &Value, file: &Value) -> Vec<CaptionKey> {
     };
     let mut keys: Vec<_> = captions(plan, file).into_iter().map(|c| {
         let bound = paired::bound(plan, file, &c, &downloads, &tracks, &sync);
+        // Check the whole inventory, including tracks omitted from the menu.
+        // A unique stream is sufficient even if its sync key is shared.
+        let sync_key = c.track["sync_key"].as_str().filter(|s| !s.trim().is_empty());
+        let unique_sync = sync_key.is_some_and(|k| sync.contains(k));
+        let embedded_ambiguous = within(c.track) && {
+            if !c.track["stream_index"].is_null() {
+                c.track["stream_index"].as_u64().is_none_or(|i| !streams.contains(&i))
+            } else {
+                !c.track["sync_key"].is_null() && !unique_sync
+            }
+        };
         CaptionKey {
+            unique_sync, embedded_ambiguous,
             pair_link: bound && plan["delivery"] == "original_http" && matches!(c.format.as_str(), "subrip" | "webvtt"),
             pair_stream: paired::embedded(plan, file, &c, &tracks, &streams),
             sidecar: sidecar(c.track),
             row: c.page(), ordinal: c.ordinal, format: c.format,
             stored: stored::Binding::checked(c.track, bound, &downloads),
-            sync: c.track["sync_key"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned),
+            sync: sync_key.map(str::to_owned),
             stream: c.track["stream_index"].as_u64(),
         }
     }).collect();
@@ -480,7 +503,7 @@ fn sounds(file: &Value, rows: &Value) -> Vec<Audio> {
     }).collect()
 }
 
-fn rate(said: &Value) -> f64 {
+pub(super) fn rate(said: &Value) -> f64 {
     let (over, under) = text(said).split_once('/').unwrap_or((text(said), "1"));
     num(said).or_else(|| Some(over.parse::<f64>().ok()? / under.parse::<f64>().ok()?)).filter(|r| r.is_finite() && *r > 0.0).unwrap_or(0.0)
 }
@@ -493,7 +516,7 @@ pub(super) fn video(plan: &Value, file: &Value) -> Video {
     Video {
         codec: low(either(&track["codec"], either(&source["video_codec"], &file["codec_video"]))), width: whole(either(&track["width"], &source["width"])),
         height: if high > 0 { high } else { pick::lines(&file["resolution"]) }, fps: match rate(&source["frame_rate"]) { 0.0 => rate(&track["frame_rate"]), r => r },
-        hdr: profile > 0 || if range.is_empty() { yes(&file["hdr"]) } else { range != "sdr" },
+        hdr: profile > 0 || if range.is_empty() { hdr(file) } else { range != "sdr" },
         dolby_vision: (profile > 0).then(|| DolbyVision {
             profile, level: whole(either(&track["dv_level"], &source["dolby_vision_level"])) as u8, bl_compat_id: whole(either(&track["dv_bl_compat_id"], &source["dv_bl_compat_id"])) as u8,
             enhancement_layer: track["dv_el_present"].as_bool().or_else(|| source["dv_el_present"].as_bool()).unwrap_or(layer.is_some()), layer,
@@ -520,6 +543,7 @@ fn words(active: &Active, file: &Value, video: &Video, dolby_vision: bool, node:
     let kbps = num(either(&plan["source"]["bitrate_kbps"], &file["bitrate"])).unwrap_or(0.0);
     Words {
         picture: joined(&[size(video.width, video.height), range.into()]),
+        signal: Some(signal::source(plan, file)),
         route: format!("Direct play, file untouched · {}", if node { "delivery node" } else { "main server" }),
         file: joined(&[text(either(&file["container"], &plan["stream"]["container"])).to_uppercase(),
             if bytes >= 1e9 { format!("{:.1} GB", bytes / 1e9) } else if bytes > 0.0 { format!("{:.0} MB", bytes / 1e6) } else { String::new() },
@@ -565,23 +589,57 @@ pub fn cast(way: &Way, people: &Value) -> Vec<Person> {
 // Keep profile choices with the opening request through retries and part
 // changes. Older TV-wide values have no owner. This player supports P7 FEL.
 fn dolby_vision(opening: &Value) -> bool {
-    opening["temporary"] == true || opening["video"]["dolbyVision"] != false
+    let video = &opening["video"];
+    if video["detected"] == true { return video["hdr"] == true && video["dolbyVision"] == true }
+    opening["temporary"] == true || video["dolbyVision"] != false
 }
 fn profile(file: &Value) -> u32 { whole(&file["video_tracks"][0]["dv_profile"]) }
-fn hdr(file: &Value) -> bool { yes(&file["hdr"]) || profile(file) > 0 }
+fn hdr(file: &Value) -> bool {
+    yes(&file["hdr"]) || profile(file) > 0
+        || matches!(text(&file["dynamic_range"]), "hlg" | "hdr10" | "hdr10_plus" | "hdr10+")
+}
 /// Settings that need another picture than the file's: HDR off, and Dolby Vision off for Profile 5, which has wrong colours without it.
 pub fn needs_another(opening: &Value, file: &Value) -> bool {
-    unsupported(opening, hdr(file), profile(file))
+    unsupported(opening, hdr(file), profile(file), whole(&file["video_tracks"][0]["dv_bl_compat_id"]),
+        &low(&file["dynamic_range"]))
 }
 
 /// A plan can be the first place the server identifies the picture.
-pub fn needs_another_source(opening: &Value, source: &Value) -> bool {
-    let profile = whole(&source["dolby_vision_profile"]);
+pub fn needs_another_source(opening: &Value, file: &Value, source: &Value) -> bool {
+    let mut dv = whole(&source["dolby_vision_profile"]);
     let range = low(&source["dynamic_range"]);
-    unsupported(opening, profile > 0 || !range.is_empty() && range != "sdr", profile)
+    if opening["video"]["detected"] == true && dv == 0 && range == "dolby_vision" {
+        dv = profile(file);
+        if dv == 0 { return true }
+    }
+    let base = if dv == profile(file) && source["dv_bl_compat_id"].is_null() {
+        whole(&file["video_tracks"][0]["dv_bl_compat_id"])
+    } else { whole(&source["dv_bl_compat_id"]) };
+    unsupported(opening, dv > 0 || !range.is_empty() && range != "sdr", dv, base, &range)
 }
 
-fn unsupported(opening: &Value, high_range: bool, profile: u32) -> bool {
+fn unsupported(opening: &Value, high_range: bool, profile: u32, base: u32, range: &str) -> bool {
+    let video = &opening["video"];
+    if video["detected"] == true {
+        // A temporary profile may ignore another viewer's preferences, never
+        // the panel's limits. A receiver or a decoder alone proves no range.
+        let hdr10 = video["hdr"] == true && video["hdr10"] == true;
+        if profile == 0 {
+            return match range {
+                "hlg" => video["hdr"] != true || video["hlg"] != true,
+                "dolby_vision" => true,
+                "" | "sdr" => high_range && !hdr10,
+                "hdr" | "hdr10" | "hdr10_plus" | "hdr10+" => !hdr10,
+                _ => true,
+            }
+        }
+        if !matches!(profile, 5 | 7 | 8) { return true }
+        if dolby_vision(opening) { return false }
+        if (profile,base) == (8,4) { return video["hdr"] != true || video["hlg"] != true }
+        // Don't infer a compatible base from resolution, HDR or DV alone.
+        return !matches!((profile, base), (8, 2))
+            && !(hdr10 && matches!((profile, base), (7, 1 | 6) | (8, 1)))
+    }
     (high_range && opening["temporary"] != true && opening["video"]["hdr"] == false)
         || (profile == 5 && !dolby_vision(opening))
 }
@@ -635,13 +693,22 @@ pub struct Parts<'a> {
     /// Whether the next episode follows by itself. None: not known yet.
     pub auto_next: Option<bool>,
 }
+fn brightness(video: &Video, dolby_vision: bool) -> &'static str {
+    match video.dolby_vision {
+        Some(_) if dolby_vision => "dolbyVision",
+        Some(d) if d.bl_compat_id == 2 => "sdr",
+        Some(_) => "hdr",
+        None if video.hdr => "hdr",
+        None => "sdr",
+    }
+}
+
 pub fn order(p: Parts) -> Order {
     let (plan, file, extras) = (&p.active.plan, p.file, p.extras);
     let available = captions(plan, file);
     let (video, audio, subtitles) = (video(plan, file), sounds(file, &p.dress["sounds"]), subtitles(p.way, &available, &p.dress["subtitles"]));
     let dolby_vision = dolby_vision(p.opening);
-    // As the pages' preview: what this television shows isn't known, so the file's range counts.
-    let range = if dolby_vision && profile(file) > 0 { "dolbyVision" } else if hdr(file) { "hdr" } else { "sdr" };
+    let range = if super::transcode::hls(plan) { if matches!(text(&plan["effective_recipe"]["dynamic_range"]), "hdr10" | "hlg") { "hdr" } else { "sdr" } } else { brightness(&video, dolby_vision) };
     let known = |id: String| subtitles.iter().any(|s| s.id == id).then_some(id);
     let moment = (p.kept["player.subtitles_after_skip_back"] != false).then(|| {
         let spoken = p.sound.and_then(|n| sound(file, n)).map_or(&Value::Null, |t| &t["language"]);
@@ -651,13 +718,13 @@ pub fn order(p: Parts) -> Order {
     let duration = ms(either(&plan["source"]["duration_seconds"], &file["duration"]));
     let media = media(p.way, plan, p.sign_in);
     let mut order = Order {
-        id: p.id.into(), local_p81: false, local_audio: false, keep_audio: false, delivery: Delivery::File, container: container(plan, file), bitrate_kbps: whole(either(&plan["source"]["bitrate_kbps"], &file["bitrate"])),
+        id: p.id.into(), local_p81: false, local_audio: false, stereo_only: false, keep_audio: false, auto_audio: Vec::new(), delivery: Delivery::File, container: container(plan, file), bitrate_kbps: whole(either(&plan["source"]["bitrate_kbps"], &file["bitrate"])),
         duration_ms: (duration > 0).then_some(duration), start_ms: p.at_ms, words: words(p.active, file, &video, dolby_vision, media.monitor_node), media, video,
         selected_audio: p.sound.map(sound_id).filter(|id| audio.iter().any(|a| a.id == *id)), audio,
         selected_subtitle: p.subtitle.map(subtitle_id).and_then(known),
         secondary_candidates: Vec::new(), embedded_primaries: Vec::new(), embedded_secondaries: Vec::new(),
         secondary_subtitle: None, secondary_settings: None, caption_tools: None,
-        subtitle_notice: None,
+        subtitle_notice: None, picture_notice: None, try_fel: p.opening["video"]["always7"] == true,
         chapters: list(&file["chapters"]).iter().enumerate().map(|(n, c)| Chapter {
             start_ms: ms(&c["start_seconds"]), title: if text(&c["title"]).is_empty() { format!("Chapter {}", n + 1) } else { text(&c["title"]).into() }, image: p.way.maybe(&c["thumbnail_url"]),
         }).collect(),
@@ -680,21 +747,22 @@ pub fn order(p: Parts) -> Order {
         order.delivery = Delivery::Hls;
         order.container = "mpegts".into();
         order.video = Video {
-            codec: "h264".into(), width: whole(&recipe["width"]), height: whole(&recipe["height"]),
-            fps: rate(&recipe["frame_rate"]), hdr: false, dolby_vision: None,
+            codec: low(&recipe["video_codec"]), width: whole(&recipe["width"]), height: whole(&recipe["height"]),
+            fps: rate(&recipe["frame_rate"]), hdr: range == "hdr", dolby_vision: None,
         };
         order.bitrate_kbps = whole(&recipe["bitrate_kbps"]);
         order.words = Words {
             route: if plan["delivery"] == "server_remux_hls" { "Silo remux" } else { "Silo transcode" }.into(),
-            picture: size(order.video.width, order.video.height), file: "HLS · H.264 · AAC".into(),
+            picture: size(order.video.width, order.video.height), file: format!("HLS · {} · {}",order.video.codec.to_uppercase(),low(&recipe["audio_codec"]).to_uppercase()),
+            signal: order.words.signal,
         };
         let index = p.active.sound().or(p.sound).unwrap_or(0);
         let id = sound_id(index);
         order.audio = vec![Audio {
-            id: id.clone(), ordinal: 0, codec: "aac".into(), profile: String::new(),
-            channels: if recipe["audio_channels"] == 1 { 1 } else { 2 }, sample_rate: 0, bitrate_kbps: 0,
+            id: id.clone(), ordinal: 0, codec: low(&recipe["audio_codec"]), profile: String::new(),
+            channels: match whole(&recipe["audio_channels"]) { 1 => 1, 6 => 6, _ => 2 }, sample_rate: 0, bitrate_kbps: 0,
             atmos: false, language: text(&sound(file,index).unwrap_or(&Value::Null)["language"]).into(),
-            title: String::new(), default: true, words: "AAC".into(), row: "AAC".into(),
+            title: String::new(), default: true, words: low(&recipe["audio_codec"]).to_uppercase(), row: low(&recipe["audio_codec"]).to_uppercase(),
         }];
         order.selected_audio = Some(id);
         order.subtitles.retain(|s| matches!(s.source, SubtitleSource::Link { .. }));
@@ -709,6 +777,52 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn way() -> Way { Way { server: "https://silo.test".into(), heads: [("Authorization".to_string(), Secret("Bearer x".into()))].into() } }
+
+    #[test]
+    fn signal_raster_needs_both_reported_dimensions() {
+        let active = active(json!({"frame_rate":24, "width":3840}));
+        let read = |file: &Value| {
+            let item = order(Parts { id: "o", way: &way(), active: &active, file,
+                dress: &Value::Null, extras: &Value::Null, kept: &Value::Null, opening: &Value::Null, at_ms: 0,
+                sound: None, subtitle: None, sign_in: false, auto_next: None });
+            let s = item.words.signal.unwrap();
+            (s.width, s.height)
+        };
+        assert_eq!(read(&json!({"resolution":"2160p"})), (0,0));
+        assert_eq!(read(&json!({"video_tracks":[{"height":1600}]})), (0,0));
+        assert_eq!(read(&json!({"video_tracks":[{"width":3840,"height":1600}]})), (3840,1600));
+    }
+
+    #[test]
+    fn signal_original_rate_survives_the_delivery_recipe_without_inference() {
+        for (rate, expected) in [("24000/1001",(24000,1001)),("24",(24,1)),("25",(25,1)),
+            ("50",(50,1)),("30000/1001",(30000,1001)),("60000/1001",(60000,1001))] {
+            for (method,label) in [("original_http","direct"), ("server_remux_hls","remux"),
+                ("server_remux_progressive","remux"), ("server_transcode_hls","transcode"), ("other","unknown")] {
+                let mut active = active(json!({"frame_rate":rate,"width":3840,"height":1600}));
+                active.plan["delivery"] = json!(method);
+                active.plan["effective_recipe"] = json!({"width":1920,"height":800,"frame_rate":"25/1"});
+                let order = order(Parts { id: "o", way: &way(), active: &active, file: &Value::Null,
+                    dress: &Value::Null, extras: &Value::Null, kept: &Value::Null, opening: &Value::Null, at_ms: 0,
+                    sound: None, subtitle: None, sign_in: false, auto_next: None });
+                let words = serde_json::to_value(&order.words).unwrap();
+                let signal = &words["signal"];
+                assert_eq!(signal["delivery"],label);
+                assert_eq!(signal["source"]["ratio"],json!(expected));
+                assert_eq!(signal["width"],3840);
+                assert_eq!(signal["height"],1600);
+                let delivered = if label=="direct" { expected } else { (25,1) };
+                if label == "unknown" {
+                    assert!(signal["stream"].is_null());
+                } else {
+                    assert_eq!(signal["stream"]["ratio"],json!(delivered));
+                }
+                assert_eq!(order.words,serde_json::from_value::<Words>(words).unwrap());
+            }
+        }
+        let old: Words = serde_json::from_value(json!({"picture":"4K"})).unwrap();
+        assert!(serde_json::to_value(old).unwrap().get("signal").is_none());
+    }
 
     #[test]
     fn the_sign_in_goes_to_its_own_server_only() {
@@ -833,6 +947,17 @@ mod tests {
         assert_eq!((set.skip_back_ms, set.skip_forward_ms, set.subtitle_timing_ms), (10_000, 60_000, -250));
         assert_eq!(order.up_next, Some(UpNext { auto: true, before_end_ms: 0 }));
     }
+    #[test]
+    fn caption_brightness_uses_the_resolved_range_including_a_late_plan() {
+        let dv = video(&Value::Null, &json!({"video_tracks":[{"dv_profile":8,"dv_bl_compat_id":2}]}));
+        assert_eq!(brightness(&dv, false), "sdr");
+        assert_eq!(brightness(&dv, true), "dolbyVision");
+        let hdr = video(&json!({"source":{"dynamic_range":"hdr10"}}), &Value::Null);
+        assert_eq!(brightness(&hdr, false), "hdr");
+        let sdr = video(&json!({"source":{"dynamic_range":"sdr"}}), &json!({"hdr":true}));
+        assert_eq!(brightness(&sdr, true), "sdr");
+    }
+
     #[test]
     fn sounds_in_words() {
         let said = |codec: &str, channels: u32| sound_words(&json!({ "codec": codec, "channels": channels }), false);

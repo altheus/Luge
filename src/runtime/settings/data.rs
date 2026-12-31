@@ -21,19 +21,13 @@ async fn pair<A, B>(a: impl Future<Output = Result<A>>, b: impl Future<Output = 
 
 impl Editor {
     pub(super) fn discover(&self) {
-        for path in [api::ACCOUNT, api::METADATA_AI] {
-            self.spawn(move |e| async move {
-                if !e.visible() { return }
-                let Ok(reply) = e.ui.client().get(&e.who, path).await else { return };
-                if !e.visible() { return }
-                if path == api::ACCOUNT {
-                    e.state.borrow_mut().role = api::account_role(&reply).to_owned();
-                } else {
-                    e.state.borrow_mut().metadata = api::metadata_ai_available(&reply);
-                }
-                e.draw();
-            });
-        }
+        self.spawn(move |e| async move {
+            if !e.visible() { return }
+            let Ok(reply) = e.ui.client().get(&e.who, api::ACCOUNT).await else { return };
+            if !e.visible() { return }
+            e.state.borrow_mut().role = api::account_role(&reply).to_owned();
+            e.draw();
+        });
         self.spawn(move |e| async move {
             let id = text(&e.who.fields()["profileId"]);
             if id.is_empty() || e.who.temporary() || !e.visible() { return }
@@ -41,20 +35,7 @@ impl Editor {
             // and the controls it enables belong to this particular visit.
             let Ok(Value::Array(rows)) = e.ui.client().guarded(&e.who, "profiles", json!({}), &|| e.live()).await
                 else { return };
-            // Learning the restriction invalidates the current editor too.
-            let current = e.settings.editor();
-            let Some(live) = crate::runtime::entry::observe_profiles(&e.ui, &e.who, &e.login, &rows) else { return };
-            if live.fields()["profileIsChild"] != e.who.fields()["profileIsChild"] {
-                e.host.entry().restrict_viewer();
-                if !e.host.entry().allows_phone_rebind() { return }
-                e.ui.bar();
-                if let Some(editor) = current {
-                    e.settings.show_with_sign_out(editor.pending_sign_out());
-                } else {
-                    e.ui.again();
-                }
-                return;
-            }
+            let Some(live) = e.observe_viewer(&rows) else { return };
             if !e.visible() { return }
             let adult = live.fields()["profileIsChild"] == false
                 && crate::runtime::account::profile::reported_child(&rows, id) == Some(false);
@@ -66,8 +47,27 @@ impl Editor {
         });
     }
 
+    // Every profile read can withdraw access, including a device confirmation.
+    pub(super) fn observe_viewer(&self, rows: &[Value]) -> Option<Session> {
+        // Learning the restriction invalidates the current editor too.
+        let current = self.settings.editor();
+        let live = crate::runtime::entry::observe_profiles(&self.ui, &self.who, &self.login, rows)?;
+        if live.fields()["profileIsChild"] != self.who.fields()["profileIsChild"] {
+            self.host.entry().restrict_viewer();
+            if !self.host.entry().allows_phone_rebind() { return None }
+            self.ui.bar();
+            if let Some(editor) = current {
+                self.settings.show_with_sign_out(editor.pending_sign_out());
+            } else {
+                self.ui.again();
+            }
+            return None;
+        }
+        Some(live)
+    }
+
     pub(super) fn load(&self) {
-        self.state.borrow_mut().badges = false;
+        self.state.borrow_mut().overlay_config = None;
         let before = self.state.borrow().writes.clone();
         self.spawn(move |e| async move {
             if !e.visible() { return }
@@ -118,10 +118,21 @@ impl Editor {
                 }
             }
             if e.state.borrow().has(api::OVERLAY_KEY) {
-                let page = e.clone();
-                e.ui.read_card_badges(&e.who, true, move |enabled| {
+                e.spawn(move |page| async move {
+                    let Some((rows, config)) = page.ui.badge_preferences(&page.who,
+                        &|| page.visible(), true).await else { return };
                     if !page.visible() { return }
-                    page.state.borrow_mut().badges = enabled;
+                    let mut s = page.state.borrow_mut();
+                    for key in [api::OVERLAY_KEY, api::OVERLAYS, api::CUSTOM] {
+                        if !s.unchanged(key, &before) || !s.remote(key) { continue }
+                        let row = &rows[key];
+                        if row.get("value").is_some() {
+                            s.values[key] = if row["source"] == "profile" { row["value"].clone() }
+                                else { Value::Null };
+                        }
+                    }
+                    s.overlay_config = Some(config);
+                    drop(s);
                     page.draw();
                 });
             }
@@ -198,6 +209,7 @@ impl Editor {
         if !self.current(key, rev) { return }
         let Ok(rows) = self.ui.effective(&self.who, &[key]).await else { return };
         if !self.current(key, rev) || (visit_only && !self.visible()) { return }
+        if HOME_ROWS.contains(&key) && rows[key]["value"].is_null() { return }
         let value = rows[key].get("value").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| device_default(key));
         {
             let mut s = self.state.borrow_mut();
@@ -217,7 +229,7 @@ impl Editor {
         self.request_until(request, &|| false).await
     }
 
-    async fn request_until(&self, request: Request, retired: &dyn Fn() -> bool) -> Result<Value> {
+    pub(super) async fn request_until(&self, request: Request, retired: &dyn Fn() -> bool) -> Result<Value> {
         let reply = self.ui.client().response(&self.who, &request, &|| !self.live() || retired()).await?;
         request.json(&reply)
     }

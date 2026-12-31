@@ -84,6 +84,7 @@ impl Calendar {
                 if self.filter == to { return vec![] }
                 self.filter = to;
             }
+            "badgesReady" => read = false,
             "calRetry" if !self.busy => {}
             "reply" => {
                 if self.pending.is_none() || self.pending != e["ticket"].as_u64() {

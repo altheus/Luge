@@ -37,6 +37,29 @@ fn status() -> Value {
     json!({"revision":"known","state":"available","allowed":true,"enabled":true,"transcribe_enabled":true})
 }
 
+#[test]
+fn failed_quota_read_keeps_translation_and_refresh_reenables_audio() {
+    let (mut f,pages) = opened(false);
+    pick(&pages,"Subtitle tools",0);
+    pick(&pages,"Translate or transcribe",0);
+    get(&mut f,"ai/status",status());
+    let quota = request(&mut f,"GET","ai/quota").0;
+    f.answer(quota,503,json!({}));
+    get(&mut f,"ai/jobs?media_file_id=42",json!({"jobs":[]}));
+    let panel = last_page(&pages,"panel");
+    assert!(panel.to_string().contains("Translate subtitles"));
+    assert!(!panel.to_string().contains("Transcribe audio"));
+    let refresh = list(&panel["lines"]).iter().position(|row| row["label"] == "Refresh").unwrap();
+    pages.ui.choose(pages.ui.current_panel(),refresh);
+    get(&mut f,"ai/status",status());
+    get(&mut f,"ai/quota",allowance(2));
+    get(&mut f,"ai/jobs?media_file_id=42",json!({"jobs":[]}));
+    let ready = last_page(&pages,"panel");
+    assert!(ready.to_string().contains("Transcribe audio"));
+    assert!(text(&ready["text"]).contains("remaining: 2"));
+    assert!(f.io.take().is_none());
+}
+
 fn allowance(remaining: u64) -> Value {
     json!({"limited":true,"limit":5,"used":5-remaining,"remaining":remaining,"period":"daily"})
 }
@@ -440,4 +463,25 @@ fn processing_unnamed_sources_use_only_the_external_first_number() {
         let label = text(&menu["lines"][i]["label"]);
         assert!(label.starts_with(*prefix) && label.matches("Track ").count() == 1, "{label}");
     }
+}
+
+#[test]
+fn processing_after_failure_checks_allowance_again_before_offering_audio() {
+    let (mut f,pages) = opened(false);
+    open_jobs(&mut f,&pages,json!([job()]),3);
+    let panel = last_page(&pages,"panel");
+    let row = list(&panel["lines"]).iter().position(|row| text(&row["under"]).contains("45%")).unwrap();
+    pages.ui.choose(pages.ui.current_panel(),row);
+    let mut failed = job();
+    failed["status"] = "failed".into();
+    get(&mut f,&format!("ai/jobs/{JOB}"),json!({"job":failed}));
+    assert_eq!(last_page(&pages,"panel")["eyebrow"],"Subtitle job");
+    pages.ui.panel_back(pages.ui.current_panel());
+    get(&mut f,"ai/status",status());
+    get(&mut f,"ai/quota",allowance(0));
+    get(&mut f,"ai/jobs?media_file_id=42",json!({"jobs":[]}));
+    let panel = last_page(&pages,"panel");
+    assert!(text(&panel["text"]).contains("quota"));
+    assert!(!panel.to_string().contains("Transcribe audio"));
+    assert!(panel.to_string().contains("Translate subtitles"));
 }

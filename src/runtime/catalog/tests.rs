@@ -365,7 +365,21 @@ fn missing_title_fields_null_and_zero_have_distinct_meanings() {
     assert_eq!(watched["UserData"]["InWatchlist"], true);
     assert!(!is_resumable(30.0, 100.0));
     assert!(!is_resumable(95.0, 100.0));
-    assert_eq!(remaining_label(3599.8), "1h 0m left");
+    assert_eq!(remaining_label(crate::localize::Language::resolve_for_test("en"), 3599.8), "1h 0m left");
+}
+
+#[test]
+fn remaining_time_formats_units_and_keeps_each_duration_field_once() {
+    for language in crate::localize::available_for_test() {
+        for (seconds, fields) in [(12., &["12"][..]),(1380., &["23"][..]),(14820., &["4","7"][..])] {
+            let label = remaining_label(language, seconds);
+            assert!(!label.contains(['{','}']), "{label}");
+            for n in fields { assert_eq!(label.matches(*n).count(), 1, "{label}"); }
+        }
+    }
+    let ja = crate::localize::Language::resolve_for_test("ja");
+    assert_eq!(remaining_label(ja, 3599.8), "残り1時間0分");
+    assert_eq!(remaining_label(ja, 12.0), "残り12秒");
 }
 
 #[test]

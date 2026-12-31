@@ -190,6 +190,8 @@ pub struct PlayerScreen {
     /// The control row's focus springs, its label-width memo and the resume clock
     /// (`player_hud`'s `ROW_POP`/`MEMO`/`PLAY_AT`/`PAUSE_SEEN`).
     pub row: HudMotion,
+    // What the last draw actually submitted, including a noninteractive exit.
+    hud_paint: Option<(u32, bool)>,
     /// The Up Next auto-advance countdown (`up_next`'s `DEADLINE`/`CANCELLED`).
     pub up_next: Countdown,
     /// This frame's control-row occupant, sampled by the loop and pushed here (`slot()`'s own
@@ -264,6 +266,7 @@ impl PlayerScreen {
             transport_tap: false,
             repeat: RepeatGate::IDLE,
             row: HudMotion::new(),
+            hud_paint: None,
             up_next: Countdown::default(),
             auto_skip: Default::default(), drawn_watch: None, declined_pair: None,
             room_line: Default::default(),
@@ -461,6 +464,10 @@ impl PlayerScreen {
             room_line: self.room_line.shown(now),
         };
         let receipt = plx_appkit::player_hud::render::draw_with_receipt(&self.compiled, &frame, df, &mut self.row, plx_ui::Painter::root());
+        if receipt.state_exists && !player_hud::readout_owns_frame(frame.busy)
+            && !self.start.covers() && (frame.transport || frame.open != 0 || receipt.offer_drawn) {
+            self.hud_paint = Some((now, true));
+        }
         let watch = if receipt.offer_drawn && self.watch_visible() {
             self.draw_slot().marker().map(|marker| plx_appkit::skip_policy::OfferId {
                 scope: self.model.marker_prefs.scope, entry: self.entry.0,
@@ -2575,6 +2582,22 @@ impl PlayerScreen {
         player_hud::geometry::section_buttons(state.skip_variant(skip)).map(|c| c.rect).collect()
     }
 
+    /// None for no HUD, true for controls, false for the departing backing only.
+    pub fn painted_controls(&self, now: u32) -> Option<bool> {
+        self.hud_paint.filter(|(tick, _)| *tick == now).map(|(_, controls)| controls)
+    }
+
+    /// Only shelves drawn on the current turn can be moving.
+    pub fn shelf_focus_active(&self, now: u32) -> bool {
+        let active = |section, shelf: Option<&plx_ui::cards::Shelf>| {
+            self.hud.sections.contains(section) && !self.row.section_held(section)
+                && self.row.section_appear(section) > 0.0
+                && shelf.is_some_and(|s| s.focus_motion_active(now))
+        };
+        !self.model.covered && !self.hud.veiled && !self.repair_alert.visible()
+            && (active(Section::Chapters, self.row.strip_shelf()) || active(Section::Info, self.row.cast_shelf()))
+    }
+
     /// The Chapters strip's Shelf takes its turn at an event: its Tick, the focus moves that lift and scroll it,
     /// and a committed press, which it answers as the card that was pressed.
     fn step_strip<H: PlayerLike + crate::registry::MetadataLike>(
@@ -2600,6 +2623,9 @@ impl PlayerScreen {
         };
         let (geo, src) = self.strip_source_in(cx, open)?;
         let shelf = self.row.strip(self.entry, &geo);
+        if matches!(ev, ScreenEvent::Tick(_)) && self.compiled.web().is_some() && self.hud.sections.contains(Section::Chapters) {
+            shelf.track_focus_scroll();
+        }
         match held {
             Some(card) => shelf.on_held(ev, cx, &src, fx, card),
             None => shelf.on(ev, cx, &src, fx),
@@ -2624,6 +2650,9 @@ impl PlayerScreen {
         let Some(src) = self.cast_source(cx, if is_open { self.hud.sections.bits() } else { self.row.presented() }) else { return };
         let held = if is_open { None } else { self.row.held_person() };
         let shelf = self.row.cast(self.entry);
+        if matches!(ev, ScreenEvent::Tick(_)) && is_open {
+            shelf.track_focus_scroll();
+        }
         match held {
             Some(card) => shelf.on_held(ev, cx, &src, fx, card),
             None => shelf.on(ev, cx, &src, fx),
@@ -3521,10 +3550,19 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
         // meaning needs the click's `x` and so cannot be carried by a bare `ScreenEvent::Activate`
         // at all, and the tabs, which ask their section's toggle at once with no dip to wait for.
         let hud_drawn = self.hud_drawn(ps, now);
+        self.hud_paint = None;
         if live {
             self.draw_live_banner(ps, H::lineup(f.cx), now, f);
         } else if hud_drawn {
             self.draw_hud(ps, now, f, H::metadata(f.cx));
+        } else if let Some(look) = self.compiled.web().filter(|_| {
+            self.hud_policy == HudPolicy::Normal && !self.repair_alert.visible() && !self.start.covers()
+                && !self.model.covered && !self.model.loading && !self.model.seeking
+                && self.model.scrub_ns < 0 && !self.hud.veiled && matches!(self.busy, player_hud::Busy::None)
+        }) {
+            player_hud::render::draw_departure(&mut self.row, f.painter, now,
+                plx_base::motion::reduced() || look.said().about.reduce_motion);
+            if self.row.departure_visible() { self.hud_paint = Some((now, false)) }
         } else {
             self.row.reset_title();
         }

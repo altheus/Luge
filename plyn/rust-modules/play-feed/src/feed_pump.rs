@@ -204,7 +204,9 @@ pub fn stuck_seek_due(feed: &mut FeedResources, now: u32, feed_allowed: bool,
             return now.wrapping_sub(*play.waiting_since.get_or_insert(now)) >= SEGMENT_PRESENTATION_MS;
         }
     }
-    if eng.flushed && eng.rebase_pending && !feed_allowed {
+    // The bounded TS walk has its own deadline. Keep the normal
+    // first-key timer fresh instead of reposting the same seek.
+    if eng.flushed && eng.rebase_pending && (!feed_allowed || FEED_SHARED.transport_walk.load(Acquire)) {
         eng.seek_armed_at = now;
     }
     eng.flushed && eng.rebase_pending
@@ -239,7 +241,9 @@ pub fn retry_stuck_seek(feed: &mut FeedResources, now: u32, target_ns: i64,
 
 /// Eligibility for applying a pending direct-play/transcode seek on this physical feed.
 pub fn pending_seek_ready(feed: &FeedResources, seek_reloads: bool) -> bool {
-    feed.pending_seek_ready(seek_reloads)
+    // Let a newer viewer request supersede the walk through the normal
+    // seek dispatch, without waiting for the old target to anchor.
+    feed.pending_seek_ready(seek_reloads || FEED_SHARED.transport_walk.load(Acquire))
 }
 
 /// One native Pause transition before an in-place seek. The common route owner chooses any

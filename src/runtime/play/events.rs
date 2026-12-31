@@ -165,35 +165,67 @@ impl Play {
                     fields.insert("subtitleOff".into(), true.into());
                 }
             }
-            if local.or(audio).is_some() && message["sound"].is_i64() {
+            let conversion_mix = message.get("conversionMix").filter(|mix| mix.is_array()
+                && local.or(audio).is_none() && message["sound"].is_i64()).cloned();
+            if (local.or(audio).is_some() || conversion_mix.is_some()) && message["sound"].is_i64() {
                 choices["audioIndex"] = message["sound"].clone();
             }
             choices["fileId"] = file.into();
             choices["pinsVersion"] = true.into();
             let start = json!({"seek":message["at"]});
-            let local_p81 = local.map(|file| (file.to_owned(), message["p81Mix"].clone()));
-            let local_audio = audio.map(|file| (file.to_owned(), message["audioMix"].clone()));
-            let (title, body, accept) = if local_audio.is_some() {
-                ("Audio passthrough unavailable", "Luge can’t use eARC. Play with decoded audio this time? Your settings will stay the same.", "Play with decoded audio")
-            } else if local_p81.is_some() {
-                ("Play in Dolby Vision 8.1?", "This TV can’t play Profile 7. For this play only, the TV can drop the enhancement layer and keep the original sound.", "Play in 8.1")
-            } else {
-                ("Try a compatible stream?", "Conversion can reduce picture quality and won’t preserve lossless audio.", "Ask Silo to convert")
-            };
+            // One local change can follow the other in the same play. Keep both.
+            let local_p81 = local.map(|file| (file.to_owned(), message["p81Mix"].clone()))
+                .or_else(|| audio.filter(|_| message["localP81"] == true).map(|file| (file.to_owned(), message["audioMix"].clone())));
+            let caption = message["captionFrom"].as_u64().filter(|&from| from == n);
+            if (audio.is_some() || local.is_some() || message["autoConvert"] == true) && (caption.is_some() || message["captionOff"] == true) {
+                // A copy chosen automatically can have a different track at
+                // the same number. Only the original player's key may rebind.
+                if let Some(fields) = choices.as_object_mut() {
+                    fields.remove("subtitleIndex");
+                    fields.remove("storedSubtitle");
+                    fields.insert("subtitleOff".into(), true.into());
+                }
+            }
+            let local_audio = audio.map(|file| (file.to_owned(), message["audioMix"].clone(), caption))
+                .or_else(|| local.filter(|_| message["localAudio"] == true).map(|file| (file.to_owned(), message["p81Mix"].clone(), None)));
+            // Carry Pause only on this run's automatic retry. The player
+            // reports any quality loss on the replacement route.
+            let retry_bookmark = message["retryBookmark"].as_f64().filter(|at| *at >= 0.0);
+            let retry_paused = message["retryPaused"] == true;
+            // Only this active run can offer an automatic retry. Its pinned
+            // mix is checked against the new Watch by the player.
+            let bound_retry = message["sound"].as_i64().is_some_and(|at| at >= 0)
+                && (if local.is_some() { &message["p81Mix"] } else if audio.is_some() { &message["audioMix"] }
+                    else { &message["conversionMix"] }).as_array().is_some_and(|mix| !mix.is_empty());
+            if local.or(audio).is_some() {
+                if viewer != self.ui.viewer() || self.ui.client().check(&who).is_err() { return }
+                self.open(who, item, start, choices, Launch {
+                    bound_retry, copy_from: audio.map(|_| n), recovery_used: message["recoveryUsed"] == true, stereo_only: message["stereoOnly"] == true,
+                    retry_bookmark, retry_paused, local_p81, local_audio, retry_caption: caption, shuffle, ..Launch::default()
+                });
+                return
+            }
+            if message["autoConvert"] == true {
+                if self.count.get() != n || self.active.get().is_some() || viewer != self.ui.viewer()
+                    || self.ui.client().check(&who).is_err() { return }
+                self.open(who, item, start, choices, Launch { bound_retry, recovery_used: true, retry_bookmark, retry_paused, convert: true, conversion_mix, retry_caption: caption, shuffle, ..Launch::default() });
+                return
+            }
+            let (title, body, accept) = (
+                "Try a compatible stream?", "Conversion can reduce picture quality and won’t preserve lossless audio.", "Ask Silo to convert");
             self.ui.ask(title, body, accept, move || {
                     let Some(play) = play.upgrade() else { return };
                     if play.count.get() != n || play.active.get().is_some() || viewer != play.ui.viewer()
                         || play.ui.client().check(&who).is_err() { return }
                     play.open(who.clone(), item.clone(), start.clone(), choices.clone(),
-                        Launch { convert: local_p81.is_none() && local_audio.is_none(), local_p81: local_p81.clone(),
-                            local_audio: local_audio.clone(), shuffle: shuffle.clone(), ..Launch::default() });
-                }, if audio.is_some() { "Back" } else { "Cancel" }, false);
+                        Launch { retry_bookmark, convert: true, conversion_mix: conversion_mix.clone(),
+                            shuffle: shuffle.clone(), ..Launch::default() });
+                }, "Cancel", false);
             return
         }
         if how == "cannot" {
             let facts = run.facts.take();
             let detail = if facts.is_empty() { String::new() } else { format!(" ({facts})") };
-            self.host.log(&format!("not played {}", if facts.is_empty() { "unknown file" } else { facts.as_str() }));
             self.ui.notice(&format!("{} can't play this file yet{detail}.", crate::APP.trim()));
             return
         }

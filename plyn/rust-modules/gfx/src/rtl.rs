@@ -100,6 +100,12 @@ pub(crate) fn may_be_rtl(cp: u32) -> bool {
         | 0x200F | 0x202B | 0x202E | 0x2067)
 }
 
+/// Thai and Devanagari need mark positioning and contextual shaping
+/// even though they read left to right. Keep direction detection separate.
+pub(crate) fn needs_shaping(cp: u32) -> bool {
+    may_be_rtl(cp) || matches!(cp, 0x0900..=0x097f | 0x0e00..=0x0e7f | 0xa8e0..=0xa8ff)
+}
+
 /// A line's bidirectional analysis, indexed by CHARACTER (not byte).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Bidi {
@@ -114,7 +120,7 @@ pub(crate) struct Bidi {
 /// FriBidi over one line. `None` when the line needs no reordering at all (no character can be
 /// right to left, see [`may_be_rtl`]), when the library is unavailable, or when it refuses.
 pub(crate) fn bidi(s: &str) -> Option<Bidi> {
-    if !s.chars().any(|c| may_be_rtl(c as u32)) || !available() {
+    if !s.chars().any(|c| needs_shaping(c as u32)) || !available() {
         return None;
     }
     let chars: Vec<u32> = s.chars().map(|c| c as u32).collect();

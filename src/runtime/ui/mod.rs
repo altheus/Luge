@@ -21,6 +21,7 @@ type Page = (String, String);
 /// Effects remain on the core thread. The event driver forwards only the
 /// native drawing messages, never a Session or a private action argument.
 pub(crate) enum Effect {
+    Language(Option<crate::localize::Language>),
     Page(String, String, Value),
     Failed(String, String, String),
     Notice(String),
@@ -64,6 +65,7 @@ struct Inner {
     client: Client,
     saved: Rc<Saved>,
     effects: RefCell<VecDeque<Effect>>,
+    language: Rc<Cell<Option<crate::localize::Language>>>,
     location: RefCell<Location>,
     panel: RefCell<Option<panel::Panel>>,
     revision: Cell<u64>,
@@ -93,6 +95,7 @@ impl Ui {
             room_player: RefCell::default(), room_epoch: Cell::new(0),
             io, spawner, client, saved,
             effects: RefCell::default(), location: RefCell::default(),
+            language: Rc::default(),
             panel: RefCell::default(), revision: Cell::new(0), pick_start: RefCell::default(),
             services: services::Services::default(),
             watches: Rc::default(),
@@ -115,6 +118,10 @@ impl Ui {
     #[cfg(feature = "player")]
     pub(super) fn lossless(&self) -> &super::lossless::Controller { &self.0.lossless }
     pub fn saved(&self) -> &Saved { &self.0.saved }
+    // Menus are built on the core thread, before projection to the renderer.
+    pub fn language(&self) -> crate::localize::Language {
+        self.0.language.get().unwrap_or_else(crate::localize::device)
+    }
     pub fn session(&self) -> Result<Session> { self.client().session() }
     pub fn spawner(&self) -> &Spawner { &self.0.spawner }
     pub fn spawn(&self, job: impl Future<Output = ()> + 'static) { self.spawner().spawn(job) }
@@ -278,6 +285,7 @@ impl Ui {
         }
         self.client().forget();
         self.0.services.forget();
+        self.0.language.set(None);
         // Keep cleanup effects and user notices in order. Never deliver
         // pending page content, launches or selections to another viewer.
         self.0.effects.borrow_mut().retain(|event| matches!(event,

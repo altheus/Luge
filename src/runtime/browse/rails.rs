@@ -233,9 +233,17 @@ impl Browse {
             (rails.refresh, rails.order(), before)
         };
         if let Some(rows) = &before { self.paint_rails(p, id, rows)?; }
+        let mut partial = false;
         let result = async {
             let api = self.ui.library(&p.who)?;
-            if home { return api.get_home_rails().await }
+            if home {
+                let read = api.home_sections().await?;
+                let state = self.state.borrow();
+                let prior = state.rails.cache.recoverable(p.who.fields(), self.ui.now() as i64);
+                let (rows, missed) = read.finish(prior.or_else(|| before.as_ref().map(|_| &[][..])))?;
+                partial = missed;
+                return Ok(Value::Array(rows))
+            }
             if section == "foryou" { return api.get_for_you_rails().await }
             let selected = if scoped { self.selected_library(p, section, library).await? } else { None };
             if !self.current(p) { return Err(Error::Changed) }
@@ -257,9 +265,10 @@ impl Browse {
                     if let Some(layout) = rails.confirmed_during_read.take() {
                         rows = crate::runtime::catalog::layout::project(&rows, &layout);
                     }
-                    let saved = rails.cache.store(&self.ui.saved().store.borrow(), p.who.fields(), rows, now);
+                    let saved = rails.cache.store_refresh(&self.ui.saved().store.borrow(), p.who.fields(), rows, now, partial);
                     home::without_removed(&saved, &rails.going.values().collect::<Vec<_>>())
                 };
+                if partial { self.ui.notice("Some rows couldn’t update. Open Home again to retry."); }
                 self.paint_rails(p, id, &visible)
             }
             Ok(Value::Array(rows)) => {
@@ -274,7 +283,20 @@ impl Browse {
                 self.ui.show("grid", &instead);
                 Ok(())
             }
-            Err(_) if before.is_some() => Ok(()),
+            Err(error) if home && matches!(error.status(), Some(401 | 403)) => {
+                self.state.borrow_mut().rails.cache.clear();
+                self.paint_rails(p, id, &[])?;
+                Err(error)
+            }
+            Err(error) if section == "foryou" && matches!(error.status(), Some(401 | 403)) => {
+                self.state.borrow_mut().rails.known.remove(id);
+                if before.is_some() { self.paint_rails(p, id, &[])?; }
+                Err(error)
+            }
+            Err(_) if before.is_some() => {
+                if home { self.ui.notice("Home couldn’t update. Open Home again to retry."); }
+                Ok(())
+            }
             Err(error) => Err(error),
         }
     }
@@ -317,9 +339,37 @@ impl Browse {
                 if this.current(&p) && error != Error::Changed {
                     this.ui.notice(&error.text(&format!("Couldn't remove this title from {title}.")));
                 }
+            } else if this.current(&p) && this.ui.at("rails","home") && this.ui.current_panel() == 0 {
+                let (app, page) = (this.clone(), p.clone());
+                this.ui.ask("Removed from Home", "Undo to bring it back without playing it again.", "Undo",
+                    move || app.undo_removal(&page, &action), "Done", false);
             }
             this.repaint_home(&p);
             if changed && this.current(&p) { let _ = this.load_rails(&p, "home").await; }
+        });
+    }
+
+    fn undo_removal(&self, p: &Page, action: &Value) {
+        if !self.current(p) || !self.ui.at("rails","home") || childs_app(p.who.fields()) { return }
+        let Ok(api) = self.ui.library(&p.who) else { return };
+        let (this,p,action) = (self.clone(),p.clone(),action.clone());
+        self.ui.spawn(async move {
+            if !this.current(&p) || !this.state.borrow().rails.actions.can_undo(p.who.fields(), &action) { return }
+            let result = api.undo_home_dismissal(text(&action["surface"]), text(&action["id"])).await;
+            if !this.live(&p) { return }
+            if let Err(error) = result {
+                if this.current(&p) { this.ui.notice(&error.text("Couldn’t undo the removal.")); }
+                return
+            }
+            this.state.borrow_mut().rails.actions.undo(p.who.fields(), &action);
+            this.outdate_home_rails(&p.who);
+            if this.ui.at("rails","home") {
+                if let Ok(page) = this.page() {
+                    if this.load_rails(&page, "home").await.is_err() && this.current(&page) {
+                        this.ui.notice("Restored. Open Home again to refresh.");
+                    }
+                }
+            }
         });
     }
 }

@@ -25,6 +25,8 @@ pub enum Did {
     /// A short press opens the card. A long press asks for its menu.
     Hold(Open, Action),
     Call(Action),
+    /// Retry the last row's request without advancing to a new card.
+    Retry(Action),
     Say(String),
 }
 
@@ -38,7 +40,7 @@ impl Did {
         match self {
             Self::Moved | Self::Up | Self::Down => FocusChange::Move,
             Self::Call(action) if matches!(action.name.as_str(), "gridMore" | "seriesOn") => FocusChange::Move,
-            Self::Scrolled | Self::Nothing => FocusChange::Keep,
+            Self::Scrolled | Self::Nothing | Self::Retry(_) => FocusChange::Keep,
             _ => FocusChange::Replace,
         }
     }
@@ -76,6 +78,7 @@ pub trait Screen: Send {
     fn writes(&self) -> bool { false }
     /// Words that weren't typed with its own keys. `None` takes back one character, `anew` replaces what is there.
     fn write(&mut self, _text: Option<&str>, _anew: bool) -> Did { Did::Nothing }
+    fn surface(&self) -> crate::perf::Surface { crate::perf::Surface::Browse }
     fn has_rails(&self) -> bool { false }
     fn awaiting_search(&self) -> bool { false }
     fn search_failed(&mut self, _words: String) {}
@@ -123,7 +126,7 @@ impl SectionReveal {
     }
     fn shade(&mut self, now: Instant) -> f32 {
         self.amount.go_smooth(1.0, 200, now);
-        self.shown = self.amount.now(now);
+        self.shown = self.amount.decorative(now);
         1.0 - self.shown
     }
 }
@@ -163,12 +166,16 @@ pub struct App {
     pointer: Option<(f32, f32)>,
     came: f32,
     on: Option<Spot>,
+    // Visual state only. The existing card hold owns short and long actions.
+    depressed: bool,
     hold: Option<Hold>,
     /// That hold is over and OK may still be down: its repeats press nothing.
     spent: bool,
+    drawing_rails: bool,
+    retire_art: bool,
 }
 impl App {
-    pub fn new(core: Core) -> App { App { core, group: None, #[cfg(feature = "player")] recovery: None, start: None, bar: Bar::new(), up: false, panel: None, overlay: crate::panel::Overlay::new(), section_reveal: SectionReveal::new(), stack: vec![], asked: None, notice: None, leave: false, focus_change: FocusChange::Keep, pointer: None, came: WAKES, on: None, hold: None, spent: false } }
+    pub fn new(core: Core) -> App { crate::localize::set_viewer(None); App { core, group: None, #[cfg(feature = "player")] recovery: None, start: None, bar: Bar::new(), up: false, panel: None, overlay: crate::panel::Overlay::new(), section_reveal: SectionReveal::new(), stack: vec![], asked: None, notice: None, leave: false, focus_change: FocusChange::Keep, pointer: None, came: WAKES, on: None, depressed: false, hold: None, spent: false, drawing_rails: false, retire_art: false } }
     fn top(&self) -> Option<&dyn Screen> { self.stack.last()?.screen.as_deref() }
     fn barred(&self) -> bool { self.top().map_or(self.stack.len() < 2, |s| s.barred()) }
     pub fn still(&self) -> Option<&str> { self.top()?.still() }
@@ -184,11 +191,23 @@ impl App {
     /// profile selection, an empty library or a recoverable connection error.
     /// The intermediate sign-in wait and an empty Home request are still loading.
     #[cfg(any(feature = "player", test))]
+    // Discard pending backdrops before draining uploads. A full account
+    // change can begin and finish between two frames on the same screen.
+    pub fn prepare_art(&mut self, ui: &mut Ui) {
+        let rails = !self.leave && self.start.is_none() && self.top().is_some_and(|s| s.has_rails());
+        if std::mem::take(&mut self.retire_art) || (self.drawing_rails && !rails) {
+            ui.art.leave_home();
+        }
+        self.drawing_rails = rails;
+    }
+
     pub fn launch_ready(&self) -> bool {
+        // On startup the account chooser owns input above an empty Wait page.
+        if self.panel.is_some() { return true }
         if let Some(page) = &self.start {
             return page.data.kind != start::Kind::Wait || !page.data.error.is_empty()
         }
-        self.panel.is_some() || self.notice.is_some() || !self.waiting()
+        self.notice.is_some() || !self.waiting()
     }
     pub fn mark_home(&self, reported: &mut bool) -> bool {
         if *reported || !self.home_visible() { return false }
@@ -231,7 +250,9 @@ impl App {
         }
         match on {
             Some(at) if at != draw::WALL => {
+                if at.0 >= bar::ITEM && (self.start.is_some() || self.panel.is_some() || !self.bar.accepts(at)) { return false }
                 let moved = self.to(at, press, now);
+                if moved && !press { self.depressed = false }
                 if !press { return moved }
                 self.on = None;
                 let pressed = self.press(Key::Ok, now);
@@ -269,16 +290,19 @@ impl App {
         self.focus_change = FocusChange::Replace;
         let handled = self.press(key, now);
         if handled && self.focus_change == FocusChange::Move && matches!(key, Key::Left | Key::Right | Key::Up | Key::Down) {
-            crate::perf::input(now, false);
+            crate::perf::app_input(now, self.surface());
         } else if handled && self.focus_change != FocusChange::Keep {
             crate::perf::focus_replaced(false);
         }
         handled
     }
     /// Another press: whatever was held is over, even where its release never came.
-    fn fresh(&mut self) { (self.hold, self.spent) = (None, false) }
+    fn fresh(&mut self) { (self.hold, self.spent, self.depressed) = (None, false, false) }
     /// A repeat can cancel a hold without covering the page.
-    pub fn forget(&mut self) { self.spent |= self.hold.take().is_some() }
+    pub fn forget(&mut self) {
+        self.depressed = false;
+        self.spent |= self.hold.take().is_some()
+    }
     /// The player or an overlay can cover the page between draws.
     pub fn covered(&mut self) {
         self.forget();
@@ -289,13 +313,15 @@ impl App {
     /// OK or the pointer's button was let go: a short press on a card opens it.
     pub fn release(&mut self, now: Instant) -> bool {
         self.spent = false;
-        let Some(h) = self.hold.take().filter(|_| self.start.is_none() && self.panel.is_none()) else { return false };
+        let repaint = std::mem::take(&mut self.depressed);
+        let Some(h) = self.hold.take().filter(|_| self.start.is_none() && self.panel.is_none()) else { return repaint };
         self.did(Did::Open(h.open), now)
     }
     /// Once a frame: held long enough, its menu comes.
     pub fn held(&mut self, now: Instant) -> bool {
         let Some(h) = self.hold.take_if(|h| now - h.since >= HELD) else { return false };
         self.spent = true;
+        self.depressed = false;
         self.start.is_none() && self.panel.is_none() && self.did(Did::Call(h.menu), now)
     }
     /// Once a frame: what was said goes where there is a place for words, and nobody listens anywhere else.
@@ -322,6 +348,9 @@ impl App {
         if voice::no_keyboard() && matches!(key, Key::Ok | Key::Back) { return true }
         if voice::busy() { voice::stop(); return true }
         if let Some(page) = self.start.as_mut().filter(|_| self.panel.is_none()) {
+            // A wait can become a profile or PIN prompt while OK is held.
+            // Only a new press may act on the next step.
+            if key == Key::Ok { self.spent = true; }
             match page.key(key) {
                 start::Did::Nothing => return false,
                 start::Did::Moved => {}
@@ -331,6 +360,9 @@ impl App {
         }
         if let Some(panel) = &mut self.panel {
             let did = panel.key(key, now);
+            // A fast reply can replace this menu while OK is still
+            // held. Wait for a new press before acting on that reply.
+            if key == Key::Ok { self.spent = true; }
             return self.did(did, now);
         }
         // The outstanding push owns Back even when its source (such as
@@ -351,6 +383,7 @@ impl App {
             None => Did::Nothing,
         };
         if key == Key::Back && did == Did::Nothing { return self.back() }
+        self.depressed = key == Key::Ok && matches!(did, Did::Open(_) | Did::Call(_) | Did::Hold(..));
         self.did(did, now)
     }
     fn did(&mut self, did: Did, now: Instant) -> bool {
@@ -367,7 +400,7 @@ impl App {
             Did::Open(open) if self.up => self.section(open),
             Did::Open(open) => { self.core.show(&open, self.stack.len() + 1, false); self.asked = Some((open, now)) }
             Did::Hold(open, menu) => self.hold = Some(Hold { since: now, open, menu, at: None }),
-            Did::Call(action) => self.core.action(action),
+            Did::Call(action) | Did::Retry(action) => self.core.action(action),
             Did::Say(words) => self.notice = Some((words, now, None)),
         }
         true
@@ -420,8 +453,10 @@ impl App {
 
     pub fn take(&mut self, message: Message, now: Instant) {
         match message {
+            Message::Language(choice) => crate::localize::set_viewer(choice),
             Message::Start(step) if step.kind == start::Kind::None => { self.start = None; if self.stack.is_empty() { self.stack.push(Level::new(first())) } }
             Message::Start(step) => {
+                self.retire_art = true;
                 crate::perf::reset();
                 // The overlay can arrive and leave between two frames.
                 self.covered();
@@ -438,7 +473,9 @@ impl App {
             Message::Group(order) => self.group = order,
             #[cfg(feature = "player")]
             Message::Recovery(message) => crate::inside::update_offer(&mut self.recovery, &message),
-            Message::Bar(data) => self.bar.renew(data),
+            Message::Bar(data) => {
+                if !self.bar.renew(data) { crate::perf::target_replaced(crate::perf::Surface::Navigation) }
+            }
             Message::Panel(None) => {
                 if self.panel.take().is_some() { crate::perf::focus_replaced(false) }
             }
@@ -454,6 +491,7 @@ impl App {
                     crate::perf::focus_replaced(false);
                     crate::perf::hide_artwork();
                     say(&format!("{} page there after {:.1} ms", open.0, (Instant::now() - at).as_secs_f64() * 1e3));
+                    self.depressed = false;
                     self.stack.push(Level { screen: Some(screen(&open, data, now)), open, words: String::new(), empty_series });
                     return;
                 }
@@ -512,18 +550,33 @@ impl App {
             self.notice = None;
         }
     }
+    fn surface(&self) -> crate::perf::Surface {
+        use crate::perf::Surface;
+        if self.panel.is_some() { Surface::Menu }
+        else if self.up { Surface::Navigation }
+        else { self.top().map_or(Surface::Browse, Screen::surface) }
+    }
     pub fn draw(&mut self, ui: &mut Ui) {
+        // A detail page can draw other cards. Preserve the poster we came from
+        // until we leave details, then let the focused card take its place.
+        if self.start.is_some() || !self.stack.last().is_some_and(|level|
+            matches!(level.open.0.as_str(), "film" | "series")) {
+            ui.art.return_card = None;
+        }
         if crate::perf::ticket() != 0 && (self.start.is_some() ||
             !self.stack.last().and_then(|l| l.screen.as_ref()).is_some_and(|s| s.has_rails())) {
             crate::perf::hide_artwork();
         }
-        ui.begin_motion(self.hold.is_some());
+        ui.begin_motion(self.depressed || self.hold.is_some());
         self.expire_notice(ui.now);
         ui.notice = self.notice.is_some();
         gfx::frame_clear(7.0 / 255.0, 8.0 / 255.0, 9.0 / 255.0);
         draw::no_spots();
         if let Some(s) = &mut self.start {
             s.draw(ui);
+        } else if self.stack.is_empty() && self.panel.is_none() && self.notice.is_none() {
+            // The core can still be preparing its first message after a skip.
+            draw::centred("Loading…", 960.0, 524.0, draw::face(27, 400), draw::faint(draw::TEXT, 0.7));
         } else {
             ui.away = self.up || self.panel.is_some();
             let barred = self.barred();
@@ -543,8 +596,10 @@ impl App {
                     draw::fill(0.0, 0.0, 1920.0, 1080.0, 0.0, draw::faint(draw::rgb(7, 8, 9), shade));
                 }
             }
+            if self.up { draw::foreground() }
             if barred && !self.stack.is_empty() { self.bar.draw(ui, &self.stack[0].open, self.up && self.panel.is_none()) }
         }
+        if self.panel.is_some() { draw::foreground() }
         self.overlay.draw(ui, self.panel.as_ref());
         if let Some((words, _, _)) = &self.notice {
             let words = draw::cut(words, 1600.0, draw::face(24, 500));
@@ -552,7 +607,7 @@ impl App {
             draw::outline(960.0 - w / 2.0, 976.0, w, 60.0, 30.0, 1.0, white(0.12), draw::rgb(38, 39, 42));
             draw::centred(&words, 960.0, 991.0, draw::face(24, 500), draw::TEXT);
         }
-        ui.end_motion();
+        ui.end_motion(self.surface());
     }
 }
 
@@ -578,6 +633,37 @@ mod tests {
     }
 
     #[test]
+    fn held_ok_cannot_answer_a_later_sign_in_step() {
+        let now = Instant::now();
+        for kind in [Kind::Profiles, Kind::Code, Kind::Pin, Kind::Type, Kind::Server, Kind::Ask, Kind::None] {
+            let mut app = App::new(Core::fixture());
+            app.take(Message::Start(Step { kind: Kind::Wait, ..Default::default() }), now);
+            app.key(Key::Ok, now);
+            assert!(app.spent(Key::Ok));
+            app.take(Message::Start(Step { kind, ..Default::default() }), now);
+            assert!(app.spent(Key::Ok));
+            assert!(!app.spent(Key::Back));
+            app.release(now);
+            assert!(!app.spent(Key::Ok));
+        }
+    }
+
+    #[test]
+    fn startup_account_panel_takes_precedence_over_the_initial_wait() {
+        let now = Instant::now();
+        let mut app = App::new(Core::fixture());
+        app.take(Message::Start(Step { kind: Kind::Wait, ..Default::default() }), now);
+        assert!(!app.launch_ready());
+        let list = json!({"revision":1,"reset":true,"eyebrow":"","title":"Change account","text":"","at":0,
+            "lines":[{"label":"Test","heading":false,"value":"","more":false,"tick":0,
+                "round":false,"danger":false,"under":""}]});
+        app.take(Message::read("panel", String::new(), &list.to_string()).unwrap(), now);
+        assert!(app.launch_ready());
+        app.take(Message::Panel(None), now);
+        assert!(!app.launch_ready());
+    }
+
+    #[test]
     fn launch_waits_for_a_page_but_never_covers_login_or_recovery() {
         let now = Instant::now();
         let mut app = App::new(Core::fixture());
@@ -592,6 +678,29 @@ mod tests {
         assert!(app.launch_ready());
         assert!(!app.home_visible());
         assert!(press(now).launch_ready());
+    }
+
+    #[test]
+    fn immediate_ok_feedback_never_delays_or_replays_the_open() {
+        let now = Instant::now();
+        let mut app = App::new(Core::fixture());
+        app.take(Message::Start(Step { kind: Kind::None, ..Default::default() }), now);
+        let doc = json!({"rows":[{"title":"Continue", "wide":true, "cards":[{
+            "id":ITEM, "open":["film",ITEM], "title":"", "meta":"", "progress":0, "watched":false
+        }]}]});
+        app.take(Message::read("rails", "home".into(), &doc.to_string()).unwrap(), now);
+        assert!(app.key(Key::Ok, now));
+        assert!(app.depressed && app.hold.is_none());
+        assert_eq!(app.asked.take().unwrap().0, ("film".into(), ITEM.into()));
+        assert!(app.release(now + HELD));
+        assert!(!app.depressed && app.asked.is_none());
+        assert!(!app.release(now + HELD));
+        assert!(app.key(Key::Ok, now));
+        app.key(Key::Right, now);
+        assert!(!app.depressed);
+        assert!(app.key(Key::Ok, now));
+        app.covered();
+        assert!(!app.depressed);
     }
 
     #[test]
@@ -648,6 +757,27 @@ mod tests {
             assert!(!app.release(now + HELD));
             assert!(app.asked.is_none());
         }
+    }
+
+    #[test]
+    fn held_ok_on_a_menu_action_cannot_accept_the_following_dialog() {
+        let now = Instant::now();
+        let mut app = App::new(Core::fixture());
+        let menu = |revision, title: &str| {
+            let list = serde_json::json!({"revision":revision,"reset":true,"eyebrow":"","title":title,"text":"","at":0,
+                "lines":[{"label":"Confirm","heading":false,"value":"","more":false,"tick":0,
+                    "round":false,"danger":false,"under":""}]});
+            Message::read("panel", String::new(), &list.to_string()).unwrap()
+        };
+        app.take(menu(7, "Remove"), now);
+        assert!(app.key(Key::Ok, now));
+        app.take(Message::Panel(None), now);
+        app.take(menu(8, "Removed from Home"), now);
+        assert!(app.spent(Key::Ok));
+        assert!(!app.spent(Key::Down));
+        assert!(!app.release(now + HELD));
+        assert!(!app.spent(Key::Ok));
+        assert!(app.key(Key::Ok, now + HELD));
     }
 
     #[test]

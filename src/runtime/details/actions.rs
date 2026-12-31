@@ -1,5 +1,6 @@
 use super::{episodes, playback, render::trailers_of, series::season_name, text, titles, Details, Error, Page, Shared, Title, Value};
 use serde_json::json;
+use crate::localize::Key as K;
 use std::rc::Rc;
 
 impl Details {
@@ -7,7 +8,7 @@ impl Details {
         let (kind, id) = self.ui.open();
         let wanted = match name {
             "options" | "watchlist" | "more" | "play" => "film",
-            "seriesOptions" | "seriesList" | "seriesMore" | "seriesOn" | "playEpisode" => "series",
+            "seriesOptions" | "seriesList" | "seriesMore" | "seriesOn" | "playEpisode" | "seasonRequest" => "series",
             "trailer" if kind == "series" => "series",
             "trailer" => "film",
             _ => return false,
@@ -20,6 +21,9 @@ impl Details {
         let flag = args.get(1).and_then(Value::as_bool);
         match name {
             "seriesOn" => page.series_on(arg),
+            "seasonRequest" => {
+                if let Some(id) = args.get(1).and_then(Value::as_str) { page.season_request(id); }
+            }
             "playEpisode" | "play" => page.play(arg, flag == Some(true)),
             "trailer" => {
                 if let Some(n) = args.get(1).and_then(Value::as_u64).and_then(|n| n.try_into().ok()) {
@@ -49,6 +53,7 @@ impl Title {
 }
 
 enum Action {
+    Translate,
     Shuffle(super::shuffle::Step),
     Together(String),
     Mark(String, bool),
@@ -212,6 +217,7 @@ impl Page {
     }
 
     pub(super) fn more_with(&self, cap: &Value) {
+        let lang = self.ui().language();
         let mut lines = vec![];
         let mut actions = vec![];
         let title = self.title.borrow();
@@ -221,7 +227,7 @@ impl Page {
             name = "More Actions".to_owned();
             lines.push(json!({"label":"Rate","more":true}));
             actions.push(Action::Rate);
-            let label = if show.liked { "Remove from Favorites" } else { "Add to Favorites" };
+            let label = lang.favorite_action(show.liked);
             lines.push(json!({"label":label}));
             actions.push(Action::Favorite);
             let mut mark = |id: &str, words: &str, watched: bool| {
@@ -244,7 +250,7 @@ impl Page {
         } else {
             name = text(&item["Name"]).into();
             let seen = episodes::is_watched(item);
-            let label = if seen { "Mark as Unwatched" } else { "Mark as Watched" };
+            let label = lang.watched_action(seen);
             lines.push(json!({"label":label}));
             actions.push(Action::Mark(self.id.clone(), !seen));
             if item["Type"] == "Movie" {
@@ -254,13 +260,13 @@ impl Page {
             }
         }
         if title.show.is_some() || item["Type"] == "Movie" {
-            lines.push(json!({"label":"Collections","more":true}));
+            lines.push(json!({"label":lang.caption(K::CollectionsTitle, "Collections"),"more":true}));
             actions.push(Action::Collections);
         }
         let selected = title.show.as_ref().and_then(|show| show.on.clone())
             .or_else(|| (item["Type"] == "Movie").then(|| self.id.clone()));
         if let Some(id) = selected.filter(|_| crate::runtime::rooms::eligible(&self.who)) {
-            lines.push(json!({"label":"Watch Together","more":true}));
+            lines.push(json!({"label":lang.caption(K::WatchPartyPickerWatchTogether, "Watch Together"),"more":true}));
             actions.push(Action::Together(id));
         }
         if let Some(show) = &title.show {
@@ -270,11 +276,22 @@ impl Page {
                 actions.push(Action::Shuffle(step));
             }
         }
+        if let Some(tag) = &title.translation {
+            let language = crate::runtime::prefs::language::language_name(tag);
+            lines.push(json!({"label":format!("Translate description to {language}")}));
+            actions.push(Action::Translate);
+        }
+        // A movie actually named “More Actions” keeps its own title.
+        let caption = title.show.as_ref().map(|_| lang.caption(K::DetailMoreTitle, &name));
         drop(title);
         let page = self.clone();
-        self.ui().panel(json!({"title":name,"lines":lines}), move |i| {
+        self.ui().panel(json!({"title":name,"caption":caption,"lines":lines}), move |i| {
             if !page.current() { return }
             match actions.get(i) {
+                Some(Action::Translate) => {
+                    page.ui().close();
+                    page.translate();
+                }
                 Some(Action::Shuffle(step)) => page.shuffle(step.clone()),
                 Some(Action::Together(id)) => if let Some((item, choices)) = page.target(id) {
                     let mix = page.title.borrow().room_mix();

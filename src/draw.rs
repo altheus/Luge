@@ -27,7 +27,26 @@ pub fn spaced(s: &str, x: f32, y: f32, f: i32, ink: Ink, gap: f32) { text::draw_
 pub fn spaced_wide(s: &str, f: i32, gap: f32) -> f32 { text::text_width_tracked(c(s).as_ptr(), f, 0, gap) }
 pub fn centred(s: &str, mid: f32, y: f32, f: i32, ink: Ink) { put(s, (mid - (wide(s, f) + 1.0) / 2.0).floor(), y, f, ink); }
 
-/// Cut as a browser does it: a space before the dots stays.
+/// Keep the same control and hit target for every language. Measure the
+/// rendered string in the real face before shortening it as a last resort.
+pub(crate) fn control_face(word: &str, room: f32, px: i32, weight: i32) -> i32 {
+    for size in (19..=px).rev() {
+        let f = face(size, weight);
+        if wide(word, f) <= room { return f; }
+    }
+    face(18, weight)
+}
+
+pub(crate) fn control_centre(word: &str, centre: f32, y: f32, room: f32, px: i32, weight: i32, ink: Ink) {
+    let f = control_face(word, room, px, weight);
+    if wide(word, f) <= room {
+        centred(word, centre, y, f, ink);
+    } else {
+        centred(&cut(word, room, f), centre, y, f, ink);
+    }
+}
+
+/// Keep a space before the ellipsis when it fits.
 pub fn cut(s: &str, room: f32, f: i32) -> String {
     if wide(s, f) <= room { return s.to_string() }
     let ends: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
@@ -97,36 +116,52 @@ pub fn ease(t: f32) -> f32 { 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3) }
 /// even on a frame that was skipped by the compositor.
 #[derive(Clone, Copy)]
 pub struct Move {
-    from: f32, pub to: f32, since: Option<Instant>, took: Duration, curve: Curve,
+    from: f32, pub to: f32, since: Option<Instant>, took: Duration, settle: Duration, curve: Curve, epoch: u32,
 }
 #[derive(Clone, Copy)]
-enum Curve { Out, Smooth, Spring }
+enum Curve { Out, Smooth, Spring(f32) }
 impl Curve {
     fn sample(self, t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0);
         match self {
             Self::Out => ease(t),
             Self::Smooth => t * t * (3.0 - 2.0 * t),
-            // Unit step of a critically damped spring, normalised so the
-            // last whole pixel arrives within the response window.
-            Self::Spring => {
+            // Damped unit step, t in response periods. The response is
+            // the natural period, not the end of the animation.
+            Self::Spring(d) => {
                 let x = t * std::f32::consts::TAU;
-                let end = std::f32::consts::TAU;
-                (1.0 - (1.0 + x) * (-x).exp()) / (1.0 - (1.0 + end) * (-end).exp())
+                let q = (1.0 - d * d).sqrt();
+                let (s, c) = (x * q).sin_cos();
+                1.0 - (-d * x).exp() * (c + d * s / q)
             }
         }
     }
+    fn settle(self, response: Duration, distance: f32) -> Duration {
+        let Self::Spring(d) = self else { return response };
+        // Finish only once the remaining envelope cannot move a whole
+        // pixel or contribute a full tint step, including after reversal.
+        let q = (1.0 - d * d).sqrt();
+        let periods = ((distance.abs() * 2.0).max(255.0) / q).ln() / (d * std::f32::consts::TAU);
+        response.mul_f32(periods)
+    }
 }
 
-pub static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub fn reduced() -> bool { STILL.load(std::sync::atomic::Ordering::Relaxed) }
+// An old clock must stay settled after a brief Reduce Motion toggle,
+// even if its control was offscreen the entire time.
+static PREFERENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn epoch() -> u32 { PREFERENCE.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn reduced() -> bool { epoch() & 1 != 0 }
+pub fn set_reduced(value: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = PREFERENCE.try_update(Relaxed, Relaxed, |old|
+        ((old & 1 != 0) != value).then(|| old.wrapping_add(1)));
+}
 
 // A pending lookup, menu dwell or toast needs another opportunity to draw,
 // but it is not an animated frame. Only values sampled during paint count.
 #[derive(Clone, Copy, Default)]
-struct Paint { drawing: bool, wake: bool, motion: bool, focus: bool }
+struct Paint { drawing: bool, wake: bool, motion: bool, focus: bool, clipped: bool }
 thread_local! { static PAINT: std::cell::Cell<Paint> = const { std::cell::Cell::new(Paint {
-    drawing: false, wake: false, motion: false, focus: false
+    drawing: false, wake: false, motion: false, focus: false, clipped: false
 }) }; }
 fn mark(active: bool, focus: bool) {
     PAINT.with(|clock| {
@@ -139,31 +174,68 @@ fn mark(active: bool, focus: bool) {
         }
     })
 }
+// Only the front layer can own a focus sample. Artwork and layers behind
+// it may still be moving. A scrolling control must intersect its real clip.
+pub fn foreground() {
+    PAINT.with(|clock| clock.set(Paint { focus: false, clipped: false, ..clock.get() }))
+}
+pub fn expect_cue() {
+    PAINT.with(|clock| clock.set(Paint { clipped: true, ..clock.get() }))
+}
+pub fn cue(x: f32, y: f32, w: f32, h: f32, top: f32, bottom: f32) {
+    if x < 1920.0 && x + w > 0.0 && y < bottom && y + h > top {
+        PAINT.with(|clock| clock.set(Paint { clipped: false, ..clock.get() }));
+    }
+}
+#[cfg(test)]
+pub fn motion_while(draw: impl FnOnce()) -> (bool, bool) {
+    PAINT.with(|clock| {
+        let prev = clock.replace(Paint { drawing: true, ..Paint::default() });
+        draw();
+        let frame = clock.replace(prev);
+        (frame.motion, frame.focus)
+    })
+}
+
 pub fn another_frame() -> bool { PAINT.with(|clock| clock.get().wake) }
 
 impl Move {
     pub const fn at(v: f32) -> Move {
-        Move { from: v, to: v, since: None, took: Duration::ZERO, curve: Curve::Out }
+        Move { from: v, to: v, since: None, took: Duration::ZERO, settle: Duration::ZERO, curve: Curve::Out, epoch: 0 }
     }
     pub fn go(&mut self, to: f32, ms: u64, now: Instant) { self.target(to, ms, now, Curve::Out) }
     pub fn go_smooth(&mut self, to: f32, ms: u64, now: Instant) { self.target(to, ms, now, Curve::Smooth) }
-    pub fn go_spring(&mut self, to: f32, ms: u64, now: Instant) { self.target(to, ms, now, Curve::Spring) }
+    pub fn go_spring(&mut self, to: f32, response_ms: u64, damping: f32, now: Instant) {
+        debug_assert!(damping > 0.0 && damping < 1.0);
+        self.target(to, response_ms, now, Curve::Spring(damping))
+    }
     fn target(&mut self, to: f32, ms: u64, now: Instant, curve: Curve) {
         if reduced() {
             *self = Self::at(to);
         } else if to != self.to {
-            let from = self.now(now);
+            let from = self.value(now);
             *self = if from == to || ms == 0 { Self::at(to) }
-                else { Move { from, to, since: Some(now), took: Duration::from_millis(ms), curve } };
+                else {
+                    let took = Duration::from_millis(ms);
+                    Move { from, to, since: Some(now), took, curve, settle: curve.settle(took, to - from), epoch: epoch() }
+                };
         }
     }
     pub fn moving(&self, now: Instant) -> bool {
-        !reduced() && self.since.is_some_and(|s| now.saturating_duration_since(s) < self.took)
+        self.since.is_some_and(|s| self.epoch == epoch() && now.saturating_duration_since(s) < self.settle)
     }
     pub fn px(&self, now: Instant) -> f32 { self.now(now).round() }
-    pub fn now(&self, now: Instant) -> f32 {
+    pub fn now(&self, now: Instant) -> f32 { self.sample(now, true) }
+    pub fn decorative(&self, now: Instant) -> f32 { self.sample(now, false) }
+    pub fn sample(&self, now: Instant, focus: bool) -> f32 {
         if !self.moving(now) { return self.to }
-        mark(true, true);
+        mark(true, focus);
+        self.interpolate(now)
+    }
+    fn value(&self, now: Instant) -> f32 {
+        if self.moving(now) { self.interpolate(now) } else { self.to }
+    }
+    fn interpolate(&self, now: Instant) -> f32 {
         let t = now.saturating_duration_since(self.since.unwrap()).as_secs_f32() / self.took.as_secs_f32();
         self.from + (self.to - self.from) * self.curve.sample(t)
     }
@@ -189,17 +261,18 @@ impl Lifts {
         let (_, lift, seen) = &mut self.active[idx];
         *seen = true;
         lift.go(target, 120, now);
-        lift.now(now)
+        lift.sample(now, on)
     }
 }
 
 impl Ui {
+    pub fn pressed(&self) -> bool { self.lifts.pressed && !self.away }
     pub fn begin_motion(&mut self, pressed: bool) {
         PAINT.with(|clock| clock.set(Paint { drawing: true, ..Paint::default() }));
         self.lifts.pressed = pressed;
         for lift in &mut self.lifts.active { lift.2 = false }
     }
-    pub fn end_motion(&mut self) {
+    pub fn end_motion(&mut self, view: crate::perf::Surface) {
         self.lifts.active.retain(|(_, lift, seen)| *seen && (lift.to != 0.0 || lift.moving(self.now)));
         let frame = PAINT.with(|clock| {
             let mut end = clock.get();
@@ -207,7 +280,7 @@ impl Ui {
             clock.set(end);
             end
         });
-        crate::perf::drawn(frame.motion || self.art.animating(), frame.focus);
+        crate::perf::drawn(view, frame.motion || self.art.animating(), frame.focus, !frame.clipped);
     }
     pub fn animate(&self) { mark(true, true) }
     pub fn animate_art(&self) { mark(true, false) }
@@ -218,9 +291,25 @@ impl Ui {
 mod motion_tests {
     use super::*;
     #[test]
+    fn only_a_visible_destination_on_the_front_layer_counts() {
+        let prior = PAINT.with(|c| c.replace(Paint {drawing: true, ..Paint::default()}));
+        expect_cue();
+        cue(88.0, 1508.0, 352.0, 198.0, 576.0, 1080.0);
+        cue(-352.0, 650.0, 352.0, 198.0, 576.0, 1080.0);
+        cue(88.0, 378.0, 352.0, 198.0, 576.0, 1080.0);
+        assert!(PAINT.with(|c| c.get().clipped));
+        cue(88.0, 1079.0, 352.0, 198.0, 576.0, 1080.0);
+        assert!(!PAINT.with(|c| c.get().clipped));
+        mark(true, true);
+        foreground();
+        let delivered = PAINT.with(|c| c.replace(prior));
+        assert!(delivered.motion && !delivered.focus);
+    }
+
+    #[test]
     fn response_curves_land_and_reversals_keep_position() {
         let zero = Instant::now();
-        for curve in [Curve::Out,Curve::Smooth,Curve::Spring] {
+        for curve in [Curve::Out,Curve::Smooth] {
             assert_eq!(curve.sample(0.0),0.0);
             assert_eq!(curve.sample(1.0),1.0);
             assert!((1..=100).all(|n|curve.sample(n as f32/100.0)>=curve.sample((n-1) as f32/100.0)));
@@ -231,6 +320,26 @@ mod motion_tests {
             v.target(-20.0,120,midway,curve);
             assert_eq!(v.now(midway),old);
             assert_eq!(v.now(midway + Duration::from_millis(120)),-20.0);
+        }
+    }
+    #[test]
+    fn response_is_a_period_and_old_moves_cannot_restart() {
+        let zero = Instant::now();
+        for (ms, damping) in [(220, 0.82), (280, 0.84)] {
+            let at = |n| zero + Duration::from_millis(n);
+            let mut knob = Move::at(0.0);
+            knob.go_spring(100.0, ms, damping, zero);
+            assert_eq!(knob.now(zero), 0.0);
+            assert!(knob.now(at(ms / 2)) > 80.0 && knob.now(at(ms / 2)) < 100.0);
+            assert!(knob.now(at(ms)) > 100.0 && knob.moving(at(ms)));
+            assert_eq!(knob.now(at(2 * ms)), 100.0);
+            let old = knob.now(at(ms / 3));
+            knob.go_spring(0.0, ms, damping, at(ms / 3));
+            assert_eq!(knob.now(at(ms / 3)), old);
+            // Represent two toggles without changing another test's preference.
+            knob.epoch = knob.epoch.wrapping_sub(2);
+            assert!(!knob.moving(at(ms / 2)));
+            assert_eq!(knob.now(at(ms / 2)), 0.0);
         }
     }
     #[test]
@@ -341,27 +450,50 @@ pub struct Ui {
     /// A temporary notice occupies the bottom of the screen.
     pub notice: bool,
     pub art: Pictures,
+    posters: crate::pictures::LaunchPosters,
     lifts: Lifts,
     icons: HashMap<(Icon, i32, i32), u32>,
 }
 impl Ui {
-    pub fn new() -> Ui { Ui { now: Instant::now(), away: false, notice: false, art: Pictures::start(), lifts: Lifts::default(), icons: HashMap::new() } }
+    pub fn new() -> Ui { Ui { now: Instant::now(), away: false, notice: false, art: Pictures::start(), posters: Default::default(), lifts: Lifts::default(), icons: HashMap::new() } }
+    pub(crate) fn launch_frame(&mut self, home: bool) { self.posters.begin(home); }
+    pub(crate) fn launch_ready(&self) -> bool {
+        self.posters.prioritise(&self.art);
+        self.posters.ready()
+    }
     pub fn icon(&mut self, icon: Icon, x: f32, y: f32, w: i32, h: i32, ink: Ink) {
         let tex = *self.icons.entry((icon, w, h)).or_insert_with(|| svg::rasterize(&icon.svg(), w, h).map_or(0, |px| gfx::upload_rgba(0, w, h, px.as_ptr())));
         gfx::draw_tex(tex, x.round(), y.round(), w as f32, h as f32, 0.0, ink.as_ptr());
     }
     /// Art in its box: the card's ground until the picture is there. `grown`: the box it is drawn in now.
     pub fn art(&mut self, url: &str, size: (u32, u32), grown: (f32, f32, f32, f32), r: f32, ground: Ink) {
+        let _ = self.paint_art(url, size, grown, r, ground);
+    }
+    fn paint_art(&mut self, url: &str, size: (u32, u32), grown: (f32, f32, f32, f32), r: f32, ground: Ink) -> Option<Picture> {
         let (x, y, w, h) = grown;
         let got = self.art.get(url, size.0, size.1, Fit::Cover, self.now);
+        self.posters.observe(&self.art, url, size, grown, got);
         if got.is_none_or(|p| p.shown < 1.0) { fill(x, y, w, h, r, ground) }
         if let Some(p) = got { picture(p, x, y, w, h, r, p.shown) }
+        got
     }
 }
 
 /// How a card with the focus stands out: how far it grows on each side.
 pub type Grow = (f32, f32);
-/// A card's art, its marks and its two lines. A line without words takes no room of its own.
+
+// A title stays on its own card even on focus. Longer Home names use the hero.
+fn caption(card: &crate::view::Card, x: f32, y: f32, w: f32, on: bool, portrait: bool) {
+    let font = face(22, 600);
+    let name = cut(&card.title, w, font);
+    put(&name, x, y + 21.0, font, white(if on || card.meta.is_empty() { 1.0 } else { 0.78 }));
+    if !portrait && !card.meta.is_empty() {
+        let meta = face(22, 400);
+        put(&cut(&card.meta, w, meta), x, y + 50.0, meta, white(0.7));
+    }
+}
+
+/// A card's art, badges, single-line title and optional metadata.
 pub fn card(ui: &mut Ui, slot: Spot, card: &crate::view::Card, x: f32, top: f32, size: (f32, f32), grow: Grow, on: bool) {
     // Keep a portrait and its initial at the same size as focus moves.
     let portrait = card.open.0 == "grid" && card.open.1.starts_with("person:");
@@ -369,31 +501,27 @@ pub fn card(ui: &mut Ui, slot: Spot, card: &crate::view::Card, x: f32, top: f32,
     let ((w, h), (gx, gy)) = (size, ((grow.0 * lift).round(), (grow.1 * lift).round()));
     let (ax, ay, aw, ah) = (x - gx, top - gy, w + 2.0 * gx, h + if w > h { (1.8 * gy).round() } else { 2.0 * gy });
     if on { fill(ax - 3.0, ay - 3.0, aw + 6.0, ah + 6.0, 16.0, white(0.92)) }
-    ui.art(card.image.as_deref().unwrap_or(""), (w as u32, h as u32), (ax, ay, aw, ah), 13.0, rgb(26, 29, 39));
+    let art = ui.paint_art(card.image.as_deref().unwrap_or(""), (w as u32, h as u32), (ax, ay, aw, ah), 13.0, rgb(26, 29, 39));
+    if on && !ui.away && ui.art.return_card.is_none() {
+        ui.art.return_card = art.map(|p| p.tex);
+    }
     if portrait {
         let photo = card.image.as_deref().unwrap_or("");
         if photo.is_empty() || ui.art.failed(photo, w as u32, h as u32, Fit::Cover) {
             let initial = card.title.chars().next().unwrap_or('?').to_uppercase().to_string();
             centred(&initial, x + w / 2.0, top + (h / 2.0).floor() - 24.0, face(40, 600), GREY);
         }
-        put(&cut(&card.title, w, face(27, 600)), x, top + h + 21.0, face(27, 600), white(if on { 1.0 } else { 0.78 }));
-        return;
+    } else {
+        // Lift the artwork only. Reflowing text with each animated pixel
+        // changes line breaks, sizes and even which labels fit on that frame.
+        badges::draw(ui, card.media_badge.as_ref(), x.round(), top.round(), w, h, card.watched);
+        if !card.watched { over(card.progress, false, ax, ay, aw, ah); }
     }
-    if let Some(label) = card.media_badge.as_deref() {
-        let font = face(22, 700);
-        let width = wide(label, font).ceil() + 16.0;
-        // Reserve the watched corner even during focus growth. Never shrink text.
-        if !label.is_empty() && width + 52.0 <= w && h >= 56.0 {
-            let (left, top) = (ax.round() + 8.0, ay.round() + 8.0);
-            fill(left, top, width, 32.0, 6.0, faint(rgb(8, 9, 10), 0.90));
-            put(label, left + 8.0, top + 3.0, font, TEXT);
-        }
-    }
-    over(card.progress, card.watched, ax, ay, aw, ah);
-    if card.meta.is_empty() { put(&cut(&card.title, w, face(22, 600)), x, top + h + 22.0, face(22, 600), TEXT); return }
-    put(&cut(&card.title, w, face(27, 600)), x, top + h + 21.0, face(27, 600), white(if on { 1.0 } else { 0.78 }));
-    put(&cut(&card.meta, w, face(24, 400)), x, top + h + 55.0, face(24, 400), white(0.7));
+    caption(card, x, top + h, w, on, portrait);
 }
+
+mod badges;
+
 /// What lies on a card's art: the line of what is seen, or the mark that all is.
 pub fn over(progress: f32, watched: bool, x: f32, y: f32, w: f32, h: f32) {
     if progress > 0.0 && !watched {
@@ -404,8 +532,8 @@ pub fn over(progress: f32, watched: bool, x: f32, y: f32, w: f32, h: f32) {
         gfx::rclip_set(None);
     }
     if watched {
-        fill(x + w - 36.0, y + 8.0, 28.0, 28.0, 14.0, white(1.0));
-        centred("✓", x + w - 22.0, y + 9.0, face(22, 900), [0.0, 0.0, 0.0, 1.0]);
+        fill(x + w - 30.0, y + 8.0, 22.0, 22.0, 11.0, white(1.0));
+        centred("✓", x + w - 19.0, y + 6.0, face(22, 900), [0.0, 0.0, 0.0, 1.0]);
     }
 }
 

@@ -383,3 +383,40 @@ fn an_expired_child_rejects_an_unrelated_approval_and_needs_the_pin_to_list_acco
     approve(&mut f,&app);
     assert!(app.ui.panel_is("Change account") && child::pin_set(&f.saved.store.borrow()));
 }
+
+#[test]
+fn password_next_trims_only_the_identifier_and_back_preserves_it() {
+    let (_disk, mut f, app) = saved(false);
+    app.sign_in(HOME, false, "");
+    let qr = signin::Login::capture(&app).unwrap();
+    send(&app, "password", "");
+    assert!(!qr.current(&app));
+    assert!(app.state.borrow().front["text"] == "Username or email");
+    assert!(app.state.borrow().front["label"] == "Next");
+    send(&app, "typed", "   ");
+    assert!(app.state.borrow().front["label"] == "Next");
+    send(&app, "typed", "  reader@example.test  ");
+    assert!(app.state.borrow().front["secret"] == true);
+    send(&app, "typeBack", "");
+    assert!(app.state.borrow().front["value"] == "reader@example.test");
+    send(&app, "typed", "  reader  ");
+    send(&app, "typed", "  synthetic  ");
+    f.tasks.drain();
+    let (_, command) = f.operation("password");
+    assert!(command["username"] == "reader");
+    assert!(command["password"] == "  synthetic  ");
+}
+
+#[test]
+fn back_from_identifier_returns_to_code_and_retires_the_form() {
+    let (_disk, _f, app) = saved(false);
+    app.sign_in(HOME, false, "");
+    send(&app, "password", "");
+    let form = signin::Login::capture(&app).unwrap();
+    send(&app, "typeBack", "");
+    assert!(app.state.borrow().front["kind"] == "code");
+    assert!(!form.current(&app));
+    let returned = signin::Login::capture(&app).unwrap();
+    send(&app, "startBack", "");
+    assert!(!returned.current(&app));
+}

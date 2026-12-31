@@ -76,7 +76,7 @@ fn saved_subtitle_refresh_keeps_the_automatic_mix_without_writing_a_preference()
 
 #[test]
 fn live_saved_rejects_another_file_session_audio_or_missing_result_before_adoption() {
-    for case in 0..6 {
+    for case in 0..8 {
         let mut t = playing();
         let req = request(&mut t);
         let mut reply = refreshed();
@@ -87,6 +87,8 @@ fn live_saved_rejects_another_file_session_audio_or_missing_result_before_adopti
             2 => p["selected_tracks"]["audio"]["index"] = 1.into(),
             3 => p["subtitle"]["inventory"] = json!([pinned_download(0,41)]),
             4 => p["effective_media_file_id"] = Value::Null,
+            5 => p["source"]["dynamic_range"] = "hdr10".into(),
+            6 => p["source"]["video_codec"] = "vp9".into(),
             _ => p["selected_tracks"]["audio"] = Value::Null,
         }
         t.answer(&req, 200, reply);
@@ -302,4 +304,38 @@ fn live_saved_preserves_a_manual_audio_change_made_before_the_request() {
     assert_eq!(p.sound, Some(1));
     assert_eq!(p.order.as_ref().unwrap().selected_audio.as_deref(), Some("a1"));
     assert_eq!(p.order.as_ref().unwrap().selected_subtitle.as_deref(), Some("s2"));
+}
+
+#[test]
+fn healthy_parser_does_not_displace_the_base_on_a_saved_subtitle_refresh() {
+    use crate::silo::play::p7::TEST_FAILED;
+    let mut film = file(8, "2160p");
+    film["video_tracks"] = json!([{"dv_profile":7,"dv_bl_compat_id":6,"dv_el_present":true}]);
+    let mut first = Trial::new();
+    first.open(1, json!({"choices":{"audioIndex":0}}));
+    first.server();
+    first.tell(json!({"do":"watch","n":1,"watch":{"versions":[film]}}));
+    let ask = first.asked("/start");
+    first.answer(&ask, 200, plan("fel", 8, "/film"));
+    start(&mut first, -1);
+    TEST_FAILED.with(|p| p.set(true));
+    first.fails(Failure::Decoder);
+    let mut t = Trial::new();
+    t.open(1, json!({"captionTools":true,"localP81":"8","p81Mix":first.over()["p81Mix"],
+        "choices":{"fileId":"8","pinsVersion":true,"audioIndex":0}}));
+    t.tell(json!({"do":"watch","n":1,"watch":{"versions":[film]}}));
+    let caps = t.asked("/capabilities");
+    t.answer(&caps, 200, json!({"installation_id":"i","features":["plan_invalidated_v1"]}));
+    let ask = t.asked("/start");
+    t.answer(&ask, 200, plan("s1", 8, "/film"));
+    start(&mut t, -1);
+    t.picture();
+    assert!(t.order().local_p81 && !TEST_FAILED.with(|p| p.get()));
+    let req = request(&mut t);
+    t.answer(&req, 200, refreshed());
+    finish(&mut t);
+    t.event(response(&t, true));
+    let order = t.films.play.as_ref().unwrap().order.as_ref().unwrap();
+    assert!(order.local_p81);
+    assert_eq!(order.selected_subtitle.as_deref(), Some("s2"));
 }

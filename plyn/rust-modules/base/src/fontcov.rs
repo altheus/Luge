@@ -415,7 +415,11 @@ pub fn shipped(name: &str) -> &'static Result<Coverage, String> {
     static ARABIC_BOLD: OnceLock<Result<Coverage, String>> = OnceLock::new();
     static HEBREW: OnceLock<Result<Coverage, String>> = OnceLock::new();
     static HEBREW_BOLD: OnceLock<Result<Coverage, String>> = OnceLock::new();
+    static THAI: OnceLock<Result<Coverage, String>> = OnceLock::new();
+    static DEVANAGARI: OnceLock<Result<Coverage, String>> = OnceLock::new();
     let slot = match name {
+        "fonts/subs/NotoSansThai-Bold.ttf" => &THAI,
+        "fonts/subs/NotoSansDevanagari-Bold.ttf" => &DEVANAGARI,
         "inter-regular.otf" => &UI_REG,
         "inter-bold.otf" => &UI_BOLD,
         "appfont.ttf" => &REG,

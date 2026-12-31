@@ -1491,3 +1491,148 @@ fn home_recheck_details_rejects_a_superseded_current_confirmation() {
     reply(&mut f, newer, Value::Null);
     assert_eq!(cards.borrow().latest("m").unwrap().unwrap()["UserData"]["Played"], false);
 }
+
+#[test]
+fn playback_options_translates_controls_but_retains_actions_and_profile_data() {
+    let (mut f, pages) = setup(false);
+    let who = pages.ui.session().unwrap();
+    pages.ui.load_resolution(&who);
+    f.tasks.drain();
+    let request = f.fetch().0;
+    f.answer(request, 200, json!({"items":[{"key":"ui.app_language","value":"de-DE"}]}));
+    let libraries = Shared::default();
+    libraries.finish(Ok(json!([{"id":7,"name":"Subtitles"}])));
+    pages.ui.library(&who).unwrap().bind_libraries(libraries);
+    let request = film_visit(&mut f, &pages, None);
+    reply(&mut f, request, json!({"content_id":"m","versions":[
+        {"file_id":"41","library_id":"7","resolution":"2160p","hdr":true,"bitrate":25500},
+        {"file_id":"42","resolution":"2160p","hdr":true,"bitrate":25500}
+    ]}));
+    pages.action("options", &[json!("m")]);
+    let panel = last_page(&pages, "panel");
+    assert_eq!(panel["title"], "Wiedergabeoptionen");
+    assert!(pages.ui.panel_is("Playback Options"));
+    let rows = list(&panel["lines"]);
+    assert!(rows.iter().any(|r| r["heading"] == true && r["label"] == "Untertitel"));
+    assert!(rows.iter().any(|r| r["label"] == "Aus" && r["round"] == true));
+    let copies: Vec<_> = rows.iter().filter(|r| r["label"] == "4K · HDR").collect();
+    assert_eq!(copies.len(), 2);
+    assert_eq!(copies[0]["under"], "Subtitles");
+    assert_eq!(copies[1]["under"], "");
+}
+
+#[test]
+fn version_menu_keeps_identical_copies_selectable_with_profile_library_names() {
+    for episode in [false, true] {
+        let (mut f, pages) = setup(false);
+        let who = pages.ui.session().unwrap();
+        let libraries = Shared::default();
+        libraries.finish(Ok(json!([{"id":7,"name":"Remux"},{"id":8,"name":"4K"}])));
+        pages.ui.library(&who).unwrap().bind_libraries(libraries);
+        let (request, page, id, options, start) = if episode {
+            series(&mut f, &pages, false, true);
+            (focus_four(&mut f, &pages), "s", "e4", "seriesOptions", "playEpisode")
+        } else {
+            (film_visit(&mut f, &pages, None), "m", "m", "options", "play")
+        };
+        let watch = json!({"content_id":id,"versions":[
+            {"file_id":41,"library_id":7,"resolution":"2160p","hdr":true,"bitrate":25500},
+            {"file_id":42,"library_id":"8","resolution":"2160p","hdr":true,"bitrate":25500}
+        ]});
+        let auto = playback::select_playback_version(&watch, &json!({}), 2160).unwrap()["file_id"].clone();
+        assert_eq!(auto, 41);
+        reply(&mut f, request, watch);
+        pages.action(options, &[json!(page)]);
+        let panel = last_page(&pages, "panel");
+        let matches: Vec<_> = list(&panel["lines"]).iter().enumerate()
+            .filter(|(_, row)| row["label"] == "4K · HDR").collect();
+        assert_eq!(matches.len(), 2);
+        for ((_, row), name) in matches.iter().zip(["Remux", "4K"]) {
+            assert_eq!(row["value"], "25.5 Mbps");
+            assert_eq!(row["under"], name);
+        }
+        pages.ui.choose(pages.ui.current_panel(), matches[1].0);
+        pages.ui.close();
+        pages.action(start, &[json!(id), json!(false)]);
+        f.tasks.drain();
+        let (item, _, choices, delivered) = ready(&pages);
+        assert_eq!(item["Id"], id);
+        assert_eq!(playback::select_playback_version(&delivered, &choices, 2160).unwrap()["file_id"], 42);
+        assert_eq!(playback::select_playback_version(&delivered, &json!({}), 2160).unwrap()["file_id"], 41);
+        assert_eq!(choices["fileId"], 42);
+        assert_eq!(choices["pinsVersion"], true);
+    }
+}
+
+#[test]
+fn version_library_uses_only_the_current_successful_visible_list_and_unambiguous_ids() {
+    let (mut f, pages) = setup(true);
+    let who = pages.ui.session().unwrap();
+    let library = pages.ui.library(&who).unwrap();
+    let request = film_visit(&mut f, &pages, None);
+    let mut watch = fixture_watch_for("m");
+    watch["versions"][0]["library_id"] = json!(7);
+    watch["versions"][0]["library_name"] = json!("untrusted name");
+    watch["versions"][1]["library_id"] = json!(8);
+    reply(&mut f, request, watch);
+    let menu = || {
+        pages.action("options", &[json!("m")]);
+        let panel = last_page(&pages, "panel");
+        let lines = list(&panel["lines"]);
+        let under = |label| lines.iter().find(|r| r["label"] == label).unwrap()["under"].clone();
+        let pair = (under("4K · DV · TrueHD"), under("720p"));
+        pages.ui.close();
+        pair
+    };
+    assert_eq!(menu(), (json!(""), json!("")));
+    let previous = Shared::default();
+    library.bind_libraries(previous.clone());
+    previous.finish(Ok(json!([{"id":7,"name":"Old films"}])));
+    assert_eq!(menu(), (json!("Old films"), json!("")));
+    let fresh = Shared::default();
+    library.bind_libraries(fresh.clone());
+    assert_eq!(menu(), (json!(""), json!("")));
+    fresh.finish(Ok(json!([{"id":8,"name":"  Family  "}])));
+    assert_eq!(menu(), (json!(""), json!("Family")));
+    let invalid = Shared::default();
+    library.bind_libraries(invalid.clone());
+    invalid.finish(Ok(json!([{"id":7,"name":"A"},{"id":7,"name":"B"},{"id":8,"name":"   "}])));
+    assert_eq!(menu(), (json!(""), json!("")));
+    let failed = Shared::default();
+    library.bind_libraries(failed.clone());
+    failed.finish(Err(Error::Changed));
+    assert_eq!(menu(), (json!(""), json!("")));
+}
+
+#[test]
+fn version_menu_never_carries_library_names_to_another_viewer() {
+    let (mut f, pages) = setup(false);
+    for (profile, first, second) in [("one", "Cinema", "Archive"), ("two", "Family", "")] {
+        let mut next = viewer();
+        next["profileId"] = profile.into();
+        next["profileIsChild"] = (profile == "two").into();
+        pages.ui.forget();
+        pages.forget();
+        f.replace(next);
+        let who = pages.ui.session().unwrap();
+        let library = pages.ui.library(&who).unwrap();
+        assert!(library.viewer_libraries().is_none());
+        let visible = Shared::default();
+        let rows = if second.is_empty() { json!([{"id":7,"name":first}]) }
+            else { json!([{"id":7,"name":first},{"id":8,"name":second}]) };
+        visible.finish(Ok(rows));
+        library.bind_libraries(visible);
+        let request = film_visit(&mut f, &pages, None);
+        let mut watch = fixture_watch_for("m");
+        watch["versions"][0]["library_id"] = json!(7);
+        watch["versions"][1]["library_id"] = json!(8);
+        reply(&mut f, request, watch);
+        pages.action("options", &[json!("m")]);
+        let panel = last_page(&pages, "panel");
+        for (label, name) in [("4K · DV · TrueHD", first), ("720p", second)] {
+            let row = list(&panel["lines"]).iter().find(|r| r["label"] == label).unwrap();
+            assert_eq!(row["under"], name);
+        }
+        pages.ui.close();
+    }
+}

@@ -9,7 +9,8 @@ if [ -d /vendor ]; then
   ln -s /vendor vendor
   export CARGO_NET_OFFLINE=true
 else
-  make $how vendor/nanosvg/.staged vendor/ffmpeg-prefix/include/libavformat/avformat.h libass sentry-native
+  make $how vendor/nanosvg/.staged libass sentry-native
+  PLX_ZLIB_PREFIX="$PWD/vendor/libass-prefix" RELEASE=1 ./ci/build-ffmpeg.sh
 fi
   B=$WEBOS_SDK/bin/arm-webos-linux-gnueabi; T=armv7_unknown_linux_gnueabi; L=/st/armv7-unknown-linux-gnueabi/release/libnative_home.a
   printf "#!/bin/sh\nexec $B-gcc --sysroot=$WEBOS_SDK/arm-webos-linux-gnueabi/sysroot -march=armv7-a -mfpu=vfpv3 -mfloat-abi=softfp \"\$@\"\n" > /st/cc; chmod +x /st/cc
@@ -29,5 +30,18 @@ $B-strip --strip-unneeded -o /out/luge.small pkg/plxnative
 bash ci/check-elf.sh pkg/plxnative feed
 cp -L vendor/libass-prefix/lib/libass-plx.so.0 pkg/libavformat-plx.so.63 pkg/libavutil-plx.so.61 pkg/libavcodec-plx.so.63 /out/
 $B-strip --strip-unneeded /out/libass-plx.so.0
+for lib in /out/libass-plx.so.0 /out/libav*-plx.so.*; do
+  needed=$("$B-readelf" -d "$lib")
+  if grep -q 'Shared library: \[libz\.so' <<< "$needed"; then
+    echo "Unexpected dependency on the TV zlib in $lib" >&2
+    exit 1
+  fi
+done
+# Check the actual shipped ELF, including builds using a cached vendor tree.
+# avcodec_configuration retains the vetted configure flags after stripping.
+LC_ALL=C grep -aEq -- "--enable-encoder='?ac3([, ']|$)" /out/libavcodec-plx.so.63 || {
+  echo "Packaged FFmpeg lacks the AC-3 encoder" >&2
+  exit 1
+}
 sha256sum /out/luge.small /out/pkg/plxnative-storage
 date -u

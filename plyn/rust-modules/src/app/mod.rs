@@ -763,7 +763,8 @@ fn enter_application(platform: &'static platform::Platform, pms_host: *const c_c
     // The player's `…` menu draws the Stats for nerds switch from the read-out's own flag, which
     // this layer owns and `appkit` cannot name, so it is handed the reader on EVERY boot (a
     // controlled replay builds the same menu) and before any screen exists.
-    plx_appkit::more_menu::install_stats_reader(crate::app::diagnostics::enabled);
+    plx_appkit::more_menu::install_stats_reader(crate::app::diagnostics::stats_enabled);
+    plx_appkit::more_menu::install_signal_reader(crate::app::diagnostics::signal_enabled);
     // Replay preflight and typed decoding precede identity mint, telemetry and bootstrap work.
     // Spool's launch parameters turn this process into a player for its web app, before anything of Plex starts.
     let spool = if preflight.controlled() { None } else { spool::decide() };

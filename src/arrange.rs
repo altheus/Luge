@@ -1,6 +1,7 @@
 //! Home Sections (`src/runtime/arrange.rs`): which rows Home and each library's own page show, and in what order.
 use crate::action::Action;
 use crate::draw::*;
+use crate::localize::{label as tr, Key as K};
 use crate::pages::{Did, Screen};
 use crate::view::{Arrange, Data, Shown};
 use crate::Key;
@@ -26,10 +27,20 @@ const ROW: u8 = 3;
 struct RowMotion {
     position: Move,
     grab: Move,
+    press: Move,
 }
 impl RowMotion {
     fn new(index: usize) -> Self {
-        Self { position: Move::at(index as f32 * STEP), grab: Move::at(0.0) }
+        Self { position: Move::at(index as f32 * STEP), grab: Move::at(0.0), press: Move::at(0.0) }
+    }
+    fn moving(&self, now: Instant) -> bool {
+        self.position.moving(now) || self.grab.moving(now) || self.press.moving(now)
+    }
+    // Only the frame grows. The two text baselines and all button spots stay put.
+    fn frame(&self, now: Instant) -> (f32, f32, f32) {
+        let lift = self.grab.now(now);
+        let press = self.press.now(now);
+        ((12.0 * lift).round(), 0.09 + 0.55 * lift, 0.07 + 0.06 * lift + 0.10 * press)
     }
 }
 
@@ -72,6 +83,7 @@ impl Page {
     }
 }
 impl Screen for Page {
+    fn surface(&self) -> crate::perf::Surface { crate::perf::Surface::Arrange }
     fn barred(&self) -> bool { false }
     fn key(&mut self, key: Key, now: Instant) -> Did {
         self.pointed &= key == Key::Ok;
@@ -84,6 +96,9 @@ impl Screen for Page {
             (At::Row(n, what), Key::Ok) => {
                 let Some(row) = self.data.rows.get(n) else { return Did::Nothing };
                 let id = row.id.as_str();
+                let press = &mut self.motion[n].press;
+                *press = Move::at(1.0);
+                press.go(0.0, 120, now);
                 return Did::Call(match what {
                     What::Eye => Action::one("arrangeShow", id),
                     What::Up => Action::two("arrangeMove", id, -1),
@@ -118,7 +133,7 @@ impl Screen for Page {
         self.go(match part { SHELF => At::Shelf(n), EDIT => At::Edit, DONE => At::Done, _ => At::Row(n, [What::Up, What::Down, What::Eye][(part - ROW).min(2) as usize]) }, now)
     }
     fn moving(&self, now: Instant) -> bool { self.slide.moving(now) || self.shelves.moving(now)
-        || self.motion.iter().any(|r| r.position.moving(now) || r.grab.moving(now)) }
+        || self.motion.iter().any(|r| r.moving(now)) }
     fn renew(&mut self, data: Data, now: Instant) {
         let Data::Arrange(data) = data else { return };
         let was = match self.at { At::Row(n, what) => self.data.rows.get(n).map(|r| (r.id.clone(), n, what)), _ => None };
@@ -132,7 +147,7 @@ impl Screen for Page {
             if same_page {
                 if let Some(mut m) = previous.remove(row.id.as_str()) {
                     let target = i as f32 * STEP;
-                    if m.position.to != target { m.position.go_spring(target, 280, now) }
+                    if m.position.to != target { m.position.go_spring(target, 280, 0.84, now) }
                     return m;
                 }
             }
@@ -150,33 +165,44 @@ impl Screen for Page {
     fn draw(&mut self, ui: &mut Ui) {
         fill(0.0, 0.0, 1920.0, 1080.0, 0.0, [0.0, 0.0, 0.0, 1.0]);
         let (d, at) = (&self.data, (!ui.away).then_some(self.at));
+        if matches!(at, Some(At::Shelf(_) | At::Row(..))) { expect_cue() }
         clip(170.0, 140.0, 460.0, 866.0);
         for (n, page) in d.pages.iter().enumerate() {
-            let y = 170.0 + 88.0 * n as f32 - self.shelves.px(ui.now);
+            let y = 170.0 + 88.0 * n as f32 - self.shelves.sample(ui.now, matches!(at, Some(At::Shelf(_)))).round();
             if !(60.0..1010.0).contains(&y) { continue }
+            if at == Some(At::Shelf(n)) { cue(198.0, y, 404.0, 76.0, 140.0, 1006.0) }
             spot(198.0, y, 404.0, 76.0, (SHELF, n));
             let ink = key(198.0, y, 404.0, at == Some(At::Shelf(n)), if page.on { 0.18 } else { 0.09 });
             put(&cut(&page.name, 310.0, face(27, 600)), 224.0, y + 22.0, face(27, 600), ink);
             if page.on { put("✓", 553.0, y + 22.0, face(27, 600), ink); }
         }
         unclip();
-        put("Home Sections", 650.0, 37.0, face(40, 700), white(1.0));
-        spaced("HOME SECTIONS", 650.0, 113.0, face(27, 600), white(0.6), 3.0);
+        let heading = tr(K::SettingsHomeSectionsTitle, "Home Sections");
+        put(&cut(heading, 1080.0, face(40, 700)), 650.0, 37.0, face(40, 700), white(1.0));
+        spaced(&heading.to_uppercase(), 650.0, 113.0, face(27, 600), white(0.6), 3.0);
         framed(650.0, 170.0, 1080.0, 112.0, 14.0, 2.0, 0.09, 0.07);
-        put(&cut(&d.title, 640.0, face(32, 500)), 676.0, 188.0, face(32, 500), white(1.0));
-        put(if self.editing { "Move rows into your preferred order." } else { &d.about }, 676.0, 228.0, face(27, 400), white(0.6));
-        let (word, w) = if self.editing { ("Done Editing", 216.0) } else { ("Edit", 136.0) };
-        for (word, x, w, on, can) in [(word, 1554.0 - w, w, At::Edit, self.edits()), ("Done", 1568.0, 136.0, At::Done, true)] {
+        let word = if self.editing { tr(K::SettingsHomeSectionsDoneEditing, "Done Editing") } else { tr(K::SettingsHomeSectionsEdit, "Edit") };
+        let done = tr(K::CommonDone, "Done");
+        let done_w = (wide(done, face(27, 600)) + 36.0).ceil().clamp(136.0, 245.0);
+        let done_x = 1704.0 - done_w;
+        let w = (wide(word, face(27, 600)) + 36.0).ceil().clamp(if self.editing { 216.0 } else { 136.0 }, 335.0);
+        let x = done_x - 14.0 - w;
+        let room = (x - 700.0).min(640.0);
+        put(&cut(&d.title, room, face(32, 500)), 676.0, 188.0, face(32, 500), white(1.0));
+        let hint = if self.editing { tr(K::SettingsHomeSectionsEditingHint, "Move rows into your preferred order.") } else { &d.about };
+        let hint_font = control_face(hint, room, 27, 400);
+        put(&cut(hint, room, hint_font), 676.0, 228.0, hint_font, white(0.6));
+        for (word, x, w, on, can) in [(word, x, w, At::Edit, self.edits()), (done, done_x, done_w, At::Done, true)] {
             if can { spot(x, 188.0, w, 76.0, (if on == At::Edit { EDIT } else { DONE }, 0)) }
             let ink = key(x, 188.0, w, at == Some(on), if can { 0.09 } else { 0.04 });
-            centred(word, x + w / 2.0, 210.0, face(27, 600), faint(ink, if can { 1.0 } else { 0.28 }));
+            control_centre(word, x + w / 2.0, 210.0, w - 20.0, 27, 600, faint(ink, if can { 1.0 } else { 0.28 }));
         }
         if d.rows.is_empty() {
             framed(X, TOP, 1072.0, 104.0, 14.0, 2.0, 0.09, 0.07);
             put(&cut(&d.message, 1020.0, face(27, 400)), 680.0, TOP + 35.0, face(27, 400), white(0.6));
         }
         clip(X - 24.0, TOP - 24.0, 1130.0, FOOT - TOP + 24.0);
-        let by = self.slide.px(ui.now);
+        let by = self.slide.sample(ui.now, matches!(at, Some(At::Row(..)))).round();
         let swapping = self.motion.iter().any(|m| m.position.moving(ui.now));
         let front = match self.at { At::Row(n, _) if swapping => Some(n), _ => None };
         // During a crossing draw the selected row last. The opaque backing
@@ -189,6 +215,7 @@ impl Screen for Page {
                 fill(X, y, 1072.0, 104.0, 14.0, rgb(0, 0, 0));
                 spot(X, y, 1072.0, 104.0, WALL);
             }
+            if matches!(at, Some(At::Row(i,_)) if i == n) { cue(X, y, 1072.0, 104.0, TOP - 24.0, FOOT) }
             self.row(ui, row, n, y, at);
         }
         unclip();
@@ -198,24 +225,15 @@ impl Screen for Page {
 }
 impl Page {
     fn row(&self, ui: &mut Ui, row: &Shown, n: usize, y: f32, at: Option<At>) {
-        framed(X, y, 1072.0, 104.0, 14.0, 2.0, 0.09, 0.07);
+        let (pad, edge, ground) = if ui.away { (0.0, 0.09, 0.07) } else { self.motion[n].frame(ui.now) };
+        framed(X - pad, y, 1072.0 + 2.0 * pad, 104.0, 14.0, 2.0, edge, ground);
         let (a, room) = (if row.shown { 1.0 } else { 0.42 }, if self.editing { 750.0 } else { 930.0 });
         put(&cut(&row.title, room, face(32, 500)), 680.0, y + 14.0, face(32, 500), white(a));
         put(&cut(&row.detail, room, face(27, 400)), 680.0, y + 54.0, face(27, 400), white(0.6 * a));
-        let grab = if ui.away { 0.0 } else { self.motion[n].grab.now(ui.now) };
         let mut one = |what, x: f32, icon, can: bool| {
             if can { spot(x, y + 14.0, 76.0, 76.0, (ROW + what as u8, n)) }
             let on = at == Some(At::Row(n, what));
-            let inset = if on && what != What::Eye { (6.0 * (1.0 - grab)).round() } else { 0.0 };
-            let ink = if inset > 0.0 {
-                let side = 76.0 - inset * 2.0;
-                ring(x + inset, y + 14.0 + inset, side, side, 12.0);
-                fill(x + inset, y + 14.0 + inset, side, side, 12.0, rgb(237, 237, 237));
-                rgb(17, 17, 17)
-            } else { key(x, y + 14.0, 76.0, on, if can { 0.09 } else { 0.04 }) };
-            if !on && can && what != What::Eye && grab > 0.0 && self.motion[n].grab.to == 0.0 {
-                outline(x, y + 14.0, 76.0, 76.0, 12.0, 2.0, white(0.35 * grab), white(0.0));
-            }
+            let ink = key(x, y + 14.0, 76.0, on, if can { 0.09 } else { 0.04 });
             ui.icon(icon, x + 20.0, y + 34.0, 36, 36, faint(ink, if can { 1.0 } else { 0.28 }));
         };
         if self.editing {
@@ -248,6 +266,9 @@ mod tests {
         assert_eq!(p.motion[0].grab.now(at(160)), 1.0);
         assert_eq!(p.key(Key::Ok, at(160)), Did::Call(Action::two("arrangeMove", "a", 1)));
         p.renew(Data::Arrange(data(&["b", "a"])), at(160));
+        assert_eq!(p.motion[1].frame(at(160)).0, 12.0);
+        assert_eq!(p.motion[1].press.now(at(160)), 1.0);
+        assert_eq!(p.motion[0].press.now(at(160)), 0.0);
         assert_eq!(p.motion[1].position.px(at(160)), 0.0);
         assert_eq!(p.motion[0].position.px(at(160)), STEP);
         let y = p.motion[1].position.px(at(230));
@@ -258,7 +279,9 @@ mod tests {
         assert_eq!(p.key(Key::Ok, at(230)), Did::Call(Action::two("arrangeMove", "a", -1)));
         p.renew(Data::Arrange(data(&["a", "b"])), at(230));
         assert_eq!(p.motion[0].position.px(at(230)), y);
-        assert_eq!(p.motion[0].position.px(at(2230)), 0.0);
+        assert_eq!(p.motion[0].position.now(at(2230)), 0.0);
+        assert_eq!(p.motion[1].position.now(at(2230)), STEP);
+        assert_eq!(p.motion[0].press.now(at(2230)), 0.0);
         assert!(!p.moving(at(2230)));
     }
 
@@ -269,14 +292,21 @@ mod tests {
         p.key(Key::Ok, t);
         p.point((ROW + What::Down as u8, 0), false, t);
         let mid = t + std::time::Duration::from_millis(80);
+        let frame = p.motion[0].frame(mid);
+        assert!(frame.0 > 0.0 && frame.0 < 12.0 && frame.0.fract() == 0.0);
         let lift = p.motion[0].grab.now(mid);
         assert!(lift > 0.0 && lift < 1.0);
         p.point((ROW + What::Eye as u8, 0), false, mid);
         assert_eq!(p.motion[0].grab.now(mid), lift);
         assert_eq!(p.motion[0].grab.to, 0.0);
-        p.renew(Data::Arrange(data(&[])), mid);
+        assert_eq!(p.motion[0].frame(mid), frame);
+        let settled = mid + std::time::Duration::from_millis(160);
+        assert_eq!(p.motion[0].frame(settled), (0.0, 0.09, 0.07));
+        p.point((ROW + What::Down as u8, 0), false, settled);
+        assert!(p.moving(settled));
+        p.renew(Data::Arrange(data(&[])), settled);
         assert!(p.motion.is_empty());
-        assert!(!p.moving(mid));
+        assert!(!p.moving(settled));
     }
 
     #[test]

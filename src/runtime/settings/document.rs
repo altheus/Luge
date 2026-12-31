@@ -92,7 +92,9 @@ impl Editor {
 
     pub(super) fn pick(&self, title: &str, rows: Vec<(Choice, bool, Action)>) {
         let (lines, actions): (Vec<_>, Vec<_>) = rows.into_iter().map(|(choice, on, action)| {
-            let detail = if on { "" } else { &choice.detail };
+            // The current audio and video modes also need their explanation.
+            let explain = matches!(&action, Action::Local("force-audio-passthrough" | "dolby-vision-profile7", _));
+            let detail = if on && !explain { "" } else { &choice.detail };
             (json!({"label":choice.label,"detail":detail,"on":on}), action)
         }).unzip();
         self.over(Sheet::new(json!({"kind":"pick","title":title,"lines":lines}), actions));
@@ -189,8 +191,11 @@ impl Editor {
         let listed = keys.join(" ");
         let changed = s.listed != listed;
         if changed { s.listed.clone_from(&listed); }
-        let under = if s.role.eq_ignore_ascii_case("admin") { "Administrator" }
-            else if !account.is_empty() && account != name { account } else { "Signed in" };
+        let lang = self.ui.language();
+        let under = if s.role.eq_ignore_ascii_case("admin") {
+            lang.caption(crate::localize::Key::SettingsAccountAdministrator, "Administrator")
+        } else if !account.is_empty() && account != name { account }
+        else { lang.caption(crate::localize::Key::SettingsAccountSignedIn, "Signed in") };
         if s.over.as_ref().is_some_and(|sheet| {
             (sheet.performance && !s.adult)
                 || (sheet.phone && (!s.adult || self.host.phone_security() != "sealed"))
@@ -209,5 +214,17 @@ impl Editor {
             self.settings.log("log", "Settings updated");
         }
         self.ui.page("settings", "", doc);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn measurement_commands_keep_the_same_focus_keys_while_labels_change() {
+    for (running,data) in [(false,false),(true,false),(true,true),(false,true)] {
+        let group = super::performance::group(running,data);
+        let keys = group.rows.iter().map(|r| r.doc["key"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(keys,["diag-measure","diag-performance","diag-reset-performance"]);
+        assert_eq!(group.rows[0].doc["label"],if running { "Stop Measurements" } else { "Start Measurements" });
+        assert_eq!(group.rows[2].doc["dim"],!running && !data);
     }
 }

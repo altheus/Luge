@@ -418,6 +418,25 @@ where H::Elem: IndexElem {
     draw_with_receipt(compiled, f, df, row, p).state_exists
 }
 
+/// Keep only anonymous backing geometry on a normal hide. No walk of the
+/// transport, offer receipt, input registration, preview or retained image.
+pub fn draw_departure(row: &mut HudMotion, p: Painter, now: u32, reduced: bool) {
+    row.title_clock.release();
+    if !row.presentation.mounted {
+        return;
+    }
+    let (hud, skip) = row.presentation.frame(None, false, now, reduced);
+    if let Some(r) = row.presentation.scrim {
+        web_look::draw_scrim(p.alpha(hud), r);
+    }
+    if let Some(r) = row.presentation.plate {
+        super::web_pill::backing(p.alpha(skip), r);
+    }
+    if !row.presentation.active {
+        row.reset_title();
+    }
+}
+
 pub fn draw_with_receipt<H: Host>(compiled: &Compiled, f: &Frame<'_>, df: &DrawFrame<'_, '_, H>, row: &mut HudMotion, p: Painter) -> DrawReceipt
 where
     H::Elem: IndexElem,
@@ -430,6 +449,10 @@ where
     }
     let pill = f.model.pill.filter(|_| compiled.web().is_some() && f.open == 0 && f.model.menu.is_none());
     let (hud_alpha, skip_alpha) = if let Some(look) = compiled.web().filter(|_| matches!(f.slot, ControlSlot::Discs(_))) {
+        if f.open != 0 || f.model.menu.is_some() || f.model.covered || f.model.seeking
+            || f.model.loading || f.model.scrub_ns >= 0 {
+            row.presentation.plate = None;
+        }
         row.presentation.begin(pill, f.now, plx_base::motion::reduced() || look.said().about.reduce_motion)
     } else {
         if row.presentation.mounted {
@@ -438,9 +461,21 @@ where
         (1.0, 1.0)
     };
     let skip_painter = p.alpha(skip_alpha);
-    if let Some(pill) = pill.filter(|pill| pill.alone) {
+    let paint_pill = |row: &mut HudMotion| {
+        if let Some(pill) = pill {
+            let r = pill.paint_rect(f.measure, row.presentation.lift);
+            row.presentation.plate = Some(r);
+            pill.draw_focus(skip_painter, r, row.presentation.pill_light);
+        } else if let Some(r) = row.presentation.plate {
+            super::web_pill::backing(skip_painter, r);
+        }
+    };
+    if pill.is_some_and(|pill| pill.alone) {
         row.title_clock.release();
-        pill.draw_focus(skip_painter, f.measure, row.presentation.pill_light);
+        if let Some(r) = row.presentation.scrim {
+            web_look::draw_scrim(p.alpha(hud_alpha), r);
+        }
+        paint_pill(row);
         return receipt;
     }
     // A MODAL package draws the logical state (the transport comes back the moment a section is put away, as it did
@@ -488,9 +523,7 @@ where
             }
         }
     }
-    if let Some(pill) = pill {
-        pill.draw_focus(skip_painter, f.measure, row.presentation.pill_light);
-    }
+    paint_pill(row);
     receipt
 }
 
@@ -613,7 +646,11 @@ fn walk<H: Host>(
             }
             if let Some(look) = web {
                 match op {
-                    DrawOp::Scrim { rect } => web_look::draw_scrim(q, Rect { y: rect.y + m.dy, h: rect.h - m.dy, ..*rect }),
+                    DrawOp::Scrim { rect } => {
+                        let r = Rect { y: rect.y + m.dy, h: rect.h - m.dy, ..*rect };
+                        row.presentation.scrim = Some(r);
+                        web_look::draw_scrim(q, r);
+                    }
                     _ if hides_transport => {}
                     DrawOp::Strip { .. } => sections::strip(f, df, row, q, op, moved, compiled),
                     DrawOp::Text { bind, .. } if bind == web_look::INFO_BIND => {
@@ -626,8 +663,7 @@ fn walk<H: Host>(
                             let focused = f.focus == GROUP_ROW && usize::try_from(f.btn) == Ok(i) && f.model.menu.is_none();
                             let open = c.act.is_some() && f.model.menu == c.act;
                             let face = row.presentation.button(i, focused, open, f.now, reduced);
-                            let alpha = row.presentation.controls(f.now, reduced);
-                            web_look::draw_button(q.alpha(alpha), look, i, c.rect, face, f.model);
+                            web_look::draw_button(q, look, i, c.rect, face, f.model);
                         }
                     }
                     DrawOp::Playbar { track, .. } => {
@@ -1100,6 +1136,26 @@ mod tests {
             })
         });
         (prims, runs, icons, inks)
+    }
+
+    #[test]
+    fn a_dismissal_paints_only_the_backings_then_nothing() {
+        let _serial = plx_base::testlock::serial();
+        let mut row = HudMotion::new();
+        let pill = crate::player_hud::web_pill::Pill::new(
+            prompt_for(marker(MarkerKind::Intro, false)), true, false);
+        row.presentation.begin(Some(pill), 0, true);
+        row.presentation.scrim = Some(web_look::SCRIM);
+        row.presentation.plate = Some(crate::player_hud::web_pill::STOP);
+        for now in [10, 70, 130, 150, 210] {
+            let (primitives, text, icons, _) = census(|| draw_departure(&mut row, Painter::root(), now, false));
+            assert!(text.is_empty() && icons.is_empty());
+            assert!(!row.focus_motion_active(now));
+            assert_eq!(row.visual_motion_active(now), now < 210);
+            assert_eq!(primitives.is_empty(), now == 210);
+            assert_eq!(row.departure_visible(), !primitives.is_empty());
+        }
+        assert!(!row.presentation.mounted);
     }
 
     fn marker(kind: MarkerKind, final_seg: bool) -> Marker {

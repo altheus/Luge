@@ -380,3 +380,22 @@ fn stored_pick_does_not_follow_the_same_download_number_to_another_part() {
     assert_eq!(t.pages.iter().filter(|v| v["is"]=="storedLost").count(), 1);
     assert!(!t.pages.iter().any(|v| v["is"]=="subtitle"));
 }
+
+#[test]
+fn interrupted_seek_saves_the_part_clock_and_returns_the_title_clock() {
+    let mut t = begin(json!({"start":177}), watch(), &[FEATURE]);
+    let start = t.asked("/start");
+    answer(&mut t, &start, "second", 22, 52.75);
+    t.picture();
+    t.progress(50_500, State::Paused);
+    seek(&mut t, 155.75);
+    assert!(matches!(t.player.last(), Some(Command::Seek { to_ms: 35_750 })));
+    let order_id = t.order().id.clone();
+    t.event(Event::Failed { order_id: order_id.clone(), at_ms: 50_500,
+        retry_at_ms: Some(35_750), why: Failure::Network, attempted_audio: None,
+        renewal_rejected: false, message: String::new() });
+    assert_eq!(t.asked("/replan")["body"]["position_seconds"], 35.75);
+    t.event(Event::Closing { order_id: Some(order_id), at_ms: 35_750, exit_app: false });
+    assert_eq!(t.asked("/playback/second")["body"]["position"], 50.5);
+    assert_eq!(t.over()["at"], 170.5);
+}

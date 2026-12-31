@@ -2,6 +2,7 @@
 //! question, a code to scan, a text. The look is Silo's on the Apple TV (`TVSettingsView.swift`), measured on the same
 //! 1920x1080 grid, with its small print at 22 px, the least that stays sharp here. Every section is here at once, so going from one to the next asks for nothing.
 use crate::action::Action;
+use crate::localize::{self, Key as Text, Language};
 use crate::draw::*;
 use crate::pages::{Did, Screen};
 use crate::start::{squares, Tex};
@@ -10,6 +11,103 @@ use crate::Key;
 use plx_gfx::gfx;
 use std::collections::HashMap;
 use std::time::Instant;
+
+// Only translate identifiers belonging to our controls. Keep the labels
+// and values of library, profile and other data rows intact.
+fn section_text(lang: Language, part: &crate::view::Section) -> (&str, &str) {
+    let (label, blurb) = match part.id.as_str() {
+        "general" => (Text::SettingsCategoryGeneral, Text::SettingsCategoryGeneralSubtitle),
+        "appearance" => (Text::SettingsCategoryAppearance, Text::SettingsCategoryAppearanceSubtitle),
+        "playback" | "advanced" => (Text::SettingsCategoryPlayback, Text::SettingsCategoryPlaybackSubtitle),
+        "subtitles" => (Text::SettingsCategorySubtitles, Text::SettingsCategorySubtitlesSubtitle),
+        "account" => (Text::SettingsCategoryAccountServer, Text::SettingsCategoryAccountServerSubtitle),
+        "support" => (Text::SettingsCategorySupportAbout, Text::SettingsCategorySupportAboutSubtitle),
+        _ => return (&part.label, &part.blurb),
+    };
+    (lang.caption(label, &part.label), lang.caption(blurb, &part.blurb))
+}
+
+fn heading_text<'a>(lang: Language, section: &str, title: &'a str) -> &'a str {
+    let key = match (section, title) {
+        ("general", "Startup") => Text::SettingsSectionStartup,
+        ("general", "Languages") => Text::SettingsSectionLanguages,
+        ("general", "Features") => Text::SettingsSectionFeatures,
+        ("appearance", "Accessibility") => Text::WebSettingsAccessibilityTitle,
+        ("appearance", "Home") => Text::NavHome,
+        ("appearance", "Title Pages") => Text::SettingsSectionTitlePages,
+        ("appearance", "Poster Badges") => Text::SettingsManifestUiCardOverlaysLabel,
+        ("appearance", "Spoilers") => Text::SettingsSectionSpoilers,
+        ("playback", "Video quality") => Text::SettingsPlaybackVideoQualitySection,
+        ("playback", "Connection") => Text::SettingsSectionConnection,
+        ("playback", "Audio & episodes") => Text::SettingsPlaybackAudioEpisodesSection,
+        ("playback", "Picture & sound") => Text::LugePictureSound,
+        ("advanced", "Audio") => Text::DetailAudio,
+        ("advanced", "Details") => Text::DetailDetails,
+        ("playback", "Reset") => Text::SettingsSectionReset,
+        ("playback" | "advanced", "Video") => Text::SettingsSectionVideo,
+        ("playback", "Audiobooks") => Text::SettingsSectionAudiobooks,
+        ("subtitles", "Tracks") => Text::SettingsSectionTracks,
+        ("subtitles", "While Watching") => Text::LugeWhileWatching,
+        ("subtitles", "Appearance") => Text::SettingsCategoryAppearance,
+        _ => return title,
+    };
+    lang.caption(key, title)
+}
+
+fn control_text(lang: Language, row: &Setting) -> &str {
+    let key = match row.key.as_str() {
+        "profile-launch" => Text::SettingsControlProfileSelection,
+        "nav.show_audiobooks" => Text::SettingsGeneralAudiobooksTitle,
+        "home-sections" => Text::SettingsHomeSectionsTitle,
+        "ui.next_up_new_releases_first" => Text::SettingsManifestUiNextUpNewReleasesFirstLabel,
+        "ui.title_art" => Text::SettingsManifestUiTitleArtLabel,
+        "ui.title_art.all" => Text::SettingsTitleArtApplyToAll,
+        "catalog.hide_unwatched_episode_overviews" => Text::SettingsControlHideOverviews,
+        "playback.preferred_quality" => Text::SettingsControlResolution,
+        "playback.max_bitrate_kbps" => Text::SettingsControlBitrate,
+        "playback.buffering_quality_mode" => Text::SettingsBufferingQualityTitle,
+        "playback-connection-speed" => Text::SettingsConnectionSpeed,
+        "playback.audio_language" => Text::SettingsControlAudioLanguage,
+        "next-episode" => Text::SettingsPlaybackNextEpisode,
+        "playback.next_up_prompt_seconds" => Text::SettingsNextUpTitle,
+        "playback.intro_skip_mode" => Text::SettingsControlIntros,
+        "playback.auto_skip_recap" => Text::SettingsManifestPlaybackAutoSkipRecapLabel,
+        "playback.auto_skip_credits" => Text::SettingsControlCredits,
+        "player.resume_rewind_seconds" => Text::SettingsResumeRewindTitle,
+        "player.passout_threshold" => Text::SettingsStillWatchingTitle,
+        "player.video_skip_back_seconds" => Text::SettingsControlSkipBack,
+        "player.video_skip_forward_seconds" => Text::SettingsControlSkipForward,
+        "player.audiobook_skip_back_seconds" => Text::SettingsControlSkipBack,
+        "player.audiobook_skip_forward_seconds" => Text::SettingsControlSkipForward,
+        "reset-playback" => Text::SettingsPlaybackResetForDevice,
+        "playback-advanced-back" => Text::SettingsCategoryPlayback,
+        "picture-output" => Text::LugePictureNow,
+        "receiver-output" => Text::LugeSoundNow,
+        "playback.subtitle_language" => Text::SettingsControlLanguage,
+        "playback.subtitle_mode" => Text::SettingsControlBehavior,
+        "playback.show_forced_subtitles" => Text::SettingsControlForced,
+        "subtitles-after-skip-back" => Text::LugeAfterSkipBack,
+        "subtitle-device-only" => Text::SettingsSubtitlesThisDeviceOnly,
+        "subtitle-appearance-fontSize" => Text::SettingsSubtitlesFontSize,
+        "subtitle-appearance-fontColor" => Text::SettingsSubtitlesFontColor,
+        "subtitle-appearance-textOpacity" => Text::SettingsSubtitlesTextOpacity,
+        "subtitle-appearance-backgroundStyle" => Text::SettingsSubtitlesBackground,
+        "subtitle-appearance-backgroundColor" => Text::SettingsSubtitlesBackgroundColor,
+        "subtitle-appearance-backgroundOpacity" => Text::SettingsSubtitlesBackgroundOpacity,
+        "subtitle-appearance-textOutline" => Text::SettingsSubtitlesTextOutline,
+        "subtitle-appearance-textOutlineColor" => Text::SettingsSubtitlesOutlineColor,
+        "subtitle-appearance-position" => Text::SettingsSubtitlesPosition,
+        "subtitle-appearance-reset" => Text::SettingsSubtitlesResetStyle,
+        "subtitle-brightness-sdr" => Text::SettingsSubtitlesBrightnessSdr,
+        "subtitle-brightness-hdr" => Text::SettingsSubtitlesBrightnessHdr,
+        "subtitle-brightness-dolbyVision" => Text::SettingsSubtitlesBrightnessDolbyVision,
+        "catalog.metadata_language" => Text::SettingsControlMetadataLanguage,
+        "catalog.metadata_language_overrides" => Text::SettingsManifestCatalogMetadataLanguageOverridesLabel,
+        "playback-advanced" => Text::LugePictureSound,
+        _ => return &row.label,
+    };
+    lang.caption(key, &row.label)
+}
 
 const INK: Ink = rgb(244, 244, 247);
 const DARK: Ink = rgb(6, 6, 8);
@@ -58,6 +156,14 @@ pub struct Page {
 }
 
 fn knob_x(on: bool) -> f32 { if on { 34.0 } else { 4.0 } }
+// One spring sample drives both parts. Bound overshoot to the track's padding.
+fn switch(x: f32, focused: bool, a: f32) -> (f32, Ink) {
+    let x = x.clamp(knob_x(false), knob_x(true));
+    let t = (x - knob_x(false)) / (knob_x(true) - knob_x(false));
+    let off = if focused { [0.0, 0.0, 0.0, 0.26] } else { white(0.18 * a) };
+    let on = faint(GREEN, a);
+    (x.round(), std::array::from_fn(|i| off[i] * (1.0 - t) + on[i] * t))
+}
 fn stops(row: &Setting) -> bool { !row.dim && !matches!(row.kind, Kind::Static | Kind::Note) }
 impl Page {
     pub fn new(data: Settings) -> Page {
@@ -117,7 +223,7 @@ impl Page {
         for (id, m) in &mut self.focus { m.go(if *id == at { 1.0 } else { 0.0 }, 120, now) }
     }
     fn lift(&self, at: At, now: Instant) -> f32 {
-        self.focus.iter().find(|(id, _)| *id == at).map_or(0.0, |(_, m)| m.now(now))
+        self.focus.iter().find(|(id, _)| *id == at).map_or(0.0, |(_, m)| m.sample(now, self.at == at))
     }
     fn show(&mut self, section: usize, now: Instant) {
         if self.section == section { return }
@@ -125,11 +231,11 @@ impl Page {
         self.slide = Move::at(0.0);
         self.focus.retain(|(id, _)| matches!(id, At::Rail(_)));
         self.switches.clear();
-        // Reveal only the live pane. Repeated presses continue the current reveal.
-        if !self.shade.moving(now) {
-            self.shade = Move::at(0.36);
-            self.shade.go(0.0, 200, now);
-        }
+        // Give the new pane its own reveal, starting from the displayed shade.
+        // No previous section content is retained.
+        let shade = if self.shade.moving(now) { self.shade.now(now) } else { 0.36 };
+        self.shade = Move::at(shade);
+        self.shade.go(0.0, 200, now);
     }
     fn rail(&mut self, to: usize, now: Instant) -> Did {
         self.focus(At::Rail(to), now);
@@ -139,10 +245,19 @@ impl Page {
     fn stop(&self) -> usize { if self.section >= ICONS.len() { PLAYBACK + 1 } else { self.section + 1 } }
 }
 impl Screen for Page {
+    fn surface(&self) -> crate::perf::Surface { crate::perf::Surface::Settings }
     fn barred(&self) -> bool { false }
     fn key(&mut self, key: Key, now: Instant) -> Did {
         self.pointed &= key == Key::Ok;
         if let Some(top) = &mut self.top { return top.key(self.data.over.as_ref().unwrap(), key, now) }
+        // OK is a discrete action here. Compress the focused platter immediately
+        // and restore its lift without moving its label or pointer target.
+        if key == Key::Ok && matches!(self.at, At::Pane(_) | At::Rail(0 | OUT)) {
+            if let Some((_, lift)) = self.focus.iter_mut().find(|(id, _)| *id == self.at) {
+                *lift = Move::at(0.0);
+                lift.go(1.0, 120, now);
+            }
+        }
         match (self.at, key) {
             (_, Key::Back) if self.section >= ICONS.len() => self.lead("playback", now),
             (_, Key::Back) => Did::Nothing,
@@ -176,6 +291,23 @@ impl Screen for Page {
         || self.focus.iter().any(|(_, m)| m.moving(now))
         || self.switches.values().any(|m| m.moving(now))
         || self.top.as_ref().is_some_and(|t| t.slide.moving(now)) }
+    fn renew_front(&mut self, data: Data, now: Instant) -> Did {
+        let owner = self.surface();
+        if crate::perf::ticket() == 0 {
+            self.renew(data, now);
+            return Did::Nothing;
+        }
+        let row = self.row().map(|r| r.key.clone());
+        let over = self.data.over.as_ref().map(|o| title(o).to_owned());
+        let at = self.top.as_ref().map(|t| t.on);
+        self.renew(data, now);
+        if self.row().map(|r| &r.key) != row.as_ref()
+            || self.data.over.as_ref().map(title) != over.as_deref()
+            || self.top.as_ref().map(|t| t.on) != at {
+            crate::perf::target_replaced(owner);
+        }
+        Did::Nothing
+    }
     fn renew(&mut self, data: Data, now: Instant) {
         let Data::Settings(data) = data else { return };
         let was = self.row().map(|r| r.key.clone());
@@ -190,7 +322,7 @@ impl Screen for Page {
             for row in data.sections[section].groups.iter().flat_map(|g| &g.rows).filter(|r| r.kind == Kind::Toggle) {
                 let Some(old) = self.rows().find(|r| r.kind == Kind::Toggle && r.key == row.key) else { continue };
                 let mut knob = self.switches.get(&row.key).copied().unwrap_or_else(|| Move::at(knob_x(old.on)));
-                if knob.to != knob_x(row.on) { knob.go_spring(knob_x(row.on), 220, now) }
+                if knob.to != knob_x(row.on) { knob.go_spring(knob_x(row.on), 220, 0.82, now) }
                 if knob.moving(now) { active.insert(row.key.clone(), knob); }
             }
             self.switches = active;
@@ -209,12 +341,14 @@ impl Screen for Page {
         if ground.is_none_or(|p| p.shown < 1.0) { fill(0.0, 0.0, 1920.0, 1080.0, 0.0, DARK) }
         if let Some(p) = ground { picture(p, 0.0, 0.0, p.w, p.h, 0.0, p.shown) }
         self.draw_rail(ui, away);
+        if !away && matches!(self.at, At::Pane(_)) { expect_cue() }
         self.draw_pane(ui, away);
-        let shade = self.shade.now(ui.now);
+        let shade = self.shade.decorative(ui.now);
         if shade > 0.0 { fill(600.0, 0.0, 1320.0, if ui.notice { FOOT } else { 1080.0 }, 0.0, faint(DARK, shade)) }
         if let (Some(top), Some(over)) = (&mut self.top, &self.data.over) {
             fill(0.0, 0.0, 1920.0, 1080.0, 0.0, [0.0, 0.0, 0.0, 0.88]);
             no_spots();
+            foreground();
             top.draw(ui, over);
         }
     }
@@ -238,7 +372,8 @@ impl Page {
             if !on(n) && lift > 0.0 { fill(88.0, y, 472.0, h, 14.0, white(0.15 * lift)) }
             if on(n) && n != OUT { DARK } else { INK }
         };
-        put("Settings", 108.0, 58.0, face(48, 700), INK);
+        let lang = localize::active();
+        put(&cut(lang.caption(Text::NavSettings, "Settings"), 437.0, face(48, 700)), 108.0, 58.0, face(48, 700), INK);
         let who = &self.data.who;
         let ink = ground(0, 132.0, 90.0);
         let url = who.image.as_deref().unwrap_or("");
@@ -255,24 +390,27 @@ impl Page {
             let (y, part) = (240.0 + 91.0 * n as f32, &self.data.sections[n]);
             let ink = ground(n + 1, y, 86.0);
             ui.icon(icon, 110.0, y + 29.0, 28, 28, ink);
-            put(&part.label, 155.0, y + 13.0, face(24, 500), ink);
-            put(&part.blurb, 155.0, y + 45.0, face(22, 400), faint(ink, 0.62));
+            let (label, blurb) = section_text(lang, part);
+            put(&cut(label, 385.0, face(24, 500)), 155.0, y + 13.0, face(24, 500), ink);
+            put(&cut(blurb, 385.0, face(22, 400)), 155.0, y + 45.0, face(22, 400), faint(ink, 0.62));
         }
         ground(OUT, 916.0, 62.0);
         let ink = if on(OUT) { white(1.0) } else { RED };
         ui.icon(Icon::Leave, 110.0, 933.0, 28, 28, ink);
-        put("Sign Out", 155.0, 932.0, face(24, 500), ink);
+        put(&cut(lang.caption(Text::SettingsAccountsSignOut, "Sign Out"), 385.0, face(24, 500)), 155.0, 932.0, face(24, 500), ink);
         put(&cut(&self.data.version, 432.0, face(22, 400)), 108.0, 996.0, face(22, 400), faint(INK, 0.5));
     }
     fn draw_pane(&self, ui: &mut Ui, away: bool) {
-        let part = &self.data.sections[self.section];
+        let section = &self.data.sections[self.section];
         framed(LEFT, 55.0, 62.0, 62.0, 16.0, 1.0, 0.12, 0.08);
         ui.icon(ICONS[self.stop() - 1], LEFT + 15.0, 70.0, 32, 32, INK);
-        put(&part.label, LEFT + 80.0, 46.0, face(40, 700), INK);
-        put(&part.blurb, LEFT + 80.0, 97.0, face(22, 400), SOFT);
+        let lang = localize::active();
+        let (heading, blurb) = section_text(lang, section);
+        put(&cut(heading, self.wide() - 80.0, face(40, 700)), LEFT + 80.0, 46.0, face(40, 700), INK);
+        put(&cut(blurb, self.wide() - 80.0, face(22, 400)), LEFT + 80.0, 97.0, face(22, 400), SOFT);
         // What has the focus stands out to the sides.
         clip(LEFT - 26.0, TOP, self.wide() + 52.0, FOOT - TOP);
-        let by = self.slide.px(ui.now);
+        let by = self.slide.sample(ui.now, matches!(self.at, At::Pane(_))).round();
         // During a slide the clip follows the motion. At rest leave only complete
         // lines, controls and their pointer targets between the two fixed bars.
         let visible = |y: f32, h: f32| by != self.slide.to || (y >= TOP && y + h <= FOOT);
@@ -281,7 +419,9 @@ impl Page {
             if !(TOP - 700.0..FOOT + 30.0).contains(&y) { continue }
             match part {
                 Part::Head(words) => if visible(y, HEADING - 22.0 + ROOM) {
-                    spaced(&words.to_uppercase(), LEFT + 24.0, y, face(22, 600), SOFT, 1.0)
+                    let words = heading_text(lang, &section.id, words).to_uppercase();
+                    let extra = words.chars().count() as f32;
+                    spaced(&cut(&words, self.wide() - 48.0 - extra, face(22, 600)), LEFT + 24.0, y, face(22, 600), SOFT, 1.0)
                 },
                 Part::Note(row, lines) => for (n, line) in lines.iter().enumerate() {
                     let line_y = y + n as f32 * 30.0;
@@ -290,7 +430,9 @@ impl Page {
                 Part::Row(n, row) => if y > TOP - ROOM && visible(y, ROOM) {
                     if stops(row) { spot(LEFT, y, self.wide(), ROOM, (ROW, n)) }
                     let lift = if away { 0.0 } else { self.lift(At::Pane(n), ui.now) };
-                    self.draw_row(ui, row, y, !away && self.at == At::Pane(n), lift)
+                    let focused = !away && self.at == At::Pane(n);
+                    if focused { cue(LEFT, y, self.wide(), ROOM, TOP, FOOT) }
+                    self.draw_row(ui, row, y, focused, lift)
                 },
             }
         }
@@ -301,12 +443,18 @@ impl Page {
         // The words about the row with the focus, in the middle of their bar.
         let w = if self.docked() { 1182.0 } else { 1080.0 };
         framed(LEFT, 970.0, w, 76.0, 14.0, 1.0, 0.06, 0.035);
-        let words = self.row().map(|r| r.caption.as_str()).filter(|c| !c.is_empty()).unwrap_or(&part.blurb);
+        let words = self.row().map(|r| match r.key.as_str() {
+            "playback-advanced-back" => lang.caption(Text::LugeBackPlayback, &r.caption),
+            _ => &r.caption,
+        }).filter(|c| !c.is_empty()).unwrap_or(blurb);
         let lines = wrap(words, w - 48.0, face(22, 400), 2);
         let y = 1008.0 - 14.0 * lines.len() as f32;
         for (n, line) in lines.iter().enumerate() { put(line, LEFT + 24.0, y + 28.0 * n as f32, face(22, 400), SOFT); }
     }
     fn draw_row(&self, ui: &mut Ui, row: &Setting, y: f32, on: bool, lift: f32) {
+        let lang = localize::active();
+        let label = control_text(lang, row);
+        let custom = lang.caption(Text::SettingsPlaybackCustomBadge, "Custom");
         let (w, a) = (self.wide(), if row.dim { 0.45 } else { 1.0 });
         if on { platter(LEFT, y, w, ROOM, 6.0, lift, INK) } else if row.kind == Kind::Static { framed(LEFT, y, w, ROOM, 14.0, 1.0, 0.065, 0.03) } else { framed(LEFT, y, w, ROOM, 14.0, 1.0, 0.068 * a, 0.045 * a) }
         if !on && lift > 0.0 { fill(LEFT, y, w, ROOM, 14.0, white(0.15 * lift)) }
@@ -315,18 +463,20 @@ impl Page {
         match row.kind {
             Kind::Toggle => {
                 end -= 64.0;
-                fill(end, y + 14.0, 64.0, 34.0, 17.0, if row.on { faint(GREEN, a) } else if on { [0.0, 0.0, 0.0, 0.26] } else { white(0.18 * a) });
-                let x = self.switches.get(&row.key).map_or(knob_x(row.on), |m| m.px(ui.now));
+                let sample = self.switches.get(&row.key).map_or(knob_x(row.on), |m| m.decorative(ui.now));
+                let (x, tint) = switch(sample, on, a);
+                fill(end, y + 14.0, 64.0, 34.0, 17.0, tint);
                 fill(end + x, y + 18.0, 26.0, 26.0, 13.0, white(a));
             }
             Kind::Pills => {
                 let f = |n| face(22, if n == row.at { 600 } else { 500 });
-                let wides: Vec<f32> = row.pills.iter().enumerate().map(|(n, p)| wide(p, f(n)).ceil() + 28.0).collect();
+                let pills = row.pills.iter().map(|p| lang.setting(&row.key, p));
+                let wides: Vec<f32> = pills.clone().enumerate().map(|(n, p)| wide(p, f(n)).ceil() + 28.0).collect();
                 let all = wides.iter().sum::<f32>() + 4.0 * (wides.len() as f32 - 1.0) + 8.0;
                 end -= all;
                 if on { fill(end, y + 9.0, all, 44.0, 11.0, [0.0, 0.0, 0.0, 0.11]) } else { outline(end, y + 9.0, all, 44.0, 11.0, 1.0, white(0.08), [0.0, 0.0, 0.0, 0.36]) }
                 let mut x = end + 4.0;
-                for (n, (pill, w)) in row.pills.iter().zip(wides).enumerate() {
+                for (n, (pill, w)) in pills.zip(wides).enumerate() {
                     if n == row.at { fill(x, y + 13.0, w, 36.0, 8.0, if on { DARK } else { white(0.2) }) }
                     put(pill, x + 14.0, y + 17.0, f(n), match (n == row.at, on) { (true, _) => INK, (_, true) => faint(DARK, 0.72), _ => faint(INK, 0.68) });
                     x += w + 4.0;
@@ -336,18 +486,19 @@ impl Page {
                 if row.kind == Kind::Value { ui.icon(Icon::Next, end - 18.0, y + 19.0, 24, 24, faint(ink, 0.5 * a)); end -= 28.0 }
                 if !row.value.is_empty() {
                     // The name comes first; a long value gives way.
-                    let words = cut(&row.value, (w - 180.0 - wide(&row.label, face(24, 500))).max(160.0), face(24, 400));
+                    let value = lang.setting(&row.key, &row.value);
+                    let words = cut(value, (w - 180.0 - wide(label, face(24, 500))).max(160.0), face(24, 400));
                     end -= wide(&words, face(24, 400)).ceil();
                     put(&words, end, y + 16.0, face(24, 400), faint(ink, 0.68 * a));
                 }
             }
         }
-        let badge = if row.custom { wide("Custom", face(22, 500)).ceil() + 20.0 } else { 0.0 };
+        let badge = if row.custom { wide(custom, face(22, 500)).ceil() + 20.0 } else { 0.0 };
         let room = end - 24.0 - (LEFT + 24.0) - if row.custom { badge + 14.0 } else { 0.0 };
-        let x = LEFT + 24.0 + put(&cut(&row.label, room, face(24, 500)), LEFT + 24.0, y + 16.0, face(24, 500), faint(ink, a)).ceil();
+        let x = LEFT + 24.0 + put(&cut(label, room.max(0.0), face(24, 500)), LEFT + 24.0, y + 16.0, face(24, 500), faint(ink, a)).ceil();
         if row.custom {
             fill(x + 14.0, y + 15.0, badge, 32.0, 16.0, if on { faint(DARK, 0.12) } else { white(0.09) });
-            put("Custom", x + 24.0, y + 17.0, face(22, 500), faint(ink, 0.72));
+            put(custom, x + 24.0, y + 17.0, face(22, 500), faint(ink, 0.72));
         }
     }
     /// How subtitles will look, on a picture as bright as the range the last row was about.
@@ -370,7 +521,8 @@ impl Page {
         let px = match p.size { ..=20 => 22, 21..=24 => 24, 25..=28 => 27, 29..=32 => 32, _ => 36 };
         let f = face(px, 400);
         let step = (px as f32 * 1.3).round();
-        let lines = wrap("Subtitles will look like this", 322.0, f, 3);
+        let sample = localize::active().caption(Text::SettingsSubtitlesPreview, "Subtitles will look like this");
+        let lines = wrap(sample, 322.0, f, 3);
         let high = lines.len() as f32 * step + 4.0;
         let top = match p.place.as_str() { "top" => y + 12.0, "lower-third" => y + h - 44.0 - high, _ => y + h - 14.0 - high };
         if now.ground[3] > 0.0 {
@@ -392,6 +544,10 @@ fn answers(over: &Over) -> &[Button] { match over { Over::Pick { .. } => &[], Ov
 
 /// What lies over the page: which of its choices or buttons has the focus, and how far its text is moved up.
 struct Top { on: usize, slide: Move, qr: Option<(Vec<String>, Tex)>, /** A long text in lines, each with its place. */ text: Vec<(f32, bool, String)>, tall: f32 }
+fn reader_line(y: f32, top: f32, bottom: f32) -> bool {
+    y >= top + 22.0 && y + 51.0 <= bottom
+}
+
 const STEP: f32 = 360.0;
 impl Top {
     fn new(over: &Over) -> Top {
@@ -486,19 +642,29 @@ impl Top {
         let (list, high) = places(lines);
         let room = high.min(MOST);
         let y = panel(580.0, 760.0, room + 178.0);
-        put(&cut(title, 470.0, face(40, 700)), 610.0, y + 27.0, face(40, 700), INK);
-        let hint = if high > room { format!("Choose an option  ·  {} of {}", self.on + 1, lines.len()) } else { "Choose an option".into() };
+        let lang = localize::active();
+        let close = lang.caption(Text::SettingsPickerBackToClose, "Back to close");
+        let close_font = face(22, 500);
+        let close_w = (wide(close, close_font) + 72.0).ceil().clamp(200.0, 340.0);
+        let left = 1310.0 - close_w;
+        put(&cut(title, left - 640.0, face(40, 700)), 610.0, y + 27.0, face(40, 700), INK);
+        let choose = lang.caption(Text::SettingsPickerChooseOption, "Choose an option");
+        let hint = if high <= room { choose.to_owned() }
+            else if lang.tag() == "en" { format!("{choose}  ·  {} of {}", self.on + 1, lines.len()) }
+            else { format!("{choose}  ·  {}/{}", self.on + 1, lines.len()) };
         put(&hint, 610.0, y + 79.0, face(22, 400), SOFT);
-        fill(1110.0, y + 32.0, 200.0, 44.0, 22.0, white(0.06));
-        ui.icon(Icon::Undo, 1126.0, y + 43.0, 22, 22, SOFT);
-        put("Back to close", 1156.0, y + 41.0, face(22, 500), SOFT);
+        fill(left, y + 32.0, close_w, 44.0, 22.0, white(0.06));
+        ui.icon(Icon::Undo, left + 16.0, y + 43.0, 22, 22, SOFT);
+        put(&cut(close, close_w - 62.0, close_font), left + 46.0, y + 41.0, close_font, SOFT);
         fill(610.0, y + 125.0, 700.0, 1.0, 0.0, white(0.08));
         let from = y + 148.0;
+        expect_cue();
         clip(581.0, from - 18.0, 758.0, room + 36.0);
         for (n, ((top, (detail, h)), line)) in list.iter().zip(lines).enumerate() {
             let (y, on) = (from + top - self.slide.px(ui.now), n == self.on);
             if y > from + room + 20.0 || y + h < from - 20.0 { continue }
             if !self.slide.moving(ui.now) && (y < from || y + h > from + room) { continue }
+            if on { cue(610.0, y, 700.0, *h, from - 18.0, from + room + 18.0) }
             spot(610.0, y, 700.0, *h, (OVER, n));
             if on { platter(610.0, y, 700.0, *h, 4.0, 1.0, INK) } else { framed(610.0, y, 700.0, *h, 14.0, 1.0, 0.068, 0.045) }
             let ink = if on { DARK } else { INK };
@@ -578,12 +744,19 @@ impl Top {
             fill(x + 37.0, first - 18.0, w - 74.0, last - first + 36.0, 12.0, white(0.06));
         } else { outline(x, y, w, h, 20.0, 1.0, rgb(35, 36, 38), rgb(16, 17, 19)) }
         clip(x, first, w, last - first);
-        if !log { put(title, inner, y + 51.0 - by, face(32, 600), TEXT); }
+        if !log && by <= 24.0 { put(title, inner, y + 51.0 - by, face(32, 600), TEXT); }
         let from = self.text.partition_point(|l| l.0 - by < -40.0);
         for (at, head, words) in self.text[from..].iter().take_while(|l| l.0 - by < last - first) {
+            if !log && !reader_line(first + at - by,first,last) { continue }
             put(words, inner, first + at - by, face(if *head { 24 } else { 22 }, if *head { 600 } else { 400 }), if *head { TEXT } else { faint(TEXT, 0.8) });
         }
         unclip();
+        if !log && self.tall > 0.0 {
+            let track = h - 48.0;
+            let thumb = (track * h / (h + self.tall)).max(32.0);
+            let start = y + 24.0 + (track - thumb) * (by / self.tall).clamp(0.0,1.0);
+            fill(x + w - 24.0, start, 4.0, thumb, 2.0, white(0.35));
+        }
         self.buttons(buttons, x + 37.0, y + h - 78.0);
     }
 }
@@ -595,7 +768,7 @@ type Place = (f32, (Vec<String>, f32));
 fn places(lines: &[Choice]) -> (Vec<Place>, f32) {
     let mut y = 0.0;
     let list = lines.iter().map(|l| {
-        let detail = if l.detail.is_empty() { vec![] } else { wrap(&l.detail, 580.0, face(22, 400), 2) };
+        let detail = if l.detail.is_empty() { vec![] } else { wrap(&l.detail, 580.0, face(22, 400), 3) };
         let h = if detail.is_empty() { 64.0 } else { 66.0 + 27.0 * detail.len() as f32 };
         let at = y;
         y += h + 10.0;
@@ -648,8 +821,74 @@ mod tests {
     use crate::view::{Account, Group, Section};
     fn row(key: &str, kind: Kind) -> Setting { Setting { key: key.into(), kind, label: key.into(), ..Default::default() } }
     fn lead(key: &str, to: &str) -> Setting { Setting { leads: Some(to.into()), ..row(key, Kind::Value) } }
+    #[test]
+    fn playback_status_and_caption_names_are_local_controls() {
+        let lang = Language::resolve_for_test("de");
+        for (key, label, name) in [
+            ("picture-output", "Picture now", "Aktuelles Bild"),
+            ("receiver-output", "Sound now", "Aktueller Ton"),
+            ("playback.subtitle_language", "Language", "Sprache"),
+            ("subtitle-appearance-fontSize", "Font Size", "Schriftgröße"),
+        ] {
+            let mut r = row(key, Kind::Value);
+            r.label = label.into();
+            assert_eq!(control_text(lang, &r), name);
+            assert_eq!(control_text(Language::resolve_for_test("en"), &r), label);
+            r.key = "other-control".into();
+            assert_eq!(control_text(lang, &r), label);
+        }
+    }
+    #[test]
+    fn picture_and_sound_is_named_the_same_way_in_playback_and_its_entry() {
+        let mut link = lead("playback-advanced", "advanced");
+        link.label = "Picture & Sound".into();
+        let de = Language::resolve_for_test("de");
+        assert_eq!(control_text(de, &link), "Bild und Ton");
+        assert_eq!(heading_text(de, "playback", "Picture & sound"), "Bild und Ton");
+        assert_eq!(control_text(Language::resolve_for_test("en"), &link), "Picture & Sound");
+        let ja = Language::resolve_for_test("ja");
+        assert_eq!(heading_text(ja, "advanced", "Video"), "ビデオ");
+        assert_eq!(heading_text(ja, "advanced", "Audio"), "音声");
+        assert_eq!(heading_text(ja, "advanced", "Details"), "詳細");
+        for lang in crate::localize::available_for_test() {
+            if lang.tag() != "en" {
+                assert_eq!(control_text(lang, &link), heading_text(lang, "playback", "Picture & sound"));
+            }
+        }
+        link.key = "switch-account:44".into();
+        assert_eq!(control_text(de, &link), "Picture & Sound");
+        assert_eq!(heading_text(ja, "account", "Audio"), "Audio");
+    }
+
+    #[test]
+    fn only_settings_controls_and_known_categories_are_localized() {
+        let lang = Language::resolve_for_test("de");
+        let s = data();
+        let mut general = s.sections[0].clone();
+        general.label = "General".into();
+        general.blurb = "Startup and languages".into();
+        assert_eq!(section_text(lang, &general), (lang.word(Text::SettingsCategoryGeneral), lang.word(Text::SettingsCategoryGeneralSubtitle)));
+        assert_eq!(section_text(Language::resolve_for_test("en"), &general), ("General", "Startup and languages"));
+        let legacy: Section = serde_json::from_str(r#"{"label":"General","blurb":"Startup and languages","groups":[]}"#).unwrap();
+        assert_eq!(section_text(lang, &legacy), ("General", "Startup and languages"));
+        assert_eq!(heading_text(lang, "account", "Home"), "Home");
+        assert_eq!(heading_text(lang, "appearance", "Home"), lang.word(Text::NavHome));
+        let mut r = row("playback.audio_language", Kind::Value);
+        r.label = "Audio Language".into();
+        r.value = "Deutsch (Haus)".into();
+        assert_eq!(control_text(lang, &r), lang.word(Text::SettingsControlAudioLanguage));
+        assert_eq!(r.value, "Deutsch (Haus)");
+        r.key = "switch-account:44".into();
+        assert_eq!(control_text(lang, &r), "Audio Language");
+        for choice in crate::localize::available_for_test() {
+            for section in &s.sections {
+                assert!(!section_text(choice, section).0.is_empty());
+            }
+        }
+    }
+
     fn data() -> Settings {
-        let part = |id: &str, rows: Vec<Setting>| Section { label: id.into(), blurb: String::new(), groups: vec![Group { title: String::new(), rows }] };
+        let part = |id: &str, rows: Vec<Setting>| Section { id: id.into(), label: id.into(), blurb: String::new(), groups: vec![Group { title: String::new(), rows }] };
         Settings {
             who: Account { name: "a".into(), under: String::new(), image: None, initial: "A".into() }, version: String::new(), preview: None, over: None,
             sections: vec![
@@ -674,8 +913,34 @@ mod tests {
         assert_eq!(p.lift(At::Rail(1), at(40)), lift);
         assert_eq!(p.shade.now(at(40)), shade);
         assert_eq!(p.lift(At::Rail(1), at(160)), 1.0);
-        assert!(p.moving(at(199)));
-        assert!(!p.moving(at(200)));
+        assert_eq!(p.section, 0);
+        assert!(p.shade.now(at(200)) > 0.0);
+        assert!(p.moving(at(239)));
+        assert!(!p.moving(at(240)));
+        assert_eq!(p.shade.now(at(240)), 0.0);
+    }
+
+    #[test]
+    fn press_restores_the_same_platter_without_delaying_the_action() {
+        let (mut p, t) = (Page::new(data()), Instant::now());
+        p.key(Key::Right, t);
+        let press = t + std::time::Duration::from_millis(150);
+        assert_eq!(p.lift(p.at, press), 1.0);
+        assert_eq!(p.key(Key::Ok, press), Did::Call(Action::one("settingsOk", "g1")));
+        assert_eq!(p.at, At::Pane(1));
+        assert_eq!(p.lift(p.at, press), 0.0);
+        assert_eq!(p.lift(p.at, press + std::time::Duration::from_millis(120)), 1.0);
+    }
+
+    #[test]
+    fn track_and_knob_share_progress_and_bound_overshoot() {
+        assert_eq!(switch(3.0, true, 1.0), (4.0, [0.0, 0.0, 0.0, 0.26]));
+        assert_eq!(switch(4.0, false, 0.45), (4.0, white(0.18 * 0.45)));
+        assert_eq!(switch(35.0, false, 0.45), (34.0, faint(GREEN, 0.45)));
+        let (x, ink) = switch(19.0, true, 1.0);
+        assert_eq!(x, 19.0);
+        assert_eq!(ink[1], GREEN[1] * 0.5);
+        assert_eq!(ink[3], 0.63);
     }
 
     #[test]
@@ -687,13 +952,15 @@ mod tests {
         rows.insert(0, row("new", Kind::Toggle));
         p.renew(Data::Settings(Box::new(next)), t);
         let mid = t + std::time::Duration::from_millis(55);
-        let x = p.switches["g3"].px(mid);
+        let (x, tint) = switch(p.switches["g3"].now(mid), true, 1.0);
         assert!(x > 4.0 && x < 34.0 && x.fract() == 0.0);
         assert!(!p.switches.contains_key("new"));
         p.renew(Data::Settings(Box::new(data())), mid);
-        assert_eq!(p.switches["g3"].px(mid), x);
-        assert_eq!(p.switches["g3"].px(mid + std::time::Duration::from_secs(2)), 4.0);
-        p.key(Key::Down, mid);
+        assert_eq!(switch(p.switches["g3"].now(mid), true, 1.0), (x, tint));
+        let settled = mid + std::time::Duration::from_secs(2);
+        assert_eq!(p.switches["g3"].now(settled), 4.0);
+        assert!(!p.moving(settled));
+        p.key(Key::Down, settled);
         assert!(p.switches.is_empty());
     }
 
@@ -717,6 +984,23 @@ mod tests {
             }
         }
         assert_eq!(p.slide.to, 0.0);
+    }
+
+
+    #[test]
+    fn a_long_information_page_shows_complete_lines_when_scrolled() {
+        let top = 151.0;
+        let bottom = 929.0;
+        assert!(!reader_line(149.0,top,bottom));
+        assert!(!reader_line(152.0,top,bottom));
+        assert!(reader_line(182.0,top,bottom));
+        assert!(reader_line(871.0,top,bottom));
+        assert!(!reader_line(903.0,top,bottom));
+        assert!(!reader_line(924.0,top,bottom));
+        // Even a single step overlaps enough to read a line clipped at either end.
+        for n in 0..1800 {
+            assert!((0..=4).any(|i| reader_line(top+119.0+n as f32-i as f32*STEP,top,bottom)));
+        }
     }
 
     #[test]

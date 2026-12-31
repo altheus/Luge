@@ -113,19 +113,24 @@ impl Limits {
         fields
     }
 
-    pub(crate) fn update_fields(&self, before: &Self, available: Option<&[u64]>, requests_supported: bool) -> Value {
+    pub(crate) fn profile_fields(&self, before: &Self, requests_supported: bool) -> Value {
         let mut fields = json!({"is_child": self.is_child});
         if self.rating != before.rating {
             fields["max_content_rating"] = json!(self.rating);
         }
+        if requests_supported && self.requests != before.requests {
+            fields["requests_allowed"] = json!(self.requests);
+        }
+        fields
+    }
+
+    pub(crate) fn update_fields(&self, before: &Self, available: Option<&[u64]>, requests_supported: bool) -> Value {
+        let mut fields = self.profile_fields(before,requests_supported);
         if self.restricted != before.restricted {
             fields["library_restrictions_enabled"] = json!(self.restricted);
         }
         if self.changed(before) {
             fields["allowed_library_ids"] = json!(self.libraries(available));
-        }
-        if requests_supported && self.requests != before.requests {
-            fields["requests_allowed"] = json!(self.requests);
         }
         fields
     }

@@ -35,6 +35,25 @@
     ]
   },
   {
+    "id": "zlib",
+    "group": "libass",
+    "bundled": true,
+    "version": "1.4",
+    "license": "Zlib",
+    "archive": "zlib-1.4.tar.xz",
+    "url": "https://zlib.net/zlib-1.4.tar.xz",
+    "mirrors": [
+      "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz"
+    ],
+    "sha256": "4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c",
+    "update": {
+      "type": "github-release",
+      "repo": "madler/zlib",
+      "tag_pattern": "^v(\\d+\\.\\d+(?:\\.\\d+)?)$"
+    },
+    "patches": []
+  },
+  {
     "id": "freetype",
     "group": "libass",
     "bundled": true,

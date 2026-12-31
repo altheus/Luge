@@ -1,6 +1,8 @@
 use super::*;
+use crate::runtime::details::shuffle::GridQueue;
 use crate::runtime::catalog::{browse::*, metadata};
 mod filters;
+mod history;
 mod read;
 mod render;
 
@@ -14,9 +16,8 @@ pub(super) struct Search {
 
 #[derive(Clone)]
 enum Source {
-    Catalog(i64),
+    Catalog(Option<i64>),
     Collections(u64),
-    Collection(Value),
     Section(Value),
     BoxSet(String, String),
     Personal(bool),
@@ -26,14 +27,31 @@ enum Source {
     Requests,
 }
 
+#[derive(Default)]
+struct SearchParts {
+    ticket: Option<u64>,
+    boxes: Vec<Value>,
+    requests: Vec<Value>,
+    grant: Option<u64>,
+    waiting_requests: bool,
+    showing_requests: bool,
+    pending: usize,
+    failed: Vec<&'static str>,
+}
+
 pub(super) struct Grid {
+    #[cfg(test)]
+    pub(super) projection: std::cell::Cell<(usize, std::time::Duration)>,
     id: String,
     source: Source,
     look: &'static str,
     eyebrow: &'static str,
     title: String,
     items: Vec<Value>,
+    // Only the active library visit can retain a projected prefix.
+    prefix: Vec<Value>,
     cursor: Option<String>,
+    paged: bool,
     here: bool,
     busy: bool,
     ticket: u64,
@@ -52,24 +70,30 @@ pub(super) struct Grid {
     rest: Option<String>,
     counts: Option<Value>,
     people: Vec<Value>,
-    people_ticket: Option<u64>,
+    parts: SearchParts,
     showing_people: bool,
     library: Value,
     kind: Option<&'static str>,
     options: Option<Value>,
+    loading_options: Option<Shared<()>>,
     ratings: Value,
     scope: Value,
     keep: Option<String>,
+    search_params: Option<crate::runtime::library::Params>,
     pending_search: bool,
     saving_sort: bool,
+    shuffle: Option<GridQueue>,
+    shuffle_allowed: bool,
 }
 
 impl Grid {
     pub(super) fn mark(&mut self, change: &WatchMark) {
+        self.prefix.clear();
         for item in &mut self.items { change.apply(item); }
     }
 
     pub(super) fn interrupt(&mut self) {
+        self.prefix = Vec::new();
         self.ticket += 1;
         if self.busy && self.person.is_some() {
             self.view = self.shown.clone();
@@ -80,14 +104,16 @@ impl Grid {
 
     fn new(id: &str) -> Self {
         Self {
+            #[cfg(test)]
+            projection: Default::default(),
             id:id.into(), source:Source::Search, look:"collection", eyebrow:"", title:String::new(),
-            items:vec![], cursor:None, here:false, busy:false, ticket:0, error:String::new(),
+            items:vec![], prefix:vec![], cursor:None, paged:false, here:false, busy:false, ticket:0, error:String::new(),
             empty:["Nothing here yet","Titles show here once the server has some."],
             sort:String::new(), order:"asc".into(), filters:json!({}), all:true, letter:String::new(),
             query:String::new(), words:vec![], person:None, view:json!({"sort":"newest"}),
-            shown:json!({"sort":"newest"}), rest:None, counts:None, people:vec![], people_ticket:None, showing_people:false,
-            library:Value::Null, kind:None, options:None, ratings:Value::Null, scope:Value::Null, keep:None,
-            pending_search:false, saving_sort:false,
+            shown:json!({"sort":"newest"}), rest:None, counts:None, people:vec![], parts:SearchParts::default(), showing_people:false,
+            library:Value::Null, kind:None, options:None, loading_options:None, ratings:Value::Null, scope:Value::Null, keep:None,
+            search_params:None, pending_search:false, saving_sort:false, shuffle:None, shuffle_allowed:false,
         }
     }
 
@@ -148,21 +174,24 @@ impl Browse {
                         grid.filters = state["filters"].clone();
                         grid.all = state["matchAll"] == true;
                     }
-                    Source::Catalog(number)
+                    Source::Catalog(Some(number))
                 }
             }
             "collection" => {
                 grid.title = rest.into();
                 grid.sort = "collection".into();
                 grid.scope = json!({"source":a,"collectionId":first});
-                if !b.is_empty() {
+                if first.is_empty() || !matches!(a,"user_collection" | "library_collection") { return Err(Error::invalid()) }
+                let library = if b.is_empty() {
+                    if a != "user_collection" { return Err(Error::invalid()) }
+                    None
+                } else {
                     let libraries = self.libraries(p).await?;
-                    if let Some(row) = list(&libraries).iter().find(|row| key(&row["id"]) == b) {
-                        grid.library = row.clone();
-                    }
-                }
-                if let Some(n) = grid.library["id"].as_i64() { Source::Catalog(n) }
-                else { Source::Collection(json!({"id":first,"name":rest,"source":a})) }
+                    grid.library = list(&libraries).iter().find(|row| key(&row["id"]) == b)
+                        .cloned().ok_or_else(Error::invalid)?;
+                    Some(grid.library["id"].as_i64().ok_or_else(Error::invalid)?)
+                };
+                Source::Catalog(library)
             }
             "section" => {
                 grid.title = rest.into();
@@ -215,6 +244,42 @@ impl Browse {
         Ok(grid)
     }
 
+    fn discover_shuffle(&self, p: &Page, handle: &Handle) {
+        if p.who.temporary() { return }
+        let (kind,id,route,previous) = {
+            let mut grid = handle.borrow_mut();
+            let Source::Catalog(library) = grid.source else { return };
+            let (kind,id) = match text(&grid.scope["source"]) {
+                "library_collection" => ("library_collection",key(&grid.scope["collectionId"])),
+                "user_collection" => ("user_collection",key(&grid.scope["collectionId"])),
+                _ if grid.look == "browse" => {
+                    let Some(n) = library else { return };
+                    ("library",n.to_string())
+                }
+                _ => return,
+            };
+            // Hide the action during revalidation. A transient failure must
+            // not erase the existing server handle before the next visit.
+            grid.shuffle_allowed = false;
+            (kind,id,grid.id.clone(),grid.shuffle.clone())
+        };
+        let (this,p,handle) = (self.clone(),p.clone(),handle.clone());
+        self.ui.spawn(async move {
+            let live = || this.current(&p) && this.ui.at("grid",&route)
+                && this.state.borrow().grids.get(&route).is_some_and(|g| Rc::ptr_eq(g,&handle));
+            if !live() { return }
+            let Ok(cap) = this.ui.client().get(&p.who,"/shuffles/capabilities").await else { return };
+            if !live() { return }
+            if let Some(queue) = GridQueue::offered(&cap,kind,id,route.clone(),p.generation,previous.as_ref()) {
+                let mut grid = handle.borrow_mut();
+                grid.shuffle = Some(queue);
+                grid.shuffle_allowed = true;
+                drop(grid);
+                this.draw_grid(&p,&handle);
+            }
+        });
+    }
+
     pub(super) async fn grid_page(&self, p: &Page, id: &str) -> Result<()> {
         let cached = self.state.borrow().grids.get(id).cloned();
         let handle = if let Some(grid) = cached { grid } else {
@@ -224,6 +289,7 @@ impl Browse {
             self.state.borrow_mut().grids.insert(id.into(),handle.clone());
             handle
         };
+        self.discover_shuffle(p,&handle);
         if handle.borrow().look == "search" {
             if id == "search" {
                 let words = recent_searches(&self.ui.saved().store.borrow(),p.who.fields());
@@ -235,7 +301,9 @@ impl Browse {
         }
         // Membership or the viewer's saved order can change while Details is open.
         // Never reuse a previous collection cursor or a card cached under another source.
-        if handle.borrow().here && (handle.borrow().scope.is_object() || matches!(handle.borrow().source, Source::Collections(_))) {
+        let redraw = self.ui.returning() && self.ui.before() == self.ui.open();
+        if handle.borrow().here && (matches!(handle.borrow().source,Source::Personal(false)) || handle.borrow().scope.is_object() || handle.borrow().paged && !redraw
+            || matches!(handle.borrow().source, Source::Collections(_))) {
             self.anew(p,&handle);
             return Ok(())
         }
@@ -309,6 +377,7 @@ impl Browse {
                 let prefs = json!({"sort":grid.sort,"order":grid.order,"filters":grid.filters,"matchAll":grid.all});
                 write_browse_prefs(&mut self.ui.saved().store.borrow_mut(),Some(key),&prefs);
             }
+            grid.prefix.clear();
             grid.items.clear();
             grid.cursor = None;
             grid.here = false;
@@ -318,7 +387,18 @@ impl Browse {
 
     fn tab(&self, p: &Page, handle: &Handle, what: &str) {
         let mut grid = handle.borrow_mut();
-        if grid.id == "search" && !grid.people.is_empty() && !grid.items.is_empty() {
+        if grid.id == "search" && what == "retry" && !grid.parts.failed.is_empty() && !grid.busy {
+            drop(grid);
+            return self.read_grid(p,handle,read::Mode::First)
+        }
+        if grid.id == "search" {
+            match what {
+                "titles" if !grid.items.is_empty() || !grid.parts.boxes.is_empty() => {}
+                "people" if !grid.people.is_empty() => {}
+                "requests" if !grid.parts.requests.is_empty() && grid.parts.grant == self.request_grant(p) => {}
+                _ => return,
+            }
+            grid.parts.showing_requests = what == "requests";
             grid.showing_people = what == "people";
             drop(grid);
             return self.draw_grid(p,handle)

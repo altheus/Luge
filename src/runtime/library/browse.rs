@@ -6,6 +6,7 @@ use crate::runtime::client::{Error, Request, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+const HOME_HERO: &[(&str, u32)] = &[("poster", 188), ("backdrop", 1280), ("logo", 880)];
 const HERO: &[(&str, u32)] = &[("poster", 188), ("backdrop", 1920), ("logo", 880)];
 
 pub(crate) fn catalog_page(data: &Value, library: Option<&str>, cursor: Option<&str>) -> Result<Value> {
@@ -23,16 +24,18 @@ pub(crate) fn catalog_page(data: &Value, library: Option<&str>, cursor: Option<&
     Ok(result)
 }
 
-fn scope_params(library: i64, scope: &Value) -> Params {
+fn scope_params(library: Option<i64>, scope: &Value) -> Params {
     let mut params = Params::default();
     params.add("source", scope["source"].as_str().unwrap_or("query"));
     params.optional("collection_id", scope["collectionId"].as_str());
-    params.add("library_id", library);
+    if let Some(id) = library { params.add("library_id", id); }
     params
 }
 
+// These grids consume items and the continuation token, never the exact count.
+// Ask only catalog endpoints to skip it. History has its own keyset endpoint.
 // Options use the page's camelCase scope and the wire groups from query_groups.
-fn library_request(library: i64, options: &Value, art: &Params) -> Request {
+fn library_request(library: Option<i64>, options: &Value, art: &Params) -> Request {
     let scope = &options["scope"];
     let kind = options["type"].as_str().map(str::to_lowercase);
     let limit = options["limit"].as_u64().unwrap_or(100);
@@ -42,8 +45,9 @@ fn library_request(library: i64, options: &Value, art: &Params) -> Request {
     let letter = options["letter"].as_str();
     if !list(&options["groups"]).is_empty() {
         let mut body = json!({"source":scope["source"].as_str().unwrap_or("query"),
-            "library_id":library.to_string(), "limit":limit, "groups":options["groups"],
+            "limit":limit, "skip_total":true, "groups":options["groups"],
             "match":options["match"].as_str().unwrap_or("all")});
+        if let Some(id) = library { body["library_id"] = id.to_string().into(); }
         if let Some(id) = scope.get("collectionId") { body["collection_id"] = id.clone(); }
         if let Some(kind) = kind { body["type"] = kind.into(); }
         if let Some(cursor) = cursor { body["cursor"] = cursor.into(); }
@@ -57,6 +61,7 @@ fn library_request(library: i64, options: &Value, art: &Params) -> Request {
         let mut params = scope_params(library, scope);
         params.optional("type", kind.as_deref());
         params.add("limit", limit);
+        params.add("skip_total", true);
         params.optional("cursor", cursor);
         params.optional("name_prefix", letter);
         if sort != "collection" {
@@ -143,16 +148,53 @@ fn rail(section: &Value, library: Option<i64>, page: &Value, small: Option<&Valu
     Ok(result)
 }
 
+// Wait for the active viewer check before consulting the current snapshot.
+// Only an unavailable progress section may borrow cards from its previous read.
+pub(crate) struct SectionRead(Vec<(Value, Result<Value>)>);
+
+impl SectionRead {
+    pub(crate) fn finish(self, prior: Option<&[Value]>) -> Result<(Vec<Value>, bool)> {
+        let mut filled = vec![];
+        let mut first_error = None;
+        for (section, reply) in self.0 {
+            match reply {
+                Ok(row) if !list(&row["items"]).is_empty() => filled.push(row),
+                Ok(_) => {}
+                Err(error) => {
+                    if matches!(error, Error::Network) || matches!(error.status(), Some(408 | 429 | 500..=599)) {
+                        let id = key(&section["id"]);
+                        let library = &section["library_id"];
+                        if let Some(row) = prior.unwrap_or_default().iter().find(|row|
+                            !id.is_empty() && row["id"] == id && row["sectionType"] == section["section_type"]
+                            && crate::runtime::catalog::home::is_progress_row(row)
+                            && (library.is_null() || row["cardLibraryId"] == key(library))) {
+                            filled.push(row.clone());
+                        }
+                    }
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if filled.is_empty() && prior.is_none() {
+            if let Some(error) = first_error { return Err(error) }
+        }
+        Ok((filled, first_error.is_some()))
+    }
+}
+
 impl Library {
-    pub(crate) async fn get_library_items_page(&self, library: i64, options: &Value) -> Result<Value> {
+    pub(crate) async fn get_library_items_page(&self, library: Option<i64>, options: &Value) -> Result<Value> {
         let art = self.artwork_width_params(&[("poster", 256)]).await?;
         let request = library_request(library, options, &art);
         let data = self.client.request(&self.who, request).await?;
-        catalog_page(&data, Some(&library.to_string()), options["cursor"].as_str())
+        catalog_page(&data, library.map(|n| n.to_string()).as_deref(), options["cursor"].as_str())
     }
 
     async fn listing(&self, path: &str, mut params: Params, cursor: Option<&str>, library: Option<&str>) -> Result<Value> {
         params.add("limit", 100);
+        if path == "/catalog" {
+            params.add("skip_total", true);
+        }
         params.optional("cursor", cursor);
         params.append(&self.artwork_width_params(&[("poster", 272)]).await?);
         let data = self.get(params.path(path)).await?;
@@ -163,11 +205,12 @@ impl Library {
         self.listing("/history", Params::default(), cursor, None).await
     }
 
-    pub(crate) async fn get_collection_items_page(&self, collection: &Value, cursor: Option<&str>) -> Result<Value> {
-        let mut params = Params::default();
-        params.add("source", collection["source"].as_str().unwrap_or("user_collection"));
-        params.add("collection_id", key(&collection["id"]));
-        self.listing("/catalog", params, cursor, None).await
+    pub(crate) async fn remove_history_item(&self, id: &str) -> Result<()> {
+        if id.trim().is_empty() { return Err(Error::invalid()) }
+        let body = json!({"targets":[{"content_id":id,"scope":"item"}]});
+        let request = Request::write("POST", "/history/remove", Some(&body)).without_replay();
+        self.client.request(&self.who, request).await?;
+        Ok(())
     }
 
     pub(crate) async fn save_collection_sort(&self, scope: &Value, field: &str, order: &str) -> Result<()> {
@@ -208,8 +251,9 @@ impl Library {
         self.listing("/catalog", params, cursor, card_library.as_deref()).await
     }
 
-    pub(crate) async fn get_catalog_filter_options(&self, library: i64, scope: &Value) -> Result<Value> {
+    pub(crate) async fn get_catalog_filter_options(&self, library: Option<i64>, scope: &Value) -> Result<Value> {
         let data = self.get(scope_params(library, scope).path("/catalog/filters")).await?;
+        if !data.is_object() { return Err(Error::invalid()) }
         let mut result = json!({});
         for (from, to) in [
             ("genres","genres"), ("networks","networks"), ("countries","countries"), ("studios","studios"),
@@ -231,19 +275,27 @@ impl Library {
         Ok(json!({"sources":sources}))
     }
 
-    pub(crate) async fn search_items(&self, query: &str, width: Option<u32>) -> Result<Value> {
-        let search = async {
-            let caps = self.get("/catalog/search/capabilities").await;
-            Ok(caps.is_ok_and(|v| v["video_with_episodes_scope"] == true))
-        };
-        let (episodes, mut params) = together(search,
-            self.artwork_width_params(&[("poster", width.unwrap_or(282))])).await?;
+    pub(crate) async fn search_capabilities(&self) -> Result<Value> {
+        let caps = self.get("/catalog/search/capabilities").await?;
+        if !caps.is_object() || ["video_with_episodes_scope","people_media_scope"].iter()
+            .any(|k| caps.get(*k).is_some_and(|v| !v.is_boolean())) { return Err(Error::invalid()) }
+        Ok(caps)
+    }
+
+    pub(crate) async fn search_params(&self, query: &str, episodes: bool) -> Result<Params> {
+        let mut params = self.artwork_width_params(&[("poster", 282)]).await?;
         params.add("type", if episodes { "video_with_episodes" } else { "video" });
         params.add("source", "query");
         params.add("q", query);
         params.add("limit", 100);
+        params.add("skip_total", true);
+        Ok(params)
+    }
+
+    pub(crate) async fn search_page(&self, mut params: Params, cursor: Option<&str>) -> Result<Value> {
+        params.optional("cursor",cursor);
         let data = self.get(params.path("/catalog")).await?;
-        Ok(catalog_page(&data, None, None)?["items"].take())
+        catalog_page(&data, None, cursor)
     }
 
     pub(crate) async fn get_box_set(&self, id: &str, library: &str) -> Result<Value> {
@@ -282,9 +334,9 @@ impl Library {
         rail(section, library, &page, preview.as_ref())
     }
 
-    async fn rails(&self, library: Option<i64>) -> Result<Vec<Value>> {
+    async fn rails(&self, library: Option<i64>) -> Result<SectionRead> {
         let root = rail_root(library);
-        let (layout, widths) = together(self.get(format!("{root}/layout")), self.artwork_width_params(HERO)).await?;
+        let (layout, widths) = together(self.get(format!("{root}/layout")), self.artwork_width_params(if library.is_none() { HOME_HERO } else { HERO })).await?;
         // Only individual sections settle independently. Their errors are data
         // until we know whether the layout has any populated rows.
         let rows = ordered(array(&layout["sections"])?.iter().map(|s| {
@@ -292,29 +344,23 @@ impl Library {
             async move { Ok(read.await) }
         })).await?;
         self.client.check(&self.who)?;
-        let mut filled = vec![];
-        let mut first_error = None;
-        for row in rows {
-            match row {
-                Ok(row) if !list(&row["items"]).is_empty() => filled.push(row),
-                Err(error) if first_error.is_none() => first_error = Some(error),
-                _ => {}
-            }
-        }
-        if filled.is_empty() {
-            if let Some(error) = first_error { return Err(error) }
-        }
-        Ok(filled)
+        Ok(SectionRead(array(&layout["sections"])?.iter().cloned().zip(rows).collect()))
+    }
+
+    pub(crate) async fn home_sections(&self) -> Result<SectionRead> {
+        self.rails(None).await
     }
 
     pub(crate) async fn get_home_rails(&self) -> Result<Value> {
-        self.rails(None).await.map(Value::Array)
+        Ok(Value::Array(self.home_sections().await?.finish(None)?.0))
     }
 
     pub(crate) async fn get_libraries_rails(&self, libraries: &[Value]) -> Result<Value> {
         let ids = libraries.iter().map(|l| l["id"].as_i64().ok_or_else(Error::invalid))
             .collect::<Result<Vec<_>>>()?;
-        let groups = ordered(ids.into_iter().map(|id| self.rails(Some(id)))).await?;
+        let groups = ordered(ids.into_iter().map(|id| async move {
+            Ok(self.rails(Some(id)).await?.finish(None)?.0)
+        })).await?;
         self.client.check(&self.who)?;
         Ok(Value::Array(groups.into_iter().flatten().collect()))
     }
@@ -331,6 +377,13 @@ impl Library {
             rows.push(result);
         }
         Ok(Value::Array(rows))
+    }
+
+    pub(crate) async fn undo_home_dismissal(&self, surface: &str, id: &str) -> Result<()> {
+        if id.is_empty() || !matches!(surface, "next_up" | "continue_watching") { return Err(Error::invalid()) }
+        let path = format!("{}/dismissals/{surface}/{}", rail_root(None), segment(id));
+        self.client.request(&self.who, Request::write("DELETE", path, None)).await?;
+        Ok(())
     }
 
     pub(crate) async fn dismiss_home_item(&self, surface: &str, id: &str, anchor: &str) -> Result<()> {

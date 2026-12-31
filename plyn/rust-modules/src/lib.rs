@@ -75,4 +75,3 @@ pub fn sim_events_log() -> std::path::PathBuf {
 
 #[cfg(feature = "sim")]
 pub use app::synthetic_home_initial;
-

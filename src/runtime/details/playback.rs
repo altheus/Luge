@@ -75,6 +75,10 @@ impl Watches {
 
     pub(super) fn check_start_audio(&self, who: &Session, item: &Value, read: &Pending) -> Result<()> {
         if let Some(words) = self.audio_refusal(who, item) { return Err(Error::Plain(words)) }
+        self.check_read(who, item, read)
+    }
+
+    fn check_read(&self, who: &Session, item: &Value, read: &Pending) -> Result<()> {
         if !who.temporary() && !self.titles.borrow().get(text(&item["Id"])).is_some_and(|entries|
             entries.values().any(|entry| entry.read.same(read) && !entry.stale_audio
                 && entry.audio_key == watch_audio_key(item))) {
@@ -163,6 +167,16 @@ pub(crate) async fn get_watch_detail(ui: &Ui, who: &Session, item: &Value, reloa
     ui.client().check(who)?;
     if result.is_ok() { ui.watches().check_start_audio(who, item, &read)?; }
     result
+}
+
+// A retry with an exact mix does not consult the saved preference, but
+// still requires the current viewer's valid, unchanged title read.
+pub(crate) async fn retry_watch(ui: &Ui, who: &Session, item: &Value) -> Result<Value> {
+    let read = ui.watches().begin(ui, who, item, false)?;
+    let watch = read.wait().await?;
+    ui.client().check(who)?;
+    ui.watches().check_read(who, item, &read)?;
+    Ok(watch)
 }
 
 pub(crate) async fn watch_start(ui: &Ui, who: &Session, item: &Value) -> Result<Option<(Value, Value, Value)>> {

@@ -5,9 +5,9 @@ use crate::perf;
 use crate::pictures::Fit;
 use std::time::{Duration, Instant};
 
-const W: u32 = 1228;
-const H: u32 = 626;
-const REST: Duration = Duration::from_millis(150);
+pub(super) const W: u32 = 1228;
+pub(super) const H: u32 = 626;
+pub(super) const REST: Duration = Duration::from_millis(150);
 const CAP: Duration = Duration::from_millis(320);
 const SWAP: Duration = Duration::from_millis(240);
 const WASH: Duration = Duration::from_millis(700);
@@ -40,6 +40,8 @@ struct Request {
     id: u64,
     since: Instant,
     requested: bool,
+    coalesce: bool,
+    cached_at_start: Option<bool>,
     visible: bool,
 }
 
@@ -65,6 +67,10 @@ impl Backdrop {
     }
 
     pub(super) fn focus(&mut self, url: String, since: Instant) {
+        // A second move inside the dwell interval is usually a held
+        // direction. Let the next horizontal stop choose the cold image.
+        let coalesce = self.request.as_ref().is_some_and(|previous|
+            since.saturating_duration_since(previous.since) < REST);
         self.cancel();
         self.url = url;
         // Freeze at the last drawn blend. Never promote a zero-opacity layer
@@ -72,13 +78,13 @@ impl Backdrop {
         self.fade = None;
         self.layers.retain(|l| l.alpha > 0.0);
         self.compact = None;
+        // There is no request to time when the new card has no art.
+        if self.url.is_empty() { self.clear(); return }
         if self.layers.len() == 1 && self.layers[0].url == self.url { return }
         self.request = Some(Request {
-            id: perf::hero_start(since), since, requested: false, visible: false,
+            id: perf::hero_start(since), since, requested: false, coalesce, cached_at_start: None, visible: false,
         });
-        if self.url.is_empty() {
-            self.clear();
-        } else if self.layers.len() == 3 {
+        if self.layers.len() == 3 {
             self.compact = Some((since, self.layers[1].alpha));
         }
     }
@@ -150,10 +156,18 @@ impl Backdrop {
                 let hold = if still || self.layers.is_empty() { Some(Duration::ZERO) }
                     else { eligibility(req.since, now, |at| band.moving(at)) };
                 if let Some(extra) = hold {
-                    let cached = ui.art.there(&self.url, W, H, Fit::Home).is_some();
+                    let cached = req.cached_at_start.unwrap_or_else(|| ui.art.there(&self.url, W, H, Fit::Home).is_some());
                     perf::hero_request(req.id, now, cached, extra);
                     req.requested = true;
                 } else {
+                    // Singles and row changes may start immediately. Rapid
+                    // moves can reuse a warm result without fetching each
+                    // intervening image. First paint and reduced motion
+                    // already bypass dwell above.
+                    req.cached_at_start.get_or_insert_with(|| ui.art.there(&self.url, W, H, Fit::Home).is_some());
+                    if !req.coalesce || band.moving(req.since) {
+                        ui.art.get(&self.url, W, H, Fit::Home, now);
+                    }
                     ui.wake();
                 }
             }
@@ -177,7 +191,7 @@ impl Backdrop {
             if let Some(p) = ui.art.get(&layer.url, W, H, Fit::Home, now) {
                 let alpha = if drawn { layer.alpha } else { 1.0 };
                 if alpha <= 0.0 { continue }
-                picture(p, 692.0, 0.0, p.w, p.h, 0.0, alpha);
+                picture(p, 692.0, 0.0, W as f32, H as f32, 0.0, alpha);
                 drawn = true;
                 if layer.url == self.url {
                     target_drawn = true;
@@ -198,8 +212,8 @@ impl Backdrop {
     }
 }
 
-// Interpolate the worker's average independently of image opacity. Feather
-// the temporary tint back to the existing baked shade at rest.
+// Keep the palette behind the title between swaps. Only the exposed
+// left corner needs paint, since the hero texture is already opaque.
 #[derive(Default)]
 struct Ambient {
     from: [f32; 3],
@@ -214,10 +228,11 @@ impl Ambient {
     }
 
     fn sample(&self, now: Instant) -> ([f32; 3], f32) {
-        let Some(start) = self.start else { return (self.to, 0.0) };
+        let opacity = if self.to == [0.0; 3] { 0.0 } else { 0.32 };
+        let Some(start) = self.start else { return (self.to, opacity) };
         let t = smooth(now.saturating_duration_since(start), WASH);
         let colour = std::array::from_fn(|i| self.from[i] + (self.to[i] - self.from[i]) * t);
-        (colour, (1.0 - t) * (self.strength + (0.32 - self.strength) * t))
+        (colour, self.strength + (opacity - self.strength) * t)
     }
 
     fn go(&mut self, colour: [f32; 3], now: Instant, instant: bool) {
@@ -226,13 +241,18 @@ impl Ambient {
         self.start = (!instant && self.from != colour).then_some(now);
     }
 
+    fn finish(&mut self, now: Instant, still: bool) {
+        if still || !self.moving(now) { self.start = None; }
+    }
+
     fn draw(&mut self, now: Instant, still: bool) {
-        if still || !self.moving(now) { self.start = None; return }
+        self.finish(now, still);
         let ([r, g, b], alpha) = self.sample(now);
+        if alpha <= 0.0 { return }
         let tint = [r, g, b, alpha];
         let clear = [r, g, b, 0.0];
-        plx_gfx::gfx::draw_grad4(0.0, 0.0, 1920.0, H as f32,
-            tint.as_ptr(), tint.as_ptr(), clear.as_ptr(), clear.as_ptr());
+        plx_gfx::gfx::draw_grad4(0.0, 0.0, 1920.0 - W as f32, H as f32,
+            tint.as_ptr(), clear.as_ptr(), clear.as_ptr(), clear.as_ptr());
     }
 }
 
@@ -262,6 +282,21 @@ mod tests {
         assert_eq!(b.layers[0].alpha, 1.0);
         assert!(b.fade.is_none());
         b
+    }
+
+    #[test]
+    fn coalesce_only_rapid_focus_changes_and_keep_the_final_deadline() {
+        let now = Instant::now();
+        let mut b = initial(now);
+        for (t, expected) in [(200,false),(290,true),(370,true),(512,true),(662,false)] {
+            b.focus(t.to_string(),now + ms(t));
+            let next = b.request.as_ref().unwrap();
+            assert_eq!(next.coalesce,expected);
+            assert_eq!(next.since,now + ms(t));
+            assert_eq!(eligibility(next.since,now + ms(t+150), |_| false),Some(Duration::ZERO));
+            assert_eq!(b.layers.len(),1);
+            assert_eq!(b.layers[0].url,"a");
+        }
     }
 
     #[test]
@@ -314,7 +349,7 @@ mod tests {
         b.focus("b".into(), now);
         b.ready(now, false, [1.0; 3]);
         b.advance(now + ms(40), true);
-        b.ambient.draw(now + ms(40), true);
+        b.ambient.finish(now + ms(40), true);
         assert_eq!(b.layers.len(), 1);
         assert_eq!(b.layers[0].url, "b");
         assert!(!b.moving(now + ms(40)));
@@ -328,6 +363,20 @@ mod tests {
         b.ready(now, false, [0.5; 3]);
         b.focus(String::new(), now);
         assert!(b.request.is_none() && b.layers.is_empty());
+    }
+
+    #[test]
+    fn ambient_is_visible_on_first_art_and_remains_after_the_swap() {
+        let now = Instant::now();
+        let mut wash = Ambient::default();
+        wash.go([0.3; 3], now, true);
+        let first = wash.sample(now);
+        assert!(first.1 > 0.0 && !wash.moving(now));
+        wash.go([0.7; 3], now, false);
+        assert_eq!(wash.sample(now), first);
+        let end = wash.sample(now + WASH);
+        assert!(end.1 > 0.0 && !wash.moving(now + WASH));
+        assert_eq!(end, wash.sample(now + ms(1200)));
     }
 
     #[test]

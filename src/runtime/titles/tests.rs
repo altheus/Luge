@@ -352,7 +352,7 @@ fn library_ids_and_people_keep_native_types_and_signed_image_queries() {
     let libraries = f.one(get_libraries(client, who), json!({"op":"libraries"}), json!([{"id":7}]));
     assert_eq!(libraries[0]["id"], 7);
     f.one(get_library_collections(client, who, 7), json!({"op":"collections","library":7}), json!([]));
-    let people = f.one(search_people(client, who, "A + B"), json!({"op":"searchPeople","query":"A + B"}),
+    let people = f.one(search_people(client, who, "A + B",Some("video")), json!({"op":"searchPeople","query":"A + B","scope":"video"}),
         json!([{"id":"7","photoUrl":"/images/a?x=a%2Bb&y=1"},{"id":"8","photoUrl":"//bad"}]));
     assert_eq!(people[0]["photoUrl"], "https://example.test/sub/images/a?x=a%2Bb&y=1");
     assert!(people[1].get("photoUrl").is_none());
@@ -463,7 +463,7 @@ fn home_preview_replacement_is_filtered_before_the_wide_row_is_drawn() {
         let reply = match url.split_once("/api/v2").unwrap().1 {
             "/home/layout" => json!({"sections":[{"id":"s","title":"Shows","featured":true}]}),
             "/images/capabilities" => json!({"state":"available","slot_width_params":{"backdrop":"backdrop_width"}}),
-            "/home/sections/s/items?backdrop_width=1920" => json!({"items":[{
+            "/home/sections/s/items?backdrop_width=1280" => json!({"items":[{
                 "type":"episode","content_id":"e","backdrop_url":"/series","backdrop_is_episode_still":false
             }]}),
             "/home/sections/s/items?backdrop_width=368" => json!({"items":[{
@@ -511,11 +511,37 @@ fn series_art_and_progress_are_available_before_preferences_arrive() {
     }
     safe["IndexNumber"] = json!(3.0);
     safe["IndexNumberEnd"] = json!(5.0);
-    assert_eq!(cards::meta(&safe, false), "Evening · S00E03–E05");
+    assert_eq!(cards::meta(crate::localize::Language::resolve_for_test("en"), &safe, false), "Evening · S00E03–E05");
     safe["EpisodeLabels"] = json!("air_date");
     safe["AirDate"] = json!("2024-02-29T23:15:00-03:00");
-    assert_eq!(cards::meta(&safe, true), "Feb 29, 2024 · Evening");
+    assert_eq!(cards::meta(crate::localize::Language::resolve_for_test("en"), &safe, true), "Feb 29, 2024 · Evening");
     assert_eq!(cards.hero(&safe).unwrap()["parts"][0]["text"], "Feb 29, 2024");
+}
+
+#[test]
+fn card_labels_follow_a_late_language_read_without_changing_title_identity() {
+    let f = Fixture::new();
+    let choice = Rc::new(std::cell::Cell::new(Some(crate::localize::Language::resolve_for_test("en"))));
+    let mut cards = cards::Cards::for_viewer(&f.client, &f.who, choice.clone());
+    let mut movie = json!({"Id":"m","Name":"Movie","Type":"Movie","ProductionYear":2025,
+        "RunTimeTicks":27000000000_i64,"UserData":{"PlaybackPositionTicks":600000000}});
+    let initial = cards.card(&movie, false, true).unwrap();
+    assert_eq!(initial["meta"], "Movie · 2025");
+    for (tag, meta, remaining) in [("de","Film · 2025","Noch 44 Min."),
+                                  ("ja","映画 · 2025","残り44分"),
+                                  ("ar","فيلم · 2025","يتبقى 44 د"),
+                                  ("en","Movie · 2025","44m left")] {
+        choice.set(Some(crate::localize::Language::resolve_for_test(tag)));
+        let changed = cards.card(&movie, false, true).unwrap();
+        assert_eq!(changed["meta"], meta);
+        assert_eq!(changed["hero"]["left"]["text"], remaining);
+        for field in ["id","title","open","hold","progress"] {
+            assert_eq!(changed[field], initial[field], "{tag} {field}");
+        }
+    }
+    choice.set(Some(crate::localize::Language::resolve_for_test("ja")));
+    movie["CardCaption"] = json!("Movie");
+    assert_eq!(cards.card(&movie, false, true).unwrap()["meta"], "Movie");
 }
 
 #[test]
@@ -539,9 +565,9 @@ fn movie_facts_title_art_and_resume_use_the_home_rules() {
     assert_eq!(shown["hero"]["logo"], "https://example.test/sub/logo");
     cards.display.title_art = false;
     assert_eq!(cards.hero(&movie).unwrap()["logo"], "");
-    assert_eq!(cards::left(30.0, 100.0, false), Value::Null);
-    assert_eq!(cards::left(95.0, 100.0, false), Value::Null);
-    assert_eq!(cards::left(60.0, 100.0, true), Value::Null);
+    assert_eq!(cards::left(crate::localize::Language::resolve_for_test("en"), 30.0, 100.0, false), Value::Null);
+    assert_eq!(cards::left(crate::localize::Language::resolve_for_test("en"), 95.0, 100.0, false), Value::Null);
+    assert_eq!(cards::left(crate::localize::Language::resolve_for_test("en"), 60.0, 100.0, true), Value::Null);
     assert_eq!(cards::minutes(Some(1.0)), "1m");
     assert_eq!(cards::minutes(Some(3570.0)), "1h 0m");
     assert_eq!(cards::minutes(None), "");
@@ -594,7 +620,7 @@ fn rail_filters_before_limiting_and_keeps_collection_request_and_box_set_routes(
     assert!(sets["cards"][0]["hold"].is_null());
     let boxed = json!({"Id":"box","Name":"West","BoxSet":{"libraryId":"7","id":"b","movieCount":2}});
     assert_eq!(cards::leads(&boxed),json!(["grid","boxset:7:b:West"]));
-    assert_eq!(cards::meta(&boxed, false),"Box Set · 2 films");
+    assert_eq!(cards::meta(crate::localize::Language::resolve_for_test("en"), &boxed, false),"Box Set · 2 films");
     let request = json!({"Id":"request:a\"b","Type":"Movie","Name":"Ask","CardCaption":"Pending"});
     let card = cards.card(&request, false, false).unwrap();
     assert_eq!(card["open"],json!(["request","request:a\"b"]));

@@ -88,7 +88,15 @@ impl play::Host for Links {
     }
 }
 
+// Only exact, locally defined codes may cross both diagnostic boundaries.
+pub(super) fn start_event(words: &str) -> Option<&'static str> {
+    ["film: start_watch", "film: start_audio_missing", "film: start_cancelled",
+        "film: start_cannot", "film: start_reject_file", "film: start_no_plan",
+        "film: audio_preference_fallback"].into_iter().find(|&code| words == code)
+}
+
 fn playback_log(words: &str) -> (&'static str, &'static str) {
+    if let Some(code) = start_event(words) { return ("warn", code) }
     if words.starts_with("not played ") { ("warn", "not played") }
     else if words.starts_with("film: the delivery node failed") { ("info", "film: the delivery node failed") }
     else { ("info", "Playback event") }
@@ -134,6 +142,8 @@ mod tests {
         for (detail, expected) in [
             ("not played unknown format", ("warn", "not played")),
             ("film: the delivery node failed with private details", ("info", "film: the delivery node failed")),
+            ("film: start_watch", ("warn", "film: start_watch")),
+            ("film: start_watch private detail", ("info", "Playback event")),
             ("film: arbitrary transcript", ("info", "Playback event")),
             ("unexpected input", ("info", "Playback event")),
         ] {
