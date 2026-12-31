@@ -333,6 +333,18 @@ fn why(kind: FailureKind) -> Failure {
     }
 }
 
+/// A precise demux fault takes precedence over the player's generic
+/// interruption. Keep network recovery for actual connection failures.
+fn demux_failure(exit: Option<u8>, surround: bool) -> Option<(Failure, &'static str)> {
+    use plx_telemetry::telemetry::classes::DemuxExitClass;
+    if exit == Some(DemuxExitClass::NoAudioAu.latch()) && surround {
+        // This mix already used the encoder. Re-enter directly in stereo.
+        Some((Failure::Surround, "Dolby Digital encoding unavailable."))
+    } else if exit == Some(DemuxExitClass::SeekUnavailable.latch()) {
+        Some((Failure::Position, "Couldn’t find that position in this file."))
+    } else { None }
+}
+
 // Audio, primary subtitle and the session-only secondary. A change to
 // either subtitle must produce a complete, order-scoped acknowledgement.
 type Tracks = (Option<String>, Option<String>, Option<String>);
@@ -1340,17 +1352,12 @@ impl Spool {
                 Some((Failure::Passthrough, "eARC passthrough unavailable.".into()))
             } else {
                 plx_media::route::failure(ps).map(|f| {
-                    use plx_telemetry::telemetry::classes::DemuxExitClass;
                     let exit = ps.attempt_view().facts().demux_exit;
-                    if exit == Some(DemuxExitClass::NoAudioAu.latch())
-                        && order.delivery == spool_handoff::Delivery::File
-                        && plx_media::route::stream_surround(ps).is_some() {
-                        // This mix already used the encoder. Re-enter directly
-                        // in stereo, even if the receiver reports 5.1.
-                        (Failure::Surround, "Dolby Digital encoding unavailable.".into())
-                    } else if exit == Some(DemuxExitClass::SeekUnavailable.latch()) {
-                        (Failure::Position, "Couldn’t find that position in this file.".into())
-                    } else { (why(f.kind()), f.shape().readout.to_owned()) }
+                    let surround = order.delivery == spool_handoff::Delivery::File
+                        && plx_media::route::stream_surround(ps).is_some();
+                    let (cause, words) = demux_failure(exit, surround)
+                        .unwrap_or_else(|| (why(f.kind()), f.shape().readout));
+                    (cause, words.to_owned())
                 })
             },
             link_refused: plx_media::spool::link_refused() || plx_media::spool::subtitle_refused(),
@@ -1580,6 +1587,20 @@ mod tests {
         match serde_json::from_str(include_str!("../../../../handoff/examples/order.json")).unwrap() {
             Command::Play { order } => *order,
             _ => panic!("the example plays something"),
+        }
+    }
+
+    #[test]
+    fn a_bad_hevc_access_point_uses_media_recovery_even_after_playback_started() {
+        use plx_telemetry::telemetry::classes::DemuxExitClass as Exit;
+        let classify = |exit: Exit, surround| demux_failure(Some(exit.latch()), surround)
+            .map(|pair| pair.0).unwrap_or_else(|| why(FailureKind::PlaybackInterrupted));
+        for surround in [false, true] {
+            assert_eq!(classify(Exit::HttpOpenFailed, surround), Failure::Network);
+            assert_eq!(classify(Exit::SeekUnavailable, surround), Failure::Position);
+            assert_eq!(classify(Exit::NoAudioAu, surround),
+                if surround { Failure::Surround } else { Failure::Network });
+            assert_eq!(classify(Exit::NoFraming, surround), Failure::Media);
         }
     }
 
