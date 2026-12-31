@@ -214,7 +214,11 @@
     "subtitleSearch.find": "Find subtitles",
     "web.subtitles.menu.toolsLabel": "Subtitle tools",
     "player.sleepTimer.pickerTitle": "Sleep Timer",
-    "watchParty.picker.watchTogether": "Watch together"
+    "watchParty.picker.watchTogether": "Watch together",
+    "home.timeLeft": "{time} left",
+    "catalog.runtimeSeconds": "{seconds}s",
+    "catalog.runtimeMinutesShort": "{minutes}m",
+    "catalog.runtimeHoursMinutes": "{hours}h {minutes}m"
   },
   "es": {
     "nav.home": "Inicio",
@@ -431,7 +435,11 @@
     "subtitleSearch.find": "Buscar subtítulos",
     "web.subtitles.menu.toolsLabel": "Herramientas de subtítulos",
     "player.sleepTimer.pickerTitle": "Temporizador de apagado",
-    "watchParty.picker.watchTogether": "Ver juntos"
+    "watchParty.picker.watchTogether": "Ver juntos",
+    "home.timeLeft": "Quedan {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "de": {
     "nav.home": "Startseite",
@@ -648,7 +656,11 @@
     "subtitleSearch.find": "Untertitel finden",
     "web.subtitles.menu.toolsLabel": "Untertitel-Werkzeuge",
     "player.sleepTimer.pickerTitle": "Sleep-Timer",
-    "watchParty.picker.watchTogether": "Gemeinsam schauen"
+    "watchParty.picker.watchTogether": "Gemeinsam schauen",
+    "home.timeLeft": "Noch {time}",
+    "catalog.runtimeSeconds": "{seconds} Sek.",
+    "catalog.runtimeMinutesShort": "{minutes} Min.",
+    "catalog.runtimeHoursMinutes": "{hours} Std. {minutes} Min."
   },
   "fr": {
     "nav.home": "Accueil",
@@ -865,7 +877,11 @@
     "subtitleSearch.find": "Trouver des sous-titres",
     "web.subtitles.menu.toolsLabel": "Outils de sous-titres",
     "player.sleepTimer.pickerTitle": "Minuteur de mise en veille",
-    "watchParty.picker.watchTogether": "Regarder ensemble"
+    "watchParty.picker.watchTogether": "Regarder ensemble",
+    "home.timeLeft": "Il reste {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "pt-BR": {
     "nav.home": "Início",
@@ -1082,7 +1098,11 @@
     "subtitleSearch.find": "Encontrar legendas",
     "web.subtitles.menu.toolsLabel": "Ferramentas de legendas",
     "player.sleepTimer.pickerTitle": "Temporizador",
-    "watchParty.picker.watchTogether": "Assistir juntos"
+    "watchParty.picker.watchTogether": "Assistir juntos",
+    "home.timeLeft": "Faltam {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "nl": {
     "nav.home": "Home",
@@ -1299,7 +1319,11 @@
     "subtitleSearch.find": "Ondertitels zoeken",
     "web.subtitles.menu.toolsLabel": "Ondertitelhulpmiddelen",
     "player.sleepTimer.pickerTitle": "Slaaptimer",
-    "watchParty.picker.watchTogether": "Samen kijken"
+    "watchParty.picker.watchTogether": "Samen kijken",
+    "home.timeLeft": "Nog {time}",
+    "catalog.runtimeSeconds": "{seconds} sec",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} u {minutes} min"
   },
   "it": {
     "nav.home": "Home",
@@ -1516,7 +1540,11 @@
     "subtitleSearch.find": "Cerca sottotitoli",
     "web.subtitles.menu.toolsLabel": "Strumenti sottotitoli",
     "player.sleepTimer.pickerTitle": "Timer di spegnimento",
-    "watchParty.picker.watchTogether": "Guarda insieme"
+    "watchParty.picker.watchTogether": "Guarda insieme",
+    "home.timeLeft": "{time} rimanenti",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "pl": {
     "nav.home": "Główna",
@@ -1733,7 +1761,11 @@
     "subtitleSearch.find": "Znajdź napisy",
     "web.subtitles.menu.toolsLabel": "Narzędzia napisów",
     "player.sleepTimer.pickerTitle": "Wyłącznik czasowy",
-    "watchParty.picker.watchTogether": "Wspólne oglądanie"
+    "watchParty.picker.watchTogether": "Wspólne oglądanie",
+    "home.timeLeft": "Pozostało: {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "tr": {
     "nav.home": "Ana sayfa",
@@ -1950,7 +1982,11 @@
     "subtitleSearch.find": "Altyazı bul",
     "web.subtitles.menu.toolsLabel": "Altyazı araçları",
     "player.sleepTimer.pickerTitle": "Uyku zamanlayıcısı",
-    "watchParty.picker.watchTogether": "Birlikte izle"
+    "watchParty.picker.watchTogether": "Birlikte izle",
+    "home.timeLeft": "{time} kaldı",
+    "catalog.runtimeSeconds": "{seconds} sn",
+    "catalog.runtimeMinutesShort": "{minutes} dk",
+    "catalog.runtimeHoursMinutes": "{hours} sa {minutes} dk"
   },
   "sv": {
     "nav.home": "Hem",
@@ -2167,7 +2203,11 @@
     "subtitleSearch.find": "Hitta undertexter",
     "web.subtitles.menu.toolsLabel": "Undertextverktyg",
     "player.sleepTimer.pickerTitle": "Insomningstimer",
-    "watchParty.picker.watchTogether": "Titta tillsammans"
+    "watchParty.picker.watchTogether": "Titta tillsammans",
+    "home.timeLeft": "{time} kvar",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} tim {minutes} min"
   },
   "da": {
     "nav.home": "Hjem",
@@ -2384,7 +2424,11 @@
     "subtitleSearch.find": "Find undertekster",
     "web.subtitles.menu.toolsLabel": "Undertekstværktøjer",
     "player.sleepTimer.pickerTitle": "Slumretimer",
-    "watchParty.picker.watchTogether": "Se sammen"
+    "watchParty.picker.watchTogether": "Se sammen",
+    "home.timeLeft": "{time} tilbage",
+    "catalog.runtimeSeconds": "{seconds} sek.",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} t {minutes} min"
   },
   "nb": {
     "nav.home": "Hjem",
@@ -2601,7 +2645,11 @@
     "subtitleSearch.find": "Finn undertekster",
     "web.subtitles.menu.toolsLabel": "Undertekstverktøy",
     "player.sleepTimer.pickerTitle": "Søvntimer",
-    "watchParty.picker.watchTogether": "Se sammen"
+    "watchParty.picker.watchTogether": "Se sammen",
+    "home.timeLeft": "{time} igjen",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} t {minutes} min"
   },
   "fi": {
     "nav.home": "Etusivu",
@@ -2818,7 +2866,11 @@
     "subtitleSearch.find": "Etsi tekstityksiä",
     "web.subtitles.menu.toolsLabel": "Tekstitystyökalut",
     "player.sleepTimer.pickerTitle": "Uniajastin",
-    "watchParty.picker.watchTogether": "Katso yhdessä"
+    "watchParty.picker.watchTogether": "Katso yhdessä",
+    "home.timeLeft": "{time} jäljellä",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "cs": {
     "nav.home": "Domů",
@@ -3035,7 +3087,11 @@
     "subtitleSearch.find": "Najít titulky",
     "web.subtitles.menu.toolsLabel": "Nástroje titulků",
     "player.sleepTimer.pickerTitle": "Časovač vypnutí",
-    "watchParty.picker.watchTogether": "Sledovat společně"
+    "watchParty.picker.watchTogether": "Sledovat společně",
+    "home.timeLeft": "Zbývá {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "hr": {
     "nav.home": "Početna",
@@ -3252,7 +3308,11 @@
     "subtitleSearch.find": "Pronađi titlove",
     "web.subtitles.menu.toolsLabel": "Alati za titlove",
     "player.sleepTimer.pickerTitle": "Mjerač vremena za spavanje",
-    "watchParty.picker.watchTogether": "Gledajte zajedno"
+    "watchParty.picker.watchTogether": "Gledajte zajedno",
+    "home.timeLeft": "Preostalo: {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "ru": {
     "nav.home": "Главная",
@@ -3469,7 +3529,11 @@
     "subtitleSearch.find": "Найти субтитры",
     "web.subtitles.menu.toolsLabel": "Инструменты субтитров",
     "player.sleepTimer.pickerTitle": "Таймер сна",
-    "watchParty.picker.watchTogether": "Смотреть вместе"
+    "watchParty.picker.watchTogether": "Смотреть вместе",
+    "home.timeLeft": "Осталось: {time}",
+    "catalog.runtimeSeconds": "{seconds} с",
+    "catalog.runtimeMinutesShort": "{minutes} мин",
+    "catalog.runtimeHoursMinutes": "{hours} ч {minutes} мин"
   },
   "uk": {
     "nav.home": "Головна",
@@ -3686,7 +3750,11 @@
     "subtitleSearch.find": "Знайти субтитри",
     "web.subtitles.menu.toolsLabel": "Інструменти субтитрів",
     "player.sleepTimer.pickerTitle": "Таймер сну",
-    "watchParty.picker.watchTogether": "Дивитися разом"
+    "watchParty.picker.watchTogether": "Дивитися разом",
+    "home.timeLeft": "Залишилося {time}",
+    "catalog.runtimeSeconds": "{seconds} с",
+    "catalog.runtimeMinutesShort": "{minutes} хв",
+    "catalog.runtimeHoursMinutes": "{hours} год {minutes} хв"
   },
   "ja": {
     "nav.home": "ホーム",
@@ -3903,7 +3971,11 @@
     "subtitleSearch.find": "字幕を検索",
     "web.subtitles.menu.toolsLabel": "字幕ツール",
     "player.sleepTimer.pickerTitle": "スリープタイマー",
-    "watchParty.picker.watchTogether": "一緒に見る"
+    "watchParty.picker.watchTogether": "一緒に見る",
+    "home.timeLeft": "残り{time}",
+    "catalog.runtimeSeconds": "{seconds}秒",
+    "catalog.runtimeMinutesShort": "{minutes}分",
+    "catalog.runtimeHoursMinutes": "{hours}時間{minutes}分"
   },
   "ko": {
     "nav.home": "홈",
@@ -4120,7 +4192,11 @@
     "subtitleSearch.find": "자막 찾기",
     "web.subtitles.menu.toolsLabel": "자막 도구",
     "player.sleepTimer.pickerTitle": "수면 타이머",
-    "watchParty.picker.watchTogether": "함께 보기"
+    "watchParty.picker.watchTogether": "함께 보기",
+    "home.timeLeft": "{time} 남음",
+    "catalog.runtimeSeconds": "{seconds}초",
+    "catalog.runtimeMinutesShort": "{minutes}분",
+    "catalog.runtimeHoursMinutes": "{hours}시간 {minutes}분"
   },
   "zh-Hans": {
     "nav.home": "首页",
@@ -4337,7 +4413,11 @@
     "subtitleSearch.find": "查找字幕",
     "web.subtitles.menu.toolsLabel": "字幕工具",
     "player.sleepTimer.pickerTitle": "睡眠定时器",
-    "watchParty.picker.watchTogether": "一起看"
+    "watchParty.picker.watchTogether": "一起看",
+    "home.timeLeft": "剩余{time}",
+    "catalog.runtimeSeconds": "{seconds}秒",
+    "catalog.runtimeMinutesShort": "{minutes}分钟",
+    "catalog.runtimeHoursMinutes": "{hours}小时{minutes}分钟"
   },
   "zh-Hant": {
     "nav.home": "首頁",
@@ -4554,7 +4634,11 @@
     "subtitleSearch.find": "尋找字幕",
     "web.subtitles.menu.toolsLabel": "字幕工具",
     "player.sleepTimer.pickerTitle": "睡眠定時器",
-    "watchParty.picker.watchTogether": "一起看"
+    "watchParty.picker.watchTogether": "一起看",
+    "home.timeLeft": "剩餘 {time}",
+    "catalog.runtimeSeconds": "{seconds} 秒",
+    "catalog.runtimeMinutesShort": "{minutes} 分鐘",
+    "catalog.runtimeHoursMinutes": "{hours} 小時 {minutes} 分鐘"
   },
   "ar": {
     "nav.home": "الرئيسية",
@@ -4771,7 +4855,11 @@
     "subtitleSearch.find": "البحث عن ترجمات",
     "web.subtitles.menu.toolsLabel": "أدوات الترجمة",
     "player.sleepTimer.pickerTitle": "مؤقت النوم",
-    "watchParty.picker.watchTogether": "المشاهدة الجماعية"
+    "watchParty.picker.watchTogether": "المشاهدة الجماعية",
+    "home.timeLeft": "يتبقى {time}",
+    "catalog.runtimeSeconds": "{seconds} ث",
+    "catalog.runtimeMinutesShort": "{minutes} د",
+    "catalog.runtimeHoursMinutes": "{hours} س {minutes} د"
   },
   "hu": {
     "nav.home": "Kezdőlap",
@@ -4988,7 +5076,11 @@
     "subtitleSearch.find": "Feliratok keresése",
     "web.subtitles.menu.toolsLabel": "Felirateszközök",
     "player.sleepTimer.pickerTitle": "Alvásidőzítő",
-    "watchParty.picker.watchTogether": "Közös nézés"
+    "watchParty.picker.watchTogether": "Közös nézés",
+    "home.timeLeft": "{time} van hátra",
+    "catalog.runtimeSeconds": "{seconds} mp",
+    "catalog.runtimeMinutesShort": "{minutes} p",
+    "catalog.runtimeHoursMinutes": "{hours} ó {minutes} p"
   },
   "ro": {
     "nav.home": "Acasă",
@@ -5205,7 +5297,11 @@
     "subtitleSearch.find": "Găsiți subtitrări",
     "web.subtitles.menu.toolsLabel": "Instrumente pentru subtitrări",
     "player.sleepTimer.pickerTitle": "Temporizator de oprire",
-    "watchParty.picker.watchTogether": "Vizionați împreună"
+    "watchParty.picker.watchTogether": "Vizionați împreună",
+    "home.timeLeft": "Timp rămas: {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "sk": {
     "nav.home": "Domov",
@@ -5422,7 +5518,11 @@
     "subtitleSearch.find": "Nájsť titulky",
     "web.subtitles.menu.toolsLabel": "Nástroje titulkov",
     "player.sleepTimer.pickerTitle": "Časovač spánku",
-    "watchParty.picker.watchTogether": "Spoločné sledovanie"
+    "watchParty.picker.watchTogether": "Spoločné sledovanie",
+    "home.timeLeft": "Zostáva {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "sl": {
     "nav.home": "Domov",
@@ -5639,7 +5739,11 @@
     "subtitleSearch.find": "Iskanje podnapisov",
     "web.subtitles.menu.toolsLabel": "Orodja za podnapise",
     "player.sleepTimer.pickerTitle": "Časovnik za spanje",
-    "watchParty.picker.watchTogether": "Skupni ogled"
+    "watchParty.picker.watchTogether": "Skupni ogled",
+    "home.timeLeft": "Še {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "bg": {
     "nav.home": "Начало",
@@ -5856,7 +5960,11 @@
     "subtitleSearch.find": "Търсене на субтитри",
     "web.subtitles.menu.toolsLabel": "Инструменти за субтитри",
     "player.sleepTimer.pickerTitle": "Таймер за заспиване",
-    "watchParty.picker.watchTogether": "Гледайте заедно"
+    "watchParty.picker.watchTogether": "Гледайте заедно",
+    "home.timeLeft": "Остават {time}",
+    "catalog.runtimeSeconds": "{seconds} сек",
+    "catalog.runtimeMinutesShort": "{minutes} мин",
+    "catalog.runtimeHoursMinutes": "{hours} ч {minutes} мин"
   },
   "el": {
     "nav.home": "Αρχική",
@@ -6073,7 +6181,11 @@
     "subtitleSearch.find": "Εύρεση υπότιτλων",
     "web.subtitles.menu.toolsLabel": "Εργαλεία υποτίτλων",
     "player.sleepTimer.pickerTitle": "Χρονοδιακόπτης ύπνου",
-    "watchParty.picker.watchTogether": "Κοινή παρακολούθηση"
+    "watchParty.picker.watchTogether": "Κοινή παρακολούθηση",
+    "home.timeLeft": "Υπόλοιπο: {time}",
+    "catalog.runtimeSeconds": "{seconds} δευτ.",
+    "catalog.runtimeMinutesShort": "{minutes} λ.",
+    "catalog.runtimeHoursMinutes": "{hours} ώ. {minutes} λ."
   },
   "ca": {
     "nav.home": "Inici",
@@ -6290,7 +6402,11 @@
     "subtitleSearch.find": "Troba subtítols",
     "web.subtitles.menu.toolsLabel": "Eines de subtítols",
     "player.sleepTimer.pickerTitle": "Temporitzador de repòs",
-    "watchParty.picker.watchTogether": "Veure junts"
+    "watchParty.picker.watchTogether": "Veure junts",
+    "home.timeLeft": "Queden {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "lt": {
     "nav.home": "Pagrindinis",
@@ -6507,7 +6623,11 @@
     "subtitleSearch.find": "Rasti subtitrus",
     "web.subtitles.menu.toolsLabel": "Subtitrų įrankiai",
     "player.sleepTimer.pickerTitle": "Miego laikmatis",
-    "watchParty.picker.watchTogether": "Žiūrėti kartu"
+    "watchParty.picker.watchTogether": "Žiūrėti kartu",
+    "home.timeLeft": "Liko {time}",
+    "catalog.runtimeSeconds": "{seconds} sek.",
+    "catalog.runtimeMinutesShort": "{minutes} min.",
+    "catalog.runtimeHoursMinutes": "{hours} val. {minutes} min."
   },
   "lv": {
     "nav.home": "Sākums",
@@ -6724,7 +6844,11 @@
     "subtitleSearch.find": "Atrast subtitrus",
     "web.subtitles.menu.toolsLabel": "Subtitru rīki",
     "player.sleepTimer.pickerTitle": "Miega taimeris",
-    "watchParty.picker.watchTogether": "Skatīties kopā"
+    "watchParty.picker.watchTogether": "Skatīties kopā",
+    "home.timeLeft": "Vēl {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "et": {
     "nav.home": "Avaleht",
@@ -6941,7 +7065,11 @@
     "subtitleSearch.find": "Leia subtiitrid",
     "web.subtitles.menu.toolsLabel": "Subtiitrite tööriistad",
     "player.sleepTimer.pickerTitle": "Unetaimer",
-    "watchParty.picker.watchTogether": "Vaata koos"
+    "watchParty.picker.watchTogether": "Vaata koos",
+    "home.timeLeft": "Jäänud: {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "vi": {
     "nav.home": "Trang chủ",
@@ -7158,7 +7286,11 @@
     "subtitleSearch.find": "Tìm phụ đề",
     "web.subtitles.menu.toolsLabel": "Công cụ phụ đề",
     "player.sleepTimer.pickerTitle": "Hẹn giờ tắt",
-    "watchParty.picker.watchTogether": "Xem cùng nhau"
+    "watchParty.picker.watchTogether": "Xem cùng nhau",
+    "home.timeLeft": "Còn {time}",
+    "catalog.runtimeSeconds": "{seconds} giây",
+    "catalog.runtimeMinutesShort": "{minutes} phút",
+    "catalog.runtimeHoursMinutes": "{hours} giờ {minutes} phút"
   },
   "pt-PT": {
     "nav.home": "Início",
@@ -7375,7 +7507,11 @@
     "subtitleSearch.find": "Encontrar legendas",
     "web.subtitles.menu.toolsLabel": "Ferramentas de legendas",
     "player.sleepTimer.pickerTitle": "Temporizador de suspensão",
-    "watchParty.picker.watchTogether": "Ver juntos"
+    "watchParty.picker.watchTogether": "Ver juntos",
+    "home.timeLeft": "Faltam {time}",
+    "catalog.runtimeSeconds": "{seconds} s",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} h {minutes} min"
   },
   "id": {
     "nav.home": "Beranda",
@@ -7592,7 +7728,11 @@
     "subtitleSearch.find": "Cari subtitel",
     "web.subtitles.menu.toolsLabel": "Alat subtitel",
     "player.sleepTimer.pickerTitle": "Timer tidur",
-    "watchParty.picker.watchTogether": "Tonton bersama"
+    "watchParty.picker.watchTogether": "Tonton bersama",
+    "home.timeLeft": "Sisa {time}",
+    "catalog.runtimeSeconds": "{seconds} dtk",
+    "catalog.runtimeMinutesShort": "{minutes} mnt",
+    "catalog.runtimeHoursMinutes": "{hours} j {minutes} mnt"
   },
   "ms": {
     "nav.home": "Laman Utama",
@@ -7809,7 +7949,11 @@
     "subtitleSearch.find": "Cari sari kata",
     "web.subtitles.menu.toolsLabel": "Alat sari kata",
     "player.sleepTimer.pickerTitle": "Pemasa tidur",
-    "watchParty.picker.watchTogether": "Tonton bersama"
+    "watchParty.picker.watchTogether": "Tonton bersama",
+    "home.timeLeft": "{time} lagi",
+    "catalog.runtimeSeconds": "{seconds} saat",
+    "catalog.runtimeMinutesShort": "{minutes} min",
+    "catalog.runtimeHoursMinutes": "{hours} j {minutes} min"
   },
   "he": {
     "nav.home": "דף הבית",
@@ -8026,7 +8170,11 @@
     "subtitleSearch.find": "חיפוש כתוביות",
     "web.subtitles.menu.toolsLabel": "כלי כתוביות",
     "player.sleepTimer.pickerTitle": "טיימר שינה",
-    "watchParty.picker.watchTogether": "צפייה משותפת"
+    "watchParty.picker.watchTogether": "צפייה משותפת",
+    "home.timeLeft": "נותרו {time}",
+    "catalog.runtimeSeconds": "{seconds} שנ׳",
+    "catalog.runtimeMinutesShort": "{minutes} דק׳",
+    "catalog.runtimeHoursMinutes": "{hours} שע׳ {minutes} דק׳"
   },
   "hi": {
     "nav.home": "होम",
@@ -8243,7 +8391,11 @@
     "subtitleSearch.find": "सबटाइटल ढूँढें",
     "web.subtitles.menu.toolsLabel": "सबटाइटल टूल",
     "player.sleepTimer.pickerTitle": "स्लीप टाइमर",
-    "watchParty.picker.watchTogether": "साथ में देखें"
+    "watchParty.picker.watchTogether": "साथ में देखें",
+    "home.timeLeft": "{time} बाकी",
+    "catalog.runtimeSeconds": "{seconds} से॰",
+    "catalog.runtimeMinutesShort": "{minutes} मि॰",
+    "catalog.runtimeHoursMinutes": "{hours} घं॰ {minutes} मि॰"
   },
   "th": {
     "nav.home": "หน้าแรก",
@@ -8460,6 +8612,10 @@
     "subtitleSearch.find": "ค้นหาคำบรรยาย",
     "web.subtitles.menu.toolsLabel": "เครื่องมือคำบรรยาย",
     "player.sleepTimer.pickerTitle": "ตั้งเวลาปิด",
-    "watchParty.picker.watchTogether": "ดูด้วยกัน"
+    "watchParty.picker.watchTogether": "ดูด้วยกัน",
+    "home.timeLeft": "เหลือ {time}",
+    "catalog.runtimeSeconds": "{seconds} วิ",
+    "catalog.runtimeMinutesShort": "{minutes} นาที",
+    "catalog.runtimeHoursMinutes": "{hours} ชม. {minutes} นาที"
   }
 }

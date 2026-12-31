@@ -7,7 +7,8 @@ use crate::runtime::catalog::{
     metadata::{home_rating, is_tmdb, DisplayPrefs},
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap, rc::Rc};
+use crate::localize::{Key, Language};
 
 fn text(value: &Value) -> &str { value.as_str().unwrap_or_default() }
 
@@ -64,7 +65,7 @@ fn year(item: &Value) -> String {
     if value.as_f64() == Some(0.0) { String::new() } else { string(value) }
 }
 
-pub(crate) fn meta(item: &Value, narrow: bool) -> String {
+pub(crate) fn meta(language: Language, item: &Value, narrow: bool) -> String {
     let caption = text(&item["CardCaption"]);
     if !caption.is_empty() { return caption.into() }
     if item["CollectionCard"].is_object() {
@@ -74,10 +75,20 @@ pub(crate) fn meta(item: &Value, narrow: bool) -> String {
         return format!("Box Set · {}", quantity(&item["BoxSet"]["movieCount"], "film"));
     }
     let kind = text(&item["Type"]);
-    if kind != "Episode" { return joined(kind, &year(item), "Media") }
-    let label = coordinates(item, false);
-    let series = text(&item["SeriesName"]);
-    if narrow { joined(&label, series, "Episode") } else { joined(series, &label, "Episode") }
+    // Only the protocol type is ours. Preserve every supplied caption and title.
+    let kind = match kind {
+        "Movie" => language.word(Key::DetailTypeMovie),
+        "Series" => language.word(Key::DetailTypeSeries),
+        "Season" => language.word(Key::DetailTypeSeason),
+        "Episode" => {
+            let label = coordinates(item, false);
+            let series = text(&item["SeriesName"]);
+            let fallback = language.word(Key::DetailTypeEpisode);
+            return if narrow { joined(&label, series, fallback) } else { joined(series, &label, fallback) }
+        }
+        other => other,
+    };
+    joined(kind, &year(item), "Media")
 }
 
 pub(crate) fn rated(rating: &Value) -> Value {
@@ -85,9 +96,9 @@ pub(crate) fn rated(rating: &Value) -> Value {
     else { json!({"text":rating["display"],"mark":rating["name"]}) }
 }
 
-pub(crate) fn left(position: f64, duration: f64, played: bool) -> Value {
+pub(crate) fn left(language: Language, position: f64, duration: f64, played: bool) -> Value {
     if played || !is_resumable(position, duration) { return Value::Null }
-    json!({"part":(position / duration).min(1.0), "text":remaining_label(duration - position)})
+    json!({"part":(position / duration).min(1.0), "text":remaining_label(language, duration - position)})
 }
 
 pub(crate) fn leads(item: &Value) -> Value {
@@ -140,6 +151,8 @@ mod badge_tests;
 pub(crate) struct Cards {
     client: Client,
     who: Session,
+    // The preference may arrive after the card cache. Keep only the language, not the UI.
+    language: Rc<Cell<Option<Language>>>,
     items: HashMap<(String, Option<String>), Value>,
     latest: HashMap<String, Option<String>>,
     pub(crate) display: DisplayPrefs,
@@ -150,9 +163,14 @@ pub(crate) struct Cards {
 
 impl Cards {
     /// Construct anew on each viewer change, including the start of a loan.
+    #[cfg(test)]
     pub(crate) fn new(client: &Client, who: &Session) -> Self {
+        Self::for_viewer(client, who, Rc::default())
+    }
+
+    pub(crate) fn for_viewer(client: &Client, who: &Session, language: Rc<Cell<Option<Language>>>) -> Self {
         Self {
-            client: client.clone(), who: who.clone(),
+            client: client.clone(), who: who.clone(), language,
             items: HashMap::new(), latest: HashMap::new(), display: DisplayPrefs::default(),
             badges: badges::Badges::default(),
             hide_images: true, hide_descriptions: true,
@@ -217,6 +235,10 @@ impl Cards {
         server_image_url(&self.who, path)
     }
 
+    fn language(&self) -> Language {
+        self.language.get().unwrap_or_else(crate::localize::device)
+    }
+
     fn visible_hero(&self, item: &Value) -> Value {
         let episode = text(&item["Type"]).eq_ignore_ascii_case("episode");
         let mut parts = Vec::new();
@@ -244,7 +266,7 @@ impl Cards {
         json!({
             "title":title, "logo":logo, "chip":text(&item["ContentRating"]).to_uppercase(),
             "parts":parts, "overview":text(&item["Overview"]), "backdrop":self.image(item, &["BackdropUrl"]),
-            "left":left(seconds(&data["PlaybackPositionTicks"]), seconds(&item["RunTimeTicks"]), data["Played"] == true)
+            "left":left(self.language(), seconds(&data["PlaybackPositionTicks"]), seconds(&item["RunTimeTicks"]), data["Played"] == true)
         })
     }
 
@@ -276,7 +298,7 @@ impl Cards {
         let hold = title.then(|| json!({"name":"titleMenu","args":[id]}));
         let hero = with_hero.then(|| self.visible_hero(&visible));
         let mut card = json!({
-            "id":id, "open":leads(item), "hold":hold, "title":item["Name"], "meta":meta(item, !wide),
+            "id":id, "open":leads(item), "hold":hold, "title":item["Name"], "meta":meta(self.language(), item, !wide),
             "image":image, "progress":progress, "watched":item["UserData"]["Played"] == true, "hero":hero
         });
         if title || item["Type"] == "Season" || id.starts_with("request:") {

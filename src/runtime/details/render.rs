@@ -130,7 +130,7 @@ impl Page {
             data["tagline"] = text(&extras["tagline"]).into();
             if start["canResume"] == true {
                 data["resume"] = true.into();
-                data["left"] = left(start["position"].as_f64().unwrap_or_default(),
+                data["left"] = left(self.ui().language(), start["position"].as_f64().unwrap_or_default(),
                     start["duration"].as_f64().unwrap_or_default(), false);
             }
         }
@@ -266,7 +266,7 @@ impl Seasons<'_> {
             "progress":episode["UserData"]["PlayedPercentage"].as_f64().unwrap_or_default() / 100.0,
             "watched":is_watched(&episode), "badge":"", "parts":self.parts(&episode, false),
             "overview":join(&[text(&episode["Name"]), text(&episode["Overview"])]),
-            "left":left(at, duration, false),
+            "left":left(self.ui.language(), at, duration, false),
             "play":format!("{play} {}", caption(&episode, true)), "resume":at > 0.0
         })
     }

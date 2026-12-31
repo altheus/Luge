@@ -301,6 +301,10 @@
     "subtitleSearch.find",
     "web.subtitles.menu.toolsLabel",
     "player.sleepTimer.pickerTitle",
-    "watchParty.picker.watchTogether"
+    "watchParty.picker.watchTogether",
+    "home.timeLeft",
+    "catalog.runtimeSeconds",
+    "catalog.runtimeMinutesShort",
+    "catalog.runtimeHoursMinutes"
   ]
 }

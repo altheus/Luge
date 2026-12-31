@@ -13,7 +13,14 @@ SOURCE = HERE / "source.json"
 OUT = HERE.parent / "src/localize/table.rs"
 PLURAL = "detail.episodeCount"
 FORMS = ("zero", "one", "two", "few", "many", "other")
-PARAMS = {"signIn.code.headline": "{server}", "detail.season": "{number}"}
+PARAMS = {
+    "signIn.code.headline": ["{server}"],
+    "detail.season": ["{number}"],
+    "home.timeLeft": ["{time}"],
+    "catalog.runtimeSeconds": ["{seconds}"],
+    "catalog.runtimeMinutesShort": ["{minutes}"],
+    "catalog.runtimeHoursMinutes": ["{hours}", "{minutes}"],
+}
 
 
 def require(ok, what):
@@ -121,9 +128,10 @@ def render(spec, catalog):
             if tag == "en":
                 require(label.strip(), key)
             if label:
-                expected = [PARAMS[key]] if key in PARAMS else []
-                require(re.findall(r"\{[^{}]*\}",label) == expected, tag + " " + key)
-                rest = label.replace(PARAMS.get(key,""),"")
+                expected = PARAMS.get(key, [])
+                fields = re.findall(r"\{[^{}]*\}", label)
+                require(sorted(fields) == sorted(expected), tag + " " + key)
+                rest = re.sub(r"\{[^{}]*\}", "", label)
                 require(not ("{" in rest or "}" in rest),key)
             lines.append("        " + escape(label) + ",")
         lines.append("    ],")

@@ -26,7 +26,7 @@ impl Resources {
             presses: RefCell::default(),
             library: Library::new(ui.client().clone(), who.clone(), ui.spawner().clone()),
             caps: Rc::new(Capabilities::new(who, ui.spawner())),
-            cards: Rc::new(RefCell::new(Cards::new(ui.client(), who))),
+            cards: Rc::new(RefCell::new(Cards::for_viewer(ui.client(), who, ui.0.language.clone()))),
         }
     }
     fn matches(&self, client: &Client, who: &Session) -> bool {
