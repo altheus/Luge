@@ -166,6 +166,8 @@ enum Go { Next(bool), Previous, End }
 /// What the player does when the film is over.
 enum Player { Stops, Waits, Gone }
 
+enum LocalRetry { Decode(i64), BaseLayer }
+
 /// A complete projection that can be inspected without retiring the
 /// current film or reinterpreting any of its track numbers.
 struct Mount {
@@ -484,6 +486,42 @@ impl Play {
 
     fn pinned(&self) -> bool { yes(&self.open["choices"]["pinsVersion"]) }
 
+    // A guest has a temporary login. A moved film has a one-use attempt.
+    // Both must keep the original play, including its captions and controls.
+    fn needs_same_session(&self) -> bool {
+        self.who.temporary || self.open["remote"].is_object()
+    }
+
+    fn bind_local(&mut self, route: LocalRetry) {
+        let file = id(&self.file["file_id"]);
+        self.open["choices"]["fileId"] = file.clone().into();
+        self.open["choices"]["pinsVersion"] = true.into();
+        match route {
+            LocalRetry::Decode(at) => {
+                self.sound = Some(at);
+                self.explicit_audio = true;
+                self.open["localAudio"] = file.into();
+            }
+            LocalRetry::BaseLayer => self.open["localP81"] = file.into(),
+        }
+    }
+
+    fn retry_in_place(&mut self, desk: &mut Desk, now: u64, route: LocalRetry) -> bool {
+        let file = id(&self.file["file_id"]);
+        if self.busy() || self.ended || self.advancing || self.in_room()
+            || self.open["recoveryUsed"] == true || file.is_empty() || self.ordered_file != file
+            || self.order.as_ref().is_none_or(|o| o.delivery != spool_handoff::Delivery::File)
+            || self.active.as_ref().is_none_or(|a| a.file() != file || a.plan["delivery"] != "original_http") {
+            return false
+        }
+        self.bind_local(route);
+        if self.started { self.open["recoveryUsed"] = true.into(); }
+        // send_order keeps the same server session and uses a fresh player
+        // ID, so late progress or Back from the failed order cannot commit.
+        self.send_order(desk, now);
+        true
+    }
+
     pub fn seek(&mut self, desk: &mut Desk, now: u64, to_ms: u64) -> Result<(), &'static str> {
         if self.watch.is_null() || self.resume.is_some() {
             self.item_seek = Some(to_ms);
@@ -563,7 +601,7 @@ impl Play {
                 return self.leave(desk, now, Some(super::phone::NO_MIX))
             }
         }
-        if self.open.get("localP81").is_some() && (self.converting() || !self.pinned()
+        if self.open.get("localP81").is_some() && (self.needs_same_session() || self.converting() || !self.pinned()
             || self.open["localP81"].as_str() != Some(id(&file["file_id"]).as_str())) {
             return self.cannot(desk, now)
         }
@@ -1637,7 +1675,7 @@ impl Play {
             return self.leave(desk, now, Some("Couldn’t find that position in this file."))
         }
         // Receiver loss says nothing about the video, server or delivery node.
-        // Finish the exact order before offering an explicit, local-only retry.
+        // The retry must belong to this exact file and attempted mix.
         if why == Failure::Passthrough {
             let file = id(&self.file["file_id"]);
             // After a live switch the last acknowledged mix can still be
@@ -1653,8 +1691,11 @@ impl Play {
             let mix = p7::mix(&self.file, sound);
             if file.is_empty() || self.ordered_file != file || self.order.is_none() || self.busy()
                 || mix.is_null() || self.converting() || self.open.get("localAudio").is_some() || self.open["recoveryUsed"] == true
-                || self.in_room() || self.who.temporary
-                || self.open["remote"].is_object() || Parts::of(&self.watch, &self.file).is_some() {
+                || self.in_room() || Parts::of(&self.watch, &self.file).is_some() {
+                return self.leave(desk, now, Some("Audio passthrough unavailable. Check eARC access or turn off forced passthrough."))
+            }
+            if self.needs_same_session() {
+                if sound.is_some_and(|at| self.retry_in_place(desk, now, LocalRetry::Decode(at))) { return }
                 return self.leave(desk, now, Some("Audio passthrough unavailable. Check eARC access or turn off forced passthrough."))
             }
             let at = self.seconds(now);

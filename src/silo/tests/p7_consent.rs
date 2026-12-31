@@ -23,6 +23,33 @@ fn same_session_starts() -> [Value; 2] {
 }
 
 #[test]
+fn a_new_guest_or_move_cannot_import_recovery_from_another_play() {
+    TEST_PARSER.with(|p| p.set(false));
+    let (mut owner, ask) = start(json!({"choices":{"audioIndex":0}}), 6);
+    owner.answer(&ask, 200, plan("owner", 8, "/film"));
+    TEST_PARSER.with(|p| p.set(true));
+    let mix = &owner.over()["p81Mix"];
+    assert!(mix.is_array());
+    for mut open in same_session_starts() {
+        for field in ["localP81", "localAudio"] {
+            let mut t = Trial::new();
+            let mut movie = file(8, "2160p");
+            movie["video_tracks"] = json!([{"dv_profile":7,"dv_bl_compat_id":6,"dv_el_present":true}]);
+            movie["audio_tracks"] = json!([{"index":0,"codec":"truehd","channels":8}]);
+            open[field] = "8".into();
+            open["p81Mix"] = mix.clone();
+            open["audioMix"] = mix.clone();
+            t.open(1, open.clone());
+            t.server();
+            t.tell(json!({"do":"watch","n":1,"watch":{"versions":[movie]}}));
+            assert!(t.quiet("/start") && t.orders() == 0);
+            assert!(t.over().get("offerP81").is_none() && t.over().get("offerLocalAudio").is_none());
+            open.as_object_mut().unwrap().remove(field);
+        }
+    }
+}
+
+#[test]
 fn guest_and_moved_originals_use_the_compatible_base_when_the_parser_is_absent() {
     for open in same_session_starts() {
         TEST_PARSER.with(|p| p.set(false));
@@ -120,11 +147,11 @@ fn missing_parser_requires_a_fresh_local_decision() {
 fn unsupported_base_guest_and_substitutions_cannot_inherit_consent() {
     TEST_PARSER.with(|p| p.set(false));
     for (open, compat, effective) in [
-        (json!({}), 2, 8), (json!({"temporary":true}), 6, 8),
+        (json!({}), 2, 8), (json!({"temporary":true}), 2, 8),
         (json!({"video":{"dolbyVision":false}}), 6, 8),
         (json!({}), 6, 7),
         (json!({"start":12.5,"remote":{"attempt":"11111111-2222-4333-8444-555555555555"},
-            "choices":{"fileId":"8","audioIndex":0}}), 6, 8),
+            "choices":{"fileId":"8","audioIndex":0}}), 6, 7),
         (json!({"localP81":"8","choices":{"pinsVersion":true,"fileId":"8"}}), 0, 8),
     ] {
         let (mut t, ask) = start(open, compat);

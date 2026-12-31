@@ -106,7 +106,7 @@ impl Play {
     }
 
     fn local_allowed(&self, desk: &Desk) -> bool {
-        !self.converting() && !self.who.temporary && !self.open["remote"].is_object()
+        !self.converting()
             && self.open["room"].is_null() && self.open["video"]["hdr"] != false
             && self.open["video"]["dolbyVision"] != false
             && Parts::of(&self.watch, &self.file).is_none()
@@ -141,11 +141,22 @@ impl Play {
             && (original && self.open.get("localP81").is_none() || local && (!original || continuing)) {
             return true
         }
+        // The server already supplied this original. A guest or a transfer
+        // cannot open another login or replay the move to obtain it again.
+        if !original && self.needs_same_session() && self.local_allowed(desk)
+            && self.open.get("localP81").is_none() && self.open["recoveryUsed"] != true
+            && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First))
+            && self.order.is_none() && plan["delivery"] == "original_http"
+            && list(&plan["transformations"]).is_empty() && compatible(&self.file, plan)
+            && id(&plan["effective_media_file_id"]) == id(&self.file["file_id"]) {
+            self.bind_local(LocalRetry::BaseLayer);
+            return true
+        }
         let session = id(&plan["session_id"]);
         if self.active.as_ref().is_none_or(|a| a.session() != session) {
             desk.stop_session(&self.who, session, None, now);
         }
-        if !original && self.local_allowed(desk) && compatible(&self.file, plan)
+        if !original && !self.needs_same_session() && self.local_allowed(desk) && compatible(&self.file, plan)
             && self.open.get("localP81").is_none() && !self.started
             && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First)) {
             let selected = plan["selected_tracks"]["audio"]["index"].as_i64();
@@ -177,6 +188,12 @@ impl Play {
         if self.open["recoveryUsed"] != true && (failed() || !kept()) && self.open.get("localP81").is_none()
             && self.local_allowed(desk)
             && self.active.as_ref().is_some_and(|a| compatible(&self.file, &a.plan)) {
+            if self.needs_same_session() {
+                if !self.retry_in_place(desk, now, LocalRetry::BaseLayer) {
+                    self.leave(desk, now, Some(UNAVAILABLE));
+                }
+                return
+            }
             if plx_base::fel::outcome() != plx_base::fel::Outcome::NoFullLayer {
                 if let Some(file) = picture::intact_sibling(&self.open, &self.watch, &self.file, self.sound) {
                     if self.switch_copy(desk, now, file, true).is_ok() { return }
