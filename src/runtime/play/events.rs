@@ -190,16 +190,17 @@ impl Play {
                 .or_else(|| local.filter(|_| message["localAudio"] == true).map(|file| (file.to_owned(), message["p81Mix"].clone(), None)));
             // Carry Pause only on this run's automatic retry. The player
             // reports any quality loss on the replacement route.
+            let retry_bookmark = message["retryBookmark"].as_f64().filter(|at| *at >= 0.0);
             let retry_paused = message["retryPaused"] == true;
             if local.or(audio).is_some() {
                 if viewer != self.ui.viewer() || self.ui.client().check(&who).is_err() { return }
-                self.open(who, item, start, choices, Launch { recovery_used: message["recoveryUsed"] == true, retry_paused, local_p81, local_audio, retry_caption: caption, shuffle, ..Launch::default() });
+                self.open(who, item, start, choices, Launch { recovery_used: message["recoveryUsed"] == true, retry_bookmark, retry_paused, local_p81, local_audio, retry_caption: caption, shuffle, ..Launch::default() });
                 return
             }
             if message["autoConvert"] == true {
                 if self.count.get() != n || self.active.get().is_some() || viewer != self.ui.viewer()
                     || self.ui.client().check(&who).is_err() { return }
-                self.open(who, item, start, choices, Launch { recovery_used: true, retry_paused, convert: true, conversion_mix, retry_caption: caption, shuffle, ..Launch::default() });
+                self.open(who, item, start, choices, Launch { recovery_used: true, retry_bookmark, retry_paused, convert: true, conversion_mix, retry_caption: caption, shuffle, ..Launch::default() });
                 return
             }
             let (title, body, accept) = (
@@ -209,7 +210,7 @@ impl Play {
                     if play.count.get() != n || play.active.get().is_some() || viewer != play.ui.viewer()
                         || play.ui.client().check(&who).is_err() { return }
                     play.open(who.clone(), item.clone(), start.clone(), choices.clone(),
-                        Launch { convert: true, conversion_mix: conversion_mix.clone(),
+                        Launch { retry_bookmark, convert: true, conversion_mix: conversion_mix.clone(),
                             shuffle: shuffle.clone(), ..Launch::default() });
                 }, "Cancel", false);
             return

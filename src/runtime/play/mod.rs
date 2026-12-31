@@ -71,6 +71,7 @@ impl Run {
 struct Launch {
     recovery_used: bool,
     retry_paused: bool,
+    retry_bookmark: Option<f64>,
     shuffle: Option<super::details::shuffle::Shuffle>,
     room: Option<u64>,
     convert: bool,
@@ -225,6 +226,7 @@ impl Play {
             if let Some(from) = caption { message["captionFrom"] = from.into(); }
         }
         if launch.recovery_used { message["recoveryUsed"] = true.into(); }
+        if let Some(at) = launch.retry_bookmark { message["retryBookmark"] = at.into(); }
         if launch.retry_paused { message["retryPaused"] = true.into(); }
         if let Some((file, mix)) = launch.local_p81 {
             message["localP81"] = file.into();
@@ -329,4 +331,6 @@ impl Play {
 }
 
 #[cfg(test)]
-pub(crate) use tests::recovery_launch;
+pub(crate) use tests::{recovery_launch, bookmark_page};
+#[cfg(test)]
+pub(super) use tests::room_fixture;

@@ -118,3 +118,21 @@ cases!(parts_open, false, false, false);
 cases!(parts_open_paused, false, false, true);
 cases!(parts_playing, false, true, false);
 cases!(parts_paused, false, true, true);
+
+#[test]
+fn bookmark_stall_network_reopening_is_not_a_local_retry() {
+    let mut t = launch(true, false, false);
+    t.fails(Failure::Passthrough);
+    t.picture();
+    t.progress(47_123, State::Playing);
+    t.fails(Failure::Network);
+    let ask = t.asked("/replan");
+    let mut response = plan("viewer", 8, "/renewed");
+    response["playback_plan"]["selected_tracks"]["audio"]["index"] = 1.into();
+    t.tell(json!({"do":"answer","id":ask["id"],"status":200,"body":response.to_string(),
+        "server":"https://silo.test:8443/Media","profile":"one"}));
+    t.dress(1);
+    assert_eq!(t.orders(), 3);
+    assert!(t.order().local_audio);
+    assert_eq!(t.films.play.as_ref().unwrap().room_sample(t.now)["localRetry"], false);
+}

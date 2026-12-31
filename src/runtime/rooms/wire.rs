@@ -108,3 +108,9 @@ mod tests {
         assert!(!host(&json!({"self_role":"guest","self_can_manage_room":true})));
     }
 }
+
+#[cfg(test)]
+pub(super) fn offline() -> Link {
+    let (tx, rx) = mpsc::channel();
+    Link { socket: Socket::default(), tx, rx }
+}

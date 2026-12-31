@@ -221,6 +221,7 @@ pub struct Play {
     pub dress: Value,
     pub extras: Value,
     pub started: bool,
+    pub(super) local_retry_order: Option<String>,
     // Keep the saved position across a resume or an interrupted seek.
     // The replacement order takes ownership when it shows a picture.
     unplayed_resume: Option<f64>,
@@ -351,14 +352,14 @@ impl Films {
         let mut play = Play {
             upper, retain_upper, stereo_only: false,
             who, way: Way { server: text(&message["server"]).into(), ..Way::default() }, open, watch: Value::Null, file: Value::Null, active: None, control: Control::default(), preview: preview::Preview::default(), order_id: name(), order: None, ordered_file: String::new(), ordered_captions: Vec::new(), paired: None, dress: Value::Null, extras: json!({}),
-            started: false, unplayed_resume: None, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
+            started: false, local_retry_order: None, unplayed_resume: None, state: State::Buffering, at_ms: 0, heard: now, pending_seek: None, item_seek: None, resume: None, sound: None, explicit_audio: false, phone_audio: Default::default(), subtitle: None, pick: Pick::Auto, subtitle_notice: None, job: None, due: None, pause_request: None, confirmed_pause: None, wish: None, ended: false, advancing: false,
             reported: now, reporting: None, report_again: false, node: String::new(), node_renewed: None, failed_meanwhile: None, renewed: None, restarted: None, recovery: None, sign_in: false, over: false,
         };
         // A same-film automatic relaunch can start paused even before the
         // replacement has a picture. Ordinary starts never inherit Pause.
-        if message["retryPaused"] == true && (message["localAudio"].is_string()
-            || message["localP81"].is_string() || message["convert"] == true) {
-            play.pause_request = Some(true);
+        if message["localAudio"].is_string() || message["localP81"].is_string() || message["convert"] == true {
+            if message["retryPaused"] == true { play.pause_request = Some(true); }
+            play.unplayed_resume = num(&message["retryBookmark"]).filter(|at| *at >= 0.0);
         }
         if let Some(selected) = retry {
             play.pick = selected;
@@ -555,6 +556,7 @@ impl Play {
         // send_order keeps the same server session and uses a fresh player
         // ID, so late progress or Back from the failed order cannot commit.
         self.send_order(desk, now);
+        if self.in_room() { self.local_retry_order = Some(self.order_id.clone()); }
         true
     }
 
@@ -705,7 +707,7 @@ impl Play {
                 return self.leave(desk, now, Some(parts::MISSING));
             }
         } else {
-            if !remote.is_object() && !self.in_room() {
+            if !remote.is_object() && !self.in_room() && self.unplayed_resume.is_none() {
                 // Start Over and accepted compatibility offers have a new
                 // target but still refer to the same item's saved progress.
                 self.unplayed_resume = num(&watch["user_data"]["position_seconds"])
@@ -1229,8 +1231,8 @@ impl Play {
         let Some(job) = self.job.take_if(|j| j.dressing) else { return };
         self.dress = message["dress"].clone();
         let first = job.then.opening(self.order.as_ref());
-        let back = matches!(job.then, Then::Switch { back: true, .. });
-        if back && self.failed_meanwhile.is_none() && self.same_captions() {
+        let still_playing = matches!(&job.then, Then::Switch { was, back: true } if !was.automatic);
+        if still_playing && self.failed_meanwhile.is_none() && self.same_captions() {
             // The old film never stopped: it only needs the new session's address.
             self.renew(desk);
             self.refuse(desk, "That version can't play as the original file.");
@@ -1478,7 +1480,8 @@ impl Play {
         if order.is_some_and(|o| *o != self.order_id) { return }
         // While Silo replaces a failed route, old samples and duplicate
         // errors cannot move its bookmark. Back must still work immediately.
-        if self.job.as_ref().is_some_and(|job| matches!(job.then, Then::Convert)) {
+        if self.job.as_ref().is_some_and(|job| matches!(job.then, Then::Convert)
+            || matches!(&job.then, Then::Switch { was, .. } if was.automatic)) {
             if matches!(event, Event::Closing { .. }) { self.leave(desk, now, None); }
             return
         }
@@ -1932,7 +1935,9 @@ impl Play {
             else { pick::same_sound(&self.file, &file, self.sound) };
         if self.sound.is_some() && matched.is_none() { return Err(super::phone::NO_MIX) }
         self.clear_recovery(desk);
-        self.move_to(self.place(now), now);
+        // Only a viewer-initiated switch leaves the old player running.
+        if automatic { self.state = State::Buffering; }
+        else { self.move_to(self.place(now), now); }
         self.control.close(desk);
         if let Some(mut active) = self.active.take() { desk.stop(&self.who, &mut active, self.bookmark(), now) }
         if automatic && self.started { self.open["recoveryUsed"] = true.into(); }
@@ -1945,6 +1950,9 @@ impl Play {
     fn converting(&self) -> bool { yes(&self.open["convert"]) }
 
     fn retry_state(&self, desk: &mut Desk, offer: &mut Value) {
+        // The retry target may include rewind or Start Over. Until Started,
+        // keep the outgoing bookmark even when Watch still has an older one.
+        offer["retryBookmark"] = self.bookmark().into();
         if self.pause_request.unwrap_or_else(|| self.sampled_pause()) {
             offer["retryPaused"] = true.into();
         }
@@ -2018,7 +2026,13 @@ impl Play {
     }
 
     /// Not for this player: the pages say what the file is.
-    fn cannot(&mut self, desk: &mut Desk, now: u64) { let at = self.seconds(now); self.finish(desk, now, Player::Stops); self.tell(desk, "cannot", at, None, 0) }
+    fn cannot(&mut self, desk: &mut Desk, now: u64) {
+        // A failed replacement must also settle the title page and its cache.
+        if self.open.get("retryBookmark").is_some() { return self.leave(desk, now, Some(UNPLAYABLE)) }
+        let at = self.seconds(now);
+        self.finish(desk, now, Player::Stops);
+        self.tell(desk, "cannot", at, None, 0)
+    }
     pub(super) fn stop_requested(&mut self, desk: &mut Desk, now: u64) {
         // A group stop need not produce a final Closing event on the guest.
         // Persist the same bounded clock we just reported to the room.

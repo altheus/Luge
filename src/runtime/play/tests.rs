@@ -891,3 +891,55 @@ pub(crate) fn recovery_launch(room: bool, paused: bool, detail: Value) -> [Value
     f.tasks.drain();
     [host.last("open"), host.last("watch"), host.last(if room { "roomApply" } else { "command" })]
 }
+
+pub(crate) fn bookmark_page(detail: Value, start: Value, choices: Value) -> impl FnMut(&Value) -> [Value; 2] {
+    let (mut f, play, host, who) = setup();
+    let mut item = movie();
+    item["RunTimeTicks"] = json!(60_000_000_000u64);
+    play.ui.cards(&who).unwrap().borrow_mut().card(&item, false, false).unwrap();
+    play.ui.begin_page("film", "m");
+    host.details.on_show("film");
+    assert!(host.details.show("film", "m"));
+    let id = operation(&queued(&mut f), "watch");
+    f.reply(id, json!({"ok":detail}));
+    let read = host.details.film("m").unwrap().watch.unwrap();
+    play.start_ready(who, item, start, choices, read);
+    move |event| {
+        if !event.is_null() { play.event(event); }
+        assert!(!queued(&mut f).iter().any(|(_, work)| matches!(work,
+            Work::Silo { command, .. } if command["op"] == "watch")), "expected a cached Watch");
+        if play.playing().is_some() {
+            let open = host.last("open");
+            let watch = host.last("watch");
+            assert_eq!(open["n"], watch["n"]);
+            [open, watch]
+        } else {
+            let watch = host.details.film("m").unwrap().watch.unwrap();
+            [host.all("left").last().map_or(Value::Null, |v| v["position"].clone()),
+                watch["user_data"]["position_seconds"].clone()]
+        }
+    }
+}
+
+pub(in crate::runtime) fn room_fixture() -> (Ui, Rc<Play>, Session) {
+    let (_f, play, _, who) = setup();
+    (play.ui.clone(), play, who)
+}
+
+#[test]
+fn bookmark_stall_accepted_conversion_is_scoped_to_the_originating_run() {
+    for stale in [true, false] {
+        let (_f, play, host, who) = setup();
+        play.ui.begin_page("film", "m");
+        play.start_ready(who.clone(), movie(), json!(0), json!({}), watch());
+        let n = host.last("open")["n"].clone();
+        play.event(&json!({"is":"over","n":n,"how":"cannot","at":83,"retryBookmark":90.5,"offerConversion":"8"}));
+        let panel = play.ui.current_panel();
+        if stale { play.start_ready(who, episode(), json!(0), json!({}), watch()); }
+        play.ui.choose(panel, 1);
+        assert_eq!(host.all("open").len(), 2);
+        let next = host.last("open");
+        if stale { assert!(next.get("retryBookmark").is_none()); }
+        else { assert_eq!(next["retryBookmark"], 90.5); }
+    }
+}
