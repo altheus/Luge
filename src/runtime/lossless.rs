@@ -54,13 +54,15 @@ pub(super) fn output(status: Status, mode: &str) -> String {
 /// go to the TV untouched, and LG's own Pass Through setting decides from there.
 /// Plain DTS goes to the TV too. DTS Enabler's decoder can pass it on as DTS
 /// (dts_restore_plus #112), which Luge can't confirm, so name the owner instead.
-pub(super) fn formats(status: Status, mode: &str, restored: bool) -> [(&'static str, String); 4] {
+pub(super) fn formats(status: Status, mode: &str, restored: bool) -> [(&'static str, String); 5] {
     let link = status.link;
+    let decoded = if status.checking { "Checking…" }
+        else if mode != "off" && link.dolby_surround() { "Dolby Digital 5.1" }
+        else { "Stereo" };
     let route = |width: u8, wanted: bool| {
-        if !wanted { "Decoded".into() }
-        else if status.checking { "Checking…".into() }
-        else if link.ready() && status.device && width > 0 { format!("Passthrough · up to {width} ch") }
-        else { "Decoded".to_owned() }
+        if wanted && !status.checking && link.ready() && status.device && width > 0 {
+            format!("Passthrough · up to {width} ch")
+        } else { decoded.to_owned() }
     };
     let dolby = if status.checking { "Checking…" }
         else if link.pass_through && matches!(link.output, Output::Arc | Output::Earc | Output::Optical) { "LG Pass Through" }
@@ -71,7 +73,8 @@ pub(super) fn formats(status: Status, mode: &str, restored: bool) -> [(&'static 
         ("DTS-HD and DTS:X", route(link.dts_hd, mode != "off")),
         ("DTS", if status.checking { "Checking…" }
             else if mode == "auto" && status.dts_core { "Passthrough · 5.1" }
-            else if restored { "DTS Enabler" } else { "Decoded" }.into()),
+            else if restored { "DTS Enabler" } else { decoded }.into()),
+        ("Multichannel FLAC, ALAC and PCM", decoded.into()),
     ]
 }
 

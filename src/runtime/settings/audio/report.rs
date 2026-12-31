@@ -328,7 +328,7 @@ mod tests {
     use plx_os::tv::receiver::Link;
 
     fn known() -> Status {
-        Status { link: Link { output:Output::Earc,pass_through:true,dts_hd:6,true_hd:8 },
+        Status { link: Link { output:Output::Earc,pass_through:true,dts_hd:6,true_hd:8,ac3_51:false },
             device:true,checking:false,dts_core:false }
     }
 

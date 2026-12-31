@@ -424,6 +424,29 @@ fn main_audio(file: &Value, original: bool, confirmed: Option<i64>) -> Option<Ma
     Some(MainAudio { ids, choose })
 }
 
+pub(super) fn downmix(track: &Value) -> bool {
+    #[cfg(any(feature = "player", test))]
+    {
+        plx_os::devcaps::downmix_pcm(text(&track["codec"]), track["channels"].as_i64().unwrap_or(0),
+            track["sample_rate"].as_i64().unwrap_or(0))
+    }
+    #[cfg(not(any(feature = "player", test)))]
+    { let _ = track; false }
+}
+
+/// Only resolve a surround source against a lower-channel alternative
+/// inside one verified main-language set. Never include a role track.
+pub(super) fn surround_main(file: &Value) -> Option<i64> {
+    let rows = main_audio(file, false, None)?;
+    if !rows.choose { return None }
+    let at = *rows.ids.first()?;
+    let (_,track) = audio_row(file,at)?;
+    if !downmix(track) { return None }
+    let width = num(&track["channels"])?.min(6.0);
+    (!rows.ids.iter().any(|&id| audio_row(file,id).is_some_and(|(_,other)|
+        candidate_codec(other) && (yes(&other["atmos"]) || num(&other["channels"]) >= Some(width))))).then_some(at)
+}
+
 pub(super) fn main_available(file: &Value) -> bool {
     main_audio(file, true, None).is_none_or(|a| !a.ids.is_empty())
 }

@@ -20,6 +20,7 @@ pub mod host_sink;
 pub mod host_sink;
 pub mod ff_pcm;
 mod ff;
+mod surround;
 pub use ff::{boot, demux, pushed_any, set_feed_audio, set_pcm_out, DemuxTransport};
 pub use ff::native_audio;
 

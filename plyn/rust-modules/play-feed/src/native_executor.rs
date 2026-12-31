@@ -403,6 +403,15 @@ pub fn launch_native_open(
                 }));
             // Bind the worker to what this Load actually declares. A retry
             // that withdrew Dolby Vision cannot spend an 8.1 grant on HDR10.
+            if open.sink_open.rate_permille == crate::shared::RATE_NORMAL {
+                if let Some(audio) = &open.sink_open.audio {
+                    if let crate::RouteAudioKind::Codec(target) = &audio.kind {
+                        if target != &audio.codec && target == "ac3" {
+                            demux_transport.surround = true;
+                        }
+                    }
+                }
+            }
             let dv = open.original_dv;
             if dv.present && dv.profile == 7 && dv.el_present && matches!(dv.bl_compat, 1 | 6) {
                 let profile = open.sink_open.video.as_ref().and_then(|v| v.dovi.as_ref())

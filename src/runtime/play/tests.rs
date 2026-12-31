@@ -833,3 +833,23 @@ fn quality_follow_confirmed_conversion_only_carries_its_own_resolved_mix() {
         }
     }
 }
+
+#[test]
+fn automatic_conversion_opens_once_and_cannot_replay_a_stale_event() {
+    let (_f,play,host,who)=setup();
+    play.ui.begin_page("film","m");
+    play.start_ready(who,movie(),json!(0),json!({}),watch());
+    let n=host.last("open")["n"].clone();
+    let msg=json!({"is":"over","n":n,"how":"cannot","at":67.123,"offerConversion":"8",
+        "autoConvert":true,"sound":9,"conversionMix":["flac",6]});
+    play.event(&msg);
+    play.event(&msg);
+    assert_eq!(host.all("open").len(),2);
+    let next=host.last("open");
+    assert_eq!(next["convert"],true);
+    assert_eq!(next["recoveryUsed"],true);
+    assert_eq!(next["start"],67.123);
+    assert_eq!(next["choices"]["fileId"],"8");
+    assert_eq!(next["choices"]["audioIndex"],9);
+    assert_eq!(next["conversionMix"],msg["conversionMix"]);
+}

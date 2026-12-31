@@ -47,6 +47,7 @@ fn pcm_output_does_not_mismatch_the_compressed_source() {
 /// Captured by the media composition and moved into one demux worker. Authorization is checked
 /// afresh on every request by the injected range factory and plaintext redirect gate.
 pub struct DemuxTransport {
+    pub(crate) surround: bool,
     pub silo_playlist: Option<String>,
     /// (this play permits local conversion, viewer wants Dolby Vision).
     pub p7_choice: Option<(bool, bool)>,
@@ -76,6 +77,7 @@ impl DemuxTransport {
         credential_gate: plx_net::stream::redirect::CredentialGate) -> Self {
         Self {
             range,
+            surround: false,
             silo_playlist: None,
             p7_choice: None,
             p7_granted_at_open: false,
@@ -2592,7 +2594,7 @@ pub fn av1_packet_to_tu(pkt: &[u8], key: bool, cfg: &[u8], f: Av1Framing, out: &
 pub enum VideoFraming {
     /// NAL units rewritten to Annex-B with the parameter sets prepended at each keyframe. How the
     /// packet delimits them is [`NalInput`]: a length before each NAL (`packet_to_annexb`), or start
-    /// codes already (`annexb_h264_access_unit`, H.264 only).
+    /// codes already (`annexb_h264_access_unit` or `ts_hevc_access_unit`).
     AnnexB { hevc: bool },
     /// Section-5 temporal units with the av1C configuration in-band (`av1_packet_to_tu`).
     Av1,
@@ -4062,6 +4064,59 @@ pub fn annexb_start(data: &[u8], from: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// Transport HEVC has no hvcC. Reacquire the complete parameter set
+/// at a random access picture, also after seeks and at segment boundaries.
+/// No enhancement layers or unconfigured Dolby Vision may reach an SDR Load.
+fn ts_hevc_access_unit(data: &[u8], out: &mut Vec<u8>) -> Result<Keyframe, &'static str> {
+    out.clear();
+    let (at, _) = annexb_start(data, 0).ok_or("missing HEVC start code")?;
+    if data[..at].iter().any(|&v| v != 0) { return Err("invalid HEVC prefix") }
+    let mut sets = 0;
+    let mut key = Keyframe::No;
+    let mut picture = false;
+    for nal in annexb_nals(data) {
+        if nal.len() < 3 || nal[0] & 0x81 != 0 || nal[1] & 0xf8 != 0 || nal[1] & 7 == 0 {
+            return Err("invalid or layered HEVC unit")
+        }
+        let kind = nal[0] >> 1;
+        match kind {
+            32..=34 => sets |= 1 << (kind - 32),
+            62 | 63 => return Err("Dolby Vision transport requires a verified configuration"),
+            0..=31 if !picture => {
+                picture = true;
+                if (16..=21).contains(&kind) {
+                    if sets != 7 || nal[2] & 0x80 == 0 { return Err("incomplete HEVC random access unit") }
+                    key = if matches!(kind,19|20) { Keyframe::Clean } else { Keyframe::HevcIrapNotIdr(kind) };
+                }
+            }
+            _ => {}
+        }
+        let stripped = strip_hdr10plus_sei(nal);
+        let bytes = match &stripped {
+            SeiStrip::Keep => nal,
+            SeiStrip::Drop => continue,
+            SeiStrip::Rewrite(bytes) => bytes,
+        };
+        out.extend_from_slice(&[0,0,0,1]);
+        out.extend_from_slice(bytes);
+    }
+    Ok(key)
+}
+
+#[test]
+fn transport_hevc_requires_a_fresh_random_access_unit_and_rejects_dolby_layers() {
+    let mut out = vec![];
+    let packet = |types: &[u8]| types.iter().flat_map(|&t| [0,0,1,t<<1,1,128]).collect::<Vec<_>>();
+    for kind in [19,20,21] {
+        assert!(ts_hevc_access_unit(&packet(&[32,33,34,kind]), &mut out).unwrap().is_key());
+        assert_eq!(annexb_nals(&out).count(), 4);
+        assert!(ts_hevc_access_unit(&packet(&[33,34,kind]), &mut out).is_err());
+    }
+    assert_eq!(ts_hevc_access_unit(&packet(&[1]), &mut out), Ok(Keyframe::No));
+    for kind in [62,63] { assert!(ts_hevc_access_unit(&packet(&[kind]), &mut out).is_err()); }
+    assert!(ts_hevc_access_unit(&[0,0,1,2], &mut out).is_err());
+}
+
 /// An HLS segment's access unit: [`annexb_h264_access_unit`] where only an IDR is a keyframe, which
 /// is how PMS's x264 opens every segment.
 pub fn ts_h264_access_unit(
@@ -5352,16 +5407,19 @@ unsafe fn hls_demux_segment_with_aac(
     let vst = *streams.add(vi as usize);
     let vcp = stream_codecpar(vst);
     let vcodec = std::ffi::CStr::from_ptr(avcodec_get_name((*vcp).codec_id)).to_string_lossy();
-    if !plx_playback_contract::demux::hls_accepts_codecs(&vcodec, None) {
-        return Err(HlsExit::Failed("HLS segment video is not H.264"));
+    let hevc = net.observer.declared_video_code() == Some(crate::LoadVideo::H265.diag_code());
+    if vcodec != if hevc { "hevc" } else { "h264" } || hevc && live {
+        return Err(HlsExit::Failed("HLS segment video disagrees with Load"));
     }
+    let dolby = matches!(acodec, "ac3" | "eac3");
     let (aac_adts, aac_dur_params, audio_rate_hz) = if ai >= 0 {
         let acp = stream_codecpar(*streams.add(ai as usize));
-        let acodec = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id)).to_string_lossy();
-        if !plx_playback_contract::demux::hls_accepts_codecs(&vcodec, Some(&acodec)) {
-            return Err(HlsExit::Failed("HLS segment audio is not AAC"));
+        let actual = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id)).to_string_lossy();
+        if dolby && (live || actual != acodec || net.observer.declared_audio_code() != Some(if acodec == "ac3" { 1 } else { 2 }))
+            || !dolby && actual != "aac" {
+            return Err(HlsExit::Failed("HLS segment audio disagrees with Load"));
         }
-        let adts_p = adts_params(acp);
+        let adts_p = if dolby { None } else { adts_params(acp) };
         if aac_adts_wanted {
             log_hls_audio_change(acp, adts_p);
         }
@@ -5431,12 +5489,12 @@ unsafe fn hls_demux_segment_with_aac(
                 }
                 return Err(HlsExit::Failed(HLS_VIDEO_NO_TIMESTAMP));
             };
-            let is_key = ts_h264_access_unit(
-                std::slice::from_raw_parts((*input.pkt).data, (*input.pkt).size.max(0) as usize),
-                &mut params,
-                &mut aubuf,
-            )
-            .map_err(HlsExit::Failed)?;
+            let bytes = std::slice::from_raw_parts((*input.pkt).data, (*input.pkt).size.max(0) as usize);
+            let is_key = if hevc {
+                ts_hevc_access_unit(bytes, &mut aubuf).map_err(HlsExit::Failed)?.is_key()
+            } else {
+                ts_h264_access_unit(bytes, &mut params, &mut aubuf).map_err(HlsExit::Failed)?
+            };
             // Keep the segment's real timeline origin even when its leading pictures are not
             // published; otherwise clock.end() would credit the discarded prefix as buffer.
             let pts = clock.normalize_video(raw_pts).0.saturating_mul(1_000_000);
@@ -5495,7 +5553,7 @@ unsafe fn hls_demux_segment_with_aac(
             let duration_ns = packet_duration
                 .or_else(|| adts_duration_ns(raw))
                 .or(aac_duration);
-            let data = if aac_adts_wanted {
+            let data = if dolby { raw.to_vec() } else if aac_adts_wanted {
                 let Some(framed) = adts_framed(raw, aac_adts).map(std::borrow::Cow::into_owned) else {
                     av_packet_unref(input.pkt);
                     return Err(HlsExit::Failed("AAC packet is neither ADTS nor reframable"));
@@ -7270,6 +7328,11 @@ fn hls_demux(
         });
     }
     let bitstream = transport.bitstream;
+    let surround = transport.surround;
+    if surround && (acodec != "aac" || abr.is_some() || transport.silo_playlist.is_none()) {
+        return Err(HlsExit::Failed("invalid surround HLS route"));
+    }
+    let mut vod = crate::surround::Vod::default();
     let mut net = HlsNet { hs, curl: None, range: transport.range, credential_gate: transport.credential_gate, observer: session.observer(), carry: None };
     let mut cursor = if let Some(url) = transport.silo_playlist {
         let start = session.clock().display_base_ns().max(0) as u64 / 1_000_000;
@@ -7297,17 +7360,22 @@ fn hls_demux(
 
     loop {
         let Some(adaptive_session) = adaptive.as_mut() else {
-            let Some((segment, output, clock, fetch_abandoned)) = hls_read_active(
-                &mut cursor, &mut net, &mut timeline, &mut prefetched, aq, acodec, bitstream.aac_adts, None,
+            let Some((segment, mut output, clock, fetch_abandoned)) = hls_read_active(
+                &mut cursor, &mut net, &mut timeline, &mut prefetched, aq, acodec, surround || bitstream.aac_adts, None,
             )? else { break; };
+            if surround {
+                vod.convert(&mut output, cursor.ended && cursor.pending.is_empty())
+                    .ok_or(HlsExit::Failed("invalid six-channel AAC stream"))?;
+            }
             if !stream_facts_published && output.video_width > 0 && output.video_height > 0 {
                 stream_facts_published = true;
+                let hevc = net.observer.declared_video_code() == Some(crate::LoadVideo::H265.diag_code());
                 session.media().publish(DemuxEffect::StreamFacts(
                     plx_playback_contract::packet_sink::StreamConfig {
                         video: Some(plx_playback_contract::packet_sink::VideoConfig {
-                            codec: "h264".into(),
+                            codec: if hevc { "hevc" } else { "h264" }.into(),
                             codec_data: None,
-                            bitstream: bitstream.h264,
+                            bitstream: if hevc { bitstream.hevc } else { bitstream.h264 },
                             coded_size: plx_playback_contract::packet_sink::Size {
                                 w: output.video_width.max(0) as u32,
                                 h: output.video_height.max(0) as u32,
@@ -7320,11 +7388,11 @@ fn hls_demux(
                         audio: (output.audio_rate_hz > 0).then(|| {
                             plx_playback_contract::packet_sink::AudioConfig {
                                 kind: plx_playback_contract::packet_sink::RouteAudioKind::Codec(
-                                    "aac".into(),
+                                    if surround { "ac3" } else { acodec }.into(),
                                 ),
                                 sample_rate: output.audio_rate_hz.max(0) as u32,
-                                channels: 2,
-                                bitrate: 0,
+                                channels: if surround { 6 } else { 2 },
+                                bitrate: if surround { 640_000 } else { 0 },
                                 codec_data: None,
                             }
                         }),
@@ -7355,7 +7423,7 @@ fn hls_demux(
                         aq,
                         &mut net,
                         acodec,
-                        bitstream.aac_adts,
+                        surround || bitstream.aac_adts,
                         timeline,
                         clock,
                         None,
@@ -8570,7 +8638,29 @@ pub fn demux(
                 // Native DTS: the set's own decoder takes the core. Not when the Load declared the lossy PCM,
                 // which is the app decoding DTS itself (`pcm_dec` below, `Caps::app_decodes_lossy_track`),
                 // and not when receiver passthrough owns the lane.
-                let dts_audio = ai >= 0 && !pcm_lossy() && !receiver_mode.is_passthrough() && std::ffi::CStr::from_ptr(avcodec_get_name(
+                // Each Load freezes both the source track and the output codec.
+                // Reopen both codecs on a seek, discarding the old overlap.
+                let surround = transport.surround;
+                let mut encoder = None;
+                if surround {
+                    if ai >= 0 && want_aidx >= 0 && nth_audio_stream(fmt, want_aidx) == Some(ai)
+                        && speed_permille == crate::shared::RATE_NORMAL && !receiver_mode.is_passthrough() {
+                        let par = stream_codecpar(*streams.add(ai as usize));
+                        let actual = std::ffi::CStr::from_ptr(avcodec_get_name((*par).codec_id)).to_string_lossy();
+                        if plx_os::devcaps::audio_codec_id(&actual) == plx_os::devcaps::audio_codec_id(&acodec)
+                            && session.observer().declared_audio_code() == Some(1) {
+                            encoder = crate::surround::Encoder::new(par);
+                        }
+                    }
+                    if encoder.is_none() {
+                        session.media().record("ff: surround encoder or selected source unavailable");
+                        session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAudioAu));
+                        avformat_close_input(&mut fmt);
+                        free_avio(avio);
+                        break;
+                    }
+                }
+                let dts_audio = encoder.is_none() && ai >= 0 && !pcm_lossy() && !receiver_mode.is_passthrough() && std::ffi::CStr::from_ptr(avcodec_get_name(
                     (*stream_codecpar(*streams.add(ai as usize))).codec_id
                 )).to_bytes() == b"dts";
                 if dts_audio {
@@ -8581,7 +8671,7 @@ pub fn demux(
                 // panel plays the wrong pitch. Not at a speed: that session's Load declares the
                 // speed decoder's own PCM (`engine::app_pcm_for_rate`), `SpeedDecoder` below decodes
                 // it too, and the two must never both decode one stream.
-                let app_decoded = if ai >= 0 && !receiver_mode.is_passthrough() {
+                let app_decoded = if encoder.is_none() && ai >= 0 && !receiver_mode.is_passthrough() {
                     let name = std::ffi::CStr::from_ptr(avcodec_get_name(
                         (*stream_codecpar(*streams.add(ai as usize))).codec_id
                     )).to_string_lossy();
@@ -8653,7 +8743,7 @@ pub fn demux(
                 // Decoded blocks shorter than 10 ms (TrueHD's 1/1200 s access units) go to the lane
                 // gathered into AUs of about that length (`ff_pcm::AuBatcher`).
                 let mut pcm_batch = pcm_dec.as_ref().map(|d| d.au_batcher());
-                let audio_rate_hz = if ai >= 0 {
+                let audio_rate_hz = if surround { 48_000 } else if ai >= 0 {
                     (*stream_codecpar(*streams.add(ai as usize))).sample_rate
                 } else {
                     0
@@ -8673,7 +8763,7 @@ pub fn demux(
                 } else {
                     None
                 };
-                if ai >= 0
+                if ai >= 0 && encoder.is_none()
                     && native_rate_fed(
                         FEED_AUDIO.load(Ordering::Relaxed),
                         receiver_mode,
@@ -8727,8 +8817,7 @@ pub fn demux(
                 // trusts the part's file NAME, so a transport or elementary stream called `.mp4`
                 // arrives here with no avcC/hvcC record and start codes in every packet; walked by
                 // length, each access unit came out as the five bytes `00 00 00 01 09` (#1084).
-                // H.264 is framed in place (`annexb_h264_access_unit`); HEVC has no such framing, so
-                // it is refused here, like a codec with no framing, rather than misframed.
+                // H.264 and HEVC are framed in place at complete random access points.
                 let extradata: &[u8] = if (*vcp).extradata.is_null() || (*vcp).extradata_size <= 0 {
                     &[]
                 } else {
@@ -8745,15 +8834,6 @@ pub fn demux(
                         "ff: the stream's clock starts at {}ms; rebased to 0",
                         origin_ns / 1_000_000
                     ));
-                }
-                if nal_input == NalInput::StartCodes && framing == (VideoFraming::AnnexB { hevc: true }) {
-                    session.media().record(
-                        "ff: HEVC with start codes and no hvcC record (a transport or elementary stream) has no framing here; refusing the stream",
-                    );
-                    session.media().publish(DemuxEffect::FailFault(DemuxFault::NoFraming));
-                    avformat_close_input(&mut fmt);
-                    free_avio(avio);
-                    break;
                 }
                 // What the Load declared (`dg_load_v`, 0 when this start sent a static payload) must
                 // be what the file is: a Load that says one codec over another codec's bitstream is a
@@ -8794,7 +8874,7 @@ pub fn demux(
                 } else {
                     (0, String::new())
                 };
-                let mismatch_a = audio_declaration_mismatch(declared_a, actual_a, receiver_mode.is_hbr());
+                let mismatch_a = encoder.is_none() && audio_declaration_mismatch(declared_a, actual_a, receiver_mode.is_hbr());
                 if mismatch_v || mismatch_a {
                     // The conditional probe's answer: what the file REALLY is, in the Load's own
                     // code space, for every axis that lied. The pump's one-shot retry reloads with
@@ -8819,7 +8899,7 @@ pub fn demux(
                 // Opus and native DTS go to the television's own decoder (`ff_native_audio.rs`): record
                 // only after framing / LoadMismatch guards pass and never when the app is decoding PCM
                 // or running off 1x speed, so app-decoded DTS never triggers a native decoder refusal.
-                if ai >= 0 {
+                if ai >= 0 && encoder.is_none() {
                     let acp = stream_codecpar(*streams.add(ai as usize));
                     let aname = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id))
                         .to_string_lossy()
@@ -9080,7 +9160,10 @@ pub fn demux(
                             )
                         }
                         ReceiverMode::Standard => {
-                            if let Some(p) = pcm_out() {
+                            if surround {
+                                plx_playback_contract::packet_sink::RouteAudioKind::Codec(
+                                    "ac3".into())
+                            } else if let Some(p) = pcm_out() {
                                 plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Ok(
                                     crate::PcmFormat {
                                         sample_rate: p.rate,
@@ -9104,6 +9187,7 @@ pub fn demux(
                         }
                     };
                     let (a_codec_data, a_bitrate) = match &kind {
+                        _ if surround => (None, 640_000),
                         plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Ok(p)) => {
                             let pcm_bps = p
                                 .sample_rate
@@ -9120,8 +9204,8 @@ pub fn demux(
                     };
                     Some(plx_playback_contract::packet_sink::AudioConfig {
                         kind,
-                        sample_rate: (*acp).sample_rate.max(0) as u32,
-                        channels: (*acp).ch_layout.nb_channels.max(0) as u32,
+                        sample_rate: if surround { 48_000 } else { (*acp).sample_rate.max(0) as u32 },
+                        channels: if surround { 6 } else { (*acp).ch_layout.nb_channels.max(0) as u32 },
                         bitrate: a_bitrate,
                         codec_data: a_codec_data,
                     })
@@ -9148,7 +9232,7 @@ pub fn demux(
                 // A start-code stream's own parameter sets, cached from the units that carry them so
                 // a keyframe without its own can take them (`annexb_h264_access_unit`).
                 let mut annexb_params = H264ParamSets::default();
-                let mut annexb_wait_key = framing.initial_keyframe_wait();
+                let mut annexb_wait_key = if nal_input == NalInput::StartCodes { Some(0) } else { framing.initial_keyframe_wait() };
                 let mut annexb_rejected = 0u32;
 
                 let pkt = av_packet_alloc();
@@ -9249,8 +9333,15 @@ pub fn demux(
                         crate::aq::aq_set_seek(aq_p, seek_ns);
                         crate::aq::aq_set_seek(aqa_p, seek_ns);
                         headroom.restart(aq_p);
-                        annexb_wait_key = framing.initial_keyframe_wait();
+                        annexb_wait_key = if nal_input == NalInput::StartCodes { Some(0) } else { framing.initial_keyframe_wait() };
                         if let Some(clock) = &mut alac_clock { clock.reset(); }
+                        if surround {
+                            encoder = crate::surround::Encoder::new(stream_codecpar(*(*fmt).streams.add(ai as usize)));
+                            if encoder.is_none() {
+                                session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAudioAu));
+                                break;
+                            }
+                        }
                         if let Some(dec) = pcm_dec.as_mut() {
                             dec.reset_stream();
                         }
@@ -9272,6 +9363,17 @@ pub fn demux(
                         // loop and never surfaces as a read error.
                         reached_eof = !state.io_failed && !crate::aq::aq_is_aborted(aq_p);
                         if reached_eof {
+                            if let Some(enc) = encoder.as_mut() {
+                                let gate = audio_push_gate(aq_p, headroom.video_reach_ns());
+                                let tail = enc.push(std::ptr::null(), 0);
+                                if tail.is_none_or(|chunks| push_progressive_audio_chunks(
+                                    aq_p, aqa_p, chunks, 32_000_000, gate, &mut headroom,
+                                    session.media(), || state.drain_wire()) != 0) {
+                                    reached_eof = false;
+                                    session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAudioAu));
+                                    break;
+                                }
+                            }
                             reached_eof = flush_progressive_audio_eof(
                                 aq_p,
                                 aqa_p,
@@ -9325,6 +9427,22 @@ pub fn demux(
                             ))
                         } else if is_vp9 {
                             Keyframe::of(vp9_packet_to_frame(pkt_bytes, (*pkt).flags & AV_PKT_FLAG_KEY != 0, &mut aubuf))
+                        } else if nal_input == NalInput::StartCodes && is_hevc {
+                            match ts_hevc_access_unit(pkt_bytes, &mut aubuf) {
+                                Ok(key) => {
+                                    if key.is_key() {
+                                        sub_tracks.set_video_transfer(stream_transfer((*vcp).color_trc, &aubuf).0);
+                                    }
+                                    key
+                                }
+                                Err(why) => {
+                                    av_packet_unref(pkt);
+                                    session.media().record(why);
+                                    session.media().publish(DemuxEffect::FailFault(DemuxFault::NoFraming));
+                                    session.media().publish(DemuxEffect::IoFailed);
+                                    break;
+                                }
+                            }
                         } else if nal_input == NalInput::StartCodes {
                             let rap = Rap::IdrOrIntra { container_key: (*pkt).flags & AV_PKT_FLAG_KEY != 0 };
                             Keyframe::of(match annexb_h264_access_unit(pkt_bytes, rap, &mut annexb_params, &mut aubuf) {
@@ -9481,6 +9599,15 @@ pub fn demux(
                                 session.media(),
                                 || state.drain_wire(),
                             )
+                        } else if let Some(enc) = encoder.as_mut() {
+                            let Some(chunks) = enc.push(pkt, time.unwrap_or(i64::MIN)) else {
+                                session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAudioAu));
+                                session.media().publish(DemuxEffect::IoFailed);
+                                av_packet_unref(pkt);
+                                break;
+                            };
+                            push_progressive_audio_chunks(aq_p, aqa_p, chunks, 32_000_000, gate,
+                                &mut headroom, session.media(), || state.drain_wire())
                         } else if aac_adts.is_some() || is_raw_aac {
                             let raw = packet_bytes(pkt);
                             let framed = if aac_adts.is_some() {
@@ -10458,5 +10585,192 @@ mod native_audio_fed_tests {
                 "receiver passthrough ({mode:?}) feeds PCM/AC3-PLUS carrier, never native DTS"
             );
         }
+    }
+}
+
+/// Optional integration fixtures are generated outside the tree, and only
+/// the bundled library is loaded. Decode the captured outputs independently.
+#[test]
+fn transport_and_surround_real_media() {
+    let Some(root) = std::env::var_os("LUGE_MEDIA_FIXTURES") else { return };
+    let root = std::path::PathBuf::from(root);
+    let _serial = plx_base::testlock::serial();
+    assert!(boot_at(&root.join("ffmpeg-prefix-host/lib")));
+    assert!(plx_media_codecs::ffi::ac3_encoder_available());
+    if let Ok(adts) = std::fs::read(root.join("six.aac")) {
+        let mut vod = crate::surround::Vod::default();
+        let mut damaged = crate::surround::Vod::default();
+        let mut recovered = Vec::new();
+        let mut input = adts.as_slice();
+        let mut packets = vec![];
+        let mut index = 0i64;
+        while !input.is_empty() {
+            let mut segment = HlsSegmentOutput {
+                aus: vec![], transfer: SegmentTransfer { bytes: 0, active_us: 0, total_us: 0, audio_expected: true },
+                video_width: 320, video_height: 180, audio_rate_hz: 48000, video_tail_ns: 0,
+                audio_tail_ns: None, video_pts_dropped: 0,
+            };
+            for _ in 0..31 {
+                if input.is_empty() { break }
+                assert_eq!(input[0],255);
+                let len = (usize::from(input[3]&3)<<11) | (usize::from(input[4])<<3) | usize::from(input[5]>>5);
+                assert!(len>7);
+                segment.aus.push(HlsAu {data:input[..len].to_vec(),pts_ns:1_000_000_000+index*1024*1_000_000_000/48000,
+                    dur_ns:21_333_333,key:1,es:2});
+                index+=1;
+                input=&input[len..];
+            }
+            let original = std::mem::take(&mut segment.aus);
+            for (i, au) in original.iter().enumerate() {
+                let mut data = au.data.clone();
+                if index == 62 && i == 10 { data = vec![0;3]; }
+                segment.aus.push(HlsAu {data, pts_ns:au.pts_ns, dur_ns:au.dur_ns, es:2, key:1});
+            }
+            damaged.convert(&mut segment, input.is_empty()).unwrap();
+            recovered.extend(segment.aus.drain(..).map(|p| p.pts_ns));
+            segment.aus = original;
+            vod.convert(&mut segment, input.is_empty()).unwrap();
+            packets.extend(segment.aus);
+        }
+        assert!(packets.len()>90);
+        assert_eq!(recovered, packets.iter().map(|p| p.pts_ns).collect::<Vec<_>>());
+        for (i,p) in packets.iter().enumerate() {
+            assert_eq!(p.pts_ns,994_666_667+i as i64*32_000_000);
+            assert_eq!(p.dur_ns,32_000_000);
+        }
+        std::fs::write(root.join("six.aac.es"),packets.into_iter().flat_map(|p| p.data).collect::<Vec<_>>()).unwrap();
+    }
+    let mut files=vec!["hlg.ts", "hlg.m2ts", "six.mkv", "eight.mov", "pcm.mov"];
+    for extra in ["truehd.mkv","dts.mkv"] {
+        if root.join(extra).exists() { files.push(extra) }
+    }
+    for file in files {
+        let video = file.starts_with("hlg");
+        let damage = matches!(file,"truehd.mkv" | "dts.mkv");
+        let path = CString::new(root.join(file).to_str().unwrap()).unwrap();
+        let mut bytes = vec![];
+        let mut stamps = vec![];
+        unsafe {
+            let mut fmt = std::ptr::null_mut();
+            assert_eq!(avformat_open_input(&mut fmt,path.as_ptr(),std::ptr::null_mut(),std::ptr::null_mut()),0);
+            assert!(avformat_find_stream_info(fmt,std::ptr::null_mut()) >= 0);
+            let kind = if video { AVMEDIA_TYPE_VIDEO } else { AVMEDIA_TYPE_AUDIO };
+            let index = av_find_best_stream(fmt,kind,-1,-1,std::ptr::null_mut(),0);
+            assert!(index >= 0);
+            let par = stream_codecpar(*(*fmt).streams.add(index as usize));
+            let mut encoder = (!video).then(|| crate::surround::Encoder::new(par).unwrap());
+            if damage {
+                // Seek replaces both contexts. No packets, or only TrueHD
+                // minors after the final major sync, must be a clean drain.
+                let mut empty = crate::surround::Encoder::new(par).unwrap();
+                assert!(empty.push(std::ptr::null(), 0).unwrap().is_empty());
+                if file == "truehd.mkv" {
+                    let mut before_sync = crate::surround::Encoder::new(par).unwrap();
+                    let mut packet: AVPacket = std::mem::zeroed();
+                    let mut minor = [0u8; 10 + 64];
+                    minor[..10].copy_from_slice(&[0, 5, 0, 40, 17, 34, 51, 68, 85, 102]);
+                    packet.data = minor.as_mut_ptr();
+                    packet.size = 10;
+                    let mut headroom = PreAudioHeadroom::default();
+                    assert_eq!(headroom.before_video(true, true, 0), VideoStep::Grant(PRE_AUDIO_VIDEO_HEADROOM));
+                    for i in 0..5 {
+                        let aus = before_sync.push(&packet, 9_000_000_000 + i * 833_333).unwrap();
+                        for (pts, _) in aus { headroom.after_audio(pts); }
+                    }
+                    assert!(before_sync.push(std::ptr::null(), 0).unwrap().is_empty());
+                    assert!(headroom.first_audio_ns.is_none());
+                    // Startup that exhausts the pre-audio grant with no
+                    // decoded sound must still take the NoAudioAu branch.
+                    assert_eq!(headroom.before_video(true, true, 0), VideoStep::Fail);
+                }
+            }
+            // Exercise the same compressed packets through independent
+            // contexts so the clean capture remains a reference.
+            let mut trials = Vec::new();
+            if damage {
+                for case in ["one bad packet", "budget", "missing", "gap", "overlap", "jump"] {
+                    trials.push((case, crate::surround::Encoder::new(par).unwrap(), Vec::new()));
+                }
+            }
+            let mut pkt = av_packet_alloc();
+            assert!(!pkt.is_null());
+            let mut frames = 0;
+            while av_read_frame(fmt,pkt) >= 0 {
+                if (*pkt).stream_index == index {
+                    if let Some(enc) = encoder.as_mut() {
+                        let time = pts_ns_opt(pkt, *(*fmt).streams.add(index as usize)).unwrap();
+                        for (case, trial, times) in &mut trials {
+                            let budget = crate::ff_pcm::MAX_CONSECUTIVE_DECODE_ERRORS as usize;
+                            if *case == "budget" && frames > 100 + budget { continue }
+                            if *case == "missing" && frames == 100 { continue }
+                            let at = 1_000_000_000 + time + match *case {
+                                "gap" if frames >= 100 => 500_000_000,
+                                "overlap" if frames >= 100 => -50_000_000,
+                                "jump" if frames >= 100 => 10_000_000_000,
+                                _ => 0,
+                            };
+                            let mut bad: AVPacket = std::mem::zeroed();
+                            let mut zeros = [0u8; 3 + 64];
+                            bad.data = zeros.as_mut_ptr();
+                            bad.size = 3;
+                            let corrupt = *case == "one bad packet" && frames == 100
+                                || *case == "budget" && frames >= 100;
+                            let chunks = trial.push(if corrupt { &bad } else { pkt }, at);
+                            if *case == "budget" && frames == 100 + budget {
+                                assert!(chunks.is_none(), "{file} must stop after the budget");
+                            } else {
+                                times.extend(chunks.expect("recoverable packet").into_iter().map(|p| p.0));
+                            }
+                        }
+                        for (pts, data) in enc.push(pkt,1_000_000_000 + time).unwrap() {
+                            stamps.push(pts);
+                            bytes.extend(data);
+                        }
+                    } else {
+                        // TS has no container colour record. Require transfer 18
+                        // on every emitted random access point, with no MDCV.
+                        let mut out = vec![];
+                        let key = ts_hevc_access_unit(packet_bytes(pkt), &mut out).unwrap();
+                        if frames == 0 { assert!(key.is_key()); }
+                        if key.is_key() {
+                            assert_eq!(stream_transfer((*par).color_trc, &out).0,18);
+                            assert_eq!(stream_transfer(2, &out), (18,true));
+                        }
+                        bytes.extend(out);
+                    }
+                    frames += 1;
+                }
+                av_packet_unref(pkt);
+            }
+            if let Some(enc) = encoder.as_mut() {
+                for (pts, data) in enc.push(std::ptr::null(),0).unwrap() {
+                    stamps.push(pts);
+                    bytes.extend(data);
+                }
+                for (case, mut trial, mut times) in trials {
+                    assert!(frames > 150);
+                    if case == "budget" { continue }
+                    times.extend(trial.push(std::ptr::null(),0).unwrap().into_iter().map(|p| p.0));
+                    assert!(times.windows(2).all(|p| p[1] > p[0]), "{file} {case}");
+                    let shift = match case {
+                        "gap" => 500_000_000,
+                        "overlap" => -50_000_000,
+                        "jump" => 10_000_000_000,
+                        _ => 0,
+                    };
+                    if case == "jump" { assert!(times.len() <= stamps.len()+1); }
+                    let expected = *stamps.last().unwrap() + shift;
+                    assert!(times.last().unwrap().abs_diff(expected) <= 32_000_000, "{file} {case}");
+                }
+                assert_eq!(stamps[0],994_666_667);
+                assert!(stamps.windows(2).all(|p| p[1]-p[0] == 32_000_000));
+            } else {
+                assert_eq!(frames,48);
+            }
+            av_packet_free(&mut pkt);
+            avformat_close_input(&mut fmt);
+        }
+        assert!(!bytes.is_empty());
+        std::fs::write(root.join(format!("{file}.es")),bytes).unwrap();
     }
 }

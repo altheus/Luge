@@ -8758,6 +8758,8 @@ impl PcmFormat {
 /// `Some(Err(why))` when it IS, but the facts the Load needs are missing or outside the PCM path:
 /// the caller refuses the Load rather than declare a rate the decoder would contradict.
 pub fn stream_pcm(ps: &PlaybackSession) -> Option<Result<PcmFormat, String>> {
+    if stream_surround(ps).is_some() { return None }
+    if spool_downmix(ps) { return Some(Ok(PcmFormat::STEREO_48K)) }
     let rec = receiver_plan(ps);
     if rec.is_dts_core() {
         return Some(Ok(PcmFormat::STEREO_48K));
@@ -8781,11 +8783,38 @@ pub fn stream_pcm(ps: &PlaybackSession) -> Option<Result<PcmFormat, String>> {
 /// stereo only: a surround track, and one whose width is unknown, is not mixed down
 /// (`Caps::app_may_mix_down`), so this reads false there and the Load stays native.
 pub fn stream_pcm_is_lossy(ps: &PlaybackSession) -> bool {
+    if stream_surround(ps).is_some() { return false }
+    if spool_downmix(ps) { return true }
     if receiver_plan(ps).is_passthrough() {
         return false;
     }
     let (channels, rate) = carried_audio_of_stream(ps).map_or((0, 0), |a| (a.channels, a.sample_rate));
     ps.attempt_caps().app_decodes_lossy_track(&ps.stream_acodec, channels, rate, forced_direct_play(ps))
+}
+
+fn spool_downmix(ps: &PlaybackSession) -> bool {
+    crate::spool::on() && carried_audio_of_stream(ps).is_some_and(|a|
+        plx_os::devcaps::downmix_pcm(&a.codec, a.channels, a.sample_rate))
+}
+
+/// Only an actual output declaration authorizes encoding. A forced HBR
+/// preference never supplies Dolby support. Native DTS always wins.
+pub fn stream_surround(ps: &PlaybackSession) -> Option<&'static str> {
+    if !crate::spool::on() || receiver_plan(ps).is_passthrough() { return None }
+    let a = carried_audio_of_stream(ps)?;
+    let hls_aac = a.codec == "aac" && a.channels == 6 && url(ps) == crate::spool::PLAYLIST_URL;
+    if !(3..=8).contains(&a.channels) || !(hls_aac || matches!(a.sample_rate, 44_100 | 48_000 | 96_000)) { return None }
+    let caps = ps.attempt_caps();
+    let link = caps.receiver_link?;
+    if !link.dolby_surround() { return None }
+    #[cfg(not(test))]
+    if !plx_media_codecs::ffi::ac3_encoder_available() { return None }
+    let target = "ac3";
+    if !caps.native_audio_track(target, 6, 48_000, false) { return None }
+    let id = plx_os::devcaps::audio_codec_id(&a.codec);
+    (hls_aac || spool_downmix(ps) || matches!(id.as_ref(), "truehd" | "dts")
+        && caps.app_decodes_lossy_track(&a.codec, a.channels, a.sample_rate, forced_direct_play(ps)))
+        .then_some(target)
 }
 
 /// Outcome reported by [`step_receiver`] after executing any `StopWatch` side effects.

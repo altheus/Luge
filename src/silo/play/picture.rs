@@ -2,15 +2,15 @@
 //! receiver choice and range declaration must all describe that same copy.
 use super::{id, json, list, num, order, p7, pick, text, yes, Parts, Value};
 
-pub(super) fn codec(file: &Value) -> &str {
+pub(in crate::silo) fn codec(file: &Value) -> &str {
     let stream = text(&file["video_tracks"][0]["codec"]);
     if stream.is_empty() { text(&file["codec_video"]) } else { stream }
 }
 
-/// The player reads HEVC from MKV and MP4. It has no framing for HEVC in a
-/// transport stream, so another copy of the same cut always comes first.
+/// Dolby Vision needs verified configuration beyond transport framing.
 fn unframed(file: &Value) -> bool {
-    codec(file).eq_ignore_ascii_case("hevc")
+    (num(&file["video_tracks"][0]["dv_profile"]).is_some_and(|p| p > 0.0) || file["dynamic_range"] == "dolby_vision")
+        && codec(file).eq_ignore_ascii_case("hevc")
         && matches!(text(&file["container"]).to_ascii_lowercase().as_str(), "ts" | "mpegts" | "m2ts" | "mts")
 }
 
@@ -128,7 +128,12 @@ fn range(file: &Value) -> u8 {
 
 /// What the viewer misses from the best copy of this cut: its resolution, or
 /// its range. Settings they turned off, and a copy they picked, are no surprise.
-pub(super) fn lost(open: &Value, watch: &Value, file: &Value) -> Option<String> {
+#[cfg(test)]
+fn lost(open: &Value, watch: &Value, file: &Value) -> Option<String> {
+    lost_on_source(open,watch,file,&Value::Null)
+}
+
+pub(super) fn lost_on_source(open: &Value, watch: &Value, file: &Value, source: &Value) -> Option<String> {
     let video = &open["video"];
     if video["detected"] != true || yes(&open["convert"]) { return None }
     let key = id(&file["file_id"]);
@@ -139,15 +144,29 @@ pub(super) fn lost(open: &Value, watch: &Value, file: &Value) -> Option<String> 
     };
     let name = |lines: u32| match lines { 4320 => "8K".into(), 2160 => "4K".into(), n => format!("{n}p") };
     let mut words = Vec::new();
+    if video["hdr10"] == true && video["hdr10Plus"] != true
+        && (file["video_tracks"][0]["hdr10_plus"] == true
+            || matches!(text(&file["dynamic_range"]), "hdr10_plus" | "hdr10+")
+            || matches!(text(&source["dynamic_range"]), "hdr10_plus" | "hdr10+")) {
+        words.push("Playing in HDR10 without HDR10+ scene adjustments.".into());
+    }
     let (full, now) = (pick::resolution(best), pick::resolution(file));
     if now > 0 && full > now && full <= cap {
         words.push(format!("The {} version can’t play on this TV. You’re watching {}.", name(full), name(now)));
     }
+    if full == now && now > 0 && full <= cap && id(&best["file_id"]) != key
+        && video["hdrOff"] != true && video["dolbyVisionOff"] != true
+        && (!playable(open,best) || !pick::main_available(best))
+        && pick::file_rate(best).zip(pick::file_rate(file)).is_some_and(|(higher,chosen)| higher > chosen) {
+        words.push("The higher-bitrate version can’t play here. This copy has the same resolution at a lower bitrate.".into());
+    }
     let wanted = range(best).min(if video["hdrOff"] == true { 1 } else if video["dolbyVisionOff"] == true { 2 } else { 3 });
-    let shown = range(file).min(if video["hdr"] == true && video["dolbyVision"] == true { 3 } else if video["hdr10"] == true { 2 } else { 1 });
+    let shown = range(file).min(if video["hdr"] == true && video["dolbyVision"] == true { 3 } else if video["hdr10"] == true || (video["hlg"] == true &&
+        (file["dynamic_range"] == "hlg" || file["video_tracks"][0]["dv_bl_compat_id"] == 4)) { 2 } else { 1 });
     if wanted > shown {
         let name = |range| match range { 3 => "Dolby Vision", 2 => "HDR", _ => "SDR" };
-        words.push(format!("This title has {}. You’re watching in {}.", name(wanted), if shown == 2 { "HDR10" } else { name(shown) }));
+        words.push(format!("This title has {}. You’re watching in {}.", name(wanted), if shown == 2 && file["video_tracks"][0]["dv_bl_compat_id"] == 4 { "HLG" }
+            else if shown == 2 { "HDR10" } else { name(shown) }));
     }
     (!words.is_empty()).then(|| words.join("\n"))
 }
@@ -167,6 +186,7 @@ pub(super) fn capabilities(open: &Value, file: &Value, body: &mut Value) {
         }
     }
     let hdr10 = video["hdr"] == true && video["hdr10"] == true;
+    let hlg = video["hdr"] == true && video["hlg"] == true;
     let dv = video["hdr"] == true && video["dolbyVision"] == true && video["hevc"] != false;
     let mut profiles = Vec::new();
     if dv {
@@ -177,10 +197,10 @@ pub(super) fn capabilities(open: &Value, file: &Value, body: &mut Value) {
         }
         profiles.push(8);
     }
-    if let Some(flag) = body.pointer_mut("/client_capabilities/hdr") { *flag = (hdr10 || dv).into(); }
+    if let Some(flag) = body.pointer_mut("/client_capabilities/hdr") { *flag = (hdr10 || hlg || dv).into(); }
     for path in ["/client_playback_context/output/display/hdr_types", "/client_playback_context/output/hdr_details"] {
         if let Some(range) = body.pointer_mut(path) {
-            *range = json!({"hdr10":hdr10, "hdr10_plus":false, "hlg":false, "dolby_vision_profiles":profiles});
+            *range = json!({"hdr10":hdr10, "hdr10_plus":false, "hlg":hlg, "dolby_vision_profiles":profiles});
         }
     }
 }
@@ -226,6 +246,24 @@ mod tests {
             open[key] = if key == "remote" { json!({}) } else { true.into() };
             assert_eq!(selected(open, json!({})), 1, "{key}");
         }
+    }
+
+    #[test]
+    fn automatic_lower_rate_is_named_only_with_evidence_and_no_viewer_pin() {
+        let mut watch=film();
+        watch["versions"][0]["bitrate"]=90_000.into();
+        watch["versions"][1]["bitrate"]=55_000.into();
+        let mut open=panel(true,false);
+        let mut choices=json!({});
+        let copy=version(&open,&watch,&mut choices).unwrap();
+        assert_eq!(copy["file_id"],2);
+        let notice=lost(&open,&watch,copy).unwrap();
+        assert!(notice.contains("lower bitrate") && notice.contains("Dolby Vision"));
+        open["choices"]=json!({"pinsVersion":true,"fileId":2});
+        assert_eq!(lost(&open,&watch,copy),None);
+        open["choices"]=json!({});
+        watch["versions"][1]["bitrate"]=Value::Null;
+        assert!(!lost(&open,&watch,&watch["versions"][1]).unwrap().contains("bitrate"));
     }
 
     #[test]
@@ -426,4 +464,24 @@ mod tests {
         capabilities(&converted,file,&mut request);
         assert_eq!(request,old);
     }
+}
+
+#[test]
+fn hlg_and_hdr10_plus_have_separate_capability_and_notice_rules() {
+    let mut open=json!({"video":{"detected":true,"hdr":true,"hevc":true,"hlg":true,"hdr10":true}});
+    let mut file=json!({"file_id":1,"codec_video":"hevc","dynamic_range":"hlg","hdr":true});
+    assert!(playable(&open,&file));
+    assert_eq!(lost(&open,&Value::Null,&file),None);
+    open["video"]["hlg"]=false.into();
+    assert!(!playable(&open,&file));
+    file["dynamic_range"]="hdr10".into();
+    assert_eq!(lost(&open,&Value::Null,&file),None);
+    file["dynamic_range"]="hdr10_plus".into();
+    assert_eq!(lost(&open,&Value::Null,&file).as_deref(),Some("Playing in HDR10 without HDR10+ scene adjustments."));
+    file["dynamic_range"]="hdr10".into();
+    assert_eq!(lost_on_source(&open,&Value::Null,&file,&json!({"dynamic_range":"hdr10_plus"})).as_deref(),
+        Some("Playing in HDR10 without HDR10+ scene adjustments."));
+    file["dynamic_range"]="hdr10_plus".into();
+    open["video"]["hdr10Plus"]=true.into();
+    assert_eq!(lost(&open,&Value::Null,&file),None);
 }

@@ -298,6 +298,7 @@ fn native_mix(s: &Stream, caps: &Caps) -> bool {
 }
 
 fn decoded_mix(s: &Stream, caps: &Caps) -> bool {
+    if plx_os::devcaps::downmix_pcm(&s.codec, s.channels, s.sampling_rate) { return true }
     audio_direct_plays_track_with(caps, DirectPlayMode::Forced, &s.codec, s.channels, s.sampling_rate, false)
 }
 
@@ -309,14 +310,28 @@ fn auto_mix(order: &Order, tracks: &[Stream], wanted: usize, caps: &Caps) -> Opt
         || order.auto_audio.len() > order.audio.len()
         || order.auto_audio.len() > TRACKS as usize { return None }
     let mut decoded = None;
+    let mut narrower = None;
+    let original = &tracks[wanted];
+    let surround = caps.receiver_link.is_some_and(|link| link.dolby_surround())
+        && caps.native_audio_track("ac3", 6, 48_000, false)
+        && (3..=8).contains(&original.channels)
+        && matches!(original.sampling_rate, 44_100 | 48_000 | 96_000)
+        && decoded_mix(original,caps)
+        && (plx_os::devcaps::is_pcm_codec(&original.codec)
+            || matches!(plx_os::devcaps::audio_codec_id(&original.codec).as_ref(),"dts"|"truehd"));
     for (n, name) in order.auto_audio.iter().enumerate() {
         let row = order.audio.iter().position(|a| a.id == *name)?;
         let at = tracks.iter().position(|s| s.id == audio_id(row))?;
         if n == 0 && at != wanted { return None }
-        if native_mix(&tracks[at], caps) { return Some(at) }
+        if native_mix(&tracks[at], caps) {
+            if n == 0 || !surround || tracks[at].has_atmos() || tracks[at].channels >= original.channels.min(6) {
+                return Some(at)
+            }
+            narrower.get_or_insert(at);
+        }
         if decoded.is_none() && decoded_mix(&tracks[at], caps) { decoded = Some(at); }
     }
-    decoded
+    decoded.or(narrower)
 }
 
 /// The track that plays when `wanted` is asked for: that one if a receiver takes it whole or the
@@ -394,8 +409,10 @@ fn p7load_renewal_declares_only_the_approved_compatible_layer() {
 pub fn plan(order: &Order, tv: &Television) -> Plan {
     let item = item(order);
     let hls = order.delivery == Delivery::Hls;
-    if hls && (order.video.codec != "h264" || order.video.hdr || order.video.dolby_vision.is_some()
-        || order.audio.len() != 1 || order.audio[0].codec != "aac" || order.audio[0].channels > 2
+    if hls && (!matches!(order.video.codec.as_str(),"h264"|"hevc")
+        || order.video.hdr && order.video.codec != "hevc" || order.video.dolby_vision.is_some()
+        || order.audio.len() != 1 || !matches!(order.audio[0].codec.as_str(),"aac"|"ac3"|"eac3")
+        || !matches!(order.audio[0].channels,1|2|6)
         || !order.media.url.0.starts_with("https://") || !order.media.headers.is_empty()) {
         return Plan { playing: Some(item), ..message("Unsupported HLS stream.") };
     }
@@ -433,8 +450,7 @@ pub fn plan(order: &Order, tv: &Television) -> Plan {
         };
         let s = &item.audio[w];
         if order.local_audio {
-            audio_direct_plays_track_with(tv.caps, DirectPlayMode::Forced, &s.codec, s.channels, s.sampling_rate, false)
-                .then_some(w)
+            decoded_mix(s,tv.caps).then_some(w)
         } else {
             playable(std::slice::from_ref(s), 0, tv.caps).map(|_| w)
         }

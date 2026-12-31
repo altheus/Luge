@@ -753,7 +753,10 @@ pub fn build_open_payload_for_mode(
                 ("AC3 PLUS", 2)
             } else if pcm.is_some() || session.rate_permille != RATE_NORMAL {
                 ("PCM", 5)
-            } else if let Some(pair) = audio_payload_codec(&audio.codec) {
+            } else if let Some(pair) = audio_payload_codec(match &audio.kind {
+                RouteAudioKind::Codec(target) => target,
+                _ => &audio.codec,
+            }) {
                 pair
             } else {
                 log(&format!(

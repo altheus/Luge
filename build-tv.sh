@@ -37,5 +37,11 @@ for lib in /out/libass-plx.so.0 /out/libav*-plx.so.*; do
     exit 1
   fi
 done
+# Check the actual shipped ELF, including builds using a cached vendor tree.
+# avcodec_configuration retains the vetted configure flags after stripping.
+LC_ALL=C grep -aEq -- "--enable-encoder='?ac3([, ']|$)" /out/libavcodec-plx.so.63 || {
+  echo "Packaged FFmpeg lacks the AC-3 encoder" >&2
+  exit 1
+}
 sha256sum /out/luge.small /out/pkg/plxnative-storage
 date -u

@@ -177,7 +177,7 @@ impl Play {
             let local_p81 = local.map(|file| (file.to_owned(), message["p81Mix"].clone()))
                 .or_else(|| audio.filter(|_| message["localP81"] == true).map(|file| (file.to_owned(), message["audioMix"].clone())));
             let caption = message["captionFrom"].as_u64().filter(|&from| from == n);
-            if audio.is_some() && (caption.is_some() || message["captionOff"] == true) {
+            if (audio.is_some() || local.is_some() || message["autoConvert"] == true) && (caption.is_some() || message["captionOff"] == true) {
                 // A copy chosen automatically can have a different track at
                 // the same number. Only the original player's key may rebind.
                 if let Some(fields) = choices.as_object_mut() {
@@ -192,7 +192,13 @@ impl Play {
             // lost (route::quality_lost). Only a server conversion asks first.
             if local.or(audio).is_some() {
                 if viewer != self.ui.viewer() || self.ui.client().check(&who).is_err() { return }
-                self.open(who, item, start, choices, Launch { recovery_used: message["recoveryUsed"] == true, local_p81, local_audio, shuffle, ..Launch::default() });
+                self.open(who, item, start, choices, Launch { recovery_used: message["recoveryUsed"] == true, local_p81, local_audio, retry_caption: caption, shuffle, ..Launch::default() });
+                return
+            }
+            if message["autoConvert"] == true {
+                if self.count.get() != n || self.active.get().is_some() || viewer != self.ui.viewer()
+                    || self.ui.client().check(&who).is_err() { return }
+                self.open(who, item, start, choices, Launch { recovery_used: true, convert: true, conversion_mix, retry_caption: caption, shuffle, ..Launch::default() });
                 return
             }
             let (title, body, accept) = (

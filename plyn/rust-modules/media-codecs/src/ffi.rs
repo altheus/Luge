@@ -919,6 +919,11 @@ pub fn abi_ok() -> bool {
     ABI_OK.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Only query the version-checked library. An older package can still play stereo.
+pub fn ac3_encoder_available() -> bool {
+    abi_ok() && unsafe { !avcodec_find_encoder_by_name(c"ac3".as_ptr()).is_null() }
+}
+
 /// Preserve the previous gate across a nested host FFmpeg fixture.
 #[cfg(any(test, feature = "test-support"))]
 pub fn swap_abi_for_test(on: bool) -> bool {

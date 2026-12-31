@@ -144,7 +144,8 @@ impl RetryCaption {
     fn resume(self, who: &Who, open: &Value) -> Option<Pick> {
         if who.temporary || who.n == self.who.n || who.server != self.who.server
             || who.profile != self.who.profile || id(&open["user"]) != self.user
-            || id(&open["item"]) != self.item || open["localAudio"] != self.file
+            || id(&open["item"]) != self.item || !(open["localAudio"] == self.file || open["localP81"] == self.file
+                || open["convert"] == true && open["choices"]["fileId"] == self.file)
             || open["captionFrom"].as_u64() != Some(self.who.n) { return None }
         Some(Pick::Selected { file:self.file, track:self.track })
     }
@@ -341,7 +342,7 @@ impl Films {
         };
         if let Some(selected) = retry {
             play.pick = selected;
-        } else if message.get("captionFrom").is_some() && message.get("localAudio").is_some() {
+        } else if message.get("captionFrom").is_some() {
             play.subtitle_notice = Some(MANUAL_LOSS);
         }
         self.devices.opening(now, &mut play, desk);
@@ -640,6 +641,21 @@ impl Play {
             }
             self.move_to(((from - back).max(0.0) * 1000.0).round() as u64, now);
         }
+        // Preserve the main mix if the only local option needs a downmix.
+        // Reuse the conversion identity checks, including duplicate/role guards.
+        if self.auto_mix() && self.open["video"]["localDownmix"] == true {
+            let at = if !pick::main_available(&self.file) {
+                pick::consent_mix(&self.file).ok().flatten()
+            } else if self.open["video"]["localSurround"] == true {
+                pick::surround_main(&self.file)
+            } else { None };
+            if let Some(at) = at {
+                if sound(&self.file,at).is_some_and(pick::downmix) {
+                    self.sound = Some(at);
+                    self.explicit_audio = true;
+                }
+            }
+        }
         if !self.converting() && (order::needs_another(&self.open, &self.file)
             || self.auto_mix() && !pick::main_available(&self.file)) {
             return self.offer(desk, now)
@@ -800,7 +816,7 @@ impl Play {
                 }
             };
             if yes(&self.open["convert"]) {
-                transcode::request(&mut sent.1, num(&self.open["cap"]).unwrap_or(1080.0) as u32);
+                transcode::request(&mut sent.1, num(&self.open["cap"]).unwrap_or(2160.0) as u32, &self.open);
             } else {
                 picture::capabilities(&self.open, &self.file, &mut sent.1);
             }
@@ -890,7 +906,18 @@ impl Play {
             let selected = &plan["selected_tracks"]["audio"];
             let wrong_mix = self.sound.is_some_and(|at| selected["index"].as_i64() != Some(at)
                 || !selected["id"].is_null() && text(&selected["id"]) != format!("file:{}:audio:{at}",id(&self.file["file_id"])));
-            if wrong_mix || !transcode::accepts(&plan, &self.file, num(&self.open["cap"]).unwrap_or(1080.0) as u32)
+            // The server can encode HEVC only as fragmented MP4. Retire
+            // that unplayed session before retrying once with MPEG-TS AVC.
+            if !wrong_mix && plan["delivery"] == "server_transcode_hls"
+                && plan["effective_recipe"]["video_codec"] == "hevc"
+                && self.open["video"]["hevc"] == true && self.open["h264Only"] != true
+                && id(&plan["effective_media_file_id"]) == id(&self.file["file_id"])
+                && self.active.is_none() && self.job.as_ref().is_some_and(|j| matches!(j.then, Then::First)) {
+                desk.stop_session(&self.who,id(&plan["session_id"]),None,now);
+                self.open["h264Only"] = true.into();
+                return self.begin(Ask::Start,Then::First,now)
+            }
+            if wrong_mix || !transcode::accepts_for(&plan, &self.file, num(&self.open["cap"]).unwrap_or(2160.0) as u32, &self.open)
                 || !transcode::valid_url(&order::media(&self.way, &plan, false).url.0) {
                 return self.reject_file(desk, now, &plan)
             }
@@ -1203,7 +1230,11 @@ impl Play {
             sound: self.sound, subtitle: target.subtitle, sign_in: self.sign_in, auto_next,
         });
         order.local_p81 = self.local_p81(desk, &target.active.plan);
-        order.picture_notice = picture::lost(&self.open, &self.watch, &self.file);
+        order.picture_notice = if self.converting() {
+            transcode::notice(&target.active.plan, &self.file, self.sound)
+        } else {
+            picture::lost_on_source(&self.open, &self.watch, &self.file, &target.active.plan["source"])
+        };
         order.keep_audio = self.explicit_audio && order.selected_audio.is_some() && !self.converting();
         if order.delivery == spool_handoff::Delivery::File && self.auto_mix() {
             if let Some(at) = self.sound {
@@ -1630,17 +1661,7 @@ impl Play {
             let mut offer = json!({"is":"over","n":self.who.n,"how":"back","at":at,
                 "recoveryUsed":self.started, "offerLocalAudio":file,"sound":sound,"audioMix":mix,
                 "localP81":self.open.get("localP81").is_some()});
-            match &self.pick {
-                Pick::Selected { file: original, track } if original == &file => {
-                    desk.retry_caption = Some(RetryCaption {
-                        who:self.who.clone(), user:id(&self.open["user"]), item:id(&self.open["item"]),
-                        file, track:track.clone(),
-                    });
-                    offer["captionFrom"] = self.who.n.into();
-                }
-                Pick::Off | Pick::Selected { .. } | Pick::Lost => offer["captionOff"] = true.into(),
-                _ => {}
-            }
+            self.retry_captions(desk, &mut offer);
             self.finish(desk, now, Player::Stops);
             desk.page(offer);
             return
@@ -1676,7 +1697,11 @@ impl Play {
             if let Some(job) = &mut self.job { if let Then::Renew = job.then { job.then = Then::Again } return }
             return self.ask_again(Then::Again, now);
         }
-        if !self.started && matches!(why, Failure::Media | Failure::Decoder) { return self.offer(desk, now) }
+        if matches!(why, Failure::Media | Failure::Decoder)
+            && (!self.started || !self.busy() && !self.switching() && !self.in_room()
+                && self.ordered_file == id(&self.file["file_id"]) && !self.converting()) {
+            return self.offer(desk, now)
+        }
         if pick::is_4k(&self.file) { self.leave(desk, now, Some(UNPLAYABLE)) } else { self.cannot(desk, now) }
     }
 
@@ -1776,7 +1801,23 @@ impl Play {
 
     fn converting(&self) -> bool { yes(&self.open["convert"]) }
 
+    fn retry_captions(&self, desk: &mut Desk, offer: &mut Value) {
+        let file = id(&self.file["file_id"]);
+        match &self.pick {
+            Pick::Selected { file: original, track } if original == &file => {
+                desk.retry_caption = Some(RetryCaption {
+                    who:self.who.clone(), user:id(&self.open["user"]), item:id(&self.open["item"]),
+                    file, track:track.clone(),
+                });
+                offer["captionFrom"] = self.who.n.into();
+            }
+            Pick::Off | Pick::Selected { .. } | Pick::Lost => offer["captionOff"] = true.into(),
+            _ => {}
+        }
+    }
+
     fn offer(&mut self, desk: &mut Desk, now: u64) {
+        if self.open["recoveryUsed"] == true { return self.cannot(desk, now) }
         if self.p7() { return self.p7_failed(desk, now) }
         if self.converting() || self.who.temporary || self.open["remote"].is_object()
             || !transcode::allowed(&self.file, &desk.kept) || Parts::of(&self.watch, &self.file).is_some() {
@@ -1784,16 +1825,22 @@ impl Play {
         }
         let at = self.seconds(now);
         let mut offer = json!({"is":"over","n":self.who.n,"how":if self.in_room() { "local" } else if pick::is_4k(&self.file) { "back" } else { "cannot" },"at":at,
-            "offerConversion":id(&self.file["file_id"])});
+            "autoConvert":true,"offerConversion":id(&self.file["file_id"])});
         // Only this confirmed file may carry a resolved choice through the
         // consent prompt. Validate its identity again on the next Watch.
-        let sound = if self.auto_mix() && self.sound.is_none() {
+        let sound = if self.started {
+            self.sound.or_else(|| self.active.as_ref().and_then(Active::sound))
+        } else if self.auto_mix() && self.sound.is_none() {
             let Ok(resolved) = pick::consent_mix(&self.file) else {
                 return self.leave(desk,now,Some(super::phone::NO_MIX))
             };
             resolved
         } else { self.sound };
-        if self.explicit_audio || self.auto_mix() && sound.is_some() {
+        if self.started && sound.is_none() && !list(&self.file["audio_tracks"]).is_empty() {
+            return self.leave(desk,now,Some(super::phone::NO_MIX))
+        }
+        self.retry_captions(desk, &mut offer);
+        if self.explicit_audio || (self.started || self.auto_mix()) && sound.is_some() {
             let identity = p7::mix(&self.file, sound);
             if identity.is_null() { return self.leave(desk,now,Some(super::phone::NO_MIX)) }
             offer["sound"] = sound.into();

@@ -38,7 +38,7 @@ impl Room {
 const READY: EarcRouteStatus = EarcRouteStatus::Ready { params_verified: true };
 
 fn both() -> Link {
-    Link { output: Output::Earc, pass_through: true, true_hd: 8, dts_hd: 8 }
+    Link { output: Output::Earc, pass_through: true, true_hd: 8, dts_hd: 8, ac3_51: false }
 }
 
 /// The answer to `setting`, worked out as in the menus.
@@ -508,6 +508,23 @@ fn plain_dts_is_left_to_the_televisions_own_player() {
         let keeper = keeper(setting);
         let ps = play_on(&keeper, restored.clone(), &order);
         assert_eq!((receiver_plan(&ps), stream_pcm(&ps)), (ReceiverAudioPlan::Standard, None), "{setting:?}: a television with DTS");
+        assert_eq!(stream_surround(&ps), None, "{setting:?}: native DTS");
+
+        // Exercise the competing encoder with both Dolby Digital and the
+        // restored TV decoder explicitly available on the same setup.
+        let mut both = restored.clone();
+        both.dts_restored = true;
+        both.audio.push_str(",ac3");
+        both.audio_channels.insert("ac3".into(), 6);
+        let mut keeper = keeper;
+        keeper.sound.link.ac3_51 = true;
+        let mut plain = order.clone();
+        plain.audio[0].channels = 6;
+        let native = play_on(&keeper, both, &plain);
+        assert_eq!(stream_acodec(&native), "dts");
+        assert_eq!(stream_pcm(&native), None);
+        assert_eq!(stream_surround(&native), None, "{setting:?}: DTS Enabler owns plain DTS");
+        keeper.sound.link.ac3_51 = false;
         let ps = play_on(&keeper, Caps::assumed(), &order);
         assert_eq!((receiver_plan(&ps), stream_pcm(&ps)), (ReceiverAudioPlan::Standard, Some(Ok(PcmFormat::STEREO_48K))), "{setting:?}: one without");
     }
@@ -1320,5 +1337,109 @@ fn report_core_and_force_match_the_gate_before_planning_with_or_without_a_siblin
         k.follow(Passthrough::Off);
         k.frame();
         assert!(!receiver::menu_status().dts_core);
+    }
+}
+
+#[test]
+fn local_surround_preserves_original_dolby_vision_and_respects_output() {
+    let _serial = plx_base::testlock::serial();
+    let _room = Room::new("external_arc", READY);
+    let mut keeper = keeper(Passthrough::Auto);
+    for (codec,channels,rate,confirmed,expected) in [
+        ("flac",6,48000,true,Some("ac3")),
+        ("alac",8,48000,true,Some("ac3")),
+        ("pcm_s24le",6,48000,true,Some("ac3")),
+        ("flac",6,48000,false,None),
+        ("flac",8,96000,true,Some("ac3")),
+        ("flac",3,44100,true,Some("ac3")),
+        ("flac",4,48000,true,Some("ac3")),
+        ("flac",5,48000,true,Some("ac3")),
+        ("flac",7,48000,true,Some("ac3")),
+        ("flac",2,48000,true,None),
+    ] {
+        keeper.sound.link.ac3_51 = confirmed;
+        let mut film = with(codec,"");
+        film.audio.truncate(1);
+        film.audio[0].channels = channels;
+        film.audio[0].sample_rate = rate;
+        film.audio[0].atmos = false;
+        let mut caps = Caps::assumed();
+        caps.audio.push_str(",flac,alac,pcm,ac3");
+        caps.audio_channels.insert("ac3".into(),6);
+        for id in ["flac","alac","pcm"] { caps.audio_channels.insert(id.into(),2); }
+        let ps = play_on(&keeper,caps,&film);
+        assert!(ps.src_dovi.profile == 7 && ps.src_dovi.el_present);
+        assert_eq!(stream_surround(&ps),expected,"{codec}/{channels}/{rate}/{confirmed}");
+        assert_eq!(stream_pcm(&ps).is_some(),expected.is_none());
+        let words = quality_lost(&ps,&film,&keeper,true);
+        assert_eq!(words.is_some(), channels > 2);
+        if expected.is_some() { assert!(words.unwrap().contains("Dolby Digital 5.1")); }
+    }
+}
+
+#[test]
+fn surround_load_is_selected_per_mix_and_only_at_normal_speed() {
+    use crate::player::test_support::capture_session_open;
+    use plx_playback_contract::packet_sink::RouteAudioKind;
+    let _serial = plx_base::testlock::serial();
+    let _room=Room::new("external_arc",READY);
+    let mut output=keeper(Passthrough::Auto);
+    output.sound.link=Link { output:Output::Earc,pass_through:true,ac3_51:true,..Default::default() };
+    let mut caps=Caps::assumed();
+    caps.audio.push_str(",ac3,aac");
+    for id in ["ac3","aac"] { caps.audio_channels.insert(id.into(),6); }
+    for (codec,profile) in [("truehd","Atmos"),("dts","dts:x"),("flac",""),("alac",""),("pcm_s24le","")] {
+        let mut movie=with(codec,profile);
+        movie.audio[0].channels=8;
+        movie.audio[0].atmos=codec=="truehd";
+        movie.audio[1].channels=2;
+        movie.selected_audio=Some(movie.audio[0].id.clone());
+        movie.keep_audio=true;
+        let ps=play_on(&output,caps.clone(),&movie);
+        for speed in [1000,1250,1000] {
+            let open=capture_session_open(&ps,speed);
+            let audio=open.audio.unwrap();
+            assert_eq!(matches!(&audio.kind,RouteAudioKind::Codec(c) if c=="ac3"),speed==1000,"{codec} at {speed}");
+            if speed==1000 {
+                assert_eq!(audio.channels,6);
+                assert!(!audio.atmos);
+            }
+        }
+        let notice=quality_lost(&ps,&movie,&output,true).unwrap();
+        assert!(notice.contains("Dolby Digital 5.1"),"{notice}");
+        if codec=="truehd" {assert!(notice.contains("without Atmos"));}
+        if codec=="dts" {assert!(notice.contains("without DTS:X"));}
+        movie.selected_audio=Some(movie.audio[1].id.clone());
+        let next=play_on(&output,caps.clone(),&movie);
+        assert!(stream_surround(&next).is_none());
+        assert_eq!(stream_acodec(&next),"ac3");
+    }
+}
+
+#[test]
+fn fixed_hls_keeps_dolby_copy_and_only_encodes_six_channel_aac() {
+    let _serial = plx_base::testlock::serial();
+    let _room=Room::new("external_arc",READY);
+    let mut output=keeper(Passthrough::Auto);
+    output.sound.link.ac3_51=true;
+    let mut caps=Caps::assumed();
+    for codec in ["ac3","eac3","aac"] { caps.audio_channels.insert(codec.into(),6); }
+    for (codec,channels,target) in [("ac3",6,None),("eac3",6,None),("aac",2,None),("aac",6,Some("ac3"))] {
+        let mut movie=with(codec,"");
+        movie.audio.truncate(1);
+        movie.audio[0].channels=channels;
+        movie.audio[0].sample_rate=0;
+        movie.audio[0].atmos=false;
+        movie.media.url.0="https://silo.test/film.m3u8".into();
+        movie.media.headers.clear();
+        movie.video.dolby_vision=None;
+        movie.video.hdr=true;
+        movie.video.codec="hevc".into();
+        movie.delivery=spool_handoff::Delivery::Hls;
+        movie.container="mpegts".into();
+        let ps=play_on(&output,caps.clone(),&movie);
+        assert_eq!(stream_vcodec(&ps),"hevc");
+        assert_eq!(stream_acodec(&ps),codec);
+        assert_eq!(stream_surround(&ps),target);
     }
 }

@@ -1,4 +1,5 @@
 //! Whole plays against a pretend server, pages and player: what goes out for what comes in.
+mod ladder;
 mod p7_consent;
 mod captions;
 mod control;

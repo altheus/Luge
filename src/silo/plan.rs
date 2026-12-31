@@ -1,6 +1,6 @@
 //! What we tell Silo about the player, what we ask, and what its answers mean. Original delivery is the default.
 //! Only a separate, viewer-approved play can replace that request.
-use super::{id, list, num, text};
+use super::{id, list, low, num, text};
 use serde_json::{json, Map, Value};
 
 /// The server's own bounds for what a replan lists.
@@ -74,7 +74,7 @@ fn request(server: &Server, app: &App, file: &Value, requested: Option<i64>) -> 
     // Declare a chosen extra codec only when the original can travel
     // through the existing pipeline. Conversion replaces both lists.
     if let Some((_,track)) = requested.and_then(|id| super::pick::audio_row(file,id))
-        .filter(|(_,track)| super::pick::candidate_codec(track)) {
+        .filter(|(_,track)| super::pick::candidate_codec(track) || super::pick::downmix(track)) {
         let codec = text(&track["codec"]);
         if !sound.iter().any(|name| name.eq_ignore_ascii_case(codec)) { sound.push(codec); }
     }
@@ -89,6 +89,20 @@ fn request(server: &Server, app: &App, file: &Value, requested: Option<i64>) -> 
         },
     });
     // What it learned of the connection is no reason to send less than the file.
+    // A transport claim belongs to this file only. No raw elementary
+    // stream or unverified Dolby Vision transport is advertised.
+    let container = low(&file["container"]);
+    if matches!(container.as_str(), "ts" | "mpegts" | "m2ts" | "mts")
+        && matches!(super::play::picture::codec(file).to_ascii_lowercase().as_str(), "h264" | "hevc")
+        && !num(&file["video_tracks"][0]["dv_profile"]).is_some_and(|p| p > 0.0)
+        && file["dynamic_range"] != "dolby_vision" {
+        for path in ["/client_capabilities/containers","/client_playback_context/deliveries/original_http/containers"] {
+            if let Some(items) = all.pointer_mut(path).and_then(Value::as_array_mut) {
+                items.push(container.clone().into());
+                if container != "mpegts" { items.push("mpegts".into()); }
+            }
+        }
+    }
     if server.has("buffering_quality_v1") { all["learned_limit"] = "ignore".into() }
     match all { Value::Object(all) => all, _ => Map::new() }
 }

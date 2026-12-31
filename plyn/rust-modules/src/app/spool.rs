@@ -1342,7 +1342,12 @@ impl Spool {
                 plx_media::route::failure(ps).map(|f| {
                     use plx_telemetry::telemetry::classes::DemuxExitClass;
                     let exit = ps.attempt_view().facts().demux_exit;
-                    if exit == Some(DemuxExitClass::SeekUnavailable.latch()) {
+                    if exit == Some(DemuxExitClass::NoAudioAu.latch())
+                        && order.delivery == spool_handoff::Delivery::File
+                        && plx_media::route::stream_surround(ps).is_some() {
+                        // Reuse the same-file, same-track stereo re-entry.
+                        (Failure::Passthrough, "Dolby Digital encoding unavailable.".into())
+                    } else if exit == Some(DemuxExitClass::SeekUnavailable.latch()) {
                         (Failure::Position, "Couldn’t find that position in this file.".into())
                     } else { (why(f.kind()), f.shape().readout.to_owned()) }
                 })

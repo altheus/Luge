@@ -1,6 +1,6 @@
 //! A single, original-first fallback. Never change the selected file or
 //! advertise source codecs as formats the segmented reader can consume.
-use super::{id, low, num, text};
+use super::{id, low, text};
 use serde_json::{json, Value};
 
 pub fn allowed(file: &Value, settings: &Value) -> bool {
@@ -12,29 +12,101 @@ pub fn allowed(file: &Value, settings: &Value) -> bool {
     !only && !id(&file["file_id"]).is_empty()
 }
 
-pub fn request(body: &mut Value, cap: u32) {
+// Use original quality so Silo may copy the streams before considering
+// an encode. The capability ceiling still constrains every returned plan.
+fn ceiling(cap: u32) -> (&'static str, u64, u64) {
+    match cap {
+        0..=480 => ("480p",854,480), 481..=720 => ("720p",1280,720),
+        721..=2159 => ("1080p",1920,1080), _ => ("2160p",3840,2160),
+    }
+}
+
+fn formats(open: &Value) -> (Value, Value, u64, Value) {
+    let v = &open["video"];
+    let hevc = v["detected"] == true && v["hevc"] == true && open["h264Only"] != true;
+    let mut audio = vec!["aac"];
+    for name in ["ac3","eac3"] {
+        if v["hlsAudio"][name] == true { audio.push(name); }
+    }
+    let channels = if v["hlsAudio"]["surround"] == true { 6 } else { 2 };
+    let hdr = hevc && v["hdr"] == true;
+    (if hevc { json!(["hevc","h264"]) } else { json!(["h264"]) }, json!(audio), channels,
+        json!({"hdr10":hdr && v["hdr10"] == true,"hlg":hdr && v["hlg"] == true,
+            "hdr10_plus":false,"dolby_vision_profiles":[]}))
+}
+
+pub fn request(body: &mut Value, cap: u32, open: &Value) {
     if body.get("file_id").is_some() { body["allow_alternate_versions"] = false.into(); }
-    let quality = match cap { 0..=480 => "480p", 481..=720 => "720p", _ => "1080p" };
-    body["quality_preference"] = quality.into();
+    let (video,audio,channels,range) = formats(open);
+    body["quality_preference"] = "original".into();
     let caps = &mut body["client_capabilities"];
-    caps["codecs_video"] = json!(["h264"]);
-    caps["codecs_audio"] = json!(["aac"]);
-    caps["max_resolution"] = quality.into();
-    caps["hdr"] = false.into();
+    caps["codecs_video"] = video.clone();
+    // LG exposes width, height and frame rate per decoder, without a
+    // profile/level enumeration. This is Silo's platform_attested tier.
+    let mut decoders = Vec::new();
+    for codec in super::list(&video) {
+        let name = text(codec);
+        let row = &open["video"]["raster"][name];
+        let fps = &open["video"]["maxFps"][name];
+        if let (Some(w),Some(h),Some(hz)) = (row[0].as_u64(),row[1].as_u64(),fps.as_u64()) {
+            if w > 0 && h > 0 && hz > 0 {
+                decoders.push(json!({"codec":name,"hardware":true,"max_width":w,"max_height":h,"max_frame_rate":hz}));
+            }
+        }
+    }
+    if decoders.len() == super::list(&video).len() {
+        caps["video_evidence"] = "platform_attested".into();
+        caps["codecs_video_hardware"] = video.clone();
+        caps["video_decode"] = decoders.into();
+    }
+    caps["codecs_audio"] = audio.clone();
+    caps["max_resolution"] = ceiling(cap).0.into();
+    caps["hdr"] = (range["hdr10"] == true || range["hlg"] == true).into();
     let ctx = &mut body["client_playback_context"];
     ctx["output"]["display"]["hdr_evidence"] = "exact".into();
-    ctx["output"]["display"]["hdr_types"] = json!({});
-    ctx["output"]["hdr_details"] = json!({});
+    ctx["output"]["display"]["hdr_types"] = range.clone();
+    ctx["output"]["hdr_details"] = range;
     let ways = &mut ctx["deliveries"];
     ways["original_http"] = ways["progressive"].clone();
     ways["original_http"]["failure_reason"] = "direct_play_failed".into();
     ways["hls"] = json!({
         "enabled":true, "supported_on_device":true, "containers":["hls","mpegts"],
-        "video_codecs":["h264"], "audio_decode_codecs":["aac"], "max_channels":2,
+        "video_codecs":video, "audio_decode_codecs":audio, "max_channels":channels,
         "audio_passthrough_codecs":[], "features":["hls_copy_mpegts_v1"],
         "validated_claims":[], "transformations":[], "auth_header_refresh":false,
         "subtitles":{"sidecar_text":true}
     });
+}
+
+pub fn notice(plan: &Value, file: &Value, sound: Option<i64>) -> Option<String> {
+    let r = &plan["effective_recipe"];
+    let source = &plan["source"];
+    let track = sound.and_then(|n| super::sound(file,n)).unwrap_or(&file["audio_tracks"][0]);
+    let mut words = Vec::new();
+    if plan["delivery"] == "server_remux_hls" && r["dynamic_range"] == "hdr10"
+        && (source["dynamic_range"] == "dolby_vision" || file["video_tracks"][0]["dv_profile"].as_u64().unwrap_or(0) > 0) {
+        words.push("Playing in HDR10 without Dolby Vision.".into());
+    }
+    if plan["delivery"] == "server_transcode_hls" {
+        let height = r["height"].as_u64().map(|n| format!(" at {n}p")).unwrap_or_default();
+        let range = match text(&r["dynamic_range"]) { "hdr10" => "HDR10", "hlg" => "HLG", _ => "SDR" };
+        words.push(format!("Silo converted this version’s picture to {} {range}{height}.", low(&r["video_codec"]).to_uppercase()));
+    }
+    let original = low(&track["codec"]);
+    let target = low(&r["audio_codec"]);
+    let width = r["audio_channels"].as_u64().unwrap_or(2);
+    if original != target || track["channels"].as_u64().is_some_and(|n| n > width)
+        || super::list(&plan["transformations"]).iter().any(|t| text(&t["name"]).starts_with("audio_to_")) {
+        let layout = match width { 6 => "5.1", 1 => "mono", _ => "stereo" };
+        let name = if original.is_empty() { "Audio".into() } else { original.to_uppercase() };
+        let objects = if track["atmos"] == true || low(&track["profile"]).contains("atmos") { " without Atmos" }
+            else if low(&track["profile"]).contains("dts:x") { " without DTS:X" } else { "" };
+        words.push(format!("{name} is playing as {} {layout}{objects}.",target.to_uppercase()));
+    }
+    if (source["dynamic_range"] == "hdr10_plus" || file["video_tracks"][0]["hdr10_plus"] == true) && r["dynamic_range"] == "hdr10" {
+        words.push("HDR10+ scene adjustments are unavailable in HDR10.".into());
+    }
+    (!words.is_empty()).then(|| words.join("\n"))
 }
 
 pub fn hls(plan: &Value) -> bool {
@@ -49,21 +121,42 @@ pub fn valid_url(url: &str) -> bool {
         && read_ahead::same_origin(url, url)
 }
 
-pub fn accepts(plan: &Value, file: &Value, cap: u32) -> bool {
-    let (width, height) = match cap { 0..=480 => (854,480), 481..=720 => (1280,720), _ => (1920,1080) };
+#[cfg(test)]
+fn accepts(plan: &Value, file: &Value, cap: u32) -> bool {
+    accepts_for(plan,file,cap,&Value::Null)
+}
+
+pub fn accepts_for(plan: &Value, file: &Value, cap: u32, open: &Value) -> bool {
+    let (_,width,height) = ceiling(cap);
+    let (video,audio,channels,range) = formats(open);
     let fits = |v: &Value, max: u64| v.is_null() || v.as_u64().is_some_and(|n| n > 0 && n <= max);
     let recipe = &plan["effective_recipe"];
     let stream = &plan["stream"];
 
+    let name = text(&recipe["video_codec"]);
+    let bounds = &open["video"]["raster"][name];
+    let limit = |v:&Value, ceiling:u64| v.as_u64().filter(|n| *n>0).unwrap_or(ceiling).min(ceiling);
+    let max_fps = super::num(&open["video"]["maxFps"][name]).unwrap_or_default();
+    let fps = super::order::rate(&recipe["frame_rate"]);
     let url = text(&stream["url"]);
     hls(plan) && id(&plan["effective_media_file_id"]) == id(&file["file_id"])
-        && fits(&recipe["width"], width)
-        && fits(&recipe["height"], height)
-        && fits(&recipe["audio_channels"], 2)
-        && num(&recipe["dolby_vision_profile"]) != Some(7.0)
-        && low(&recipe["video_codec"]) == "h264" && low(&recipe["audio_codec"]) == "aac"
+        // Silo transcode.go videoUsesFMP4 always packages encoded HEVC
+        // as fMP4. Only a copied HEVC stream can have TS framing.
+        && !(plan["delivery"] == "server_transcode_hls" && recipe["video_codec"] == "hevc")
+        && fits(&recipe["width"], limit(&bounds[0], width))
+        && fits(&recipe["height"], limit(&bounds[1], height))
+        && (recipe["frame_rate"].is_null() || fps > 0.0 && (max_fps <= 0.0 || fps <= max_fps))
+        && fits(&recipe["audio_channels"], channels)
+        && (recipe["audio_channels"].is_null() || matches!(recipe["audio_channels"].as_u64(),Some(1|2|6)))
+        && (recipe["dolby_vision_profile"].is_null() || recipe["dolby_vision_profile"] == 0)
+        && (file["video_tracks"][0]["dv_profile"] != 5 && plan["source"]["dolby_vision_profile"] != 5
+            || plan["delivery"] == "server_transcode_hls" && super::list(&plan["transformations"]).iter()
+                .any(|t| t["name"] == "hdr_to_sdr_tonemap" && t["executor"] == "server" && recipe["dynamic_range"] == "sdr"))
+        && super::list(&video).contains(&recipe["video_codec"]) && super::list(&audio).contains(&recipe["audio_codec"])
+        && (recipe["audio_codec"] == "aac" || plan["delivery"] == "server_remux_hls" && recipe["audio_channels"].is_number())
         && (recipe["segment_container"] == "mpegts" || (plan["delivery"] == "server_transcode_hls" && recipe["segment_container"].is_null()))
-        && matches!(text(&recipe["dynamic_range"]), "" | "sdr")
+        && (recipe["dynamic_range"].is_null() || recipe["dynamic_range"] == "sdr"
+            || recipe["video_codec"] == "hevc" && range[text(&recipe["dynamic_range"])] == true)
         && ["stream_origin_seconds", "timeline_offset_seconds"].iter().all(|&key| plan["timeline"][key].is_null() || plan["timeline"][key].as_f64() == Some(0.0))
         && url.split('?').next().is_some_and(|p| p.ends_with(".m3u8"))
         && (stream["headers"].is_null() || stream["headers"].as_object().is_some_and(|h| h.is_empty()))

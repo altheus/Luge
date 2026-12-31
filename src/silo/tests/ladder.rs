@@ -1,0 +1,224 @@
+use super::*;
+use crate::silo::{plan as protocol,transcode};
+
+#[test]
+fn retry_after_first_picture_keeps_the_confirmed_clock_and_mix() {
+    let mut t = Trial::playing("/film");
+    t.picture();
+    t.progress(67_123,State::Paused);
+    t.fails(Failure::Decoder);
+    let msg = t.over();
+    assert_eq!(msg["autoConvert"],true);
+    assert_eq!(msg["offerConversion"],"8");
+    assert_eq!(msg["sound"],0);
+    assert!(msg["conversionMix"].is_array());
+    assert_eq!(msg["at"],67.123);
+    assert!(t.quiet("/start"));
+}
+
+#[test]
+fn hlg_base_is_neither_pq_nor_an_unverified_dolby_vision_profile() {
+    for hlg in [false,true] {
+        let open = json!({"video":{"detected":true,"hdr":true,"hdr10":true,"hlg":hlg,"dolbyVision":false}});
+        for (profile,base,refuse) in [(8,4,!hlg),(8,1,false),(5,0,true),(8,0,true)] {
+            let f = json!({"video_tracks":[{"dv_profile":profile,"dv_bl_compat_id":base}]});
+            assert_eq!(crate::silo::order::needs_another(&open,&f),refuse);
+        }
+        let f = json!({"codec_video":"hevc","dynamic_range":"hlg"});
+        assert_eq!(crate::silo::order::needs_another(&open,&f),!hlg);
+    }
+}
+
+#[test]
+fn fallback_is_bound_to_the_actual_panel_mix_limits_and_segment_reader() {
+    let open = json!({"video":{"detected":true,"hdr":true,"hevc":true,"hdr10":true,
+        "hlsAudio":{"ac3":true,"eac3":true,"surround":true}}});
+    let mut f = file(8,"2160p");
+    f["audio_tracks"][0] = json!({"codec":"flac","channels":8});
+    let mut body = json!({"file_id":8});
+    transcode::request(&mut body,2160,&open);
+    assert_eq!(body["quality_preference"],"original");
+    assert_eq!(body["allow_alternate_versions"],false);
+    assert_eq!(body["client_capabilities"]["max_resolution"],"2160p");
+    assert_eq!(body["client_playback_context"]["deliveries"]["hls"]["max_channels"],6);
+    let mut p = plan("s",8,"/movie.m3u8")["playback_plan"].take();
+    p["delivery"]="server_remux_hls".into();
+    p["effective_recipe"]=json!({"video_codec":"hevc","width":3840,"height":2160,
+        "dynamic_range":"hdr10","audio_codec":"aac","audio_channels":6,"segment_container":"mpegts"});
+    assert!(transcode::accepts_for(&p,&f,2160,&open));
+    assert!(!transcode::accepts_for(&p,&f,1080,&open));
+    assert!(!transcode::accepts_for(&p,&f,2160,&Value::Null));
+    assert_eq!(transcode::notice(&p,&f,Some(0)).as_deref(),Some("FLAC is playing as AAC 5.1."));
+    for (field,bad) in [("segment_container",json!("fmp4")),("audio_channels",json!(8)),
+        ("video_codec",json!("av1")),("dynamic_range",json!("dolby_vision")),("audio_codec",json!("truehd"))] {
+        let mut bad_plan=p.clone();
+        bad_plan["effective_recipe"][field]=bad;
+        assert!(!transcode::accepts_for(&bad_plan,&f,2160,&open),"{field}");
+    }
+    f["video_tracks"]=json!([{"dv_profile":5}]);
+    assert!(!transcode::accepts_for(&p,&f,2160,&open));
+    p["delivery"]="server_transcode_hls".into();
+    p["effective_recipe"]["dynamic_range"]="sdr".into();
+    assert!(!transcode::accepts_for(&p,&f,2160,&open));
+    p["effective_recipe"]["video_codec"]="h264".into();
+    p["transformations"]=json!([{"name":"hdr_to_sdr_tonemap","executor":"server"}]);
+    assert!(transcode::accepts_for(&p,&f,2160,&open));
+    assert!(!transcode::allowed(&f,&json!({"player.direct_play":"only"})));
+}
+
+#[test]
+fn transport_claim_is_file_specific_and_excludes_unverified_dolby_vision() {
+    let server = protocol::Server::read(&json!({"installation_id":"test"})).unwrap();
+    for (container,dv,accepted) in [("ts",0,true),("m2ts",0,true),("mpegts",7,false),("avi",0,false)] {
+        let f = json!({"file_id":"8","container":container,"codec_video":"hevc","video_tracks":[{"dv_profile":dv}]});
+        let body=protocol::start(&server,&Default::default(),"viewer","attempt",&f,None,0.0);
+        let caps=&body["client_capabilities"]["containers"];
+        assert_eq!(caps,&body["client_playback_context"]["deliveries"]["original_http"]["containers"]);
+        assert_eq!(caps.as_array().unwrap().iter().any(|v| v==container),accepted);
+    }
+}
+
+#[test]
+fn the_only_multichannel_main_mix_keeps_the_4k_dolby_vision_file() {
+    for codec in ["flac","alac","pcm_s24le"] {
+        let mut f=file(8,"2160p");
+        f["video_tracks"]=json!([{"codec":"hevc","dv_profile":5,"height":2160,"width":3840}]);
+        f["audio_tracks"]=json!([{"index":9,"codec":codec,"channels":6,"sample_rate":48000,"language":"en"},
+            {"index":2,"codec":"ac3","language":"en","is_audio_description":true}]);
+        f["effective_audio_track_index"]=9.into();
+        let mut t=Trial::new();
+        t.open(1,json!({"video":{"detected":true,"localDownmix":true,"hdr":true,"dolbyVision":true,"hevc":true}}));
+        t.server();
+        t.tell(json!({"do":"watch","n":1,"watch":{"versions":[f]}}));
+        let req=t.asked("/start");
+        assert_eq!(req["body"]["audio_track_index"],9);
+        let mut answer=plan("s1",8,"/movie");
+        answer["playback_plan"]["selected_tracks"]["audio"]["index"]=9.into();
+        t.answer(&req,200,answer);
+        t.dress(1);
+        t.extras(1,json!({}));
+        let order=t.order();
+        assert_eq!(order.delivery,spool_handoff::Delivery::File);
+        assert_eq!(order.video.dolby_vision.unwrap().profile,5);
+        assert_eq!(order.video.height,2160);
+        assert_eq!(order.audio[0].codec,codec);
+        assert!(order.keep_audio);
+    }
+}
+
+#[test]
+fn server_ladder_matrix() {
+    let open=json!({"video":{"detected":true,"hevc":true,"hdr":true,"hdr10":true,
+        "hlsAudio":{"surround":true,"ac3":true}}});
+    for (name,src,delivery,video,audio,channels,step,picture,sound,words) in [
+        ("other container","ac3","server_remux_hls","hevc","ac3",6,2,"hevc","ac3",""),
+        ("audio only","flac","server_remux_hls","hevc","aac",6,3,"hevc","aac","FLAC is playing as AAC 5.1."),
+        ("picture with TrueHD","truehd","server_transcode_hls","h264","aac",6,4,"h264","aac","TRUEHD is playing as AAC 5.1."),
+        ("both fail","truehd","server_transcode_hls","h264","aac",2,4,"h264","aac","TRUEHD is playing as AAC stereo."),
+        ("no route","truehd","server_remux_hls","av1","truehd",8,0,"","",""),
+    ] {
+        let mut f=file(8,"2160p");
+        f["container"]="avi".into();
+        f["audio_tracks"]=json!([{"codec":src,"channels":6,"index":0}]);
+        let mut p=plan("s",8,"/movie.m3u8")["playback_plan"].take();
+        p["delivery"]=delivery.into();
+        p["effective_recipe"]=json!({"video_codec":video,"audio_codec":audio,"audio_channels":channels,
+            "dynamic_range":"sdr","segment_container":"mpegts","height":1080});
+        let allowed=transcode::accepts_for(&p,&f,2160,&open);
+        let notice=transcode::notice(&p,&f,Some(0)).unwrap_or_default();
+        let actual=if !allowed { 0 } else if delivery=="server_transcode_hls" { 4 } else if notice.is_empty() { 2 } else { 3 };
+        assert_eq!(actual,step,"{name}");
+        let mut t=Trial::new();
+        let mut launch=open.clone();
+        launch["convert"]=true.into();
+        launch["choices"]=json!({"fileId":"8","pinsVersion":true,"audioIndex":0});
+        t.open(1,launch);
+        t.server();
+        t.tell(json!({"do":"watch","n":1,"watch":{"versions":[f]}}));
+        let req=t.asked("/start");
+        t.answer(&req,200,json!({"outcome":"playable","playback_plan":p}));
+        if !allowed {
+            assert_eq!(t.orders(),0);
+            assert_eq!(t.over()["how"],"cannot");
+            continue
+        }
+        t.dress(1);
+        t.extras(1,json!({}));
+        let order=t.order();
+        assert_eq!(order.delivery,spool_handoff::Delivery::Hls);
+        assert_eq!(order.video.codec,picture);
+        assert_eq!(order.audio[0].codec,sound);
+        assert_eq!(order.audio[0].channels,channels);
+        assert_eq!(order.picture_notice.as_deref().unwrap_or_default(),notice);
+        assert!(notice.ends_with(words),"{name}: {notice}");
+        assert_eq!(notice.contains("converted"),step==4);
+    }
+}
+
+#[test]
+fn avc_is_limited_by_its_own_display_row_even_on_a_4k_hevc_panel() {
+    let open=json!({"video":{"detected":true,"hevc":true,
+        "raster":{"h264":[1920,1088],"hevc":[3840,2160]},"maxFps":{"h264":30,"hevc":60}}});
+    let mut body=json!({"file_id":8});
+    transcode::request(&mut body,2160,&open);
+    let caps=&body["client_capabilities"];
+    assert_eq!(caps["video_evidence"],"platform_attested");
+    assert_eq!(caps["video_decode"][1]["max_width"],1920);
+    assert_eq!(caps["video_decode"][1]["max_frame_rate"],30);
+    let f=file(8,"2160p");
+    let mut p=plan("s",8,"/movie.m3u8")["playback_plan"].take();
+    p["delivery"]="server_transcode_hls".into();
+    for (width,fps,pass) in [(1920,"30000/1001",true),(1920,"60",false),(3840,"24",false)] {
+        p["effective_recipe"]=json!({"video_codec":"h264","audio_codec":"aac","audio_channels":2,
+            "dynamic_range":"sdr","segment_container":"mpegts","width":width,"height":1080,"frame_rate":fps});
+        assert_eq!(transcode::accepts_for(&p,&f,2160,&open),pass);
+    }
+}
+
+#[test]
+fn no_conversion_can_follow_a_consumed_local_recovery() {
+    let mut t=Trial::new();
+    t.open(1,json!({"recoveryUsed":true}));
+    t.server();
+    t.watch(1);
+    let req=t.asked("/start");
+    t.answer(&req,200,plan("s1",8,"/movie"));
+    t.dress(1);
+    t.extras(1,json!({}));
+    t.picture();
+    t.fails(Failure::Decoder);
+    assert_eq!(t.over()["how"],"cannot");
+    assert!(t.over()["offerConversion"].is_null());
+    assert!(t.over()["offerLocalAudio"].is_null());
+    assert!(t.over()["offerP81"].is_null());
+    assert!(t.quiet("/start"));
+}
+
+#[test]
+fn an_encoded_hevc_plan_is_retired_before_one_avc_request_for_the_same_version() {
+    let mut t=Trial::new();
+    t.open(1,json!({"convert":true,"choices":{"fileId":"8","pinsVersion":true,"audioIndex":0},
+        "video":{"detected":true,"hevc":true},"start":54.125,"cap":2160}));
+    t.server();
+    t.watch(1);
+    let req=t.asked("/start");
+    let mut answer=plan("unsupported",8,"/movie.m3u8");
+    let p=&mut answer["playback_plan"];
+    p["delivery"]="server_transcode_hls".into();
+    p["effective_recipe"]=json!({"video_codec":"hevc","audio_codec":"aac","dynamic_range":"sdr","height":2160});
+    t.answer(&req,200,answer.clone());
+    assert_eq!(t.orders(),0);
+    let stop=t.asked("/playback/unsupported");
+    assert_eq!(stop["method"],"DELETE");
+    t.answer(&stop,204,Value::Null);
+    t.wait(500);
+    let retry=t.asked("/start");
+    for key in ["file_id","audio_track_id","audio_track_index","start_position","quality_preference"] {
+        assert_eq!(retry["body"][key],req["body"][key],"{key}");
+    }
+    assert_eq!(retry["body"]["client_capabilities"]["codecs_video"],json!(["h264"]));
+    answer["playback_plan"]["session_id"]="also-unsupported".into();
+    t.answer(&retry,200,answer);
+    assert_eq!(t.orders(),0);
+    assert!(t.quiet("/start"));
+}

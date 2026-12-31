@@ -338,6 +338,11 @@ pub fn is_pcm_codec(codec: &str) -> bool {
     PCM_AUDIO_CODECS.split(',').any(|c| c == id)
 }
 
+/// A separate lossy fallback. Never broaden PCM Load or direct-play limits.
+pub fn downmix_pcm(codec: &str, channels: i64, rate: i64) -> bool {
+    is_pcm_codec(codec) && (3..=8).contains(&channels) && pcm_load_rate(rate).is_some()
+}
+
 /// The sample-rate (and, for PCM, channel) limits of one audio track, on top of the codec rules in
 /// [`Caps::audio_supports`] / [`Caps::forced_feeds_audio`]: the ONE rate-fit predicate for every
 /// route that decides without PMS's `/decision`, mirrored by the transcode profile's

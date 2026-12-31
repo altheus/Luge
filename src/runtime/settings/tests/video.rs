@@ -393,7 +393,7 @@ fn rc2_enabler_lists_only_formats_the_player_can_send() {
     use crate::runtime::lossless::output;
     use plx_os::tv::receiver::{Link,Output,Status};
     let mut state = Status { link: Link {
-        output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8,
+        output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8, ac3_51: false,
     }, ..Status::default() };
     assert!(!output(state,"auto").contains("DTS-HD"));
     assert!(!output(state,"auto").contains("TrueHD"));
@@ -463,7 +463,7 @@ fn rc2_enabler_refresh_does_not_repeat_a_stale_receiver_claim() {
     let _guard = OUTPUT_CHECK.lock().unwrap_or_else(|e| e.into_inner());
     use plx_os::tv::receiver::{self, Link, Output, Status};
     let (mut f, app, _) = ready();
-    let before = Status { link: Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8 },
+    let before = Status { link: Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8, ac3_51: false },
         device: true, checking: false, dts_core: false };
     let previous = receiver::request();
     receiver::publish(before,previous);
@@ -601,14 +601,20 @@ fn profile_7_follows_dolby_vision_and_keeps_its_own_choice() {
 fn every_passthrough_format_shows_where_its_sound_goes() {
     use plx_os::tv::receiver::{Link, Output, Status};
     use crate::runtime::lossless::formats;
-    let link = Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8 };
+    let link = Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8, ac3_51: true };
     let good = Status { link, device: true, checking: false, dts_core: false };
     let now = |status, mode| formats(status, mode, false).map(|row| row.1);
     assert_eq!(formats(good,"dts_truehd",true)[3].1, "DTS Enabler");
-    assert_eq!(now(good,"auto"), ["LG Pass Through","Passthrough · up to 8 ch","Passthrough · up to 8 ch","Decoded"]);
-    assert_eq!(now(good,"dts")[1..3], ["Decoded","Passthrough · up to 8 ch"]);
-    assert_eq!(now(good,"off")[1..], ["Decoded","Decoded","Decoded"]);
-    assert_eq!(now(Status { device: false, ..good },"dts_truehd")[1..3], ["Decoded","Decoded"]);
+    assert_eq!(now(good,"auto"), ["LG Pass Through","Passthrough · up to 8 ch","Passthrough · up to 8 ch","Dolby Digital 5.1","Dolby Digital 5.1"]);
+    assert_eq!(now(good,"dts")[1..3], ["Dolby Digital 5.1","Passthrough · up to 8 ch"]);
+    assert_eq!(now(good,"off")[1..], ["Stereo";4]);
+    assert_eq!(now(Status { device: false, ..good },"dts_truehd")[1..3], ["Dolby Digital 5.1","Dolby Digital 5.1"]);
+    for output in [Output::Optical,Output::Arc,Output::Speakers] {
+        let status = Status { link: Link { output, pass_through: output != Output::Speakers, ..Default::default() }, ..Default::default() };
+        let expected = if output == Output::Speakers { "Stereo" } else { "Dolby Digital 5.1" };
+        assert_eq!(now(status,"auto")[1..], [expected;4]);
+        assert_eq!(formats(status,"auto",true)[3].1,"DTS Enabler");
+    }
     let names = formats(good,"auto",false).map(|row| row.0).join(" ");
-    for name in ["Dolby Digital","DD+","DD+ Atmos","TrueHD","TrueHD Atmos","DTS-HD","DTS:X"] { assert!(names.contains(name),"{name}"); }
+    for name in ["Dolby Digital","DD+","DD+ Atmos","TrueHD","TrueHD Atmos","DTS-HD","DTS:X","FLAC","ALAC","PCM"] { assert!(names.contains(name),"{name}"); }
 }

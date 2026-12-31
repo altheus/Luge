@@ -503,7 +503,7 @@ fn sounds(file: &Value, rows: &Value) -> Vec<Audio> {
     }).collect()
 }
 
-fn rate(said: &Value) -> f64 {
+pub(super) fn rate(said: &Value) -> f64 {
     let (over, under) = text(said).split_once('/').unwrap_or((text(said), "1"));
     num(said).or_else(|| Some(over.parse::<f64>().ok()? / under.parse::<f64>().ok()?)).filter(|r| r.is_finite() && *r > 0.0).unwrap_or(0.0)
 }
@@ -516,7 +516,7 @@ pub(super) fn video(plan: &Value, file: &Value) -> Video {
     Video {
         codec: low(either(&track["codec"], either(&source["video_codec"], &file["codec_video"]))), width: whole(either(&track["width"], &source["width"])),
         height: if high > 0 { high } else { pick::lines(&file["resolution"]) }, fps: match rate(&source["frame_rate"]) { 0.0 => rate(&track["frame_rate"]), r => r },
-        hdr: profile > 0 || if range.is_empty() { yes(&file["hdr"]) } else { range != "sdr" },
+        hdr: profile > 0 || if range.is_empty() { hdr(file) } else { range != "sdr" },
         dolby_vision: (profile > 0).then(|| DolbyVision {
             profile, level: whole(either(&track["dv_level"], &source["dolby_vision_level"])) as u8, bl_compat_id: whole(either(&track["dv_bl_compat_id"], &source["dv_bl_compat_id"])) as u8,
             enhancement_layer: track["dv_el_present"].as_bool().or_else(|| source["dv_el_present"].as_bool()).unwrap_or(layer.is_some()), layer,
@@ -594,7 +594,10 @@ fn dolby_vision(opening: &Value) -> bool {
     opening["temporary"] == true || video["dolbyVision"] != false
 }
 fn profile(file: &Value) -> u32 { whole(&file["video_tracks"][0]["dv_profile"]) }
-fn hdr(file: &Value) -> bool { yes(&file["hdr"]) || profile(file) > 0 }
+fn hdr(file: &Value) -> bool {
+    yes(&file["hdr"]) || profile(file) > 0
+        || matches!(text(&file["dynamic_range"]), "hlg" | "hdr10" | "hdr10_plus" | "hdr10+")
+}
 /// Settings that need another picture than the file's: HDR off, and Dolby Vision off for Profile 5, which has wrong colours without it.
 pub fn needs_another(opening: &Value, file: &Value) -> bool {
     unsupported(opening, hdr(file), profile(file), whole(&file["video_tracks"][0]["dv_bl_compat_id"]),
@@ -623,7 +626,8 @@ fn unsupported(opening: &Value, high_range: bool, profile: u32, base: u32, range
         let hdr10 = video["hdr"] == true && video["hdr10"] == true;
         if profile == 0 {
             return match range {
-                "hlg" | "dolby_vision" => true,
+                "hlg" => video["hdr"] != true || video["hlg"] != true,
+                "dolby_vision" => true,
                 "" | "sdr" => high_range && !hdr10,
                 "hdr" | "hdr10" | "hdr10_plus" | "hdr10+" => !hdr10,
                 _ => true,
@@ -631,6 +635,7 @@ fn unsupported(opening: &Value, high_range: bool, profile: u32, base: u32, range
         }
         if !matches!(profile, 5 | 7 | 8) { return true }
         if dolby_vision(opening) { return false }
+        if (profile,base) == (8,4) { return video["hdr"] != true || video["hlg"] != true }
         // Don't infer a compatible base from resolution, HDR or DV alone.
         return !matches!((profile, base), (8, 2))
             && !(hdr10 && matches!((profile, base), (7, 1 | 6) | (8, 1)))
@@ -703,7 +708,7 @@ pub fn order(p: Parts) -> Order {
     let available = captions(plan, file);
     let (video, audio, subtitles) = (video(plan, file), sounds(file, &p.dress["sounds"]), subtitles(p.way, &available, &p.dress["subtitles"]));
     let dolby_vision = dolby_vision(p.opening);
-    let range = if super::transcode::hls(plan) { "sdr" } else { brightness(&video, dolby_vision) };
+    let range = if super::transcode::hls(plan) { if matches!(text(&plan["effective_recipe"]["dynamic_range"]), "hdr10" | "hlg") { "hdr" } else { "sdr" } } else { brightness(&video, dolby_vision) };
     let known = |id: String| subtitles.iter().any(|s| s.id == id).then_some(id);
     let moment = (p.kept["player.subtitles_after_skip_back"] != false).then(|| {
         let spoken = p.sound.and_then(|n| sound(file, n)).map_or(&Value::Null, |t| &t["language"]);
@@ -742,22 +747,22 @@ pub fn order(p: Parts) -> Order {
         order.delivery = Delivery::Hls;
         order.container = "mpegts".into();
         order.video = Video {
-            codec: "h264".into(), width: whole(&recipe["width"]), height: whole(&recipe["height"]),
-            fps: rate(&recipe["frame_rate"]), hdr: false, dolby_vision: None,
+            codec: low(&recipe["video_codec"]), width: whole(&recipe["width"]), height: whole(&recipe["height"]),
+            fps: rate(&recipe["frame_rate"]), hdr: range == "hdr", dolby_vision: None,
         };
         order.bitrate_kbps = whole(&recipe["bitrate_kbps"]);
         order.words = Words {
             route: if plan["delivery"] == "server_remux_hls" { "Silo remux" } else { "Silo transcode" }.into(),
-            picture: size(order.video.width, order.video.height), file: "HLS · H.264 · AAC".into(),
+            picture: size(order.video.width, order.video.height), file: format!("HLS · {} · {}",order.video.codec.to_uppercase(),low(&recipe["audio_codec"]).to_uppercase()),
             signal: order.words.signal,
         };
         let index = p.active.sound().or(p.sound).unwrap_or(0);
         let id = sound_id(index);
         order.audio = vec![Audio {
-            id: id.clone(), ordinal: 0, codec: "aac".into(), profile: String::new(),
-            channels: if recipe["audio_channels"] == 1 { 1 } else { 2 }, sample_rate: 0, bitrate_kbps: 0,
+            id: id.clone(), ordinal: 0, codec: low(&recipe["audio_codec"]), profile: String::new(),
+            channels: match whole(&recipe["audio_channels"]) { 1 => 1, 6 => 6, _ => 2 }, sample_rate: 0, bitrate_kbps: 0,
             atmos: false, language: text(&sound(file,index).unwrap_or(&Value::Null)["language"]).into(),
-            title: String::new(), default: true, words: "AAC".into(), row: "AAC".into(),
+            title: String::new(), default: true, words: low(&recipe["audio_codec"]).to_uppercase(), row: low(&recipe["audio_codec"]).to_uppercase(),
         }];
         order.selected_audio = Some(id);
         order.subtitles.retain(|s| matches!(s.source, SubtitleSource::Link { .. }));

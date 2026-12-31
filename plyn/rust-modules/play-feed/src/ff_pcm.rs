@@ -85,7 +85,9 @@ impl PcmDecoder {
         };
         // A lossless stream must be the declared shape (a wrong rate is wrong pitch); a lossy one
         // is converted to its one output shape whatever the source is.
-        if entry.lossy {
+        let downmix = !entry.lossy && out == STEREO_48K && super::ff::pcm_lossy()
+            && plx_os::devcaps::downmix_pcm(&name, (*par).ch_layout.nb_channels.into(), (*par).sample_rate.into());
+        if entry.lossy || downmix {
             if out != STEREO_48K {
                 return Err(format!("{name} is converted to stereo 48 kHz but the Load declared {out:?}"));
             }
@@ -140,13 +142,13 @@ impl PcmDecoder {
             plx_media_codecs::ffi::avcodec_free_context(&mut ctx);
             return Err("av_frame_alloc failed".into());
         }
-        let conv = if entry.lossy {
+        let conv = if entry.lossy || downmix {
             Some(PcmConverter::lossy())
         } else {
             out.resamples().then(|| PcmConverter::resampled(out))
         };
         Ok(PcmDecoder {
-            ctx, frame, out, buf: Vec::new(), conv, lossy: entry.lossy, allow_narrowing, core_only, errors: ErrorBudget::default(),
+            ctx, frame, out, buf: Vec::new(), conv, lossy: entry.lossy || downmix, allow_narrowing, core_only, errors: ErrorBudget::default(),
             sync: SyncWait::new(entry.id == "truehd"), truehd: entry.id == "truehd",
             packet_pts: None, stamp: None,
         })
@@ -234,7 +236,7 @@ impl PcmDecoder {
 }
 
 /// How many bad packets in a row a lossy stream is allowed before it is declared dead.
-const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 50;
+pub(crate) const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 50;
 
 /// PURE: the packets of a TrueHD stream before its first major sync, where the decoder knows no format
 /// and refuses each of them. One comes every 128 packets, so a start in the middle, after a seek,

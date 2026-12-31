@@ -287,6 +287,7 @@ impl SoundKeeper {
     pub fn prepare(&mut self, order: &spool_handoff::Order) {
         if !order.local_audio && order.audio.iter().any(|a| {
             matches!(plx_os::devcaps::audio_codec_id(&a.codec).as_ref(), "dts" | "truehd")
+                || a.channels > 2 && (plx_os::devcaps::is_pcm_codec(&a.codec) || a.codec == "aac")
         }) {
             // Even an unfinished menu query predates this order. A new
             // token supersedes its watch and its reply has no receiver.
@@ -421,7 +422,7 @@ impl SoundKeeper {
     /// What an order is planned with: `caps`, and the receiver.
     pub fn caps(&self, caps: &plx_os::devcaps::Caps) -> plx_os::devcaps::Caps {
         let mut next = caps.clone().with_receiver_admission(self.sound.admission);
-        next.receiver_link = self.sound.offer.supports_hbr().then_some(self.sound.link);
+        next.receiver_link = (self.sound.offer.supports_hbr() || self.sound.link.dolby_surround()).then_some(self.sound.link);
         next
     }
 
@@ -456,7 +457,9 @@ impl SoundKeeper {
         }
         let Some(track) = super::super::silo::ordered_sound(order) else { return AudioStart::Ready };
         let force = self.forces(&track.codec, track.has_dts_extension()).is_some();
-        if !force && !matches!(plx_os::devcaps::audio_codec_id(&track.codec).as_ref(), "dts" | "truehd") {
+        if !force && !matches!(plx_os::devcaps::audio_codec_id(&track.codec).as_ref(), "dts" | "truehd")
+            && !(track.codec == "aac" && track.channels == 6)
+            && !plx_os::devcaps::downmix_pcm(&track.codec,track.channels,track.sampling_rate) {
             return AudioStart::Ready;
         }
         if (self.asked.is_some() || self.sound.pending_hbr.is_some()) && elapsed_ms < 500 {
@@ -535,6 +538,14 @@ fn sound_lost(ps: &PlaybackSession, order: &spool_handoff::Order, keeper: &Sound
     if keeper.setting == Some(Passthrough::Off) && matches!(id.as_ref(), "truehd" | "dts") { return None }
     let core = || (id == "dts" && whole(now)).then(|| format!("{} is playing as standard DTS.", sound_name(now)));
     if ps.receiver.plan().is_passthrough() { return core() }
+    if stream_surround(ps).is_some() {
+        let target = "Dolby Digital";
+        let rate = if matches!(now.sample_rate,44100|96000) {
+            format!(", from {} kHz to 48 kHz",f64::from(now.sample_rate)/1000.0)
+        } else { String::new() };
+        let loss = if now.atmos { " without Atmos" } else if now.profile.to_ascii_lowercase().contains("dts:x") { " without DTS:X" } else { "" };
+        return Some(format!("{} {} is playing as {target} 5.1{loss}{rate}.",sound_name(now),layout(now.channels)))
+    }
     match stream_pcm(ps) {
         Some(Ok(pcm)) if now.channels > pcm.channels =>
             Some(format!("{} is playing in {}, not {}.", sound_name(now), layout(pcm.channels), layout(now.channels))),
@@ -581,7 +592,7 @@ pub fn play_order(
     ps.metric_request = Some(request);
     let trace_generation = crate::player::report::requested(ps, ServerId::UNSET, origin);
     let mut attempt = (*caps).clone();
-    attempt.receiver_link = sound.sound.offer.supports_hbr().then_some(sound.sound.link);
+    attempt.receiver_link = (sound.sound.offer.supports_hbr() || sound.sound.link.dolby_surround()).then_some(sound.sound.link);
     ps.begin_attempt(std::sync::Arc::new(attempt));
     if matches!(sound.setting, Some(Passthrough::Dts | Passthrough::DtsTrueHd)) {
         // The preference also applies to a later track pick when no

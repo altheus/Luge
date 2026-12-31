@@ -21,6 +21,8 @@ pub struct Link {
     pub pass_through: bool,
     pub dts_hd: u8,
     pub true_hd: u8,
+    /// Exact six-channel Dolby declaration from this eARC negotiation.
+    pub ac3_51: bool,
 }
 
 impl Link {
@@ -70,6 +72,9 @@ impl Link {
         if let Some(rows) = arc["advancedEarcCapability"].as_array() {
             for row in rows {
                 let Some(n @ 6..=8) = row["maxChannelNumber"].as_u64() else { continue };
+                if matches!(row["audioCodingType"].as_str(),Some("AC3" | "AC-3" | "DD" | "Dolby Digital")) {
+                    link.ac3_51 = link.pass_through;
+                }
                 let channels = match row["audioCodingType"].as_str() {
                     // A receiver can advertise DTS-HD even when the TV cannot
                     // safely carry DTS. Apply this before Auto or Force sees it.
@@ -81,6 +86,16 @@ impl Link {
             }
         }
         link
+    }
+
+    pub fn dolby_surround(self) -> bool {
+        // Legacy digital links expose the chosen pass-through mode but no
+        // eARC descriptor. Never claim these as negotiated HBR capabilities.
+        self.pass_through && match self.output {
+            Output::Earc => self.ac3_51,
+            Output::Arc | Output::Optical => true,
+            _ => false,
+        }
     }
 
     pub fn ready(self) -> bool {
@@ -174,7 +189,7 @@ mod tests {
     use serde_json::json;
     #[test]
     fn a_fresh_load_requires_unchanged_channel_limits_and_digital_mode() {
-        let receiver = Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8 };
+        let receiver = Link { output: Output::Earc, pass_through: true, dts_hd: 8, true_hd: 8, ac3_51: false };
         let live = Status { link: receiver, device: true, checking: false, dts_core: false };
         assert!(matches_load(live,receiver,live));
         for link in [Link { dts_hd: 6, ..receiver }, Link { pass_through: false, ..receiver },
@@ -188,7 +203,7 @@ mod tests {
 
     #[test]
     fn play_samples_a_receiver_that_finishes_handshaking_without_a_name_change() {
-        let ready = Link { output: Output::Earc, pass_through: true, true_hd: 8, dts_hd: 8 };
+        let ready = Link { output: Output::Earc, pass_through: true, true_hd: 8, dts_hd: 8, ac3_51: false };
         let count = std::cell::Cell::new(0);
         for first in [Link { output: Output::Arc, ..Link::default() },
             Link { output: Output::Earc, pass_through: true, ..Link::default() }] {

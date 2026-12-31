@@ -74,6 +74,7 @@ struct Launch {
     room: Option<u64>,
     convert: bool,
     conversion_mix: Option<Value>,
+    retry_caption: Option<u64>,
     local_audio: Option<(String, Value, Option<u64>)>,
     local_p81: Option<(String, Value)>,
     watch: Option<Value>,
@@ -226,6 +227,7 @@ impl Play {
             message["localP81"] = file.into();
             message["p81Mix"] = mix;
         }
+        if let Some(from) = launch.retry_caption { message["captionFrom"] = from.into(); }
         if launch.convert {
             message["convert"] = true.into();
             if let Some(mix) = launch.conversion_mix { message["conversionMix"] = mix; }

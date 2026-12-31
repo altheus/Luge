@@ -164,10 +164,12 @@ impl Play {
         }
         let at = self.seconds(now);
         let recovery_used = self.started;
-        self.finish(desk, now, Player::Stops);
-        desk.page(json!({"is":"over","n":self.who.n,"how":"back","at":at,
+        let mut offer = json!({"is":"over","n":self.who.n,"how":"back","at":at,
             "recoveryUsed":recovery_used, "offerP81":id(&self.file["file_id"]), "sound":sound,"p81Mix":mix,
-            "localAudio":self.open.get("localAudio").is_some()}));
+            "localAudio":self.open.get("localAudio").is_some()});
+        self.retry_captions(desk, &mut offer);
+        self.finish(desk, now, Player::Stops);
+        desk.page(offer);
     }
 
     pub(super) fn p7_failed(&mut self, desk: &mut Desk, now: u64) {
