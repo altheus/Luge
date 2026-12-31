@@ -342,6 +342,8 @@ fn demux_failure(exit: Option<u8>, surround: bool) -> Option<(Failure, &'static 
         Some((Failure::Surround, "Dolby Digital encoding unavailable."))
     } else if exit == Some(DemuxExitClass::SeekUnavailable.latch()) {
         Some((Failure::Position, "Couldn’t find that position in this file."))
+    } else if exit == Some(DemuxExitClass::NoFraming.latch()) {
+        Some((Failure::Media, "This video stream can’t be read."))
     } else { None }
 }
 
