@@ -68,8 +68,16 @@ const BUTTON: u8 = 0;
 const SEASON: u8 = 1;
 const EPISODE: u8 = 2;
 const ROW: u8 = 3;
-/// An episode with the focus stands in the middle of the screen.
-const TILE: (f32, f32) = (784.0, 392.0);
+/// Episode width and distance between neighbouring left edges.
+const TILE: (f32, f32) = (352.0, 392.0);
+
+fn episode_offset(count: usize, index: usize) -> f32 {
+    let (width, step) = TILE;
+    let viewport = 1920.0 - 2.0 * LEFT;
+    let end = (count.saturating_sub(1) as f32 * step + width - viewport).max(0.0);
+    (index as f32 * step - (viewport - width) / 2.0).clamp(0.0, end).round()
+}
+
 /// Where each part begins on the unscrolled page.
 struct Places { tagline: f32, overview: Vec<String>, over: f32, stars: f32, credit: f32, choices: f32, buttons: f32, cast: f32, trailers: f32, franchise: f32, similar: f32, details: f32 }
 
@@ -115,7 +123,7 @@ impl Page {
             (n, season.at.min(season.episodes.len().saturating_sub(1)))
         });
         if self.zone == Zone::Episodes && s.seasons[self.season].episodes.is_empty() { self.zone = Zone::Seasons }
-        if !self.pointed || same.is_none() { self.tiles.go(self.episode as f32 * TILE.1, 0, now) }
+        if !self.pointed || same.is_none() { self.tiles.go(episode_offset(s.seasons[self.season].episodes.len(), self.episode), 0, now) }
     }
     fn on(&self) -> Option<&Episode> { self.data.series.as_ref()?.seasons.get(self.season)?.episodes.get(self.episode) }
     /// The facts, the words and the rest of a run: the episode's or the title's own.
@@ -287,7 +295,9 @@ impl Page {
             let most = (self.count(r) as f32 * step - (step - w) - 1720.0).max(0.0);
             self.slides[r].go((self.at[r] as f32 * step + w / 2.0 - 860.0).clamp(0.0, most).round(), 110, now);
         }
-        self.tiles.go(self.episode as f32 * TILE.1, 110, now);
+        if let Some(row) = self.data.series.as_ref().and_then(|s| s.seasons.get(self.season)) {
+            self.tiles.go(episode_offset(row.episodes.len(), self.episode), 110, now);
+        }
         let tabs = self.tab_places();
         if let Some((x, w)) = tabs.get(self.season) {
             let all = tabs.last().map_or(0.0, |t| t.0 + t.1);
@@ -319,7 +329,7 @@ impl Page {
                 let Some(season) = seasons.get(n.max(-1) as usize).filter(|_| n >= 0) else { return Did::Nothing };
                 self.lifts = Lifts::default();
                 (self.season, self.episode, self.chosen) = (n as usize, season.at.min(season.episodes.len().saturating_sub(1)), true);
-                self.tiles = Move::at(self.episode as f32 * TILE.1);
+                self.tiles = Move::at(episode_offset(season.episodes.len(), self.episode));
                 self.follow(now);
                 return self.told();
             }
@@ -380,7 +390,7 @@ impl Page {
                 if n != self.season {
                     self.lifts = Lifts::default();
                     self.episode = season.at.min(season.episodes.len().saturating_sub(1));
-                    self.tiles = Move::at(self.episode as f32 * TILE.1);
+                    self.tiles = Move::at(episode_offset(season.episodes.len(), self.episode));
                 }
                 (self.zone, self.season, self.chosen, self.pointed) = (Zone::Seasons, n, true, true);
                 return self.told();
@@ -477,7 +487,7 @@ impl Page {
             put(&season.label, x + 24.0, y + 12.0, face(24, if here { 600 } else { 500 }), if on { rgb(8, 9, 10) } else if here { white(1.0) } else { GREY });
         }
         let Some(season) = series.seasons.get(self.season) else { return };
-        let from = TILE.0 - self.tiles.sample(ui.now, self.zone == Zone::Episodes).round();
+        let from = LEFT - self.tiles.sample(ui.now, self.zone == Zone::Episodes).round();
         for (n, e) in season.episodes.iter().enumerate() {
             let (x, y) = (from + n as f32 * TILE.1, 696.0 - up);
             if !(-352.0 - TILE.1..1920.0 + TILE.1).contains(&x) { continue }
@@ -693,6 +703,28 @@ mod focus_tests {
             "rating":0, "credit":"", "choices":[], "resume":false, "listed":false, "options":false,
             "cast":[], "trailers":[], "facts":[], "series":{"started":false, "season":season, "seasons":seasons}
         })).unwrap()
+    }
+
+    #[test]
+    fn episode_rail_clamps_at_both_margins() {
+        let now = Instant::now();
+        let long = ["a","b","c","d","e","f","g","h","i","j"];
+        let data = || series(&[("One", &long, 0), ("Two", &["k","l","m"], 2), ("Three", &["n"], 0)], 0);
+        let mut page = Page::new(data(), now);
+        page.key(Key::Down, now);
+        page.key(Key::Down, now);
+        for (index, offset) in [0., 0., 100., 492., 884., 1276., 1668., 2060., 2160., 2160.].into_iter().enumerate() {
+            if index != 0 { page.key(Key::Right, now); }
+            assert_eq!((page.episode, page.tiles.to), (index, offset));
+        }
+        page.take(data(), now);
+        assert_eq!((page.episode, page.tiles.to), (9, 2160.));
+        page.at_spot((EPISODE, 6), true);
+        assert_eq!((page.episode, page.tiles.to), (6, 2160.));
+        for (season, episode) in [(1, 2), (2, 0)] {
+            page.at_spot((SEASON, season), true);
+            assert_eq!((page.episode, page.tiles.to), (episode, 0.));
+        }
     }
 
     #[test]
