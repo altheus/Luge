@@ -229,8 +229,13 @@ mod tests {
         assert!(both.supports("dts", 8) && both.supports("truehd", 8));
         assert!(!quiet.insist(1, true).ready());
         assert!(!quiet.insist(2, true).supports("dts", 6));
-        let known = Link { true_hd: 6, pass_through: true, ..quiet };
-        assert!(!known.insist(2, false).supports("truehd", 8), "keep a reported limit");
+        let known = Link { dts_hd: 6, true_hd: 6, pass_through: true, ..quiet };
+        assert!(!known.insist(0, false).supports("truehd", 8), "Automatic keeps a reported limit");
+        assert!(!known.insist(1, false).supports("truehd", 8), "DTS only does not override TrueHD");
+        assert!(known.insist(1, false).supports("dts", 8));
+        assert!(known.insist(2, false).supports("truehd", 8));
+        assert!(!known.insist(2, false).supports("truehd", 9));
+        assert!(!known.insist(2, false).dolby_surround(), "a wider attempt never invents AC-3 support");
         for output in [Output::Arc, Output::Optical, Output::Speakers, Output::Unknown] {
             let other = Link { output, ..Link::default() };
             assert_eq!(other.insist(2, false), other);

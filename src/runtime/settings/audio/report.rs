@@ -591,6 +591,34 @@ mod tests {
     }
 
     #[test]
+    fn always_explains_a_wider_attempt_without_changing_the_receiver_report() {
+        let mut r = receiver::declarations::collect(&Default::default(), |uri, _| {
+            if uri.ends_with("/getSystemSettings") {
+                return json!({"returnValue":true,"settings":{"soundOutput":"external_arc","soundOutputDigital":"passThrough"}})
+            }
+            if uri.ends_with("/getARCState") {
+                return json!({"returnValue":true,"arcActivation":"eARC","advancedEarcCapability":[
+                    {"audioCodingType":"TrueHD","maxChannelNumber":6},{"audioCodingType":"DTS-HD","maxChannelNumber":6}]})
+            }
+            Value::Null
+        });
+        let auto = details(Status {link:r.link,..known()}, "auto", Some(r));
+        assert!(auto.contains("TrueHD · Pass through up to 6 channels") && !auto.contains("try 7.1"));
+        r.link.true_hd = 8;
+        r.link.dts_hd = 8;
+        let live = Status {link:r.link,..known()};
+        let always = details(live, "dts_truehd", Some(r));
+        for label in ["TrueHD", "DTS-HD MA", "DTS-HD HR"] {
+            assert!(always.contains(&format!("{label} · Always · try 7.1 (receiver reports 5.1)")), "{always}");
+        }
+        assert!(always.contains("TrueHD 6 ch") && !always.contains("TrueHD 8 ch"));
+        let dts = details(live, "dts", Some(r));
+        assert!(!dts.contains("TrueHD · Always") && dts.contains("DTS-HD MA · Always"));
+        let absent = details(Status {device:false,..live}, "dts_truehd", Some(r));
+        assert!(!absent.contains("try 7.1"));
+    }
+
+    #[test]
     fn mat_says_nothing_about_truehd_width_or_its_carrier() {
         for (explicit,text,admitted) in [(json!(6),"MAT 8 ch, TrueHD 6 ch",true),
             (json!("8"),"MAT 8 ch, TrueHD\n",false),(json!(null),"MAT 8 ch\n",false)] {
