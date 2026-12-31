@@ -126,6 +126,27 @@ pub fn set_pages(pages: Box<dyn Pages>) {
     *PAGES.lock().unwrap_or_else(|e| e.into_inner()) = Some(pages);
 }
 
+/// Keep page motion separate from the player's Back and drag state.
+#[derive(Default)]
+struct PagePointer {
+    visible: Option<(f32, f32)>,
+    anchor: Option<(f32, f32)>,
+    last_back: Option<u32>,
+    dismissing: bool,
+}
+
+impl PagePointer {
+    fn hide(&mut self) {
+        if let Some(position) = self.visible.take() { self.anchor = Some(position); }
+    }
+}
+
+pub(super) fn page_pointer_hidden(app: &mut App) {
+    if let Some(spool) = app.spool.as_mut().filter(|s| s.pages_in_front()) {
+        spool.pointer.hide();
+    }
+}
+
 /// The key is for the pages. `state`: low byte 1 is down, 0x100 a repeat. A release goes on to the
 /// loop's own bookkeeping as well.
 pub(super) fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool {
@@ -159,7 +180,36 @@ pub(super) fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool 
     if let Some(launch) = spool.launch.as_mut().filter(|_| state & 0xff == 1 && key != Key::PointerHidden) {
         launch.skip();
     }
+    if key == Key::Back {
+        // LG starts repeating after about 500 ms, then every 50 ms (appkit/held_key).
+        // Allow the same 700 ms restart gap as the player, renewed by each repeat.
+        let now = super::clock::now();
+        let pointer = &mut spool.pointer;
+        let expired = pointer.last_back.is_some_and(|last|
+            now.wrapping_sub(last) > plx_appkit::player_hud::SCRUB_REPEAT_RESTART_MS);
+        pointer.last_back = (state & 0xff == 1).then_some(now);
+        if expired && spool.held == Some(sym) { spool.held = None; }
+        if pointer.dismissing {
+            if state & 0x1ff == 0x101 && !expired { return true }
+            pointer.dismissing = false;
+            if state & 0xff != 1 { return true }
+        }
+    }
     let Some(edge) = page_edge(&mut spool.held, sym, state) else { return false };
+    let arrow = matches!(key, Key::Up | Key::Down | Key::Left { alt: false } | Key::Right { alt: false });
+    let dismiss = key == Key::Back && edge == Edge::Down && spool.pointer.visible.is_some();
+    if (arrow && edge != Edge::Up) || dismiss {
+        if spool.pointer.visible.is_some() || !app.ptr.cur_hidden {
+            app.platform.shell.hide_pointer();
+        }
+        app.ptr.enter_dpad();
+        spool.pointer.hide();
+        if dismiss && !spool.pages.as_ref().is_some_and(|p| p.keyboard()) {
+            spool.held = None;
+            spool.pointer.dismissing = true;
+            return true;
+        }
+    }
     if sym == plx_ui::consts::SDLK_BACKSPACE {
         if let Some(pages) = spool.pages.as_mut().filter(|_| edge != Edge::Up) { pages.text(None) }
         return edge != Edge::Up;
@@ -199,11 +249,18 @@ pub(super) fn page_point(app: &mut App, x: f32, y: f32, edge: PointerEdge) -> bo
         }
         return true;
     }
-    let Some(pages) = app.spool.as_mut().filter(|spool| spool.pages_in_front()).and_then(|spool| spool.pages.as_mut()) else { return false };
+    let Some(spool) = app.spool.as_mut().filter(|s| s.pages_in_front()) else { return false };
+    let Some(pages) = spool.pages.as_mut() else { return false };
+    if edge == PointerEdge::Move && spool.pointer.anchor.is_some_and(|(ax, ay)| {
+        (x - ax).abs() + (y - ay).abs() <= 4.0
+    }) { return true }
+    if edge != PointerEdge::Up {
+        spool.pointer.visible = Some((x, y));
+        spool.pointer.anchor = None;
+        app.ptr.note_cursor_motion(app.platform.shell);
+    }
     app.last_input = super::clock::now();
     app.ptr.last_motion = app.last_input;
-    // A film may have hidden it.
-    app.ptr.note_cursor_motion(app.platform.shell);
     pages.point(x, y, edge);
     true
 }
@@ -635,6 +692,7 @@ pub(crate) struct Spool {
     measurement: submission::Measurement,
     /// The key that went down in the pages and is still down.
     held: Option<u32>,
+    pointer: PagePointer,
     recovery: recovery::Overlay,
     /// Came, and the film before it is still on its way out.
     coming: Option<Box<Order>>,
@@ -708,6 +766,7 @@ impl Start {
             pages: None,
             measurement: submission::Measurement::default(),
             held: None,
+            pointer: PagePointer::default(),
             recovery: recovery::Overlay::default(),
             coming: None,
             retiring: plx_media::spool::Retirement::default(),
@@ -868,6 +927,8 @@ impl Spool {
         self.sentence = None;
         self.report = Report::default();
         self.phase = Phase::Pages;
+        self.pointer = PagePointer::default();
+        self.held = None;
         self.recovery = recovery::Overlay::default();
         self.sound.refresh();
         plx_media::spool::set_loading(None);
@@ -914,6 +975,7 @@ impl Spool {
         let front = self.pages_in_front();
         if let Some(pages) = self.pages.as_mut() { pages.foreground(app.window_activity.allow_present(true)); }
         if !front {
+            self.pointer = PagePointer::default();
             self.held = None;
         }
         if self.pages.as_mut().is_some_and(|pages| pages.tick(front)) && front && self.launch.is_none() {
@@ -1587,6 +1649,89 @@ mod file_peer {
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "sim", feature = "play-feed"))]
+    #[test]
+    fn pages_hide_pointer_on_first_back_and_dpad_arrows_and_ignore_drift() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use plx_ui::consts::{Key, SDLK_DOWN, SDLK_ESCAPE, SDLK_LEFT, SDLK_RIGHT, SDLK_UP};
+        let _serial = plx_base::testlock::serial();
+
+        struct StubPages {
+            keys: Arc<Mutex<Vec<(Key, Edge)>>>,
+            kbd: Arc<AtomicBool>,
+        }
+        struct EmptyPeer;
+        impl Peer for EmptyPeer {
+            fn next_command(&mut self) -> Option<Command> { None }
+            fn emit(&mut self, _: Event) {}
+        }
+        impl Pages for StubPages {
+            fn peer(&mut self) -> Box<dyn Peer> { Box::new(EmptyPeer) }
+            fn key(&mut self, key: Key, edge: Edge) { self.keys.lock().unwrap().push((key, edge)); }
+            fn point(&mut self, _: f32, _: f32, _: PointerEdge) {}
+            fn wheel(&mut self, _: bool) {}
+            fn keyboard(&self) -> bool { self.kbd.load(Ordering::Relaxed) }
+            fn tick(&mut self, _: bool) -> bool { false }
+            fn draw(&mut self) {}
+            fn still(&self) -> Option<plx_media::spool::Still> { None }
+            fn settled(&self) -> bool { true }
+        }
+
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let kbd = Arc::new(AtomicBool::new(false));
+        let (platform, shell) = crate::app::platform::SwapShell::platform();
+        let mut app = crate::app::run::lifecycle_rig_support::app_on(platform);
+        let mut spool = Start::Pages(Box::new(StubPages { keys: keys.clone(), kbd: kbd.clone() })).begin();
+        spool.launch = None;
+        app.spool = Some(spool);
+
+        let back = |app: &mut App| {
+            assert!(page_key(app, SDLK_ESCAPE, 0, 1));
+            page_key(app, SDLK_ESCAPE, 0, 0);
+        };
+        back(&mut app);
+        assert_eq!(keys.lock().unwrap().len(), 2);
+        keys.lock().unwrap().clear();
+        assert!(page_point(&mut app, 500., 400., PointerEdge::Move));
+        for state in [1, 0x101, 0x101, 0] {
+            assert!(page_key(&mut app, SDLK_ESCAPE, 0, state));
+        }
+        assert_eq!(shell.hides.load(Ordering::Relaxed), 1);
+        assert!(keys.lock().unwrap().is_empty());
+        assert!(page_point(&mut app, 502., 402., PointerEdge::Move));
+        assert!(app.ptr.cur_hidden);
+        back(&mut app);
+        assert_eq!(*keys.lock().unwrap(), [(Key::Back, Edge::Down), (Key::Back, Edge::Up)]);
+        keys.lock().unwrap().clear();
+        for sym in [SDLK_RIGHT, SDLK_DOWN, SDLK_UP, SDLK_LEFT] {
+            assert!(page_point(&mut app, 520., 400., PointerEdge::Move));
+            assert!(!app.ptr.cur_hidden);
+            for state in [1, 0x101, 0] { page_key(&mut app, sym, 0, state); }
+            assert!(app.ptr.cur_hidden);
+            assert_eq!(keys.lock().unwrap()[1].1, Edge::Repeat);
+            keys.lock().unwrap().clear();
+            assert!(page_point(&mut app, 600., 400., PointerEdge::Move));
+        }
+        kbd.store(true, Ordering::Relaxed);
+        back(&mut app);
+        assert!(app.ptr.cur_hidden);
+        assert_eq!(keys.lock().unwrap().len(), 2);
+        kbd.store(false, Ordering::Relaxed);
+        assert!(page_point(&mut app, 700., 400., PointerEdge::Move));
+        page_pointer_hidden(&mut app);
+        back(&mut app);
+        assert_eq!(keys.lock().unwrap().len(), 4);
+        keys.lock().unwrap().clear();
+        assert!(page_point(&mut app, 750., 400., PointerEdge::Move));
+        app.spool.as_mut().unwrap().phase = Phase::Playing;
+        assert!(!page_key(&mut app, SDLK_ESCAPE, 0, 1));
+        assert!(!page_point(&mut app, 800., 400., PointerEdge::Move));
+        app.spool.as_mut().unwrap().show_pages();
+        back(&mut app);
+        assert_eq!(keys.lock().unwrap().len(), 2);
+    }
+
     fn order() -> Order {
         match serde_json::from_str(include_str!("../../../../handoff/examples/order.json")).unwrap() {
             Command::Play { order } => *order,
@@ -2176,4 +2321,11 @@ mod tests {
         assert_eq!(file_peer::commands(r#"[{"do":"pause"},{"do":"stop"}]"#), Some(vec![Command::Pause, Command::Stop]));
         assert_eq!(file_peer::commands("[1]"), None);
     }
+}
+
+#[cfg(all(test, feature = "sim", feature = "play-feed"))]
+pub(in crate::app) mod rc22_help {
+    use super::*;
+    pub(in crate::app) fn playing(app: &mut App) { app.spool.as_mut().unwrap().phase = Phase::Playing; }
+    pub(in crate::app) fn film_over(app: &mut App) { app.spool.as_mut().unwrap().show_pages(); }
 }

@@ -19,6 +19,11 @@ async fn catalog(client: &Client, who: &Session, op: &'static str, mut args: Val
     client.call(who, op, args).await
 }
 
+pub(crate) fn parent_show(item: &Value) -> Option<&str> {
+    if item["Type"] != "Episode" { return None }
+    item["SeriesId"].as_str().map(str::trim).filter(|id| !id.is_empty())
+}
+
 fn scoped(id: &str, library: Option<&str>) -> Value {
     let mut args = json!({"id":id});
     if let Some(library) = library { args["library"] = library.into(); }

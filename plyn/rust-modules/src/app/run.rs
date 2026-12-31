@@ -1700,6 +1700,7 @@ unsafe fn ingest_key(app: &mut App, press: KeyPress) {
     // LG can report its own pointer hide as a key-shaped SDL event. It is
     // a notification, so it must not wake the HUD or spend Back's exit latch.
     if key == Key::PointerHidden {
+        super::spool::page_pointer_hidden(app);
         app.ptr.edge.stop();
         return;
     }
@@ -2947,6 +2948,7 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         {
             app.platform.shell.hide_pointer();
             app.ptr.cur_hidden = true;
+            super::spool::page_pointer_hidden(app);
         }
         // re-pause the foreground restore's paused load the INSTANT its resume frame is on screen
         // (a seek armed under a viewer Pause is closed by the pump itself, `pump::settle_paused_seek`).
@@ -7363,6 +7365,115 @@ pub(in crate::app) mod lifecycle_regression_tests {
     // over the video (`playback_tick`), the hand-back of Back's hidden pointer on backgrounding
     // (`host_background`), and a controlled pointer input's wake (`controlled_key_input`). Each is
     // counted on a `SwapShell`, the platform's shell as the loop holds it.
+
+    // ---- RC2.2 independent tests ----
+    type Rc22Log = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+    struct Rc22Pages { log: Rc22Log, kbd: std::sync::Arc<std::sync::atomic::AtomicBool> }
+    struct Rc22Peer;
+    impl spool_handoff::Peer for Rc22Peer {
+        fn next_command(&mut self) -> Option<spool_handoff::Command> { None }
+        fn emit(&mut self, _: spool_handoff::Event) {}
+    }
+    impl super::super::spool::Pages for Rc22Pages {
+        fn peer(&mut self) -> Box<dyn spool_handoff::Peer> { Box::new(Rc22Peer) }
+        fn key(&mut self, key: plx_ui::consts::Key, edge: plx_machine::machine::Edge) { self.log.lock().unwrap().push(format!("{key:?}/{edge:?}")); }
+        fn point(&mut self, x: f32, y: f32, edge: PointerEdge) { self.log.lock().unwrap().push(format!("pt {x},{y} {}", match edge { PointerEdge::Move => "move", PointerEdge::Down => "down", PointerEdge::Up => "up" })); }
+        fn wheel(&mut self, down: bool) { self.log.lock().unwrap().push(format!("wheel {down}")); }
+        fn keyboard(&self) -> bool { self.kbd.load(std::sync::atomic::Ordering::Relaxed) }
+        fn tick(&mut self, _: bool) -> bool { false }
+        fn draw(&mut self) {}
+        fn still(&self) -> Option<plx_media::spool::Still> { None }
+        fn settled(&self) -> bool { true }
+    }
+    struct Rc22 { app: App, fr: Frame, log: Rc22Log, kbd: std::sync::Arc<std::sync::atomic::AtomicBool> }
+    use plx_machine::machine::Edge as E22;
+    use plx_ui::consts::Action as A22;
+    impl Rc22 {
+        fn new() -> Self {
+            let (platform, _shell) = crate::app::platform::SwapShell::platform();
+            clock::set_replay(100);
+            let mut app = app_on(platform);
+            super::super::bridge::show_page(&mut app.pages, AppArg::Player);
+            frame(&mut app, 0);
+            assert!(matches!(app.route(), AppArg::Player));
+            let log = Rc22Log::default();
+            let kbd = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            app.spool = Some(super::super::spool::Start::Pages(Box::new(Rc22Pages { log: log.clone(), kbd: kbd.clone() })).begin());
+            assert!(super::super::spool::draw_pages(&mut app.spool)); // the first page is on the screen: clicks count
+            app.inputs.clear();
+            let fr = Frame::begin(&app.player.session, app.runtime.metadata_view());
+            Self { app, fr, log, kbd }
+        }
+        fn key(&mut self, a: A22, e: E22) { deliver_key(&mut self.app, &mut self.fr, true, a, e) }
+        fn pt(&mut self, e: PointerEdge, x: i32, y: i32) { deliver_pointer(&mut self.app, &mut self.fr, true, e, x, y) }
+        fn take(&self) -> Vec<String> { std::mem::take(&mut *self.log.lock().unwrap()) }
+        /// Presses of Back until the page is told. `press`: the edges of one physical press.
+        fn backs(&mut self, press: &[E22]) -> usize {
+            self.take();
+            for n in 1..=12 {
+                for e in press { self.key(A22::Back, *e); }
+                if self.take().iter().any(|l| l.starts_with("Back/Down") || l.starts_with("Back/Repeat")) { return n }
+            }
+            99
+        }
+    }
+    #[test]
+    fn rc22_held_back_stays_hidden_until_the_repeat_stream_stops() {
+        let _serial = plx_base::testlock::serial();
+        let mut r = Rc22::new();
+        r.pt(PointerEdge::Move, 300, 300);
+        r.take();
+        r.key(A22::Back, E22::Down);
+        for ms in (600..=3_600).step_by(50) {
+            clock::set_replay(ms);
+            r.key(A22::Back, E22::Repeat);
+        }
+        assert!(r.take().is_empty());
+        clock::set_replay(4_400);
+        assert_eq!(r.backs(&[E22::Repeat, E22::Up]), 1);
+    }
+
+    #[test]
+    fn rc22_fault_a_lost_release_must_not_swallow_the_second_back() {
+        let _serial = plx_base::testlock::serial();
+        let mut r = Rc22::new();
+        r.pt(PointerEdge::Move, 300, 300);
+        r.key(A22::Back, E22::Down); // hides; the release never comes
+        assert!(r.app.ptr.cur_hidden);
+        clock::set_replay(1_100);
+        assert_eq!(r.backs(&[E22::Repeat, E22::Up]), 1, "the second physical press leaves");
+    }
+    #[test]
+    fn rc22_fault_first_back_after_the_keyboard_ate_a_release_must_hide() {
+        let _serial = plx_base::testlock::serial();
+        let mut r = Rc22::new();
+        r.kbd.store(true, std::sync::atomic::Ordering::Relaxed);
+        r.key(A22::Back, E22::Down);
+        r.kbd.store(false, std::sync::atomic::Ordering::Relaxed);
+        r.pt(PointerEdge::Move, 300, 300);
+        assert!(!r.app.ptr.cur_hidden);
+        clock::set_replay(1_100);
+        assert_eq!(r.backs(&[E22::Repeat, E22::Up]), 2, "the first only hides");
+    }
+    #[test]
+    fn rc22_postfilm_one_back_when_no_pointer_was_ever_seen() {
+        let _serial = plx_base::testlock::serial();
+        let mut r = Rc22::new();
+        for _ in 0..2 { r.key(A22::Ok, E22::Down); r.key(A22::Ok, E22::Up); }
+        super::super::spool::rc22_help::playing(&mut r.app);
+        super::super::spool::rc22_help::film_over(&mut r.app);
+        assert_eq!(r.backs(&[E22::Down, E22::Up]), 1);
+    }
+    #[test]
+    fn rc22_postfilm_one_back_after_lg_hid_the_pointer_in_a_film() {
+        let _serial = plx_base::testlock::serial();
+        let mut r = Rc22::new();
+        super::super::spool::rc22_help::playing(&mut r.app);
+        r.pt(PointerEdge::Move, 300, 300);
+        r.key(A22::PointerHidden, E22::Down);
+        super::super::spool::rc22_help::film_over(&mut r.app);
+        assert_eq!(r.backs(&[E22::Down, E22::Up]), 1);
+    }
 
     /// **An idle pointer over the video is hidden through the platform's shell**, once, after more
     /// than three seconds without motion on a mounted player: not at three seconds, not again on the

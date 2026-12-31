@@ -237,6 +237,7 @@ fn history_removal_is_confirmed_and_scoped_to_one_item_with_no_watch_write() {
         tv.act("titleMenu",&[json!("e")]);
         let menu = tv.last("panel");
         let n = list(&menu["lines"]).iter().position(|row| row["label"]=="Remove from History").unwrap();
+        assert_eq!(n, 1);
         tv.choose(n);
         assert!(tv.app.ui.panel_is("Remove from History?"));
         tv.choose(choice);
@@ -591,5 +592,66 @@ fn detached_home_save_repaints_and_projects_a_read_already_in_flight() {
         tv.answer("/home/layout", layout());
         tv.answer("/home/sections/cw/items", episode("Fresh"));
         assert_eq!(tv.last("rails")["rows"][0]["cards"][0]["title"], "Fresh");
+    }
+}
+
+#[test]
+fn episode_menus_open_the_parent_show() {
+    for (details, stale) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut tv = Tv::new();
+        load(&mut tv);
+        let page = crate::runtime::details::Details::new(tv.app.ui.clone());
+        if details {
+            tv.app.on_show("film");
+            tv.app.ui.begin_level("film", "e", 2, false);
+            page.on_show("film");
+            assert!(page.show("film", "e"));
+            tv.f.tasks.drain();
+            assert!(page.action("more", &[json!("e")]));
+        } else {
+            tv.act("cardMenu", &[json!("cw"), json!("e")]);
+        }
+        let panel = tv.last("panel");
+        let choices = list(&panel["lines"]);
+        let index = choices.iter().position(|line| line["label"] == "Go to Series").unwrap();
+        assert_eq!(choices[index]["more"], true);
+        if stale {
+            let revision = tv.app.ui.current_panel();
+            tv.app.ui.begin_page("rails", "home");
+            tv.app.ui.choose(revision, index);
+            assert!(tv.pages("go").is_empty());
+        } else {
+            tv.choose(index);
+            assert_eq!(tv.app.ui.current_panel(), 0);
+            assert_eq!(tv.last("go"), json!(["series","s"]));
+        }
+    }
+}
+
+#[test]
+fn show_links_need_an_episode_and_respect_the_viewer() {
+    for item in [json!({"Type":"Episode"}), json!({"Type":"Episode","SeriesId":"  "}),
+                 json!({"Type":"Movie","SeriesId":"s"}), json!({"Type":"Episode","SeriesId":1})] {
+        assert_eq!(titles::parent_show(&item), None);
+    }
+    for guest in [false, true] {
+        let mut who = viewer();
+        who["profileIsChild"] = (!guest).into();
+        let mut tv = Tv::as_viewer(who);
+        load(&mut tv);
+        let mut page = tv.app.page().unwrap();
+        if guest {
+            let loan = crate::runtime::client::fixture::as_loan(viewer());
+            page.who = tv.app.ui.client().loan(loan, Rc::new(||{})).unwrap();
+        }
+        tv.app.menu(&page, &json!({"Type":"Episode","Id":"e","SeriesId":" s "}), None);
+        let panel = tv.last("panel");
+        let choices = list(&panel["lines"]);
+        assert!(choices.iter().all(|l| l["label"] != "Watch Together" && l["label"] != "Remove from Continue Watching"));
+        let index = choices.iter().position(|l| l["label"] == "Go to Series").unwrap();
+        if guest { page.who.end_loan(); }
+        tv.choose(index);
+        if guest { assert!(tv.pages("go").is_empty()); }
+        else { assert_eq!(tv.last("go"), json!(["series","s"])); }
     }
 }
