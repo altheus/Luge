@@ -467,11 +467,15 @@ impl Ui {
     }
     /// Art in its box: the card's ground until the picture is there. `grown`: the box it is drawn in now.
     pub fn art(&mut self, url: &str, size: (u32, u32), grown: (f32, f32, f32, f32), r: f32, ground: Ink) {
+        let _ = self.paint_art(url, size, grown, r, ground);
+    }
+    fn paint_art(&mut self, url: &str, size: (u32, u32), grown: (f32, f32, f32, f32), r: f32, ground: Ink) -> Option<Picture> {
         let (x, y, w, h) = grown;
         let got = self.art.get(url, size.0, size.1, Fit::Cover, self.now);
         self.posters.observe(&self.art, url, size, grown, got);
         if got.is_none_or(|p| p.shown < 1.0) { fill(x, y, w, h, r, ground) }
         if let Some(p) = got { picture(p, x, y, w, h, r, p.shown) }
+        got
     }
 }
 
@@ -497,7 +501,10 @@ pub fn card(ui: &mut Ui, slot: Spot, card: &crate::view::Card, x: f32, top: f32,
     let ((w, h), (gx, gy)) = (size, ((grow.0 * lift).round(), (grow.1 * lift).round()));
     let (ax, ay, aw, ah) = (x - gx, top - gy, w + 2.0 * gx, h + if w > h { (1.8 * gy).round() } else { 2.0 * gy });
     if on { fill(ax - 3.0, ay - 3.0, aw + 6.0, ah + 6.0, 16.0, white(0.92)) }
-    ui.art(card.image.as_deref().unwrap_or(""), (w as u32, h as u32), (ax, ay, aw, ah), 13.0, rgb(26, 29, 39));
+    let art = ui.paint_art(card.image.as_deref().unwrap_or(""), (w as u32, h as u32), (ax, ay, aw, ah), 13.0, rgb(26, 29, 39));
+    if on && !ui.away && ui.art.return_card.is_none() {
+        ui.art.return_card = art.map(|p| p.tex);
+    }
     if portrait {
         let photo = card.image.as_deref().unwrap_or("");
         if photo.is_empty() || ui.art.failed(photo, w as u32, h as u32, Fit::Cover) {

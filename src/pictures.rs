@@ -212,6 +212,8 @@ impl LaunchPosters {
 
 pub struct Pictures {
     all: HashMap<Key, Entry>,
+    /// One resident opener, still counted in KEEP and evictable as a last resort.
+    pub(crate) return_card: Option<u32>,
     /// Newest wish first: what is on the screen now goes before what was passed.
     wishes: Arc<(Mutex<Queue>, Condvar)>,
     frame: u64,
@@ -253,7 +255,7 @@ impl Pictures {
             };
             std::thread::Builder::new().name(format!("art{n}")).stack_size(1 << 20).spawn(work).expect("a picture thread");
         }
-        Pictures { all: HashMap::new(), wishes, frame: 0, animating: false, busy: false }
+        Pictures { all: HashMap::new(), return_card: None, wishes, frame: 0, animating: false, busy: false }
     }
 
     // Retire the cache entry together with the job. A cancelled worker can
@@ -318,6 +320,14 @@ impl Pictures {
         self.enqueue(key, Reveal::Immediate, true)
     }
 
+    fn oldest_ready(&self) -> Option<Key> {
+        self.all.iter().filter_map(|(key, entry)| {
+            let State::Ready { tex, .. } = entry.state else { return None };
+            (entry.used + 1 < self.frame).then_some((key, tex, entry.used))
+        }).min_by_key(|(_, tex, used)| (Some(*tex) == self.return_card, *used))
+            .map(|(key, _, _)| key.clone())
+    }
+
     pub fn begin(&mut self, now: Instant) {
         self.frame += 1;
         // Standalone checks busy after begin, embedded checks it before begin.
@@ -345,11 +355,13 @@ impl Pictures {
         let size = |e: &Entry| if let State::Ready { w, h, .. } = e.state { w as u64 * h as u64 * 4 } else { 0 };
         let mut total: u64 = self.all.values().map(size).sum();
         while total > KEEP {
-            let frame = self.frame;
-            let old = self.all.iter().filter(|(_, e)| e.used + 1 < frame && matches!(e.state, State::Ready { .. })).min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone());
-            let Some(e) = old.and_then(|k| self.all.remove(&k)) else { break };
+            let Some(key) = self.oldest_ready() else { break };
+            let Some(e) = self.all.remove(&key) else { break };
             total -= size(&e);
-            if let State::Ready { tex, .. } = e.state { gfx::delete_tex(tex) }
+            if let State::Ready { tex, .. } = e.state {
+                if self.return_card == Some(tex) { self.return_card = None; }
+                gfx::delete_tex(tex)
+            }
         }
         self.busy |= self.all.values().any(|e| matches!(e.state, State::Asked { .. }));
     }
@@ -647,10 +659,28 @@ fn shaded(mut art: RgbaImage, strength: f32, shade: impl Fn(f32, f32) -> (f32, f
 mod tests {
     use super::*;
     pub(super) fn logo_cache(now: Instant, w: u32, h: u32) -> Pictures {
-        let mut art = Pictures { all: HashMap::new(), wishes: Arc::default(), frame: 7, animating: false, busy: false };
+        let mut art = Pictures { all: HashMap::new(), return_card: None, wishes: Arc::default(), frame: 7, animating: false, busy: false };
         let state = State::Ready { tex: 9, w, h, since: now, reveal: Reveal::Immediate, ambient: None };
         art.all.insert(Key::Remote("logo".into(), 880, 162, Fit::Whole), Entry { state, used: 1 });
         art
+    }
+
+    #[test]
+    fn return_card_has_last_priority_for_eviction_but_still_counts_against_the_limit() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 300, 90);
+        let opener = art.oldest_ready().unwrap();
+        let other = Key::Remote("other".into(), 176, 264, Fit::Cover);
+        let state = State::Ready { tex: 10, w: 176, h: 264, since: now, reveal: Reveal::Immediate, ambient: None };
+        art.all.insert(other.clone(), Entry { state, used: 2 });
+        assert!(art.oldest_ready() == Some(opener.clone()));
+        art.return_card = Some(9);
+        assert_eq!(art.held(), (2, (300 * 90 + 176 * 264) * 4));
+        assert!(art.oldest_ready() == Some(other.clone()));
+        art.all.get_mut(&other).unwrap().used = art.frame - 1;
+        assert!(art.oldest_ready() == Some(opener.clone()));
+        art.all.get_mut(&opener).unwrap().used = art.frame;
+        assert!(art.oldest_ready().is_none());
     }
 
     #[test]
@@ -823,7 +853,7 @@ mod tests {
 
     #[test]
     fn waiting_failure_and_hidden_art_do_not_count_as_motion() {
-        let mut art = Pictures { all: HashMap::new(), wishes: Arc::default(), frame: 0, animating: false, busy: false };
+        let mut art = Pictures { all: HashMap::new(), return_card: None, wishes: Arc::default(), frame: 0, animating: false, busy: false };
         let now = Instant::now();
         for _ in 0..2 { assert!(art.detail_logo("test", 4, 2, now).is_none()) }
         assert_eq!(art.wishes.0.lock().unwrap().pending.len(), 1);

@@ -557,6 +557,12 @@ impl App {
         else { self.top().map_or(Surface::Browse, Screen::surface) }
     }
     pub fn draw(&mut self, ui: &mut Ui) {
+        // A detail page can draw other cards. Preserve the poster we came from
+        // until we leave details, then let the focused card take its place.
+        if self.start.is_some() || !self.stack.last().is_some_and(|level|
+            matches!(level.open.0.as_str(), "film" | "series")) {
+            ui.art.return_card = None;
+        }
         if crate::perf::ticket() != 0 && (self.start.is_some() ||
             !self.stack.last().and_then(|l| l.screen.as_ref()).is_some_and(|s| s.has_rails())) {
             crate::perf::hide_artwork();
