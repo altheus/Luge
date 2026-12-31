@@ -10641,7 +10641,7 @@ fn transport_and_surround_real_media() {
         std::fs::write(root.join("six.aac.es"),packets.into_iter().flat_map(|p| p.data).collect::<Vec<_>>()).unwrap();
     }
     let mut files=vec!["hlg.ts", "hlg.m2ts", "six.mkv", "eight.mov", "pcm.mov"];
-    for extra in ["truehd.mkv","dts.mkv"] {
+    for extra in ["truehd.mkv","dts.mkv","pcm51.mkv","pcm71.mkv","pcm71.mov"] {
         if root.join(extra).exists() { files.push(extra) }
     }
     for file in files {
@@ -10722,7 +10722,8 @@ fn transport_and_surround_real_media() {
                                 times.extend(chunks.expect("recoverable packet").into_iter().map(|p| p.0));
                             }
                         }
-                        for (pts, data) in enc.push(pkt,1_000_000_000 + time).unwrap() {
+                        for (pts, data) in enc.push(pkt,1_000_000_000 + time)
+                            .unwrap_or_else(|| panic!("{file} failed to encode packet {frames}")) {
                             stamps.push(pts);
                             bytes.extend(data);
                         }
