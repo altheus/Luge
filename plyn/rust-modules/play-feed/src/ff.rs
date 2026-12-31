@@ -1817,6 +1817,76 @@ mod curl_cut_reopen_tests {
         }
     }
 
+    // Synthetic fixture manifest lines contain the filename, GOP and duration
+    // in seconds, then the video key PTS values from a sequential ffprobe run.
+    #[test]
+    fn seek_to_preceding_key() {
+        use super::*;
+        let Some(dir) = std::env::var_os("LUGE_SEEK_FIXTURES") else { return };
+        let root = std::path::PathBuf::from(dir);
+        let _serial = plx_base::testlock::serial();
+        assert!(boot_at(&root.join("ffmpeg-prefix-host/lib")));
+        let mut failures = Vec::new();
+        for row in std::fs::read_to_string(root.join("cases")).unwrap().lines() {
+            let mut fields = row.split_whitespace();
+            let name = fields.next().unwrap();
+            let numbers: Vec<i64> = fields.map(|s| s.parse().unwrap()).collect();
+            let keys = &numbers[2..];
+            let bytes = std::fs::read(root.join(name)).unwrap();
+            let mut aq = crate::aq::aq_new(1 << 16);
+            let (mut curl, seeks) = CuttingCurl::new(&[], 0);
+            curl.cut_at = None;
+            let size = bytes.len() as i64;
+            curl.body = bytes;
+            let mut io = make_avio(Src::Curl(Box::new(curl)), size, 0, &mut *aq);
+            unsafe {
+                let pb = avio_alloc_context(av_malloc(65536).cast(), 65536, 0,
+                    std::ptr::addr_of_mut!(io).cast(), Some(read_cb), None, Some(seek_cb));
+                assert!(!pb.is_null());
+                let mut fmt = avformat_alloc_context();
+                (*fmt).pb = pb;
+                assert_eq!(avformat_open_input(&mut fmt, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+                assert!(avformat_find_stream_info(fmt, std::ptr::null_mut()) >= 0);
+                let vi = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, std::ptr::null_mut(), 0);
+                assert!(vi >= 0);
+                let tb = stream_time_base(*(*fmt).streams.add(vi as usize));
+                let second = i64::from(tb.den) / i64::from(tb.num);
+                let mut pkt = av_packet_alloc();
+                let mid = keys[keys.len() / 2];
+                let end = keys[0] + numbers[1] * second;
+                for target in [end - second / 2, keys[0], mid - 1, mid, mid + 1,
+                    keys[0] + second / 2, keys[keys.len()-1] + second, end - 1, mid - second / 2] {
+                    let expected = *keys.iter().rev().find(|&&k| k <= target).unwrap();
+                    let before = io.body_bytes;
+                    seeks.lock().unwrap().clear();
+                    if remux::eligible(fmt, size, 1) {
+                        io.seek_limit = Some(remux::Limit::new(before));
+                    }
+                    let rv = remux::land(&mut io, fmt, pkt, vi, target);
+                    let read = io.body_bytes - before;
+                    let jumps = seeks.lock().unwrap().len();
+                    let mut first = None;
+                    while rv >= 0 && av_read_frame(fmt, pkt) >= 0 {
+                        if (*pkt).stream_index == vi {
+                            first = Some(((*pkt).pts, (*pkt).flags & AV_PKT_FLAG_KEY != 0));
+                        }
+                        av_packet_unref(pkt);
+                        if first.is_some() { break }
+                    }
+                    let (hops, mib) = if name.ends_with("ts") { (96, 128) } else { (32, 24) };
+                    let ok = first == Some((expected, true)) && jumps <= hops && read <= mib * 1024 * 1024;
+                    println!("CASE {name} target={target} expected={expected} first={first:?} rv={rv} bytes={read} jumps={jumps} ok={ok}");
+                    if !ok { failures.push((name.to_owned(), target)); }
+                }
+                av_packet_free(&mut pkt);
+                avformat_close_input(&mut fmt);
+                free_avio(pb);
+            }
+            crate::aq::aq_destroy(&mut *aq);
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
     #[test]
     fn remux_sparse_failed_range_reopen_is_a_transport_failure() {
         let mut aq = crate::aq::aq_new(1 << 16);
@@ -1982,7 +2052,7 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
             let direct_play = s.acquisition.is_none();
             let silence_deadline = (s.may_heal_at_offset() && blocking_deadline.is_none()).then(|| std::time::Instant::now() + s.body_silence);
             let mut live_deadline = blocking_deadline.map(|deadline| deadline.at).or(silence_deadline);
-            let mut seek_wake = s.seek_limit.as_ref().map(|limit| remux::Wake { aq: s.aq, until: limit.until });
+            let mut seek_wake = s.seek_limit.as_ref().map(|limit| remux::Wake { aq: s.aq, until: limit.until, transport: limit.transport });
             if let Some(wake) = &seek_wake {
                 live_deadline = Some(live_deadline.map_or(wake.until, |other| other.min(wake.until)));
             }
@@ -2014,6 +2084,9 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                 ),
                 Src::Idle => return AVERROR_EOF,
             };
+            if s.seek_limit.as_ref().is_some_and(|budget| budget.transport && remux::replaced()) {
+                return AVERROR_EOF;
+            }
             if s.seek_limit.as_ref().is_some_and(|budget| std::time::Instant::now() >= budget.until) {
                 // A deadline while waiting on transport is not a malformed
                 // cue. Leave an interrupted connection eligible for renewal.
@@ -4812,7 +4885,7 @@ fn open_curl_hop(
         return Err(range_io::OpenErr::Aborted);
     }
     match deadline {
-        Some(until) => range.open_reserved_until(url, at, reservation, until, &mut remux::Wake { aq, until }),
+        Some(until) => range.open_reserved_until(url, at, reservation, until, &mut remux::Wake { aq, until, transport: false }),
         None => range.open_reserved(url, at, reservation),
     }
 }
@@ -9559,6 +9632,7 @@ pub fn demux(
                         // Never label the previous cursor (or text look-behind)
                         // as this seek's A/V. Shutdown already owns an abort.
                         if crate::aq::aq_is_aborted(aq_p) { break }
+                        if bounded && remux::replaced() { continue }
                         if sr < 0 {
                             // A missing landing with working transport is a
                             // file limitation. A new URL cannot repair it.
@@ -9569,6 +9643,23 @@ pub fn demux(
                             break;
                         }
                         // What the feed gets from here on is this seek's, and nothing before it was.
+                        // A cold transport seek bypasses the opening H.264
+                        // access unit. Prime the same cache from this stream's
+                        // probed Annex B setup. Never replace in-band sets.
+                        if bounded && nal_input == NalInput::StartCodes && !is_hevc
+                            && annexb_params.sps.is_empty() && annexb_params.pps.is_empty()
+                        {
+                            let cp = stream_codecpar(vst);
+                            if !(*cp).extradata.is_null() && (*cp).extradata_size > 0 {
+                                let data = std::slice::from_raw_parts((*cp).extradata, (*cp).extradata_size as usize);
+                                let mut setup = H264ParamSets::default();
+                                if annexb_h264_access_unit(data, Rap::IdrOnly, &mut setup, &mut aubuf) == Ok(false)
+                                    && !setup.sps.is_empty() && !setup.pps.is_empty()
+                                {
+                                    annexb_params = setup;
+                                }
+                            }
+                        }
                         file_headers.seek();
                         crate::aq::aq_set_seek(aq_p, seek_ns);
                         crate::aq::aq_set_seek(aqa_p, seek_ns);
