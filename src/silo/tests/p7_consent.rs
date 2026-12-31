@@ -114,6 +114,36 @@ fn guest_and_moved_failures_retry_the_same_file_and_session_once() {
 }
 
 #[test]
+fn buffering_never_replaces_the_confirmed_pause_while_changing_the_local_route() {
+    use super::super::play::p7::TEST_FAILED;
+    for open in same_session_starts() {
+        for audio in [false, true] {
+            for resumed in [false, true] {
+                let (mut t, ask) = start(open.clone(), 6);
+                t.answer(&ask, 200, plan("one", 8, "/film"));
+                t.dress(1);
+                t.extras(1, json!({}));
+                t.picture();
+                t.progress(47_123, State::Paused);
+                if resumed { t.progress(47_123, State::Playing); }
+                t.progress(47_123, State::Buffering);
+                if audio {
+                    t.event(serde_json::from_value(json!({"is":"failed","order_id":t.order().id,"at_ms":0,
+                        "why":"passthrough","attempted_audio":"a0","message":"unavailable"})).unwrap());
+                } else {
+                    TEST_FAILED.with(|p| p.set(true));
+                    t.fails(Failure::Decoder);
+                    TEST_FAILED.with(|p| p.set(false));
+                }
+                assert_eq!(t.orders(), 2);
+                assert_eq!(t.order().start_ms, 47_123);
+                assert_eq!(matches!(t.player.last(), Some(Command::Pause)), !resumed, "{open} audio={audio}");
+            }
+        }
+    }
+}
+
+#[test]
 fn missing_parser_requires_a_fresh_local_decision() {
     TEST_PARSER.with(|p| p.set(false));
     let (mut t, ask) = start(json!({"start":100,"choices":{"audioIndex":0}}), 6);
