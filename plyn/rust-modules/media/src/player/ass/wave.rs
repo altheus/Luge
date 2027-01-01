@@ -34,13 +34,22 @@ pub(in crate::player) type SharedProbe = Arc<Mutex<Answers>>;
 #[derive(Default)]
 pub(in crate::player) struct Answers {
     budget: GlyphProbe,
-    // Weak keeps the allocation identity reserved even if a reopen retires
-    // this face. Never compare the contents of a potentially very large font.
+    // Compare allocation identity, never font contents. Weak also keeps the
+    // inline bytes of Arc<[u8]> allocated until the last weak key is dropped.
     entries: Vec<(Weak<[u8]>, Option<bool>)>,
 }
 
 impl Answers {
+    #[cfg(test)]
+    pub(in crate::player) fn cached_faces(&self) -> usize { self.entries.len() }
+
+    pub(in crate::player) fn prune(&mut self) {
+        // Retiring a face frees its storage without refunding the work spent.
+        self.entries.retain(|(face, _)| face.strong_count() != 0);
+    }
+
     fn maps_wave(&mut self, face: &Arc<[u8]>) -> Option<bool> {
+        self.prune();
         let key = Arc::downgrade(face);
         if let Some((_, answer)) = self.entries.iter().find(|(held, _)| held.ptr_eq(&key)) {
             return *answer;
@@ -112,6 +121,26 @@ mod tests {
         let good = [shipped("appfont.ttf")];
         assert!(!can_alias(&probe, &good, &[]));
         assert!(can_alias(&SharedProbe::default(), &good, &[]));
+    }
+
+    #[test]
+    fn collecting_retired_faces_does_not_refund_the_title_budget() {
+        let mut cache = Answers::default();
+        // One format-6 mapping for 'A', so only the face count can run out.
+        let words: [u16; 26] = [
+            1, 0, 1, 16, 0, 0, 0x636d, 0x6170, 0, 0, 0, 28, 0, 24,
+            0, 1, 3, 1, 0, 12, 6, 12, 0, 65, 1, 1,
+        ];
+        let data: Arc<[u8]> = words.into_iter().flat_map(u16::to_be_bytes).collect();
+        let mut live: Vec<Arc<[u8]>> = (0..64).map(|_| Arc::from(data.as_ref())).collect();
+        for face in &live { assert_eq!(cache.maps_wave(face), Some(false)); }
+        assert_eq!(cache.cached_faces(), 64);
+        assert_eq!(cache.maps_wave(&data), None);
+        assert_eq!(cache.cached_faces(), 64);
+        live.truncate(1);
+        assert_eq!(cache.maps_wave(&data), None);
+        assert_eq!(cache.cached_faces(), 2);
+        assert_eq!(cache.maps_wave(&live[0]), Some(false));
     }
 
     #[test]

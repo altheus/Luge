@@ -478,7 +478,10 @@ impl Store {
         };
         // Preserve the allowance even if a same-title reopen temporarily
         // supplies an empty list. Renderers get it from the snapshot itself.
-        if let Some(probe) = probe { fonts.probe = probe; }
+        if let Some(probe) = probe {
+            probe.lock().unwrap_or_else(|e| e.into_inner()).prune();
+            fonts.probe = probe;
+        }
         self.wave_probe = Some(fonts.probe.clone());
         self.fonts = Some(fonts.clone());
         for (track, registered) in headers {
@@ -1300,6 +1303,25 @@ mod tests {
         assert_eq!(events.first().unwrap().payload.as_ref(), sign.as_bytes());
         assert_eq!(events.iter().nth(1).unwrap().payload.as_ref(), dialogue.as_bytes());
     }
+    #[test]
+    fn sidecar_only_reopens_release_retired_font_allocations() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg/appfont.ttf");
+        let bytes = std::fs::read(path).unwrap();
+        let mut store = Store::default();
+        let mut probe = None;
+        for reopen in 0..=20 {
+            let font = Font { name: "face.ttf".into(), data: Arc::from(bytes.as_slice()) };
+            store.begin("same film", vec![], vec![font]);
+            let fonts = store.fonts.as_ref().unwrap();
+            let held = probe.get_or_insert_with(|| fonts.probe.clone());
+            assert!(Arc::ptr_eq(held, &fonts.probe));
+            assert_eq!(held.lock().unwrap().cached_faces(), 0, "before lookup on reopen {reopen}");
+            let attached = std::slice::from_ref(&fonts[0].data);
+            assert!(ass::wave::can_alias(held, attached, &[]));
+            assert_eq!(held.lock().unwrap().cached_faces(), 1, "after lookup on reopen {reopen}");
+        }
+    }
+
     #[test]
     fn both_tracks_keep_the_wave_answer_after_200_seeks() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg/appfont.ttf");
