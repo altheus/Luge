@@ -78,15 +78,57 @@ impl Disk {
         if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o7777 != 0o700 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let mut key = [0; 32];
-        match open(&dir, SECRET, false) {
-            Ok(mut secret) if secret.metadata()?.len() == 32 => secret.read_exact(&mut key)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                File::open("/dev/urandom")?.read_exact(&mut key)?;
-                open(&dir, SECRET, true)?.write_all(&key)?;
+        let read_key = || -> io::Result<Option<Key>> {
+            let mut secret = match open(&dir, SECRET, false) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            // Only a private regular file that passed open's checks can
+            // be a partial key from an earlier interrupted installation.
+            let mut key = [0; 32];
+            if secret.metadata()?.len() != key.len() as u64 {
+                return Ok(None);
             }
-            _ => return Err(io::ErrorKind::InvalidData.into()),
-        }
+            secret.read_exact(&mut key)?;
+            Ok(Some(key))
+        };
+        let key = if let Some(key) = read_key()? {
+            key
+        } else {
+            const TEMP: &CStr = c"auth-pending";
+            let fd = dir.as_raw_fd();
+            // The descriptor releases the lock on every early return.
+            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // A concurrent first launch may have finished before we locked.
+            let key = if let Some(key) = read_key()? {
+                key
+            } else {
+                let mut key = [0; 32];
+                File::open("/dev/urandom")?.read_exact(&mut key)?;
+                unsafe { libc::unlinkat(fd, TEMP.as_ptr(), 0) };
+                let publish = || -> io::Result<()> {
+                    let mut file = open(&dir, TEMP, true)?;
+                    file.write_all(&key)?;
+                    file.sync_all()?;
+                    if unsafe { libc::renameat(fd, TEMP.as_ptr(), fd, SECRET.as_ptr()) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                };
+                if let Err(e) = publish() {
+                    unsafe { libc::unlinkat(fd, TEMP.as_ptr(), 0) };
+                    return Err(e);
+                }
+                key
+            };
+            if unsafe { libc::flock(fd, libc::LOCK_UN) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            key
+        };
         Ok(Self {
             dir,
             key,
@@ -236,6 +278,102 @@ impl Drop for Disk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_keys_and_leftover_staging_files_recover_and_valid_programs_survive() {
+        let path = std::env::temp_dir().join(format!("program-short-{}", std::process::id()));
+        let secret = path.join("auth");
+        let temp = path.join("auth-pending");
+        let id = [1; 32];
+        for len in [0, 31] {
+            let original = Disk::private(&path).unwrap();
+            original.save(vec![(id, 7, vec![1])]).unwrap();
+            std::fs::write(&secret, vec![0; len]).unwrap();
+            std::fs::write(&temp, [0; 7]).unwrap();
+            let mut repaired = Disk::private(&path).unwrap();
+            let key = repaired.key;
+            assert_eq!(std::fs::read(&secret).unwrap(), key);
+            assert!(!temp.exists());
+            repaired.snapshot();
+            assert!(repaired.read(&id).is_none());
+            repaired.save(vec![(id, 8, vec![2])]).unwrap();
+            let warm = Disk::private(&path).unwrap().guard().unwrap();
+            assert_eq!(warm.key, key);
+            assert_eq!(warm.read(&id), Some((8, vec![2])));
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn unsafe_keys_are_not_replaced_and_busy_creation_is_nonblocking() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let path = std::env::temp_dir().join(format!("program-unsafe-{}", std::process::id()));
+        let secret = path.join("auth");
+        let other = path.join("other");
+        let disk = Disk::private(&path).unwrap();
+        fs::rename(&secret, &other).unwrap();
+        fs::write(&other, []).unwrap();
+        symlink(&other, &secret).unwrap();
+        assert!(Disk::private(&path).is_err());
+        assert!(secret.is_symlink());
+        fs::remove_file(&secret).unwrap();
+        fs::hard_link(&other, &secret).unwrap();
+        assert!(Disk::private(&path).is_err());
+        assert_eq!(fs::metadata(&secret).unwrap().nlink(), 2);
+        fs::remove_file(&other).unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Disk::private(&path).is_err());
+        assert_eq!(fs::metadata(&secret).unwrap().len(), 0);
+        fs::remove_file(&secret).unwrap();
+        let fifo = std::ffi::CString::new(secret.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(Disk::private(&path).is_err());
+        fs::remove_file(&secret).unwrap();
+        let held = disk.guard().unwrap();
+        assert_eq!(
+            Disk::private(&path).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!secret.exists());
+        drop(held);
+        Disk::private(&path).unwrap();
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_key_write_leaves_the_next_launch_free_to_retry() {
+        // Limit just the child process so write_all sees a real short
+        // write followed by EFBIG without disturbing parallel tests.
+        const CHILD: &str = "PLX_TEST_SHORT_AUTH";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let limit = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            unsafe {
+                assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+            }
+            let err = Disk::private(std::path::Path::new(&path)).err().unwrap();
+            assert_eq!(err.raw_os_error(), Some(libc::EFBIG));
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("program-write-{}", std::process::id()));
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("failed_key_write_leaves_the_next_launch_free_to_retry")
+            .env(CHILD, &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(path.is_dir());
+        assert!(!path.join("auth").exists());
+        assert!(!path.join("auth-pending").exists());
+        Disk::private(&path).unwrap();
+        assert_eq!(std::fs::metadata(path.join("auth")).unwrap().len(), 32);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn crash_skips_restore_until_fresh_publication_and_concurrent_boot_cannot_clear_guard() {
