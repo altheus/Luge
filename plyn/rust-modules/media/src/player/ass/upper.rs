@@ -18,7 +18,7 @@ impl UpperRenderer {
                 origin: Origin::Text(style),
                 content: super::Content::Script {
                     bytes: Arc::from(script.assemble(&style).into_bytes()),
-                    fonts: Arc::from([]),
+                    fonts: Default::default(),
                 },
             }));
         self.draw(source, now_ms)
@@ -45,7 +45,7 @@ impl UpperRenderer {
         self.1 = Some(stamp);
         Some(self.draw(Arc::new(Source {
             id, revision: input.revision, origin: Origin::Text(style),
-            content: super::Content::Embedded { header, events: events.clone(), fonts: Arc::from([]) },
+            content: super::Content::Embedded { header, events: events.clone(), fonts: Default::default() },
         }), now_ms))
     }
 
@@ -95,7 +95,7 @@ mod tests {
         let input = Source {
             id: ass::next_source_id(), revision: 1, origin: Origin::Text(style),
             content: ass::Content::Embedded {
-                header: text_ass::header(&style).into_bytes().into(), fonts: Arc::from([]),
+                header: text_ass::header(&style).into_bytes().into(), fonts: Default::default(),
                 events: vec![ass::Event { start_ms: 1003, duration_ms: 1004, payload: packet.into_bytes().into() }].into(),
             },
         };

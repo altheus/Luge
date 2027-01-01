@@ -734,6 +734,7 @@ pub(crate) unsafe fn construct(
     // Declare after surface so a boot refusal drops launch GL resources first.
     let mut host = host;
     let embedded = host.as_ref().is_some_and(super::spool::Spool::embedded);
+    let startup = embedded.then(plx_gfx::programs::begin);
     if let Some(owner) = host.as_mut() {
         owner.begin_launch();
     }
@@ -805,12 +806,10 @@ pub(crate) unsafe fn construct(
     plx_gfx::text::init_text()?;
     progress(&mut host);
     plx_gfx::gfx::init_image_with_progress(&mut || progress(&mut host))?;
+    if let Some(startup) = startup { plx_gfx::programs::end(startup); }
     // The blur path already initializes on first use.
     if !embedded { plx_gfx::gfx::init_blur(); }
     progress(&mut host);
-    if let Some(owner) = host.as_mut() {
-        owner.prepare_page(platform, surface.as_ref());
-    }
     // The transport takes the client's `User-Agent` as a value (it names no Plex layer): hand it
     // over before any request can be made, so the first one already carries it.
     if plx_net::net::set_user_agent(plx_plex::plex::identity::user_agent()).is_err() {

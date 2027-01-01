@@ -172,14 +172,12 @@ fn stage(run: u64, phase: perf::Phase, start: Option<Instant>) {
 pub(crate) struct LaunchPosters {
     left: u8,
     waiting: Vec<Key>,
-    revealing: bool,
 }
 
 impl LaunchPosters {
     pub fn begin(&mut self, home: bool) {
         self.left = if home { 10 } else { 0 };
         self.waiting.clear();
-        self.revealing = false;
     }
 
     pub fn observe(&mut self, art: &Pictures, url: &str, size: (u32, u32),
@@ -188,9 +186,9 @@ impl LaunchPosters {
             return;
         }
         self.left -= 1;
-        if let Some(pic) = got {
-            self.revealing |= pic.shown < 1.;
-        } else {
+        // An uploaded texture is ready. Its own reveal may run under
+        // the opening fade and must never restart the poster wait.
+        if got.is_none() {
             let key = Key::Remote(url.to_owned(), size.0, size.1, Fit::Cover);
             if matches!(art.all.get(&key).map(|e| &e.state), Some(State::Asked { .. })) {
                 self.waiting.push(key);
@@ -198,7 +196,15 @@ impl LaunchPosters {
         }
     }
 
-    pub fn ready(&self) -> bool { !self.revealing && self.waiting.is_empty() }
+    pub fn ready(&self) -> bool { self.waiting.is_empty() }
+
+    // An opaque frame can service a completed request without visiting
+    // every card again. Return true only on the last visible completion.
+    pub fn refresh(&mut self, art: &Pictures) -> bool {
+        if self.ready() { return false }
+        self.waiting.retain(|key| matches!(art.all.get(key).map(|e| &e.state), Some(State::Asked { .. })));
+        self.ready()
+    }
 
     // Workers take the last entry. Move visible covers above cache warming,
     // preserving the usual newest-first policy for everything else.
@@ -328,7 +334,9 @@ impl Pictures {
             .map(|(key, _, _)| key.clone())
     }
 
-    pub fn begin(&mut self, now: Instant) {
+    pub fn begin(&mut self, now: Instant) { self.begin_limited(now, PER_FRAME); }
+
+    pub(crate) fn begin_limited(&mut self, now: Instant, limit: usize) {
         self.frame += 1;
         // Standalone checks busy after begin, embedded checks it before begin.
         self.busy = std::mem::take(&mut self.animating);
@@ -339,8 +347,13 @@ impl Pictures {
                 || matches!((key, &e.state), (Key::Remote(..), State::Failed))))
             .map(|(k, _)| k.clone()).collect();
         for key in stale { self.retire(&key); }
+        self.pump(now, limit);
+    }
+
+    // Upload-only turns must not age requests or retire visible textures.
+    pub(crate) fn pump(&mut self, now: Instant, limit: usize) {
         let start = Instant::now();
-        for _ in 0..PER_FRAME {
+        for _ in 0..limit {
             let Done { job, made, ambient } = {
                 let mut q = self.wishes.0.lock().unwrap();
                 let index = self.upload_index(&q.done, start.elapsed());
@@ -704,6 +717,12 @@ mod tests {
         }
         drop(queue);
         assert!(!row.ready());
+        assert!(!row.refresh(&art));
+        for (i, url) in ["card", "second"].into_iter().enumerate() {
+            art.all.get_mut(&Key::Remote(url.into(), 176, 264, Fit::Cover)).unwrap().state = State::Failed;
+            assert_eq!(row.refresh(&art), i == 1);
+        }
+        assert!(!row.refresh(&art));
         row.begin(false);
         row.observe(&art, "card", size, rect, None);
         assert!(row.ready());
@@ -724,7 +743,7 @@ mod tests {
         assert!(row.ready());
         let pic = Picture { tex: 1, w: 176., h: 264., shown: 0.3 };
         row.observe(&art, "card", size, rect, Some(pic));
-        assert!(!row.ready());
+        assert!(row.ready());
         row.begin(true);
         row.observe(&art, "card", size, rect, Some(Picture { shown: 1., ..pic }));
         assert!(row.ready());

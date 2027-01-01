@@ -34,10 +34,6 @@ gl_imports! {
     fn glClearColor(r: f32, g: f32, b: f32, a: f32); ();
     fn glClear(mask: u32); ();
     fn glBindFramebuffer(target: u32, name: u32); ();
-    fn glGenFramebuffers(n: i32, names: *mut u32); ();
-    fn glFramebufferTexture2D(target: u32, point: u32, kind: u32, tex: u32, level: i32); ();
-    fn glCheckFramebufferStatus(target: u32) -> u32; 0;
-    fn glDeleteFramebuffers(n: i32, names: *const u32); ();
     fn glCreateShader(kind: u32) -> u32; 0;
     fn glShaderSource(shader: u32, n: i32, src: *const *const c_char, len: *const i32); ();
     fn glCompileShader(shader: u32); ();
@@ -114,14 +110,14 @@ unsafe fn attach(program: u32, kind: u32, prefix: &CStr, source: &CStr) -> bool 
     ok != 0
 }
 
-unsafe fn link(program: u32, es: bool) -> Option<i32> {
+unsafe fn link(slot: &mut u32, es: bool) -> Option<i32> {
     let (vs, fs) = if es {
         (c"", c"precision mediump float;\n")
     } else {
         (c"#version 410 core\n#define attribute in\n#define varying out\n",
          c"#version 410 core\n#define varying in\n#define texture2D texture\nout vec4 result;\n#define gl_FragColor result\n")
     };
-    if !attach(program, 0x8B31, vs, c"
+    let vertex = c"
         attribute vec4 position_uv;
         attribute vec4 tint;
         uniform vec2 scale;
@@ -131,23 +127,38 @@ unsafe fn link(program: u32, es: bool) -> Option<i32> {
             gl_Position = vec4((position_uv.xy - vec2(800.,450.)) * scale, 0., 1.);
             uv = position_uv.zw;
             color = tint;
-        }") || !attach(program, 0x8B30, fs, c"
+        }";
+    let fragment = c"
         uniform sampler2D sprites;
         varying mediump vec2 uv;
         varying mediump vec4 color;
         void main() {
             gl_FragColor = texture2D(sprites, uv) * color;
-        }") {
+        }";
+    let parts = [c"0:position_uv,1:tint", vs, vertex, fs, fragment];
+    let program = *slot;
+    if let Some(p) = crate::programs::restore(&parts) {
+        let scale = glGetUniformLocation(p, c"scale".as_ptr());
+        if scale >= 0 {
+            glDeleteProgram(program);
+            *slot = p;
+            return Some(scale);
+        }
+        glDeleteProgram(p);
+    }
+    if !attach(program, 0x8B31, vs, vertex) || !attach(program, 0x8B30, fs, fragment) {
         return None;
     }
     glBindAttribLocation(program, 0, c"position_uv".as_ptr());
     glBindAttribLocation(program, 1, c"tint".as_ptr());
+    crate::programs::hint(program);
     glLinkProgram(program);
     let mut ok = 0;
     glGetProgramiv(program, 0x8B82, &mut ok); // LINK_STATUS
     if ok == 0 {
         return None;
     }
+    crate::programs::remember(&parts, program);
     // A freshly linked sampler defaults to texture unit zero.
     let scale = glGetUniformLocation(program, c"scale".as_ptr());
     (scale >= 0).then_some(scale)
@@ -186,8 +197,6 @@ impl Attribute {
 pub struct Renderer {
     program: u32,
     texture: u32,
-    scene: u32,
-    target: u32,
     buffer: u32,
     #[cfg(not(target_arch = "arm"))]
     vao: u32,
@@ -205,8 +214,6 @@ impl Drop for Renderer {
                 glDeleteVertexArrays(1, &self.vao);
             }
             glDeleteBuffers(1, &self.buffer);
-            glDeleteFramebuffers(1, &self.target);
-            glDeleteTextures(1, &self.scene);
             glDeleteTextures(1, &self.texture);
             if self.program != 0 {
                 glDeleteProgram(self.program);
@@ -245,26 +252,24 @@ impl Renderer {
                 return None;
             }
             let limit = scalar(0x0D33); // MAX_TEXTURE_SIZE
-            if limit < SIZE.0 || atlas::WIDTH.max(atlas::HEIGHT) > limit as usize {
+            if atlas::WIDTH.max(atlas::HEIGHT) > limit as usize {
                 return None;
             }
             let mut renderer = Self {
                 program: glCreateProgram(),
                 texture: 0,
-                scene: 0,
-                target: 0,
                 buffer: 0,
                 #[cfg(not(target_arch = "arm"))]
                 vao: 0,
                 es,
                 scale: -1,
-                vertices: Vec::with_capacity(2100),
+                vertices: Vec::with_capacity(motion::capacity() + 6),
                 _thread: PhantomData,
             };
             if renderer.program == 0 {
                 return None;
             }
-            renderer.scale = link(renderer.program, es)?;
+            renderer.scale = link(&mut renderer.program, es)?;
             #[cfg(not(target_arch = "arm"))]
             if !es {
                 glGenVertexArrays(1, &mut renderer.vao);
@@ -274,9 +279,7 @@ impl Renderer {
             }
             glGenBuffers(1, &mut renderer.buffer);
             glGenTextures(1, &mut renderer.texture);
-            glGenTextures(1, &mut renderer.scene);
-            glGenFramebuffers(1, &mut renderer.target);
-            if renderer.buffer == 0 || renderer.texture == 0 || renderer.scene == 0 || renderer.target == 0 {
+            if renderer.buffer == 0 || renderer.texture == 0 {
                 return None;
             }
             let pixels = atlas::pixels()?;
@@ -299,25 +302,15 @@ impl Renderer {
                 (buffer, values)
             });
             glPixelStorei(0x0CF5, 1);
-            for (name, w, h, data) in [
-                (renderer.texture, atlas::WIDTH as i32, atlas::HEIGHT as i32, pixels.as_ptr().cast()),
-                (renderer.scene, SIZE.0, SIZE.1, ptr::null::<c_void>()),
-            ] {
-                glBindTexture(TEXTURE, name);
-                for key in [0x2800, 0x2801] {
-                    glTexParameteri(TEXTURE, key, 0x2601); // LINEAR, no mipmaps
-                }
-                for key in [0x2802, 0x2803] {
-                    glTexParameteri(TEXTURE, key, 0x812F); // CLAMP_TO_EDGE for NPOT
-                }
-                glTexImage2D(TEXTURE, 0, 0x1908, w, h, 0, 0x1908, 0x1401, data);
+            glBindTexture(TEXTURE, renderer.texture);
+            for key in [0x2800, 0x2801] {
+                glTexParameteri(TEXTURE, key, 0x2601); // LINEAR
             }
-            let target = if es { 0x8D40 } else { 0x8CA9 };
-            let framebuffer = scalar(0x8CA6);
-            glBindFramebuffer(target, renderer.target);
-            glFramebufferTexture2D(target, 0x8CE0, TEXTURE, renderer.scene, 0);
-            let complete = glCheckFramebufferStatus(target) == 0x8CD5;
-            glBindFramebuffer(target, framebuffer as u32);
+            for key in [0x2802, 0x2803] {
+                glTexParameteri(TEXTURE, key, 0x812F); // CLAMP_TO_EDGE
+            }
+            glTexImage2D(TEXTURE, 0, 0x1908, atlas::WIDTH as i32, atlas::HEIGHT as i32,
+                0, 0x1908, 0x1401, pixels.as_ptr().cast());
             glBindTexture(TEXTURE, texture as u32);
             glPixelStorei(0x0CF5, alignment);
             if let Some((buffer, values)) = unpack {
@@ -326,29 +319,35 @@ impl Renderer {
                 }
                 glBindBuffer(0x88EC, buffer as u32);
             }
-            (glGetError() == 0 && complete).then_some(renderer)
+            (glGetError() == 0).then_some(renderer)
         }
     }
 
-    /// Composite the entire scene once, including its backdrop. Fading the
-    /// individual sprites would let the page bleed through the sled twice.
-    pub fn draw(&mut self, ms: f32, opacity: f32, brand: f32, width: i32, height: i32) -> bool {
-        if width <= 0 || height <= 0 || !ms.is_finite() || !(0.0..=1.0).contains(&opacity) {
+    /// Draw straight to the surface. While opaque a clear replaces both
+    /// full-screen passes. During reveal only the dark veil covers the page.
+    /// `exit` is when the mark leaves, infinite while there is no page to reveal.
+    pub fn draw(&mut self, ms: f32, exit: f32, opacity: f32, brand: f32, width: i32, height: i32) -> bool {
+        if width <= 0 || height <= 0 || !ms.is_finite() || exit.is_nan() || !(0.0..=1.0).contains(&opacity) {
             return false;
         }
         self.vertices.clear();
-        motion::scene(ms.max(0.), brand, &mut self.vertices);
-        let count = self.vertices.len() as i32;
-        // The FBO origin is bottom left. Preserve the aspect ratio and
-        // centre the art on surfaces that differ from the design viewport.
         let (w, h) = (width as f32, height as f32);
         let scale = (w / SIZE.0 as f32).min(h / SIZE.1 as f32);
-        for [u, v] in [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]] {
-            let uv = [0.5 + (u - 0.5) * w / (scale * SIZE.0 as f32),
-                      0.5 - (v - 0.5) * h / (scale * SIZE.1 as f32)];
-            self.vertices.push(Vertex { xy: [u * SIZE.0 as f32, v * SIZE.1 as f32], uv,
-                color: [1., 1., 1., opacity] });
+        let (sx, sy) = (2. * scale / w, -2. * scale / h);
+        if opacity < 1. {
+            // The same solid atlas sample as the strokes. Draw the veil
+            // first, then fade the moving shapes with it in this batch.
+            let [_, _, _, _, l, t, r, b] = atlas::RECTS[14];
+            let uv = [(l + r) / 2., (t + b) / 2.];
+            for [x, y] in [[-1., -1.], [1., -1.], [1., 1.], [-1., -1.], [1., 1.], [-1., 1.]] {
+                self.vertices.push(Vertex { xy: [800. + x / sx, 450. + y / sy], uv,
+                    color: [3. / 255., 4. / 255., 6. / 255., opacity] });
+            }
         }
+        let start = self.vertices.len();
+        motion::scene(ms.max(0.), exit, brand, &mut self.vertices);
+        for vertex in &mut self.vertices[start..] { vertex.color[3] *= opacity; }
+        let count = self.vertices.len() as i32;
         unsafe {
             if !begin_pass() {
                 return false;
@@ -381,25 +380,21 @@ impl Renderer {
             let [sr, dr, sa, da, rgb, alpha] =
                 [0x80C9, 0x80C8, 0x80CB, 0x80CA, 0x8009, 0x883D].map(|key| scalar(key) as u32);
 
-            glBindFramebuffer(target, self.target);
-            glViewport(0, 0, SIZE.0, SIZE.1);
+            glBindFramebuffer(target, plx_base::surface::frame_fb());
+            glViewport(0, 0, width, height);
             for cap in &CAPS[1..] { glDisable(*cap); }
             glColorMask(1, 1, 1, 1);
-            glClearColor(3. / 255., 4. / 255., 6. / 255., 1.);
-            glClear(0x4000);
+            if opacity == 1. {
+                glClearColor(3. / 255., 4. / 255., 6. / 255., 1.);
+                glClear(0x4000);
+            }
             glEnable(BLEND);
             glBlendEquationSeparate(0x8006, 0x8006);
             glBlendFuncSeparate(0x0302, 0x0303, 1, 0x0303);
             glUseProgram(self.program);
             glBindTexture(TEXTURE, self.texture);
-            glUniform2f(self.scale, 2. / SIZE.0 as f32, -2. / SIZE.1 as f32);
-            self.triangles(0, count);
-
-            // Never clear the real frame. Its page and posters have already drawn.
-            glBindFramebuffer(target, plx_base::surface::frame_fb());
-            glViewport(0, 0, width, height);
-            glBindTexture(TEXTURE, self.scene);
-            self.triangles(count, 6);
+            glUniform2f(self.scale, sx, sy);
+            if count > 0 { self.triangles(0, count); }
 
             glBindBuffer(ARRAY_BUFFER, buffer as u32);
             glBindTexture(TEXTURE, texture as u32);

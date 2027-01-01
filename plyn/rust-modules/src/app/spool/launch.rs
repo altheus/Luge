@@ -5,9 +5,15 @@ use super::{damage, App, Pages, Spool};
 use plx_gfx::launch::Renderer;
 use std::time::{Duration, Instant};
 
-const FRAME: Duration = Duration::from_micros(16_667);
-const FADE_AT: Duration = Duration::from_millis(1900);
-const SKIP: Duration = Duration::from_millis(160);
+// Both runners are on screen here. Freeze this exact pose while GL is busy.
+const POSE: Duration = Duration::from_millis(200);
+const LATE: Duration = Duration::from_millis(40);
+const FADE_AT: Duration = Duration::from_millis(1200);
+const POSTERS: Duration = Duration::from_millis(180);
+const FADE: Duration = Duration::from_millis(160);
+/// Still allow a loading page through on a slow server. Count from motion,
+/// so a cold link never consumes the animation's entire deadline.
+const LIMIT: Duration = Duration::from_millis(1900);
 
 fn smooth(v: f32) -> f32 {
     let v = v.clamp(0., 1.);
@@ -17,6 +23,7 @@ fn smooth(v: f32) -> f32 {
 #[derive(Default)]
 struct Timeline {
     last: Option<Duration>,
+    interactive: Option<Duration>,
     fade: Option<Duration>,
     progress: f64,
     skipped: bool,
@@ -26,18 +33,26 @@ struct Timeline {
 }
 
 impl Timeline {
-    // The path follows real time. Only the fade is rate limited so that a
-    // delayed first draw or swap can never turn it into a single hard cut.
-    fn opacity(&mut self, now: Duration, ready: bool) -> f32 {
+    fn deadline(&self) -> Duration {
+        self.interactive.map_or(LIMIT, |at| LIMIT.min(at + POSTERS))
+    }
+
+    fn force_page(&self, now: Duration) -> bool {
+        self.fade.is_none() && (self.skipped || now >= self.deadline())
+    }
+
+    // First complete, interactive paint starts a short grace period for
+    // missing covers. Exit and fade share one clock, including on Skip.
+    fn opacity(&mut self, now: Duration, interactive: bool, ready: bool) -> f32 {
+        if interactive { self.interactive.get_or_insert(now); }
+        let due = self.deadline();
+        if self.fade.is_none() && (self.skipped || (interactive && ready) || now >= due) {
+            self.fade = Some(if self.last.is_some() && interactive && now >= due { due } else { now });
+        }
         if let Some(began) = self.fade {
-            let duration = if self.skipped { SKIP } else {
-                let fraction = began.min(FADE_AT).as_secs_f64() / FADE_AT.as_secs_f64();
-                Duration::from_secs_f64(0.26 + 0.34 * fraction)
-            };
-            let delta = now.saturating_sub(self.last.unwrap_or(began)).min(Duration::from_millis(50));
-            self.progress += delta.as_secs_f64() / duration.as_secs_f64();
-        } else if ready || self.skipped || now >= FADE_AT {
-            self.fade = Some(now);
+            let from = self.last.unwrap_or(began).max(began);
+            let elapsed = now.saturating_sub(from).min(LATE);
+            self.progress += elapsed.as_secs_f64() / FADE.as_secs_f64();
         }
         self.observe(now);
         1. - smooth(self.progress as f32)
@@ -47,15 +62,16 @@ impl Timeline {
         if let Some(last) = self.last.replace(now) {
             let gap = now.saturating_sub(last);
             self.worst = self.worst.max(gap);
-            self.stalls += u32::from(gap > Duration::from_millis(50));
+            self.stalls += u32::from(gap > LATE);
         }
         self.frames += 1;
     }
 
     fn brand(&self, ms: f32, first_visit: bool) -> f32 {
         if first_visit { return smooth(ms / 220.); }
-        if self.fade.is_some_and(|at| at < Duration::from_millis(1650)) { return 0.; }
-        smooth((ms - 1650.) / 250.)
+        // Only beside a mark that is being held. Once it shows, it stays for the fade.
+        if self.fade.is_some_and(|at| at < FADE_AT) { return 0.; }
+        smooth((ms - 1200.) / 250.)
     }
 
     fn mark(&self, pages: &mut Option<Box<dyn Pages>>, phase: &'static str) {
@@ -101,7 +117,9 @@ const BOOT_LIMIT: usize = 128;
 
 pub(super) struct Launch {
     renderer: Renderer,
+    submitted: bool,
     start: Instant,
+    frame_at: Option<Duration>,
     timeline: Timeline,
     first_visit: bool,
 }
@@ -109,16 +127,19 @@ pub(super) struct Launch {
 impl Launch {
     pub(super) fn skip(&mut self) { self.timeline.skipped = true; }
 
-    fn delay(&self) -> Duration {
-        self.timeline.last.map_or(Duration::ZERO, |last| {
-            FRAME.saturating_sub(self.start.elapsed().saturating_sub(last))
-        })
+    // Use the same timestamp for page preparation and compositing. A
+    // deadline crossed mid-slice must never expose an unfinished buffer.
+    pub(super) fn begin_frame(&mut self) -> bool {
+        let now = if self.timeline.last.is_none() { POSE } else { POSE + self.start.elapsed() };
+        self.frame_at = Some(now);
+        self.timeline.force_page(now)
     }
 
     fn draw(&mut self, now: Duration, opacity: f32) -> bool {
         let ms = now.as_secs_f32() * 1000.;
+        let exit = self.timeline.fade.map_or(f32::INFINITY, |at| at.as_secs_f32() * 1000.);
         let (x, y, w, h) = plx_base::surface::viewport();
-        self.renderer.draw(ms, opacity, self.timeline.brand(ms, self.first_visit), w + 2 * x, h + 2 * y)
+        self.renderer.draw(ms, exit, opacity, self.timeline.brand(ms, self.first_visit), w + 2 * x, h + 2 * y)
     }
 }
 
@@ -130,48 +151,14 @@ impl Spool {
     pub(in crate::app) fn begin_launch(&mut self) {
         if self.embedded() && !plx_base::motion::reduced() {
             self.launch = Renderer::new().map(|renderer| Launch {
-                renderer, start: Instant::now(), timeline: Timeline::default(),
+                renderer, submitted: false, start: Instant::now(), frame_at: None, timeline: Timeline::default(),
                 first_visit: self.pages.as_ref().is_some_and(|p| p.launch_first_visit()),
             });
         }
     }
 
-    /// A driver may compile a program only on its first draw. Exercise one
-    /// small patch of the covered back buffer at a time, presenting the loop
-    /// between programs. The first page clears this buffer before its fade.
-    pub(in crate::app) fn prepare_page(&mut self, platform: &Platform, surface: &dyn Surface) {
-        use plx_gfx::{gfx, text};
-        let covered = |owner: &Self| owner.launch.as_ref()
-            .is_some_and(|l| !l.timeline.skipped && l.start.elapsed() < FADE_AT);
-        if !covered(self) { return }
-        let dark = [0., 0., 0., 1.];
-        let pale = [1., 1., 1., 0.5];
-        gfx::draw_grad4(0., 0., 8., 8., dark.as_ptr(), pale.as_ptr(), pale.as_ptr(), pale.as_ptr());
-        self.progress(platform, surface);
-        if !covered(self) { return }
-        text::draw_text(
-            c"…".as_ptr(), 0., 0., text::fit::face(27, 400), pale.as_ptr(), 0, 0, gfx::Zoom::NONE,
-        );
-        self.progress(platform, surface);
-        if !covered(self) { return }
-        gfx::draw_rrect_sheened(0., 0., 8., 8., 3., 3., dark.as_ptr(), 1., pale.as_ptr(), 0., 1.);
-        self.progress(platform, surface);
-        if !covered(self) { return }
-        // Like posters, use non-power-of-two dimensions. Some drivers choose
-        // a different sampling path for a power-of-two texture.
-        let tile = gfx::upload_rgba(0, 3, 5, [255u8; 3 * 5 * 4].as_ptr());
-        if tile != 0 {
-            for radius in [0., 2.] {
-                if !covered(self) { break }
-                gfx::draw_tex(tile, 0., 0., 8., 8., radius, pale.as_ptr());
-                self.progress(platform, surface);
-            }
-            gfx::delete_tex(tile);
-        }
-    }
-
-    /// Submit the dark frame immediately. Sample only when due between setup
-    /// stages. Never delay the first real page for the sake of the animation.
+    /// Submit one still, then keep polling for Skip and lifecycle events
+    /// between links. No swaps or sample draws interrupt program setup.
     pub(in crate::app) fn progress(&mut self, platform: &Platform, surface: &dyn Surface) {
         let Some(mut launch) = self.launch.take() else { return };
         let mut bytes = [0; 128];
@@ -198,20 +185,16 @@ impl Spool {
             launch.timeline.mark(&mut self.pages, "cancel");
             return;
         }
-        if launch.delay().is_zero() {
-            let first = launch.timeline.last.is_none();
-            let now = if first { Duration::ZERO } else { launch.start.elapsed() };
+        if !launch.submitted {
+            let now = POSE;
             if !launch.draw(now, 1.) {
                 launch.timeline.mark(&mut self.pages, "cancel");
                 return;
             }
             (platform.shell.frame().present.before_swap)();
             surface.swap();
-            if first {
-                launch.start = Instant::now();
-                if let Some(pages) = self.pages.as_mut() { pages.launch_presented(); }
-            }
-            launch.timeline.observe(now);
+            launch.submitted = true;
+            if let Some(pages) = self.pages.as_mut() { pages.launch_presented(); }
         }
         self.launch = Some(launch);
     }
@@ -226,6 +209,10 @@ pub(in crate::app) fn cancel(app: &mut App) {
     }
 }
 
+pub(in crate::app) fn uncovered(spool: &Spool) -> bool {
+    spool.launch.is_none() && !spool.launch_input.before_page && spool.pages_in_front()
+}
+
 pub(super) fn needs_frame(spool: &Spool) -> bool {
     spool.launch.is_some()
 }
@@ -237,14 +224,16 @@ pub(in crate::app) fn overlay(app: &mut App) {
         launch.timeline.mark(&mut spool.pages, "cancel");
         return;
     }
+    // The swap or the software pacer times this frame. Waiting here as well would miss refreshes.
     let ready = spool.pages.as_ref().is_some_and(|p| p.launch_ready());
-    let left = launch.delay();
-    if left > Duration::from_millis(1) { std::thread::sleep(left); }
-    let now = launch.start.elapsed();
+    if launch.timeline.last.is_none() {
+        launch.start = Instant::now();
+    }
+    let now = launch.frame_at.take().unwrap_or_else(|| POSE + launch.start.elapsed());
     let entering = launch.timeline.fade.is_none();
-    let opacity = launch.timeline.opacity(now, ready);
+    let opacity = launch.timeline.opacity(now, !spool.launch_input.before_page, ready);
     if entering && launch.timeline.fade.is_some() {
-        let reason = if launch.timeline.skipped { "skip" } else if ready { "ready" } else { "bounded" };
+        let reason = if launch.timeline.skipped { "skip" } else if ready { "ready" } else if launch.timeline.interactive.is_some() { "posters" } else { "bounded" };
         launch.timeline.mark(&mut spool.pages, reason);
     }
     if opacity <= 0. {
@@ -304,17 +293,61 @@ mod tests {
     }
 
     fn frame(t: &mut Timeline, ms: u64, ready: bool) -> f32 {
-        t.opacity(Duration::from_millis(ms), ready)
+        t.opacity(Duration::from_millis(ms), ready, ready)
+    }
+
+    fn at(ms: u64) -> Option<Duration> { Some(Duration::from_millis(ms)) }
+
+    #[test]
+    fn movement_while_waiting_does_not_depend_on_the_refresh_period() {
+        for step in [8, 17, 20, 33] {
+            let mut t = Timeline::default();
+            for ms in (200..1900).step_by(step) {
+                assert_eq!(frame(&mut t, ms, false), 1.);
+            }
+            assert!(t.fade.is_none());
+            frame(&mut t, 1900, false);
+            assert_eq!(t.fade, at(1900));
+            assert_eq!(t.stalls, 0);
+        }
     }
 
     #[test]
-    fn slow_start_reveals_the_live_wait_page_by_two_and_a_half_seconds() {
+    fn skip_and_deadlines_require_a_full_draw_before_compositing() {
         let mut t = Timeline::default();
-        for ms in (0..=1900).step_by(20) { assert_eq!(frame(&mut t, ms, false), 1.0); }
-        for ms in (1920..2200).step_by(20) { assert!(frame(&mut t, ms, false) > 0.5); }
-        assert!((frame(&mut t, 2200, false) - 0.5).abs() < 0.001);
-        for ms in (2220..2500).step_by(20) { assert!(frame(&mut t, ms, false) > 0.0); }
-        assert_eq!(frame(&mut t, 2500, false), 0.0);
+        assert!(!t.force_page(LIMIT - Duration::from_millis(1)));
+        assert!(t.force_page(LIMIT));
+        t.opacity(at(500).unwrap(), true, false);
+        assert!(!t.force_page(at(679).unwrap()));
+        assert!(t.force_page(at(680).unwrap()));
+        t.skipped = true;
+        assert!(t.force_page(at(501).unwrap()));
+    }
+
+    #[test]
+    fn missing_posters_cannot_hold_an_interactive_page() {
+        for step in [8, 17, 20, 33] {
+            let mut t = Timeline::default();
+            let mut uncovered = None;
+            for ms in (701..=1101).step_by(step) {
+                if t.opacity(at(ms).unwrap(), true, false) == 0. {
+                    uncovered = Some(ms);
+                    break;
+                }
+            }
+            assert_eq!(t.fade, at(881));
+            assert!(uncovered.unwrap() <= 1101);
+        }
+    }
+
+    #[test]
+    fn ready_during_grace_starts_exit_on_the_same_frame() {
+        let mut t = Timeline::default();
+        t.opacity(at(1410).unwrap(), true, false);
+        assert!(t.fade.is_none());
+        frame(&mut t, 1430, true);
+        assert_eq!(t.fade, at(1430));
+        assert!(frame(&mut t, 1450, false) < 1.);
     }
 
     #[test]
@@ -322,7 +355,7 @@ mod tests {
         let mut t = Timeline::default();
         assert_eq!(frame(&mut t, 80, true), 1.0);
         let mut alpha = 1.0;
-        for ms in (100..=420).step_by(20) {
+        for ms in (100..=400).step_by(20) {
             let next = frame(&mut t, ms, false);
             assert!(next <= alpha);
             if ms == 120 { assert!(next < 1.0 && next > 0.0); }
@@ -359,12 +392,19 @@ mod tests {
     }
 
     #[test]
-    fn wordmark_only_for_first_use_or_a_delayed_page() {
+    fn wordmark_only_for_first_use_or_a_held_mark() {
         let mut t = Timeline::default();
         assert!(t.brand(400.0, true) > 0.0);
-        assert_eq!(t.brand(1500.0, false), 0.0);
-        assert!(t.brand(1900.0, false) > 0.0);
+        assert_eq!(t.brand(1200.0, false), 0.0);
+        assert!(t.brand(1450.0, false) == 1.0);
         frame(&mut t, 800, true);
-        assert_eq!(t.brand(1900.0, false), 0.0);
+        assert_eq!(t.brand(1450.0, false), 0.0);
+
+        // Content arriving while it shows must not make it blink out.
+        let mut t = Timeline::default();
+        for ms in (0..=1300).step_by(20) { frame(&mut t, ms, false); }
+        let before = t.brand(1300., false);
+        frame(&mut t, 1320, true);
+        assert!(before > 0. && t.brand(1320., false) > before);
     }
 }

@@ -277,7 +277,8 @@ pub struct Store {
     text: BTreeMap<i32, TextTrack>,
     // The tracks of `tracks` the file styled, by track.
     authored: BTreeMap<i32, AuthoredTrack>,
-    fonts: Option<Arc<[Font]>>,
+    fonts: Option<ass::FontInventory>,
+    wave_probe: Option<ass::wave::SharedProbe>,
     // Dedup index: the events held per track, so a reread after a seek is an O(1) lookup.
     seen: BTreeMap<i32, std::collections::HashSet<Event>>,
     // The track the viewer is watching (mirrors `desired_sub_idx`), which gets the full budget.
@@ -303,6 +304,7 @@ impl Store {
             text: BTreeMap::new(),
             authored: BTreeMap::new(),
             fonts: None,
+            wave_probe: None,
             seen: BTreeMap::new(),
             selected_track: None,
         }
@@ -320,6 +322,7 @@ impl Store {
         self.authored.clear();
         self.seen.clear();
         self.fonts = None;
+        self.wave_probe = None;
     }
 
     /// Retire producer/raster identities while retaining immutable facts about the
@@ -457,6 +460,7 @@ impl Store {
         } else {
             (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
         };
+        let probe = self.wave_probe.take().filter(|_| same_file);
         self.reset();
         if !media_key.is_empty() && media_key.len() <= MAX_MEDIA_KEY_BYTES {
             self.media_key = Some(media_key.to_owned());
@@ -468,10 +472,17 @@ impl Store {
         let held = previous.values().find_map(|source| match &source.content {
             Content::Embedded { fonts, .. } | Content::Script { fonts, .. } => Some(fonts.clone()),
         });
-        let fonts: Arc<[Font]> = match held {
+        let mut fonts: ass::FontInventory = match held {
             Some(held) if same_font_list(&held, &fonts) => held,
             _ => fonts.into(),
         };
+        // Preserve the allowance even if a same-title reopen temporarily
+        // supplies an empty list. Renderers get it from the snapshot itself.
+        if let Some(probe) = probe {
+            probe.lock().unwrap_or_else(|e| e.into_inner()).prune();
+            fonts.probe = probe;
+        }
+        self.wave_probe = Some(fonts.probe.clone());
         self.fonts = Some(fonts.clone());
         for (track, registered) in headers {
             let (origin, header, events) = match registered {
@@ -923,9 +934,9 @@ pub fn seek(generation: u64) {
 pub fn reset() {
     store().reset();
 }
-pub fn font_snapshot() -> (u64, Arc<[Font]>) {
+pub fn font_snapshot() -> (u64, ass::FontInventory) {
     let mut store = store();
-    let fonts = store.fonts.get_or_insert_with(|| Arc::from([])).clone();
+    let fonts = store.fonts.get_or_insert_with(Default::default).clone();
     (store.generation, fonts)
 }
 pub fn selected(track: i32) -> Option<Arc<Source>> {
@@ -1104,7 +1115,7 @@ mod tests {
                     duration_ms: 1000,
                     payload: hidden_zero.as_slice().into(),
                 }]),
-                fonts: Arc::from([]),
+                fonts: Default::default(),
             },
         };
         assert_eq!(ass::validate(&forged), Err(ass::Fault::InvalidEvents));
@@ -1293,6 +1304,68 @@ mod tests {
         assert_eq!(events.iter().nth(1).unwrap().payload.as_ref(), dialogue.as_bytes());
     }
     #[test]
+    fn sidecar_only_reopens_release_retired_font_allocations() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg/appfont.ttf");
+        let bytes = std::fs::read(path).unwrap();
+        let mut store = Store::default();
+        let mut probe = None;
+        for reopen in 0..=20 {
+            let font = Font { name: "face.ttf".into(), data: Arc::from(bytes.as_slice()) };
+            store.begin("same film", vec![], vec![font]);
+            let fonts = store.fonts.as_ref().unwrap();
+            let held = probe.get_or_insert_with(|| fonts.probe.clone());
+            assert!(Arc::ptr_eq(held, &fonts.probe));
+            assert_eq!(held.lock().unwrap().cached_faces(), 0, "before lookup on reopen {reopen}");
+            let attached = std::slice::from_ref(&fonts[0].data);
+            assert!(ass::wave::can_alias(held, attached, &[]));
+            assert_eq!(held.lock().unwrap().cached_faces(), 1, "after lookup on reopen {reopen}");
+        }
+    }
+
+    #[test]
+    fn both_tracks_keep_the_wave_answer_after_200_seeks() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg/appfont.ttf");
+        let bytes = std::fs::read(path).unwrap();
+        let mut cases = vec![(0..10).map(|_| Arc::<[u8]>::from(bytes.clone())).collect::<Vec<_>>()];
+        if let Some(path) = std::env::var_os("PLX_TEST_DROID_FONT") {
+            cases.push(vec![std::fs::read(path).unwrap().into()]);
+        }
+        for faces in cases {
+            let mut store = Store::default();
+            let fonts = faces.iter().enumerate().map(|(i, data)| Font {
+                name: format!("face{i}.ttf"), data: data.clone(),
+            }).collect();
+            let headers = (0..2).map(|i| (i, TrackHeader::Authored(b"header".to_vec()))).collect();
+            let generation = store.begin("title", headers, fonts);
+            for seek in 0..200 {
+                store.seek(generation);
+                let source = store.selected(seek % 2).unwrap();
+                let Content::Embedded { fonts, .. } = &source.content else { panic!() };
+                assert!(ass::wave::can_alias(&fonts.probe, &faces, &[]), "seek {seek}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave_probe_is_shared_across_seek_and_reopen_until_the_title_changes() {
+        let mut s = Store::default();
+        let begin = |s: &mut Store, key: &str| s.begin(
+            key,
+            vec![(0, TrackHeader::Authored(b"header".to_vec()))],
+            vec![Font { name: "font.ttf".into(), data: Arc::from(&b"font"[..]) }],
+        );
+        let generation = begin(&mut s, "first");
+        let probe = s.wave_probe.clone().unwrap();
+        s.seek(generation);
+        assert!(Arc::ptr_eq(&probe, s.wave_probe.as_ref().unwrap()));
+        s.retain_for_reload();
+        begin(&mut s, "first");
+        assert!(Arc::ptr_eq(&probe, s.wave_probe.as_ref().unwrap()));
+        begin(&mut s, "second");
+        assert!(!Arc::ptr_eq(&probe, s.wave_probe.as_ref().unwrap()));
+    }
+
+    #[test]
     fn seek_retires_old_frames_but_keeps_headers_and_fonts() {
         let mut s = Store::default();
         let g = s.begin(
@@ -1370,7 +1443,7 @@ mod tests {
     /// different file, or a list that differs in a name or a size, is taken as it comes.
     #[test]
     fn a_reopen_of_the_same_file_keeps_the_font_list_it_already_held() {
-        fn held(s: &mut Store) -> Arc<[Font]> {
+        fn held(s: &mut Store) -> ass::FontInventory {
             match &s.selected(0).unwrap().content {
                 Content::Embedded { fonts, .. } | Content::Script { fonts, .. } => fonts.clone(),
             }
@@ -1798,7 +1871,7 @@ mod tests {
                 content: Content::Embedded {
                     header: Arc::from(&b"an older header"[..]),
                     events: Events::from(vec![event("cue", 1000)]),
-                    fonts: Arc::from([]),
+                    fonts: Default::default(),
                 },
             }),
         );

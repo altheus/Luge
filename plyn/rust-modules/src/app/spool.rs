@@ -104,6 +104,8 @@ pub trait Pages: Send {
     fn launch_first_visit(&self) -> bool { false }
     /// The first launch frame has been submitted to the window.
     fn launch_presented(&mut self) {}
+    /// Skip or deadline requires a complete page on this frame.
+    fn launch_fading(&mut self) {}
     /// Only phase timing and aggregate frame counts. No viewer data.
     fn launch_marker(&mut self, _phase: &'static str, _frames: u32, _stalls: u32, _worst_ms: u32) {}
     /// The picture behind the page on the screen, for the start screen to begin with. It keeps it until it is drawn again.
@@ -290,6 +292,9 @@ pub(super) fn page_text(app: &mut App, text: &str) -> bool {
 pub(super) fn draw_pages(spool: &mut Option<Spool>) -> bool {
     let Some(spool) = spool.as_mut().filter(|s| s.pages_in_front()) else { return false };
     let Some(pages) = spool.pages.as_mut() else { return false };
+    if spool.launch.as_mut().is_some_and(launch::Launch::begin_frame) {
+        pages.launch_fading();
+    }
     pages.draw();
     if spool.launch_input.before_page && spool.boot_events.is_empty() && pages.launch_accepts_input() {
         spool.launch_input.before_page = false;
@@ -978,7 +983,7 @@ impl Spool {
             self.pointer = PagePointer::default();
             self.held = None;
         }
-        if self.pages.as_mut().is_some_and(|pages| pages.tick(front)) && front && self.launch.is_none() {
+        if self.pages.as_mut().is_some_and(|pages| pages.tick(front)) && front {
             damage(app);
         }
         // Each does nothing when it is so already. Spool has no other page with a keyboard.

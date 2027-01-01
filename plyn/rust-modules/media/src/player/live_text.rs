@@ -108,7 +108,7 @@ impl LiveText {
         let source = Arc::new(ass::Source {
             id, revision, origin,
             content: ass::Content::Embedded {
-                header, events: snapshot.unwrap_or_else(|| self.log.snapshot()), fonts: Arc::from([]),
+                header, events: snapshot.unwrap_or_else(|| self.log.snapshot()), fonts: Default::default(),
             },
         });
         self.published = Some(source.clone());

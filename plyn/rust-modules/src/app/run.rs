@@ -1168,6 +1168,9 @@ unsafe fn present_and_swap(app: &mut App, fr: &mut Frame, pace: Option<u64>) {
             // the swap that commits it. One latched bool unarmed.
             app.platform.diag.request();
             app.surface.swap();
+            if app.spool.as_ref().is_some_and(super::spool::launch::uncovered) {
+                plx_gfx::programs::uncovered();
+            }
         }
         if let Some(frame) = measurement {
             super::spool::submitted(app, frame, plx_base::clock::monotonic_now());

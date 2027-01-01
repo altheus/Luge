@@ -597,7 +597,7 @@ impl App {
                 }
             }
             if self.up { draw::foreground() }
-            if barred && !self.stack.is_empty() { self.bar.draw(ui, &self.stack[0].open, self.up && self.panel.is_none()) }
+            if barred && !self.stack.is_empty() && ui.admit() { self.bar.draw(ui, &self.stack[0].open, self.up && self.panel.is_none()) }
         }
         if self.panel.is_some() { draw::foreground() }
         self.overlay.draw(ui, self.panel.as_ref());

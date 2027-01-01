@@ -40,6 +40,8 @@ struct Inside {
     home_drawn: bool,
     first_visit: bool,
     launching: bool,
+    fading: bool,
+    rebuilt: bool,
     /// When Play was pressed.
     asked: Arc<Mutex<Option<Instant>>>,
 }
@@ -77,10 +79,10 @@ impl Pages for Inside {
     }
     fn reader_stopped(&mut self, final_close: bool) { self.app.core.reader_stopped(final_close); }
     fn measuring(&self) -> bool { crate::perf::enabled() }
-    fn launch_accepts_input(&self) -> bool { self.app.launch_ready() }
+    fn launch_accepts_input(&self) -> bool { !self.dirty && self.app.launch_ready() && self.ui.as_ref().is_some_and(|ui| !ui.partial()) }
     fn launch_first_visit(&self) -> bool { self.first_visit }
     fn launch_ready(&self) -> bool {
-        self.front && self.app.launch_ready() && self.ui.as_ref().is_some_and(|ui| {
+        self.front && self.launch_accepts_input() && self.ui.as_ref().is_some_and(|ui| {
             !self.app.home_visible() || ui.launch_ready()
         })
     }
@@ -88,8 +90,10 @@ impl Pages for Inside {
         self.launching = true;
         say(&format!("launch submitted after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3));
     }
+    fn launch_fading(&mut self) { self.fading = true; }
     fn launch_marker(&mut self, phase: &'static str, frames: u32, stalls: u32, worst_ms: u32) {
-        if matches!(phase, "cancel" | "reveal") { self.launching = false; }
+        self.launching = !matches!(phase, "cancel" | "reveal");
+        self.fading = self.launching;
         say(&format!("launch {phase} after {} ms frames={frames} stalls={stalls} gap={worst_ms}", self.began.elapsed().as_millis()));
     }
     fn suspended(&mut self, hidden: bool) {
@@ -120,7 +124,13 @@ impl Pages for Inside {
                 _ => say(if front { "the pages have the screen" } else { "the player has the screen" }),
             }
         }
-        for m in self.messages.try_iter() { self.app.take(m, now); self.dirty = true }
+        self.rebuilt = false;
+        for m in self.messages.try_iter() {
+            self.rebuilt = self.launching && matches!(m, Message::Page(..));
+            self.app.take(m, now);
+            self.dirty = true;
+            if self.rebuilt { break } // Leave the next rebuild in FIFO order.
+        }
         if front { self.dirty |= self.app.held(now) | self.app.hear(now) } else { self.app.covered(); voice::stop(); voice::no_keyboard(); }
         let availability = (self.visible, front && self.app.free_for_playback());
         if self.availability.replace(availability) != Some(availability) {
@@ -137,10 +147,24 @@ impl Pages for Inside {
         let ui = self.ui.get_or_insert_with(|| { say(&format!("first drawing after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3)); Ui::new() });
         ui.now = now;
         self.app.prepare_art(ui);
-        ui.art.begin(now);
-        ui.launch_frame(self.launching && self.app.home_visible());
+        let covered = self.launching && !self.fading;
+        if covered {
+            if self.rebuilt { ui.launch_rebuild(); return }
+            if !self.app.launch_ready() { ui.warm_one(); return }
+            // After a complete slice, service one upload without repainting.
+            // The final visible completion starts the fade on this very turn.
+            if !self.dirty && !ui.launch_upload() { return }
+        }
+        if self.launching {
+            ui.art.begin_limited(now, usize::from(self.fading && !self.rebuilt));
+        } else {
+            ui.art.begin(now);
+        }
+        ui.launch_frame(covered && self.app.home_visible() && self.dirty);
         self.dirty = false;
         self.app.draw(ui);
+        ui.end_launch_frame();
+        if ui.partial() { self.dirty = true; return }
         if self.visible && self.front && self.app.mark_home(&mut self.home_drawn) {
             say(&format!("Home drawn after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3));
         }
@@ -190,7 +214,7 @@ pub fn begin(store: Store) {
     let core = Core::start(store, tx, orders);
     core.begin();
     set_pages(Box::new(Inside { app: App::new(core), ui: None, messages, commands: Some(commands), dirty: true, minute: 0, front: true, visible: false, hidden: false, availability: None,
-        began, home_drawn: false, first_visit, launching: false, asked: Arc::default() }));
+        began, home_drawn: false, first_visit, launching: false, fading: false, rebuilt: false, asked: Arc::default() }));
 }
 
 #[cfg(feature = "sim")]

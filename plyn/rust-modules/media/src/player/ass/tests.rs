@@ -17,7 +17,7 @@ fn source(events: Vec<Event>) -> Source {
         content: Content::Embedded {
             header: Arc::from(&b"[Script Info]\n"[..]),
             events: events.into(),
-            fonts: Arc::from([]),
+            fonts: Default::default(),
         },
     }
 }
@@ -132,7 +132,7 @@ fn another_timeline_header_font_list_or_layout_is_loaded_again() {
     assert_eq!(append_from(&old, &restyled), None);
     let mut fonts = new;
     let Content::Embedded { fonts: held, .. } = &mut fonts.content else { unreachable!() };
-    *held = Arc::from([Font { name: "f.ttf".into(), data: Arc::from(&b"x"[..]) }]);
+    *held = vec![Font { name: "f.ttf".into(), data: Arc::from(&b"x"[..]) }].into();
     assert_eq!(append_from(&old, &fonts), None);
     log.cut(&[true, false]);
     assert_eq!(append_from(&old, &source_of(&log)), None);
@@ -322,7 +322,7 @@ fn script(lines: &str) -> Arc<Source> {
         origin: Origin::Authored,
         content: Content::Script {
             bytes: format!("{HEADER}{lines}").into_bytes().into(),
-            fonts: Arc::from([]),
+            fonts: Default::default(),
         },
     })
 }
@@ -425,7 +425,7 @@ fn native_pixels_preserve_position_layers_alpha_motion_karaoke_and_readorder() {
         origin: Origin::Authored,
         content: Content::Embedded {
             header: HEADER.as_bytes().into(),
-            fonts: Arc::from([]),
+            fonts: Default::default(),
             events: vec![
                 Event {
                     start_ms: 0,
@@ -614,7 +614,7 @@ fn native_every_renderer_draws_a_cut_window_alike_without_loading_it_again() {
             id: 1,
             revision,
             origin: Origin::Authored,
-            content: Content::Embedded { header: header.clone(), events: log.snapshot(), fonts: Arc::from([]) },
+            content: Content::Embedded { header: header.clone(), events: log.snapshot(), fonts: Default::default() },
         })
     };
     let mut log: EventLog = [sign(0, 0, 1000, 20), sign(1, 0, 1000, 80), sign(2, 0, 2000, 140)].into_iter().collect();
@@ -760,7 +760,7 @@ fn native_a_thirty_thousand_event_sidecar_renders_around_the_playhead_and_after_
 
 /// A renderer holding `fonts` and the script `text`, opened the way `Engine::open` opens one.
 fn native_with(fonts: &[Font], text: &str) -> Native {
-    Native::open_data(fonts, text.as_bytes(), 1, None)
+    Native::open_data(&fonts.to_vec().into(), text.as_bytes(), 1, None)
         .expect("native fixture requires the built host library in pkg")
 }
 
@@ -1021,7 +1021,7 @@ fn font_script(font_name: &str, face: usize, events: usize) -> Arc<Source> {
         id: next_source_id(),
         revision: 1,
         origin: Origin::Authored,
-        content: Content::Script { bytes: text.into_bytes().into(), fonts: Arc::from([]) },
+        content: Content::Script { bytes: text.into_bytes().into(), fonts: Default::default() },
     })
 }
 
@@ -1207,7 +1207,7 @@ fn native_the_faces_a_track_names_render_though_fillers_past_the_old_cap_come_fi
 fn native_a_font_a_later_event_names_is_added_after_load_and_draws_as_if_loaded_up_front() {
     let late = named_face(3, "Plx Late", None);
     let bystander = filler(0, 2 * MIB);
-    let fonts: Arc<[Font]> = vec![bystander, late.clone()].into();
+    let fonts: FontInventory = vec![bystander, late.clone()].into();
     let header = HEADER.replace("Style: Default,Inter,24", "Style: Default,Inter,100");
     let packet = |read_order: u32, tag: &str, glyph: char| {
         format!("{read_order},0,Default,,0,0,0,,{{\\an7\\pos(10,10){tag}}}{glyph}").into_bytes()
@@ -1263,7 +1263,7 @@ fn native_a_font_a_later_event_names_is_added_after_load_and_draws_as_if_loaded_
     // Without the attachment the same event falls back and draws something else.
     let mut missing_source = embedded(2);
     let Content::Embedded { fonts: slot, .. } = &mut missing_source.content else { unreachable!() };
-    *slot = Arc::from(Vec::<Font>::new());
+    *slot = Default::default();
     let mut missing = Native::open(&missing_source).unwrap();
     assert_ne!(native_frame(&mut missing, 2500).unwrap(), late_frame);
 }
@@ -1437,7 +1437,7 @@ fn native_a_windowed_script_holds_the_face_a_line_outside_its_first_window_names
             t(i * 1000 + 900)
         ));
     }
-    let fonts: Arc<[Font]> = vec![named_face(3, "Plx Far", None)].into();
+    let fonts: FontInventory = vec![named_face(3, "Plx Far", None)].into();
     let source = Arc::new(Source {
         id: next_source_id(),
         revision: 1,
@@ -1485,7 +1485,7 @@ fn text_source(id: u64, revision: u64, style: &TextStyle, cues: &[(i64, i64, &st
         content: Content::Embedded {
             header: text_ass::header(style).into_bytes().into(),
             events: events.into(),
-            fonts: Arc::from([]),
+            fonts: Default::default(),
         },
     })
 }
@@ -1746,7 +1746,7 @@ fn track(header: &str, events: &[(i64, i64, &str)]) -> Arc<Source> {
         origin: Origin::Authored,
         content: Content::Embedded {
             header: header.as_bytes().into(),
-            fonts: Arc::from([]),
+            fonts: Default::default(),
             events: events
                 .iter()
                 .enumerate()
@@ -1792,7 +1792,7 @@ fn restyle_applies_to_text_origin_tracks_of_equal_fonts_and_a_different_header_o
         id: 1,
         revision: 1,
         origin: Origin::Authored,
-        content: Content::Embedded { header: Arc::from(header), events: Events::default(), fonts: Arc::from([]) },
+        content: Content::Embedded { header: Arc::from(header), events: Events::default(), fonts: Default::default() },
     };
     assert!(restyles(&authored(b"a"), &authored(b"b")), "an authored header rebuilt for the colour pick, one timeline, is a restyle");
     let mut other_track = authored(b"b");
@@ -1800,7 +1800,7 @@ fn restyle_applies_to_text_origin_tracks_of_equal_fonts_and_a_different_header_o
     assert!(!restyles(&authored(b"a"), &other_track), "another authored track's header is a new renderer");
     assert!(!restyles(&medium, &authored(b"b")) && !restyles(&authored(b"b"), &medium), "origins must both be Text");
 
-    let font = |data: &'static [u8]| -> Arc<[Font]> { Arc::from([Font { name: "f.ttf".into(), data: Arc::from(data) }]) };
+    let font = |data: &'static [u8]| -> FontInventory { vec![Font { name: "f.ttf".into(), data: Arc::from(data) }].into() };
     let mut other_fonts = (*large).clone();
     other_fonts.content = match &large.content {
         Content::Embedded { header, events, .. } => {
@@ -1813,7 +1813,7 @@ fn restyle_applies_to_text_origin_tracks_of_equal_fonts_and_a_different_header_o
         id: 1,
         revision: 1,
         origin: Origin::Text(no_cues_style()),
-        content: Content::Script { bytes: Arc::from(bytes), fonts: Arc::from([]) },
+        content: Content::Script { bytes: Arc::from(bytes), fonts: Default::default() },
     };
     assert!(restyles(&script(b"a"), &script(b"b")));
     assert!(!restyles(&medium, &script(b"b")), "an embedded track and a script are different kinds");
@@ -1849,7 +1849,7 @@ fn aligns_are_read_from_the_style_name_of_each_active_script_line() {
             id: n as u64,
             revision: 1,
             origin: Origin::Text(no_cues_style()),
-            content: Content::Script { bytes: text.into_bytes().into(), fonts: Arc::from([]) },
+            content: Content::Script { bytes: text.into_bytes().into(), fonts: Default::default() },
         })
     };
     let source = lines(1);
@@ -2232,7 +2232,7 @@ fn native_a_text_script_past_the_whole_script_bound_renders_through_its_windows(
         id: next_source_id(),
         revision: 1,
         origin: Origin::Text(style),
-        content: Content::Script { bytes: text.into_bytes().into(), fonts: Arc::from([]) },
+        content: Content::Script { bytes: text.into_bytes().into(), fonts: Default::default() },
     });
     assert_eq!(validate(&source), Ok(()), "a windowed script is bounded by its source");
     let mut engine = Engine::default();
@@ -2309,7 +2309,7 @@ fn native_caption_ordered_hdr_text_preserves_independent_coverage() {
         let source = Arc::new(Source {
             id: next_source_id(), revision: 1, origin: Origin::Text(style),
             content: Content::Script {
-                bytes: text.assemble(&style).into_bytes().into(), fonts: Arc::from([]),
+                bytes: text.assemble(&style).into_bytes().into(), fonts: Default::default(),
             },
         });
         for (at, visible) in [(74023, true), (76000, false), (74500, true)] {
@@ -2582,4 +2582,14 @@ fn a_render_at_a_new_size_is_cold_and_no_sample_and_each_frame_is_labelled_with_
     let (empty_half, _) = at(RenderScale::Half, 5_100);
     assert!(empty_full.rects.is_empty() && empty_half.rects.is_empty());
     assert_eq!((empty_full.scale, empty_half.scale), (RenderScale::Full, RenderScale::Half));
+}
+
+#[test]
+fn wave_alias_only_changes_visible_dialogue_in_scripts_and_packets() {
+    let line = r"0,0,Default,〜,0,0,0,,{\fn〜}東京〜京都～";
+    let expected = r"0,0,Default,〜,0,0,0,,{\fn〜}東京～京都～";
+    assert_eq!(&*wave_dialogue(line.as_bytes(), true), expected.as_bytes());
+    let script = "Title: 〜\nFormat: Start, End, Text\nDialogue: 0,1,東京〜京都\n";
+    assert_eq!(&*wave_dialogue(script.as_bytes(), false), script.replace("東京〜", "東京～").as_bytes());
+    assert!(matches!(wave_dialogue(b"0,0,Default,,0,0,0,,Hello", true), std::borrow::Cow::Borrowed(_)));
 }
