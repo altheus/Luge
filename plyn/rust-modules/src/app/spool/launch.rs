@@ -138,6 +138,10 @@ pub(super) struct Launch {
 }
 
 impl Launch {
+    fn expired(&self) -> bool {
+        self.submitted.is_some_and(|at| at.elapsed() >= LIMIT)
+    }
+
     pub(super) fn skip(&mut self) { self.timeline.skipped = true; }
 
     fn draw(&mut self, now: Duration, opacity: f32) -> bool {
@@ -215,7 +219,10 @@ pub(in crate::app) fn cancel(app: &mut App) {
 }
 
 pub(super) fn needs_frame(spool: &Spool) -> bool {
-    spool.launch.is_some()
+    spool.launch.as_ref().is_some_and(|launch| {
+        launch.timeline.last.is_some() || launch.timeline.skipped || launch.expired()
+            || spool.pages.as_ref().is_some_and(|p| p.launch_accepts_input())
+    })
 }
 
 pub(in crate::app) fn overlay(app: &mut App) {
@@ -227,10 +234,24 @@ pub(in crate::app) fn overlay(app: &mut App) {
     }
     // The swap or the software pacer times this frame. Waiting here as well would miss refreshes.
     let ready = spool.pages.as_ref().is_some_and(|p| p.launch_ready());
-    if launch.timeline.last.is_none() { launch.start = Instant::now(); }
+    // The first real page populates glyphs, icons and poster requests.
+    // Let that paint finish under the still before advancing the clock.
+    // Skip and the wall-clock deadline also work when data never arrives.
+    let expired = launch.expired();
+    if launch.timeline.last.is_none() {
+        if !expired && !launch.timeline.skipped && spool.launch_input.before_page {
+            if launch.draw(POSE, 1.) {
+                spool.launch = Some(launch);
+            } else {
+                launch.timeline.mark(&mut spool.pages, "cancel");
+            }
+            return;
+        }
+        launch.start = Instant::now();
+    }
     let now = POSE + launch.start.elapsed();
     let entering = launch.timeline.fade.is_none();
-    let opacity = launch.timeline.opacity(now, ready);
+    let opacity = launch.timeline.opacity(now, ready || expired);
     if entering && launch.timeline.fade.is_some() {
         let reason = if launch.timeline.skipped { "skip" } else if ready { "ready" } else { "bounded" };
         launch.timeline.mark(&mut spool.pages, reason);

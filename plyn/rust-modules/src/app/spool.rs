@@ -978,7 +978,7 @@ impl Spool {
             self.pointer = PagePointer::default();
             self.held = None;
         }
-        if self.pages.as_mut().is_some_and(|pages| pages.tick(front)) && front && self.launch.is_none() {
+        if self.pages.as_mut().is_some_and(|pages| pages.tick(front)) && front {
             damage(app);
         }
         // Each does nothing when it is so already. Spool has no other page with a keyboard.
