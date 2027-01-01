@@ -56,7 +56,7 @@ impl Sim {
                 content: Content::Embedded {
                     header: Arc::from(&b"[Script Info]\n"[..]),
                     events: Events::default(),
-                    fonts: Arc::from([]),
+                    fonts: Default::default(),
                 },
             }),
             key: key_of(1, 1),
@@ -709,7 +709,7 @@ fn script_of(revision: u64, events: Events) -> Arc<Source> {
         content: Content::Embedded {
             header: Arc::from(&b"[Script Info]\n"[..]),
             events,
-            fonts: Arc::from([]),
+            fonts: Default::default(),
         },
     })
 }
@@ -1362,14 +1362,14 @@ fn the_earliest_change_of_an_append_is_the_first_event_it_adds() {
     restyled.content = Content::Embedded {
         header: Arc::from(&b"[Script Info]\nTitle: x\n"[..]),
         events: log.snapshot(),
-        fonts: Arc::from([]),
+        fonts: Default::default(),
     };
     assert_eq!(earliest_change_ms(&old, &restyled), i64::MIN);
     let whole = Source {
         id: 1,
         revision: 2,
         origin: Origin::Authored,
-        content: Content::Script { bytes: Arc::from(&b"[Script Info]\n"[..]), fonts: Arc::from([]) },
+        content: Content::Script { bytes: Arc::from(&b"[Script Info]\n"[..]), fonts: Default::default() },
     };
     assert_eq!(earliest_change_ms(&old, &whole), i64::MIN);
 }

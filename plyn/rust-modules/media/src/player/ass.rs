@@ -59,16 +59,19 @@ pub struct Font {
     pub data: Arc<[u8]>,
 }
 
+pub(super) mod wave;
+pub use wave::FontInventory;
+
 #[derive(Clone, Debug)]
 pub enum Content {
     Embedded {
         header: Arc<[u8]>,
         events: Events,
-        fonts: Arc<[Font]>,
+        fonts: FontInventory,
     },
     Script {
         bytes: Arc<[u8]>,
-        fonts: Arc<[Font]>,
+        fonts: FontInventory,
     },
 }
 
@@ -1318,7 +1321,8 @@ struct Native {
     shared: Vec<Arc<[u8]>>,
     /// The typeface picks whose faces this renderer was handed ([`Native::choose`]).
     chosen: Vec<SubtitleFont>,
-    wave_probe: Option<super::ass_source::WaveProbe>,
+    wave_probe: wave::SharedProbe,
+    chosen_faces: Vec<Arc<[u8]>>,
     alias_wave: Option<bool>,
 }
 
@@ -1337,7 +1341,7 @@ fn chosen_font(source: &Source) -> Option<SubtitleFont> {
     }
 }
 
-fn source_fonts(source: &Source) -> &[Font] {
+fn source_fonts(source: &Source) -> &FontInventory {
     let (Content::Embedded { fonts, .. } | Content::Script { fonts, .. }) = &source.content;
     fonts
 }
@@ -1408,14 +1412,14 @@ impl Native {
 
     /// A renderer holding `fonts` and the track `data` reads as: a script (`script` 1) or a codec
     /// private header (0). The track's own text names the fonts to hand libass.
-    fn open_data(fonts: &[Font], data: &[u8], script: i32, font: Option<SubtitleFont>) -> Result<Self, Fault> {
+    fn open_data(fonts: &FontInventory, data: &[u8], script: i32, font: Option<SubtitleFont>) -> Result<Self, Fault> {
         Self::open_named(fonts, data, data, script, font)
     }
 
     /// [`Native::open_data`] for a track `data` that is only a part of the text which names the
     /// fonts: one window of a long sidecar script, whose whole text is `named`, so a face a line
     /// outside the first window asks for is held before the window slides to it.
-    fn open_named(fonts: &[Font], named: &[u8], data: &[u8], script: i32, font: Option<SubtitleFont>) -> Result<Self, Fault> {
+    fn open_named(fonts: &FontInventory, named: &[u8], data: &[u8], script: i32, font: Option<SubtitleFont>) -> Result<Self, Fault> {
         #[cfg(test)]
         OPEN_DATA_CALLS.with(|c| c.set(c.get() + 1));
         static LOADED: OnceLock<bool> = OnceLock::new();
@@ -1442,7 +1446,8 @@ impl Native {
             bundled_bytes: 0,
             shared: Vec::new(),
             chosen: Vec::new(),
-            wave_probe: if fonts.is_empty() { Some(Default::default()) } else { super::ass_source::wave_probe(fonts) },
+            wave_probe: fonts.probe.clone(),
+            chosen_faces: Vec::new(),
             // Inline ASS fonts are decoded privately by libass, outside our cmap reader.
             alias_wave: (named.contains(&b'[') && named.windows(7).any(|s| s.eq_ignore_ascii_case(b"[Fonts]"))).then_some(false),
         };
@@ -1483,7 +1488,7 @@ impl Native {
             if font.name.is_empty() || font.name.len() > 1024 || font.name.contains('\0') {
                 continue;
             }
-            if self.font_shared(&font.name, &font.data).is_ok() {
+            if self.font_shared(&font.name, &font.data, true).is_ok() {
                 self.given += 1;
                 self.given_bytes += font.data.len();
             }
@@ -1570,7 +1575,7 @@ impl Native {
         }
         self.chosen.push(font);
         for (name, bytes) in fonts::choice(asset_dir(), font) {
-            if self.font_shared(&name, &bytes).is_err() {
+            if self.font_shared(&name, &bytes, false).is_err() {
                 plx_base::eventlog::log(&format!("ass: subtitle font {font:?} face refused by the renderer"));
             }
         }
@@ -1588,12 +1593,13 @@ impl Native {
 
     /// Hand libass a font it references: `bytes` stay alive and unchanged in `shared` until after
     /// the native context is destroyed, which is what the facade requires of a borrowed font.
-    fn font_shared(&mut self, name: &str, bytes: &Arc<[u8]>) -> Result<(), Fault> {
+    fn font_shared(&mut self, name: &str, bytes: &Arc<[u8]>, attached: bool) -> Result<(), Fault> {
         let name = CString::new(name).map_err(|_| Fault::FontName)?;
         if unsafe { plx_ass_add_font_borrowed(self.ptr, name.as_ptr(), bytes.as_ptr(), bytes.len()) } < 0 {
             return Err(Fault::TrackFonts);
         }
-        self.shared.push(Arc::clone(bytes));
+        let held = if attached { &mut self.shared } else { &mut self.chosen_faces };
+        held.push(Arc::clone(bytes));
         if self.alias_wave == Some(true) { self.alias_wave = None; }
         Ok(())
     }
@@ -1611,11 +1617,7 @@ impl Native {
                 !asset_dir().join("appfont-cjk.ttf").is_file()
                     && fontcov::of_file(plx_base::paths::system_cjk_font())
                         .is_ok_and(|c| !c.contains(0x301C) && c.contains(0xFF5E))
-            }) && (self.shared.is_empty() || self.wave_probe.as_ref().is_some_and(|budget| {
-                budget.try_lock().is_ok_and(|mut probe| {
-                    self.shared.iter().all(|bytes| probe.maps(bytes, 0x301C) == Some(false))
-                })
-            }))
+            }) && wave::can_alias(&self.wave_probe, &self.shared, &self.chosen_faces)
         });
         if !*alias { return data.into(); }
         wave_dialogue(data, chunk)

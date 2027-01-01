@@ -1188,7 +1188,7 @@ mod tests {
         let source = |id, revision| Arc::new(ass::Source {
             id, revision, origin: ass::Origin::Text(TextStyle::default()),
             content: ass::Content::Embedded {
-                header: Arc::from([]), events: Default::default(), fonts: Arc::from([]),
+                header: Arc::from([]), events: Default::default(), fonts: Default::default(),
             },
         });
         s.upper = Some(source(10, 1));

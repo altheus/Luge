@@ -598,7 +598,7 @@ fn decode(bytes: Vec<u8>, codec: &str) -> Result<Content, Failure> {
         return Ok(Content {
             source: Arc::new(super::ass::Source {
                 id: super::ass::next_source_id(), revision: 1, origin: super::ass::Origin::Authored,
-                content: super::ass::Content::Script { bytes: held, fonts: Arc::from([]) },
+                content: super::ass::Content::Script { bytes: held, fonts: Default::default() },
             }),
             font_generation: None,
             text: None,
@@ -632,7 +632,7 @@ fn decode(bytes: Vec<u8>, codec: &str) -> Result<Content, Failure> {
     Ok(Content {
         source: Arc::new(super::ass::Source {
             id: super::ass::next_source_id(), revision: 1, origin: super::ass::Origin::Text(style),
-            content: super::ass::Content::Script { bytes: script, fonts: Arc::from([]) },
+            content: super::ass::Content::Script { bytes: script, fonts: Default::default() },
         }),
         font_generation: None,
         ink: None,
