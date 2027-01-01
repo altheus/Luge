@@ -2,11 +2,10 @@
 //! active set by rename, so simultaneous launches never prune a live reader.
 use plx_base::sha256::{ct_eq, hmac_sha256};
 use std::ffi::CStr;
-use std::fs::{DirBuilder, File};
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::os::unix::fs::{FileExt, MetadataExt};
 
 pub type Key = [u8; 32];
 pub const LIMIT: usize = 512 * 1024;
@@ -16,7 +15,6 @@ const HEAD: usize = ROW * SLOTS;
 const MAX: usize = 8 * 1024 * 1024;
 const PACK: &CStr = c"programs";
 const LOADING: &CStr = c"loading";
-const SECRET: &CStr = c"auth";
 
 pub struct Disk {
     dir: File,
@@ -57,8 +55,16 @@ fn open(dir: &File, name: &CStr, create: bool) -> io::Result<File> {
     Ok(file)
 }
 
+// The probe is absent when a dependent runs against the GL stubs.
+// This crate's own tests still exercise the real on-disk implementation.
+#[cfg(any(test, not(feature = "test-support")))]
 impl Disk {
-    pub fn private(path: &Path) -> io::Result<Self> {
+    pub fn private(path: &std::path::Path) -> io::Result<Self> {
+        use std::fs::DirBuilder;
+        use std::io::Read;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        const SECRET: &CStr = c"auth";
         if let Err(e) = DirBuilder::new().mode(0o700).create(path) {
             if e.kind() != io::ErrorKind::AlreadyExists {
                 return Err(e);
@@ -123,7 +129,9 @@ impl Disk {
         }
         Some(self)
     }
+}
 
+impl Disk {
     pub fn finish_loading(&mut self) {
         if self.loading {
             self.loading = false;

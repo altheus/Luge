@@ -5,7 +5,9 @@ use crate::gl_boundary::gl_imports;
 use disk::{Disk, Key};
 use plx_base::sha256::Sha256;
 use std::cell::RefCell;
-use std::ffi::{c_char, c_void, CStr};
+#[cfg(not(any(test, feature = "test-support")))]
+use std::ffi::c_char;
+use std::ffi::{c_void, CStr};
 
 gl_imports! {
     fn glGetString(name: u32) -> *const c_char; std::ptr::null();
