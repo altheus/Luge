@@ -735,6 +735,7 @@ pub(crate) unsafe fn construct(
     let mut host = host;
     let embedded = host.as_ref().is_some_and(super::spool::Spool::embedded);
     if let Some(owner) = host.as_mut() {
+        if embedded { plx_gfx::programs::begin(); }
         owner.begin_launch();
     }
     let progress = |host: &mut Option<super::spool::Spool>| {
@@ -805,6 +806,7 @@ pub(crate) unsafe fn construct(
     plx_gfx::text::init_text()?;
     progress(&mut host);
     plx_gfx::gfx::init_image_with_progress(&mut || progress(&mut host))?;
+    if embedded { plx_gfx::programs::end(); }
     // The blur path already initializes on first use.
     if !embedded { plx_gfx::gfx::init_blur(); }
     progress(&mut host);

@@ -1,0 +1,162 @@
+//! A reader holds one immutable generation. A writer publishes only the
+//! active set by rename, so simultaneous launches never prune a live reader.
+use plx_base::sha256::{ct_eq, hmac_sha256};
+use std::ffi::CStr;
+use std::fs::{DirBuilder, File};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+pub type Key = [u8; 32];
+pub const LIMIT: usize = 512 * 1024;
+const SLOTS: usize = 48;
+const ROW: usize = 40; // identity, offset, length
+const HEAD: usize = ROW * SLOTS;
+const MAX: usize = 8 * 1024 * 1024;
+const PACK: &CStr = c"programs";
+const SECRET: &CStr = c"auth";
+
+pub struct Disk {
+    dir: File,
+    key: Key,
+    source: Option<File>,
+    index: [u8; HEAD],
+}
+
+fn open(dir: &File, name: &CStr, create: bool) -> io::Result<File> {
+    let flags = if create {
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
+    } else {
+        libc::O_RDONLY
+    };
+    // SAFETY: pinned directory and fixed child names. Only a new descriptor is adopted.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let m = file.metadata()?;
+    if !m.is_file()
+        || m.nlink() != 1
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o077 != 0
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
+impl Disk {
+    pub fn private(path: &Path) -> io::Result<Self> {
+        if let Err(e) = DirBuilder::new().mode(0o700).create(path) {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        let dir = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        let m = dir.metadata()?;
+        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o7777 != 0o700 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut key = [0; 32];
+        match open(&dir, SECRET, false) {
+            Ok(mut secret) if secret.metadata()?.len() == 32 => secret.read_exact(&mut key)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                File::open("/dev/urandom")?.read_exact(&mut key)?;
+                open(&dir, SECRET, true)?.write_all(&key)?;
+            }
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        }
+        let mut index = [0; HEAD];
+        let source = open(&dir, PACK, false).ok().filter(|f| {
+            f.metadata().is_ok_and(|m| m.len() <= MAX as u64)
+                && f.read_exact_at(&mut index, 0).is_ok()
+        });
+        Ok(Self {
+            dir,
+            key,
+            source,
+            index,
+        })
+    }
+
+    pub fn count(&self) -> usize {
+        self.index
+            .chunks_exact(ROW)
+            .filter(|r| r[36..] != [0; 4])
+            .count()
+    }
+
+    pub fn read(&self, id: &Key) -> Option<(u32, Vec<u8>)> {
+        let f = self.source.as_ref()?;
+        let row = self.index.chunks_exact(ROW).find(|r| &r[..32] == id)?;
+        let offset = u32::from_le_bytes(row[32..36].try_into().ok()?) as usize;
+        let size = u32::from_le_bytes(row[36..].try_into().ok()?) as usize;
+        if !(1..=LIMIT).contains(&size) || !(HEAD..=MAX - size - 36).contains(&offset) {
+            return None;
+        }
+        // Authenticate the expected identity, format and exact bytes from
+        // this read. No second read or mapped data reaches the driver.
+        let mut bytes = vec![0; 32 + 4 + size];
+        bytes[..32].copy_from_slice(id);
+        f.read_exact_at(&mut bytes[32..], offset as u64).ok()?;
+        let mut mac = [0; 32];
+        f.read_exact_at(&mut mac, (offset + 4 + size) as u64).ok()?;
+        if !ct_eq(&mac, &hmac_sha256(&self.key, &bytes)) {
+            return None;
+        }
+        let format = u32::from_le_bytes(bytes[32..36].try_into().ok()?);
+        bytes.drain(..36);
+        Some((format, bytes))
+    }
+
+    pub fn save(self, entries: Vec<(Key, u32, Vec<u8>)>) -> io::Result<()> {
+        if entries.is_empty() || entries.len() > SLOTS {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut data = vec![0; HEAD];
+        for (i, (id, format, bytes)) in entries.into_iter().enumerate() {
+            if !(1..=LIMIT).contains(&bytes.len()) || data.len() + 36 + bytes.len() > MAX {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let at = data.len() as u32;
+            let row = &mut data[i * ROW..][..ROW];
+            row[..32].copy_from_slice(&id);
+            row[32..36].copy_from_slice(&at.to_le_bytes());
+            row[36..].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            let mut record = id.to_vec();
+            record.extend(format.to_le_bytes());
+            record.extend(bytes);
+            data.extend_from_slice(&record[32..]);
+            data.extend(hmac_sha256(&self.key, &record));
+        }
+        // Never block a competing writer. The lock also makes an orphaned
+        // staging file safe to discard after an interrupted save.
+        let fd = self.dir.as_raw_fd();
+        let temp = c"pending";
+        unsafe {
+            if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::unlinkat(fd, temp.as_ptr(), 0);
+        }
+        let mut file = open(&self.dir, temp, true)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        if unsafe { libc::renameat(fd, temp.as_ptr(), fd, PACK.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}

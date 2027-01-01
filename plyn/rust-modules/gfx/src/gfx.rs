@@ -1566,7 +1566,13 @@ fn try_compile(ty: c_uint, src: *const c_char) -> Option<c_uint> {
 /// with a fault where boot returns one. The program a frame links on demand takes
 /// [`link_optional_program`] (`blur_lazy_init`) and degrades on either refusal.
 pub fn link_program(vs: *const c_char, fs: *const c_char) -> Result<c_uint, GfxFault> {
-    link_required(&Gles, vs, fs)
+    // The ordered strings and layout describe precisely what the driver receives.
+    let parts = unsafe { [c"0:a_pos", glsl_preamble(GL_VERTEX_SHADER), CStr::from_ptr(vs),
+                         glsl_preamble(GL_FRAGMENT_SHADER), CStr::from_ptr(fs)] };
+    if let Some(p) = crate::programs::restore(&parts) { return Ok(p) }
+    let p = link_required(&Gles, vs, fs)?;
+    crate::programs::remember(&parts, p);
+    Ok(p)
 }
 
 fn link_required(driver: &dyn ProgramDriver, vs: *const c_char, fs: *const c_char) -> Result<c_uint, GfxFault> {
@@ -1588,7 +1594,7 @@ pub(crate) fn degrade_on_link_failure(program: Result<c_uint, GfxFault>, note: &
 }
 
 fn link_optional_program(vs: *const c_char, fs: *const c_char) -> Option<c_uint> {
-    link_shaders(try_compile(GL_VERTEX_SHADER, vs)?, try_compile(GL_FRAGMENT_SHADER, fs)?)
+    link_program(vs, fs).ok()
 }
 
 fn link_shaders(vs: c_uint, fs: c_uint) -> Option<c_uint> {
@@ -1597,6 +1603,7 @@ fn link_shaders(vs: c_uint, fs: c_uint) -> Option<c_uint> {
         glAttachShader(p, vs);
         glAttachShader(p, fs);
         glBindAttribLocation(p, 0, c"a_pos".as_ptr());
+        crate::programs::hint(p);
         glLinkProgram(p);
         let mut ok: c_int = 0;
         glGetProgramiv(p, GL_LINK_STATUS, &mut ok);

@@ -114,14 +114,14 @@ unsafe fn attach(program: u32, kind: u32, prefix: &CStr, source: &CStr) -> bool 
     ok != 0
 }
 
-unsafe fn link(program: u32, es: bool) -> Option<i32> {
+unsafe fn link(slot: &mut u32, es: bool) -> Option<i32> {
     let (vs, fs) = if es {
         (c"", c"precision mediump float;\n")
     } else {
         (c"#version 410 core\n#define attribute in\n#define varying out\n",
          c"#version 410 core\n#define varying in\n#define texture2D texture\nout vec4 result;\n#define gl_FragColor result\n")
     };
-    if !attach(program, 0x8B31, vs, c"
+    let vertex = c"
         attribute vec4 position_uv;
         attribute vec4 tint;
         uniform vec2 scale;
@@ -131,23 +131,38 @@ unsafe fn link(program: u32, es: bool) -> Option<i32> {
             gl_Position = vec4((position_uv.xy - vec2(800.,450.)) * scale, 0., 1.);
             uv = position_uv.zw;
             color = tint;
-        }") || !attach(program, 0x8B30, fs, c"
+        }";
+    let fragment = c"
         uniform sampler2D sprites;
         varying mediump vec2 uv;
         varying mediump vec4 color;
         void main() {
             gl_FragColor = texture2D(sprites, uv) * color;
-        }") {
+        }";
+    let parts = [c"0:position_uv,1:tint", vs, vertex, fs, fragment];
+    let program = *slot;
+    if let Some(p) = crate::programs::restore(&parts) {
+        let scale = glGetUniformLocation(p, c"scale".as_ptr());
+        if scale >= 0 {
+            glDeleteProgram(program);
+            *slot = p;
+            return Some(scale);
+        }
+        glDeleteProgram(p);
+    }
+    if !attach(program, 0x8B31, vs, vertex) || !attach(program, 0x8B30, fs, fragment) {
         return None;
     }
     glBindAttribLocation(program, 0, c"position_uv".as_ptr());
     glBindAttribLocation(program, 1, c"tint".as_ptr());
+    crate::programs::hint(program);
     glLinkProgram(program);
     let mut ok = 0;
     glGetProgramiv(program, 0x8B82, &mut ok); // LINK_STATUS
     if ok == 0 {
         return None;
     }
+    crate::programs::remember(&parts, program);
     // A freshly linked sampler defaults to texture unit zero.
     let scale = glGetUniformLocation(program, c"scale".as_ptr());
     (scale >= 0).then_some(scale)
@@ -264,7 +279,7 @@ impl Renderer {
             if renderer.program == 0 {
                 return None;
             }
-            renderer.scale = link(renderer.program, es)?;
+            renderer.scale = link(&mut renderer.program, es)?;
             #[cfg(not(target_arch = "arm"))]
             if !es {
                 glGenVertexArrays(1, &mut renderer.vao);
