@@ -172,14 +172,12 @@ fn stage(run: u64, phase: perf::Phase, start: Option<Instant>) {
 pub(crate) struct LaunchPosters {
     left: u8,
     waiting: Vec<Key>,
-    revealing: bool,
 }
 
 impl LaunchPosters {
     pub fn begin(&mut self, home: bool) {
         self.left = if home { 10 } else { 0 };
         self.waiting.clear();
-        self.revealing = false;
     }
 
     pub fn observe(&mut self, art: &Pictures, url: &str, size: (u32, u32),
@@ -188,9 +186,9 @@ impl LaunchPosters {
             return;
         }
         self.left -= 1;
-        if let Some(pic) = got {
-            self.revealing |= pic.shown < 1.;
-        } else {
+        // An uploaded texture is ready. Its own reveal may run under
+        // the opening fade and must never restart the poster wait.
+        if got.is_none() {
             let key = Key::Remote(url.to_owned(), size.0, size.1, Fit::Cover);
             if matches!(art.all.get(&key).map(|e| &e.state), Some(State::Asked { .. })) {
                 self.waiting.push(key);
@@ -198,7 +196,7 @@ impl LaunchPosters {
         }
     }
 
-    pub fn ready(&self) -> bool { !self.revealing && self.waiting.is_empty() }
+    pub fn ready(&self) -> bool { self.waiting.is_empty() }
 
     // Workers take the last entry. Move visible covers above cache warming,
     // preserving the usual newest-first policy for everything else.
@@ -724,7 +722,7 @@ mod tests {
         assert!(row.ready());
         let pic = Picture { tex: 1, w: 176., h: 264., shown: 0.3 };
         row.observe(&art, "card", size, rect, Some(pic));
-        assert!(!row.ready());
+        assert!(row.ready());
         row.begin(true);
         row.observe(&art, "card", size, rect, Some(Picture { shown: 1., ..pic }));
         assert!(row.ready());
