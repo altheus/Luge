@@ -185,8 +185,7 @@ impl HmacKey {
     }
 }
 
-/// Graded by the RFC 4231 vectors; the shipping consumer only ever keys through PBKDF2.
-#[cfg(any(test, feature = "test-support"))]
+/// The program cache authenticates each record with a separate random key.
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     HmacKey::new(key).mac(msg)
 }
