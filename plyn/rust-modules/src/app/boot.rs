@@ -808,9 +808,6 @@ pub(crate) unsafe fn construct(
     // The blur path already initializes on first use.
     if !embedded { plx_gfx::gfx::init_blur(); }
     progress(&mut host);
-    if let Some(owner) = host.as_mut() {
-        owner.prepare_page(platform, surface.as_ref());
-    }
     // The transport takes the client's `User-Agent` as a value (it names no Plex layer): hand it
     // over before any request can be made, so the first one already carries it.
     if plx_net::net::set_user_agent(plx_plex::plex::identity::user_agent()).is_err() {

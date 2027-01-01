@@ -6,6 +6,8 @@ use plx_gfx::launch::Renderer;
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_micros(16_667);
+// Both runners are on screen here. Freeze this exact pose while GL is busy.
+const POSE: Duration = Duration::from_millis(200);
 const LATE: Duration = Duration::from_millis(50);
 /// The mark leaves here at the earliest. Until the page is ready it is held in view.
 const EXIT_AT: Duration = Duration::from_millis(925);
@@ -129,6 +131,7 @@ const BOOT_LIMIT: usize = 128;
 
 pub(super) struct Launch {
     renderer: Renderer,
+    submitted: Option<Instant>,
     start: Instant,
     timeline: Timeline,
     first_visit: bool,
@@ -136,12 +139,6 @@ pub(super) struct Launch {
 
 impl Launch {
     pub(super) fn skip(&mut self) { self.timeline.skipped = true; }
-
-    fn delay(&self) -> Duration {
-        self.timeline.last.map_or(Duration::ZERO, |last| {
-            FRAME.saturating_sub(self.start.elapsed().saturating_sub(last))
-        })
-    }
 
     fn draw(&mut self, now: Duration, opacity: f32) -> bool {
         let ms = now.as_secs_f32() * 1000.;
@@ -159,66 +156,14 @@ impl Spool {
     pub(in crate::app) fn begin_launch(&mut self) {
         if self.embedded() && !plx_base::motion::reduced() {
             self.launch = Renderer::new().map(|renderer| Launch {
-                renderer, start: Instant::now(), timeline: Timeline::default(),
+                renderer, submitted: None, start: Instant::now(), timeline: Timeline::default(),
                 first_visit: self.pages.as_ref().is_some_and(|p| p.launch_first_visit()),
             });
         }
     }
 
-    /// A driver may compile a program only on its first draw. Exercise one
-    /// small patch of the covered back buffer at a time, presenting the loop
-    /// between programs. The first page clears this buffer before its fade.
-    pub(in crate::app) fn prepare_page(&mut self, platform: &Platform, surface: &dyn Surface) {
-        use plx_gfx::{gfx, text};
-        let covered = |owner: &Self| owner.launch.as_ref()
-            .is_some_and(|l| !l.timeline.skipped && l.start.elapsed() < LIMIT);
-        if !covered(self) { return }
-        let dark = [0., 0., 0., 1.];
-        let pale = [1., 1., 1., 0.5];
-        // Setup uses a shadowed panel, a tracked heading and a flat caret.
-        // Leave the gradient and rounded poster path for Home.
-        let setup = self.launch.as_ref().is_some_and(|l| l.first_visit);
-        if setup {
-            gfx::draw_shadow(2., 2., 8., 8., 2., 2., 0., -1., pale.as_ptr());
-        } else {
-            gfx::draw_grad4(0., 0., 8., 8., dark.as_ptr(), pale.as_ptr(), pale.as_ptr(), pale.as_ptr());
-        }
-        self.progress(platform, surface);
-        if !covered(self) { return }
-        text::draw_text(
-            c"…".as_ptr(), 0., 0., text::fit::face(27, 400), pale.as_ptr(), 0, 0, gfx::Zoom::NONE,
-        );
-        self.progress(platform, surface);
-        if !covered(self) { return }
-        gfx::draw_rrect_sheened(0., 0., 8., 8., 3., 3., dark.as_ptr(), 1., pale.as_ptr(), 0., 1.);
-        self.progress(platform, surface);
-        if !covered(self) { return }
-        if setup {
-            text::draw_text_tracked(
-                c"LG".as_ptr(), 0., 0., text::fit::face(22, 700), pale.as_ptr(), 0, 0, gfx::Zoom::NONE, 2.,
-            );
-            self.progress(platform, surface);
-            if !covered(self) { return }
-            gfx::draw_rrect(0., 0., 2., 8., 0., 0., pale.as_ptr());
-            self.progress(platform, surface);
-            if !covered(self) { return }
-        }
-        // Like posters, use non-power-of-two dimensions. Some drivers choose
-        // a different sampling path for a power-of-two texture.
-        let tile = gfx::upload_rgba(0, 3, 5, [255u8; 3 * 5 * 4].as_ptr());
-        if tile != 0 {
-            let radii: &[f32] = if setup { &[0.] } else { &[0., 2.] };
-            for &radius in radii {
-                if !covered(self) { break }
-                gfx::draw_tex(tile, 0., 0., 8., 8., radius, pale.as_ptr());
-                self.progress(platform, surface);
-            }
-            gfx::delete_tex(tile);
-        }
-    }
-
-    /// Submit the dark frame immediately. Sample only when due between setup
-    /// stages. Never delay the first real page for the sake of the animation.
+    /// Submit one still, then keep polling for Skip and lifecycle events
+    /// between links. No swaps or sample draws interrupt program setup.
     pub(in crate::app) fn progress(&mut self, platform: &Platform, surface: &dyn Surface) {
         let Some(mut launch) = self.launch.take() else { return };
         let mut bytes = [0; 128];
@@ -245,20 +190,16 @@ impl Spool {
             launch.timeline.mark(&mut self.pages, "cancel");
             return;
         }
-        if launch.delay().is_zero() {
-            let first = launch.timeline.last.is_none();
-            let now = if first { Duration::ZERO } else { launch.start.elapsed() };
+        if launch.submitted.is_none() {
+            let now = POSE;
             if !launch.draw(now, 1.) {
                 launch.timeline.mark(&mut self.pages, "cancel");
                 return;
             }
             (platform.shell.frame().present.before_swap)();
             surface.swap();
-            if first {
-                launch.start = Instant::now();
-                if let Some(pages) = self.pages.as_mut() { pages.launch_presented(); }
-            }
-            launch.timeline.observe(now);
+            launch.submitted = Some(Instant::now());
+            if let Some(pages) = self.pages.as_mut() { pages.launch_presented(); }
         }
         self.launch = Some(launch);
     }
@@ -286,7 +227,8 @@ pub(in crate::app) fn overlay(app: &mut App) {
     }
     // The swap or the software pacer times this frame. Waiting here as well would miss refreshes.
     let ready = spool.pages.as_ref().is_some_and(|p| p.launch_ready());
-    let now = launch.start.elapsed();
+    if launch.timeline.last.is_none() { launch.start = Instant::now(); }
+    let now = POSE + launch.start.elapsed();
     let entering = launch.timeline.fade.is_none();
     let opacity = launch.timeline.opacity(now, ready);
     if entering && launch.timeline.fade.is_some() {
