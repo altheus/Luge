@@ -197,6 +197,22 @@ impl Page {
         let same = self.same_target(&next);
         if !same || next.art_url() != self.art_url() { next.since = now; }
         else { next.direction = self.direction; }
+        // Releasing thousands of strings in a replaced rail set can
+        // occupy several refreshes. Only owned data, never UI or GL state,
+        // leaves this thread. Bound outstanding retirements to one.
+        if self.data.rows.iter().map(|r| r.cards.len()).sum::<usize>() >= 128 {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static RETIRING: AtomicBool = AtomicBool::new(false);
+            if !RETIRING.swap(true, Ordering::AcqRel) {
+                let old = std::mem::take(&mut self.data);
+                if !plx_base::task::spawn_small("rails-retire", move || {
+                    drop(old);
+                    RETIRING.store(false, Ordering::Release);
+                }) {
+                    RETIRING.store(false, Ordering::Release);
+                }
+            }
+        }
         *self = next;
         same
     }
@@ -294,12 +310,21 @@ impl Page {
             let (w, h, step, grow) = shape(row.wide);
             let (top, next) = (y + HEAD, y + HEAD + h + BELOW);
             if next > 560.0 {
-                put(&row.title, LEFT, y - 1.0, face(32, 600), TEXT);
+                if ui.admit() { put(&row.title, LEFT, y - 1.0, face(32, 600), TEXT); }
                 let from = LEFT - self.slides[r].sample(now, r == self.row).round();
                 for n in visible_cards(from, w, step, count(row)) {
                     let x = from + n as f32 * step;
                     // One card more on each side is asked for, so it is there when it slides in.
                     if x + w < -step || x > 1920.0 + step { continue }
+                    if !ui.admit() {
+                        // Start and retain the same poster requests even
+                        // while their badges and captions wait for a slice.
+                        if let Some(card) = row.cards.get(n) {
+                            ui.art(card.image.as_deref().unwrap_or(""), (w as u32, h as u32),
+                                (x, top, w, h), 13., rgb(26, 29, 39));
+                        }
+                        continue;
+                    }
                     spot(x, top, w, h + 76.0, (r as u8, n));
                     let on = !ui.away && r == self.row && n == self.cols[r];
                     if on { cue(x, top, w, h, 576.0, 1080.0) }
@@ -364,7 +389,7 @@ impl Screen for Page {
 
     fn draw(&mut self, ui: &mut Ui) {
         self.backdrop(ui);
-        self.hero(ui);
+        if ui.admit() { self.hero(ui); }
         self.rows(ui);
         // Give visible covers and the logo first refusal on every draw.
         if let Some(url) = self.neighbour(ui) {

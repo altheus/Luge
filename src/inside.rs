@@ -77,10 +77,10 @@ impl Pages for Inside {
     }
     fn reader_stopped(&mut self, final_close: bool) { self.app.core.reader_stopped(final_close); }
     fn measuring(&self) -> bool { crate::perf::enabled() }
-    fn launch_accepts_input(&self) -> bool { self.app.launch_ready() }
+    fn launch_accepts_input(&self) -> bool { self.app.launch_ready() && !self.ui.as_ref().is_some_and(Ui::partial) }
     fn launch_first_visit(&self) -> bool { self.first_visit }
     fn launch_ready(&self) -> bool {
-        self.front && self.app.launch_ready() && self.ui.as_ref().is_some_and(|ui| {
+        self.front && self.launch_accepts_input() && self.ui.as_ref().is_some_and(|ui| {
             !self.app.home_visible() || ui.launch_ready()
         })
     }
@@ -89,7 +89,9 @@ impl Pages for Inside {
         say(&format!("launch submitted after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3));
     }
     fn launch_marker(&mut self, phase: &'static str, frames: u32, stalls: u32, worst_ms: u32) {
-        if matches!(phase, "cancel" | "reveal") { self.launching = false; }
+        // The first fade marker ends preparation. Never show a partial
+        // paint, even if Skip or the network deadline starts the fade.
+        self.launching = false;
         say(&format!("launch {phase} after {} ms frames={frames} stalls={stalls} gap={worst_ms}", self.began.elapsed().as_millis()));
     }
     fn suspended(&mut self, hidden: bool) {
@@ -137,10 +139,12 @@ impl Pages for Inside {
         let ui = self.ui.get_or_insert_with(|| { say(&format!("first drawing after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3)); Ui::new() });
         ui.now = now;
         self.app.prepare_art(ui);
-        ui.art.begin(now);
-        ui.launch_frame(self.launching && self.app.home_visible());
+        ui.art.begin_limited(now, self.launching);
+        ui.launch_frame(self.launching && self.app.home_visible(), self.launching && !self.home_drawn);
         self.dirty = false;
         self.app.draw(ui);
+        ui.end_launch_frame();
+        if ui.partial() { self.dirty = true; return }
         if self.visible && self.front && self.app.mark_home(&mut self.home_drawn) {
             say(&format!("Home drawn after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3));
         }

@@ -442,6 +442,58 @@ pub fn spot_at(x: f32, y: f32) -> Option<Spot> {
 pub fn clip(x: f32, y: f32, w: f32, h: f32) { gfx::clip_set(x, y, w, h); SPOTS.with_borrow_mut(|s| s.cut = [x, y, x + w, y + h]) }
 pub fn unclip() { gfx::clip_clear(); SPOTS.with_borrow_mut(|s| s.cut = ALL) }
 
+// While the opening is opaque, admit cold Home work up to a short
+// deadline. Always advance one more item, even if replaying the hot
+// prefix used the whole budget. A skipped item keeps the cover opaque.
+#[derive(Default)]
+struct Preparation {
+    deadline: Option<Instant>,
+    through: usize,
+    index: usize,
+    partial: bool,
+    warm: usize,
+}
+
+impl Preparation {
+    fn begin(&mut self, now: Instant, preparing: bool) {
+        self.deadline = preparing.then(|| now + Duration::from_millis(6));
+        self.index = 0;
+        self.partial = false;
+    }
+
+    fn admit(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.deadline else { return true };
+        self.index += 1;
+        if self.partial { return false }
+        if self.index > self.through && now >= deadline {
+            self.through = self.index;
+            self.partial = true;
+            return false;
+        }
+        true
+    }
+
+    fn finish(&mut self) {
+        self.deadline = None;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn covered_home_eventually_completes_even_when_every_slice_is_late() {
+    let now = Instant::now();
+    let mut p = Preparation::default();
+    for frame in 0..=4 {
+        p.begin(now, true);
+        let late = now + Duration::from_millis(8);
+        for n in 0..4 { assert_eq!(p.admit(late), n < frame); }
+        p.finish();
+        assert_eq!(p.partial, frame < 4);
+    }
+    p.begin(now, false);
+    assert!((0..20).all(|_| p.admit(now + Duration::from_secs(1))));
+}
+
 /// What a page draws with.
 pub struct Ui {
     pub now: Instant,
@@ -451,12 +503,37 @@ pub struct Ui {
     pub notice: bool,
     pub art: Pictures,
     posters: crate::pictures::LaunchPosters,
+    preparation: Preparation,
     lifts: Lifts,
     icons: HashMap<(Icon, i32, i32), u32>,
 }
 impl Ui {
-    pub fn new() -> Ui { Ui { now: Instant::now(), away: false, notice: false, art: Pictures::start(), posters: Default::default(), lifts: Lifts::default(), icons: HashMap::new() } }
-    pub(crate) fn launch_frame(&mut self, home: bool) { self.posters.begin(home); }
+    pub fn new() -> Ui { Ui { now: Instant::now(), away: false, notice: false, art: Pictures::start(), posters: Default::default(), preparation: Default::default(), lifts: Lifts::default(), icons: HashMap::new() } }
+    pub(crate) fn launch_frame(&mut self, home: bool, preparing: bool) {
+        self.posters.begin(home);
+        self.preparation.begin(self.now, home && preparing);
+        if !home && preparing {
+            // One common face or icon per wait frame. The page clears
+            // these draws before the opening is composited.
+            let step = self.preparation.warm;
+            self.preparation.warm += 1;
+            match step {
+                0 => self.icon(Icon::Wordmark, 0., 0., 176, 60, TEXT),
+                1 => self.icon(Icon::Search, 0., 0., 30, 30, TEXT),
+                2..=10 => {
+                    let f = [face(22, 400), face(22, 600), face(32, 600), face(76, 900),
+                        face(27, 500), face(27, 600), clock(27, 500), face(24, 500), face(22, 500)][step-2];
+                    wide("Ag", f);
+                }
+                _ => {}
+            }
+        }
+    }
+    pub(crate) fn admit(&mut self) -> bool {
+        self.preparation.deadline.is_none() || self.preparation.admit(Instant::now())
+    }
+    pub(crate) fn end_launch_frame(&mut self) { self.preparation.finish(); }
+    pub(crate) fn partial(&self) -> bool { self.preparation.partial }
     pub(crate) fn launch_ready(&self) -> bool {
         self.posters.prioritise(&self.art);
         self.posters.ready()

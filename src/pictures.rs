@@ -326,7 +326,9 @@ impl Pictures {
             .map(|(key, _, _)| key.clone())
     }
 
-    pub fn begin(&mut self, now: Instant) {
+    pub fn begin(&mut self, now: Instant) { self.begin_limited(now, false); }
+
+    pub(crate) fn begin_limited(&mut self, now: Instant, opening: bool) {
         self.frame += 1;
         // Standalone checks busy after begin, embedded checks it before begin.
         self.busy = std::mem::take(&mut self.animating);
@@ -338,7 +340,7 @@ impl Pictures {
             .map(|(k, _)| k.clone()).collect();
         for key in stale { self.retire(&key); }
         let start = Instant::now();
-        for _ in 0..PER_FRAME {
+        for _ in 0..if opening { 1 } else { PER_FRAME } {
             let Done { job, made, ambient } = {
                 let mut q = self.wishes.0.lock().unwrap();
                 let index = self.upload_index(&q.done, start.elapsed());
