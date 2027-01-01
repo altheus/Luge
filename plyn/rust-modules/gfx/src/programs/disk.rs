@@ -15,6 +15,7 @@ const ROW: usize = 40; // identity, offset, length
 const HEAD: usize = ROW * SLOTS;
 const MAX: usize = 8 * 1024 * 1024;
 const PACK: &CStr = c"programs";
+const LOADING: &CStr = c"loading";
 const SECRET: &CStr = c"auth";
 
 pub struct Disk {
@@ -22,6 +23,8 @@ pub struct Disk {
     key: Key,
     source: Option<File>,
     index: [u8; HEAD],
+    loading: bool,
+    recovery: bool,
 }
 
 fn open(dir: &File, name: &CStr, create: bool) -> io::Result<File> {
@@ -78,17 +81,59 @@ impl Disk {
             }
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }
-        let mut index = [0; HEAD];
-        let source = open(&dir, PACK, false).ok().filter(|f| {
-            f.metadata().is_ok_and(|m| m.len() <= MAX as u64)
-                && f.read_exact_at(&mut index, 0).is_ok()
-        });
         Ok(Self {
             dir,
             key,
-            source,
-            index,
+            source: None,
+            index: [0; HEAD],
+            loading: false,
+            recovery: false,
         })
+    }
+
+    pub(super) fn snapshot(&mut self) {
+        self.source = open(&self.dir, PACK, false).ok().filter(|f| {
+            f.metadata().is_ok_and(|m| m.len() <= MAX as u64)
+                && f.read_exact_at(&mut self.index, 0).is_ok()
+        });
+    }
+
+    /// Take the same nonblocking lock as publication BEFORE reading the
+    /// generation. A second launcher compiles without touching our marker.
+    /// A killed process loses its lock but leaves the marker behind.
+    pub fn guard(mut self) -> Option<Self> {
+        let fd = self.dir.as_raw_fd();
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return None;
+        }
+        match open(&self.dir, LOADING, true) {
+            Ok(_) => {
+                self.loading = true;
+                self.snapshot();
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Don't expose the suspect bytes, even if the driver reports
+                // the same version. Only a fresh publication can clear this.
+                self.recovery = true;
+                unsafe {
+                    libc::flock(fd, libc::LOCK_UN);
+                }
+            }
+            Err(_) => return None,
+        }
+        Some(self)
+    }
+
+    pub fn finish_loading(&mut self) {
+        if self.loading {
+            self.loading = false;
+            self.source = None;
+            let fd = self.dir.as_raw_fd();
+            unsafe {
+                libc::unlinkat(fd, LOADING.as_ptr(), 0);
+                libc::flock(fd, libc::LOCK_UN);
+            }
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -149,6 +194,14 @@ impl Disk {
             if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) != 0 {
                 return Err(io::Error::last_os_error());
             }
+            // An older writer must never publish reused binaries over a
+            // crash observed since that writer finished its own startup.
+            if !self.recovery
+                && !matches!(open(&self.dir, LOADING, false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             libc::unlinkat(fd, temp.as_ptr(), 0);
         }
         let mut file = open(&self.dir, temp, true)?;
@@ -157,6 +210,53 @@ impl Disk {
         if unsafe { libc::renameat(fd, temp.as_ptr(), fd, PACK.as_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        if self.recovery {
+            unsafe {
+                libc::unlinkat(fd, LOADING.as_ptr(), 0);
+            }
+        }
         Ok(())
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        self.finish_loading();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crash_skips_restore_until_fresh_publication_and_concurrent_boot_cannot_clear_guard() {
+        let path = std::env::temp_dir().join(format!("program-guard-{}", std::process::id()));
+        let marker = path.join("loading");
+        let open = || Disk::private(&path).unwrap();
+        let id = [1; 32];
+        open().save(vec![(id, 7, vec![1])]).unwrap();
+        {
+            let first = open().guard().unwrap();
+            assert!(marker.exists());
+            assert!(first.read(&id).is_some());
+            assert!(open().guard().is_none());
+            assert!(marker.exists());
+        } // normal early return
+        assert!(!marker.exists());
+        let stale_writer = open();
+        std::fs::write(&marker, []).unwrap();
+        let mut recovery = open().guard().unwrap();
+        assert!(recovery.read(&id).is_none());
+        recovery.finish_loading();
+        assert!(stale_writer.save(vec![(id, 7, vec![1])]).is_err());
+        assert!(marker.exists());
+        recovery.save(vec![(id, 7, vec![2])]).unwrap();
+        assert!(!marker.exists());
+        let mut warm = open().guard().unwrap();
+        assert_eq!(warm.read(&id), Some((7, vec![2])));
+        warm.finish_loading();
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

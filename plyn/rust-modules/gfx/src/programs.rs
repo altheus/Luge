@@ -104,7 +104,7 @@ unsafe fn probe() -> Option<Batch> {
     .map(|root| {
         std::path::Path::new(root).join(format!(".{}-programs", plx_base::paths::app_id()))
     });
-    let disk = paths.iter().find_map(|p| Disk::private(p).ok())?;
+    let disk = paths.iter().find_map(|p| Disk::private(p).ok())?.guard()?;
     Some(Batch {
         disk,
         driver,
@@ -118,7 +118,18 @@ unsafe fn probe() -> Option<Batch> {
     })
 }
 
-pub fn begin() {
+/// Own the current thread's restore window across fallible GL setup.
+#[must_use]
+pub struct Startup(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        // Early returns abandon the incomplete batch and remove our marker.
+        BATCH.take();
+    }
+}
+
+pub fn begin() -> Startup {
     SAVE.take();
     #[cfg(all(
         target_os = "linux",
@@ -126,14 +137,15 @@ pub fn begin() {
         not(any(test, feature = "test-support"))
     ))]
     BATCH.replace(unsafe { probe() });
+    Startup(std::marker::PhantomData)
 }
 
-pub fn end() {
-    SAVE.replace(
-        BATCH
-            .take()
-            .filter(|b| !b.failed && (b.changed || b.disk.count() != b.entries.len())),
-    );
+pub fn end(_startup: Startup) {
+    let mut batch = BATCH.take();
+    if let Some(b) = batch.as_mut() {
+        b.disk.finish_loading();
+    }
+    SAVE.replace(batch.filter(|b| !b.failed && (b.changed || b.disk.count() != b.entries.len())));
 }
 
 /// Called once Home is uncovered. Only disk operations and authentication
@@ -223,7 +235,11 @@ mod tests {
     #[test]
     fn unchanged_update_one_edit_rollback_and_competing_reader() {
         let path = std::env::temp_dir().join(format!("program-test-{}", std::process::id()));
-        let open = || Disk::private(&path).unwrap();
+        let open = || {
+            let mut disk = Disk::private(&path).unwrap();
+            disk.snapshot();
+            disk
+        };
         let key = |fragment: &CStr| identity(&[1; 32], &[c"0:a", c"", c"v", c"", fragment]);
         let (a, b, c) = (key(c"a"), key(c"b"), key(c"c"));
         let entry = |k| (k, 7, vec![1, 2, 3]);
