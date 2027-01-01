@@ -52,11 +52,11 @@ fn direction(a: Point, b: Point) -> Point {
 /// and the speed are continuous there.
 fn centre(ms: f32, exit: f32) -> f32 {
     let q = (1. - (ms - 95.) / 530.).max(0.);
-    let exit = exit.max(EXIT);
+    // A ready page can release the runners before the normal coast.
     let held = (ms.min(exit) - EXIT).max(0.);
     let after = (ms - exit).max(0.);
     let coast = (-held / COAST).exp();
-    800. + CRUISE * (ms.min(EXIT) - 790. + COAST * (1. - coast) + after * coast)
+    800. + CRUISE * (ms.min(EXIT).min(exit) - 790. + COAST * (1. - coast) + after * coast)
         - 934. * q.powf(2.5) + 983. * (after / 480.).powf(2.7)
 }
 
@@ -230,7 +230,7 @@ pub(super) fn capacity() -> usize {
 }
 
 pub(super) fn scene(ms: f32, exit: f32, brand: f32, out: &mut Vec<Vertex>) {
-    if ms - exit.max(EXIT) < GONE {
+    if ms - exit < GONE {
         let base = centre(ms, exit);
         let lead = 62. * (1. - smooth(ms, 120., 515.));
         let split = 47. * (1. - smooth(ms, 175., 540.)) * SCALE;
