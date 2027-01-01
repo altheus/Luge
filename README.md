@@ -8,7 +8,7 @@
 <h1 align="center">Your Silo library on LG webOS</h1>
 
 <p align="center">
-  <a href="https://github.com/altheus/Luge/releases/download/v0.1.11-rc.2.3/io.github.altheus.luge_0.1.11_arm.ipk"><strong>Download Luge</strong></a> ·
+  <a href="https://github.com/altheus/Luge/releases/download/v0.1.17-rc.2.3/io.github.altheus.luge_0.1.17_arm.ipk"><strong>Download Luge</strong></a> ·
   <a href="#recommended-setup">Install on your TV</a> ·
   <a href="#how-luge-differs-from-hopper-and-other-webos-apps">Compare with Hopper</a> ·
   <a href="#do-i-need-dts-enabler">Lossless audio</a>
@@ -16,11 +16,11 @@
 
 I built Luge to play my 4K Blu-ray remuxes straight from [Silo](https://siloserver.org/) on my LG TV. It pairs a native Rust interface drawn on the GPU with [Płyń](https://github.com/plyn-tv/plyn)’s player and the TV’s hardware decoder. My goal is to keep the original picture and sound whenever your TV and receiver can handle them. **Ordinary playback works without root.**
 
-In RC2.3, two runners form the Luge logo as the app opens.
+When Luge opens, two runners pause briefly while the TV prepares the graphics, then move into the Luge logo. The first launch after an update can take longer.
 
-Luge uses your TV's own font for Chinese, Japanese and Korean. If you see empty boxes instead of text, install the [international version](https://github.com/altheus/Luge/releases/download/v0.1.11-rc.2.3/io.github.altheus.luge_0.1.11_arm_international.ipk).
+Luge uses your TV's own font for Chinese, Japanese and Korean. If you see empty boxes instead of text, install the [international version](https://github.com/altheus/Luge/releases/download/v0.1.17-rc.2.3/io.github.altheus.luge_0.1.17_arm_international.ipk).
 
-[SHA-256 checksum](https://github.com/altheus/Luge/releases/download/v0.1.11-rc.2.3/io.github.altheus.luge_0.1.11_arm.ipk.sha256) · [Full release notes](https://github.com/altheus/Luge/releases/tag/v0.1.11-rc.2.3) · **Upgrading?** Check the [C1 audio steps](#do-i-need-dts-enabler) or [CX/GX sign-in steps](#recommended-setup) first.
+[SHA-256 checksum](https://github.com/altheus/Luge/releases/download/v0.1.17-rc.2.3/io.github.altheus.luge_0.1.17_arm.ipk.sha256) · [Full release notes](https://github.com/altheus/Luge/releases/tag/v0.1.17-rc.2.3) · **Upgrading?** Check the [C1 audio steps](#do-i-need-dts-enabler) or [CX/GX sign-in steps](#recommended-setup) first.
 
 [![Luge Home with Beacon Sound selected and a Continue Watching row showing five films](docs/screenshots/home.png)](docs/screenshots/home.png)
 
@@ -124,7 +124,7 @@ During playback, open **More → Signal Information**. Compare the original fram
 
 **Upgrading an LG OLED CX or GX on webOS 5**
 
-Install the same Luge package as on other TVs. Install 0.1.11 over the existing app to keep a valid sign-in and PIN from 0.1.6, 0.1.8 or 0.1.9. Sign in again if prompted.
+Install the same Luge package as on other TVs. Install 0.1.17 over the existing app to keep a valid sign-in and PIN from 0.1.6, 0.1.8 or 0.1.9. Sign in again if prompted.
 
 If you’re coming from 0.1.5 RC1 or earlier, revoke this TV’s old sessions in Silo before signing in again. Set up your server and preferences again and approve your phone when prompted. Luge skips the old credentials but leaves their files in place. **Do not downgrade.** Older versions could read those files.
 
