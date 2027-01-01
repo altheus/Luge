@@ -33,11 +33,19 @@ struct Timeline {
 }
 
 impl Timeline {
+    fn deadline(&self) -> Duration {
+        self.interactive.map_or(LIMIT, |at| LIMIT.min(at + POSTERS))
+    }
+
+    fn force_page(&self, now: Duration) -> bool {
+        self.fade.is_none() && (self.skipped || now >= self.deadline())
+    }
+
     // First complete, interactive paint starts a short grace period for
     // missing covers. Exit and fade share one clock, including on Skip.
     fn opacity(&mut self, now: Duration, interactive: bool, ready: bool) -> f32 {
         if interactive { self.interactive.get_or_insert(now); }
-        let due = self.interactive.map_or(LIMIT, |at| LIMIT.min(at + POSTERS));
+        let due = self.deadline();
         if self.fade.is_none() && (self.skipped || (interactive && ready) || now >= due) {
             self.fade = Some(if self.last.is_some() && interactive && now >= due { due } else { now });
         }
@@ -111,12 +119,21 @@ pub(super) struct Launch {
     renderer: Renderer,
     submitted: bool,
     start: Instant,
+    frame_at: Option<Duration>,
     timeline: Timeline,
     first_visit: bool,
 }
 
 impl Launch {
     pub(super) fn skip(&mut self) { self.timeline.skipped = true; }
+
+    // Use the same timestamp for page preparation and compositing. A
+    // deadline crossed mid-slice must never expose an unfinished buffer.
+    pub(super) fn begin_frame(&mut self) -> bool {
+        let now = if self.timeline.last.is_none() { POSE } else { POSE + self.start.elapsed() };
+        self.frame_at = Some(now);
+        self.timeline.force_page(now)
+    }
 
     fn draw(&mut self, now: Duration, opacity: f32) -> bool {
         let ms = now.as_secs_f32() * 1000.;
@@ -134,7 +151,7 @@ impl Spool {
     pub(in crate::app) fn begin_launch(&mut self) {
         if self.embedded() && !plx_base::motion::reduced() {
             self.launch = Renderer::new().map(|renderer| Launch {
-                renderer, submitted: false, start: Instant::now(), timeline: Timeline::default(),
+                renderer, submitted: false, start: Instant::now(), frame_at: None, timeline: Timeline::default(),
                 first_visit: self.pages.as_ref().is_some_and(|p| p.launch_first_visit()),
             });
         }
@@ -212,7 +229,7 @@ pub(in crate::app) fn overlay(app: &mut App) {
     if launch.timeline.last.is_none() {
         launch.start = Instant::now();
     }
-    let now = POSE + launch.start.elapsed();
+    let now = launch.frame_at.take().unwrap_or_else(|| POSE + launch.start.elapsed());
     let entering = launch.timeline.fade.is_none();
     let opacity = launch.timeline.opacity(now, !spool.launch_input.before_page, ready);
     if entering && launch.timeline.fade.is_some() {
@@ -293,6 +310,18 @@ mod tests {
             assert_eq!(t.fade, at(1900));
             assert_eq!(t.stalls, 0);
         }
+    }
+
+    #[test]
+    fn skip_and_deadlines_require_a_full_draw_before_compositing() {
+        let mut t = Timeline::default();
+        assert!(!t.force_page(LIMIT - Duration::from_millis(1)));
+        assert!(t.force_page(LIMIT));
+        t.opacity(at(500).unwrap(), true, false);
+        assert!(!t.force_page(at(679).unwrap()));
+        assert!(t.force_page(at(680).unwrap()));
+        t.skipped = true;
+        assert!(t.force_page(at(501).unwrap()));
     }
 
     #[test]

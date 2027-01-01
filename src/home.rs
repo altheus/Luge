@@ -320,8 +320,7 @@ impl Page {
                         // Start and retain the same poster requests even
                         // while their badges and captions wait for a slice.
                         if let Some(card) = row.cards.get(n) {
-                            ui.art(card.image.as_deref().unwrap_or(""), (w as u32, h as u32),
-                                (x, top, w, h), 13., rgb(26, 29, 39));
+                            ui.art.get(card.image.as_deref().unwrap_or(""), w as u32, h as u32, Fit::Cover, now);
                         }
                         continue;
                     }

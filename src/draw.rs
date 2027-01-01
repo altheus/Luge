@@ -456,7 +456,7 @@ struct Preparation {
 
 impl Preparation {
     fn begin(&mut self, now: Instant, preparing: bool) {
-        self.deadline = preparing.then(|| now + Duration::from_millis(6));
+        self.deadline = preparing.then(|| now + Duration::from_millis(4));
         self.index = 0;
         self.partial = false;
     }
@@ -509,24 +509,30 @@ pub struct Ui {
 }
 impl Ui {
     pub fn new() -> Ui { Ui { now: Instant::now(), away: false, notice: false, art: Pictures::start(), posters: Default::default(), preparation: Default::default(), lifts: Lifts::default(), icons: HashMap::new() } }
-    pub(crate) fn launch_frame(&mut self, home: bool, preparing: bool) {
+    pub(crate) fn launch_frame(&mut self, home: bool) {
         self.posters.begin(home);
-        self.preparation.begin(self.now, home && preparing);
-        if !home && preparing {
-            // One common face or icon per wait frame. The page clears
-            // these draws before the opening is composited.
-            let step = self.preparation.warm;
-            self.preparation.warm += 1;
-            match step {
-                0 => self.icon(Icon::Wordmark, 0., 0., 176, 60, TEXT),
-                1 => self.icon(Icon::Search, 0., 0., 30, 30, TEXT),
-                2..=10 => {
-                    let f = [face(22, 400), face(22, 600), face(32, 600), face(76, 900),
-                        face(27, 500), face(27, 600), clock(27, 500), face(24, 500), face(22, 500)][step-2];
-                    wide("Ag", f);
-                }
-                _ => {}
+        self.preparation.begin(self.now, home);
+    }
+    pub(crate) fn launch_upload(&mut self) -> bool {
+        self.art.pump(self.now, 1);
+        self.posters.refresh(&self.art)
+    }
+    pub(crate) fn launch_rebuild(&mut self) {
+        self.preparation.through = 0;
+    }
+    // Warm one common resource without painting the loading page.
+    pub(crate) fn warm_one(&mut self) {
+        let step = self.preparation.warm;
+        self.preparation.warm += 1;
+        match step {
+            0 => { self.icon_texture(Icon::Wordmark, 176, 60); }
+            1 => { self.icon_texture(Icon::Search, 30, 30); }
+            2..=10 => {
+                let f = [face(22, 400), face(22, 600), face(32, 600), face(76, 900),
+                    face(27, 500), face(27, 600), clock(27, 500), face(24, 500), face(22, 500)][step-2];
+                wide("Ag", f);
             }
+            _ => {}
         }
     }
     pub(crate) fn admit(&mut self) -> bool {
@@ -538,8 +544,11 @@ impl Ui {
         self.posters.prioritise(&self.art);
         self.posters.ready()
     }
+    fn icon_texture(&mut self, icon: Icon, w: i32, h: i32) -> u32 {
+        *self.icons.entry((icon, w, h)).or_insert_with(|| svg::rasterize(&icon.svg(), w, h).map_or(0, |px| gfx::upload_rgba(0, w, h, px.as_ptr())))
+    }
     pub fn icon(&mut self, icon: Icon, x: f32, y: f32, w: i32, h: i32, ink: Ink) {
-        let tex = *self.icons.entry((icon, w, h)).or_insert_with(|| svg::rasterize(&icon.svg(), w, h).map_or(0, |px| gfx::upload_rgba(0, w, h, px.as_ptr())));
+        let tex = self.icon_texture(icon, w, h);
         gfx::draw_tex(tex, x.round(), y.round(), w as f32, h as f32, 0.0, ink.as_ptr());
     }
     /// Art in its box: the card's ground until the picture is there. `grown`: the box it is drawn in now.
