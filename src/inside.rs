@@ -129,7 +129,6 @@ impl Pages for Inside {
         // The clock on Home.
         let minute = unsafe { libc::time(std::ptr::null_mut()) } as i64 / 60;
         self.dirty |= minute != std::mem::replace(&mut self.minute, minute);
-        if self.home_drawn && !self.launching && front && self.visible { plx_gfx::programs::publish(); }
         let moving = front && (self.app.moving(now) || crate::draw::another_frame());
         front && (self.dirty || moving || self.ui.as_ref().is_none_or(|ui| ui.art.busy))
     }

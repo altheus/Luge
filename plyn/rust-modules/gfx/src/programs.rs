@@ -141,17 +141,19 @@ pub fn begin() -> Startup {
 }
 
 pub fn end(_startup: Startup) {
-    let mut batch = BATCH.take();
-    if let Some(b) = batch.as_mut() {
-        b.disk.finish_loading();
-    }
-    SAVE.replace(batch.filter(|b| !b.failed && (b.changed || b.disk.count() != b.entries.len())));
+    // A cached program may fail on first use, even after a successful
+    // restore. Keep the guard across drawing and presentation.
+    SAVE.replace(BATCH.take());
 }
 
-/// Called once Home is uncovered. Only disk operations and authentication
-/// run on the writer. Closing during a save leaves the prior generation.
-pub fn publish() {
-    if let Some(batch) = SAVE.take() {
+/// The first interactive page has actually swapped without the cover.
+/// This may be Home, sign-in or a PIN prompt, including after foregrounding.
+pub fn uncovered() {
+    if let Some(mut batch) = SAVE.take() {
+        batch.disk.finish_loading();
+        if batch.failed || (!batch.changed && batch.disk.count() == batch.entries.len()) {
+            return;
+        }
         let _ = std::thread::Builder::new()
             .name("program-save".into())
             .spawn(move || {

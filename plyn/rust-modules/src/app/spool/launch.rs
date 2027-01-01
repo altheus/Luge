@@ -192,6 +192,10 @@ pub(in crate::app) fn cancel(app: &mut App) {
     }
 }
 
+pub(in crate::app) fn uncovered(spool: &Spool) -> bool {
+    spool.launch.is_none() && !spool.launch_input.before_page && spool.pages_in_front()
+}
+
 pub(super) fn needs_frame(spool: &Spool) -> bool {
     spool.launch.is_some()
 }
