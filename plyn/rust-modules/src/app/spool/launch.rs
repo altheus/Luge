@@ -39,7 +39,7 @@ impl Timeline {
         if interactive { self.interactive.get_or_insert(now); }
         let due = self.interactive.map_or(LIMIT, |at| LIMIT.min(at + POSTERS));
         if self.fade.is_none() && (self.skipped || (interactive && ready) || now >= due) {
-            self.fade = Some(if interactive && now >= due { due } else { now });
+            self.fade = Some(if self.last.is_some() && interactive && now >= due { due } else { now });
         }
         if let Some(began) = self.fade {
             let from = self.last.unwrap_or(began).max(began);
