@@ -36,6 +36,7 @@ impl Read {
     async fn get(&self, app: &Browse, p: &Page, handle: &Handle) -> Result<Reply> {
         let api = app.ui.library(&p.who)?;
         let (client,who,cursor) = (app.ui.client(),&p.who,self.cursor.as_deref());
+        let logo_width = api.knows_logo_width();
         let mut page = match &self.source {
             Source::Catalog(n) => api.get_library_items_page(*n,&self.options).await?,
             Source::Collections(n) => {
@@ -50,10 +51,10 @@ impl Read {
                     return Err(Error::Plain(app.ui.language().word(crate::localize::Key::LugeBrowseNotInterestedFailed)))
                 }
                 if !self.accepts(app,p,handle) { return Err(Error::Changed) }
-                let items = titles::get_not_interested(client,who).await?;
+                let items = titles::get_not_interested(client,who,logo_width).await?;
                 json!({"items":items})
             }
-            Source::Personal(true) => json!({"items":titles::get_favorites(client,who).await?}),
+            Source::Personal(true) => json!({"items":titles::get_favorites(client,who,logo_width).await?}),
             Source::Personal(false) => {
                 // The first titles read moves newly available entries onto the library list.
                 let mut status = Value::Null;
@@ -84,7 +85,7 @@ impl Read {
                     }
                 }
                 if !self.accepts(app,p,handle) { return Err(Error::Changed) }
-                let items = titles::get_watchlist(client,who).await?;
+                let items = titles::get_watchlist(client,who,logo_width).await?;
                 // A later refusal retires the external titles only. Library
                 // membership still belongs to this watchlist visit.
                 if !current() {
@@ -94,7 +95,7 @@ impl Read {
                 json!({"items":items,"missing":missing,"status":status,"partial":partial})
             }
             Source::History => api.get_history_page(cursor).await?,
-            Source::Person(id) => titles::get_person_filmography_page(client,who,id,&self.view,cursor).await?,
+            Source::Person(id) => titles::get_person_filmography_page(client,who,id,&self.view,cursor,logo_width).await?,
             Source::Requests | Source::Search if self.query.is_empty() => json!({"items":[]}),
             Source::Requests => {
                 if childs_app(who.fields()) || app.requests_denied() { return Err(Error::Plain("Requests are unavailable for this profile.")) }

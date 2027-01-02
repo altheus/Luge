@@ -1,6 +1,6 @@
 # Build Luge
 
-Use Docker on an ARM64 machine, Python 3 and the matching source for v0.1.20. The webOS package version is 0.1.20. The app ID is `io.github.altheus.luge`. Luge stores its settings separately from Plyn.
+Use Docker on an ARM64 machine, Python 3 and the matching source for v0.1.21. The webOS package version is 0.1.21. The app ID is `io.github.altheus.luge`. Luge stores its settings separately from Plyn.
 
 Each IPK covers all supported models. It includes the native storage service `io.github.altheus.luge.storage` for LG OLED CX and GX TVs running webOS 5. The build compiles `plxnative-storage` alongside the player and checks the service descriptor during packaging. Other models keep their existing storage path.
 
@@ -37,7 +37,7 @@ To include a fallback font for Chinese, Japanese and Korean, use the same compil
 python3 -IB package.py out "$LEGACY_FEL" "$MODERN_FEL" --international
 ```
 
-The commands write `out/io.github.altheus.luge_0.1.20_arm.ipk` and `out/io.github.altheus.luge_0.1.20_arm_international.ipk` respectively. Each prints its SHA-256. Both use the same app ID and version.
+The commands write `out/io.github.altheus.luge_0.1.21_arm.ipk` and `out/io.github.altheus.luge_0.1.21_arm_international.ipk` respectively. Each prints its SHA-256. Both use the same app ID and version.
 
 ### Launcher artwork
 

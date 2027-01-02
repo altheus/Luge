@@ -238,10 +238,11 @@ pub(crate) async fn watch_start(ui: &Ui, who: &Session, item: &Value) -> Result<
     // start from its original card when only the optional title read fails.
     let detail = if item["Type"] == "Movie" {
         let (client, owner, card) = (ui.client().clone(), who.clone(), item.clone());
+        let logo_width = ui.library(who).is_ok_and(|api| api.knows_logo_width());
         let reply = Shared::default();
         let done = reply.clone();
         ui.spawn(async move {
-            let result = titles::get_catalog_item(&client, &owner, text(&card["Id"]), card["LibraryId"].as_str()).await;
+            let result = titles::get_catalog_item_with_logo_width(&client, &owner, text(&card["Id"]), card["LibraryId"].as_str(), logo_width).await;
             // Optional metadata must not redirect an already chosen movie.
             done.finish(result.ok().filter(|detail| detail["Id"] == card["Id"] && detail["Type"] == card["Type"]));
         });

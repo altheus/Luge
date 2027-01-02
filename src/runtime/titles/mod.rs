@@ -80,14 +80,22 @@ fn title_card(row: &Value, library: Option<&str>) -> Result<Value> {
 }
 
 pub(crate) async fn get_catalog_item(client: &Client, who: &Session, id: &str, library: Option<&str>) -> Result<Value> {
-    let row = catalog(client, who, "catalogItem", scoped(id, library)).await?;
+    get_catalog_item_with_logo_width(client, who, id, library, false).await
+}
+
+pub(crate) async fn get_catalog_item_with_logo_width(
+    client: &Client, who: &Session, id: &str, library: Option<&str>, logo_width: bool,
+) -> Result<Value> {
+    let mut args = scoped(id, library);
+    if logo_width { args["logoWidth"] = true.into(); }
+    let row = catalog(client, who, "catalogItem", args).await?;
     title_card(&row, library)
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Place {
     Page { logo_width: bool },
-    Player,
+    Player { logo_width: bool },
 }
 
 pub(crate) async fn get_title_details(
@@ -95,12 +103,12 @@ pub(crate) async fn get_title_details(
 ) -> Result<Value> {
     let mut args = scoped(id, library);
     match caps.photo_widths(client, who).await {
-        Ok(true) => args["photo"] = match place { Place::Page { .. } => "page", Place::Player => "player" }.into(),
+        Ok(true) => args["photo"] = match place { Place::Page { .. } => "page", Place::Player { .. } => "player" }.into(),
         Err(Error::Changed) => return Err(Error::Changed),
         // Optional capability. Retry a failed discovery on the next visit.
         Ok(false) | Err(_) => {}
     }
-    if matches!(place, Place::Page { logo_width: true }) { args["logoWidth"] = true.into(); }
+    if matches!(place, Place::Page { logo_width: true } | Place::Player { logo_width: true }) { args["logoWidth"] = true.into(); }
     let mut reply = catalog(client, who, "titleDetails", args).await?;
     let item = title_card(&reply["item"], library)?;
     let mut details = json!({"item":item});
@@ -230,10 +238,11 @@ pub(crate) async fn get_unavailable_episodes(
 }
 
 pub(crate) async fn get_person_filmography_page(
-    client: &Client, who: &Session, id: &str, view: &Value, cursor: Option<&str>,
+    client: &Client, who: &Session, id: &str, view: &Value, cursor: Option<&str>, logo_width: bool,
 ) -> Result<Value> {
     let mut args = json!({"id":id,"view":view});
     if let Some(cursor) = cursor { args["cursor"] = cursor.into(); }
+    if logo_width { args["logoWidth"] = true.into(); }
     let page = catalog(client, who, "filmography", args).await?;
     let mut result = json!({"items":catalog_items(&page["items"])?});
     if let Some(cursor) = page.get("nextCursor") { result["nextCursor"] = cursor.clone(); }
@@ -265,12 +274,13 @@ pub(crate) async fn get_person_filmography_counts(client: &Client, who: &Session
     }).await
 }
 
-async fn personal_page_list(client: &Client, who: &Session, list: &'static str) -> Result<Value> {
+async fn personal_page_list(client: &Client, who: &Session, list: &'static str, logo_width: bool) -> Result<Value> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     let mut args = json!({"list":list});
     loop {
         if list == "not-interested" && seen.len() >= 100 { return Err(Error::invalid()) }
+        if logo_width { args["logoWidth"] = true.into(); }
         let page = catalog(client, who, "personalPage", args).await?;
         items.extend(catalog_items(&page["items"])?);
         match &page["nextCursor"] {
@@ -285,12 +295,12 @@ async fn personal_page_list(client: &Client, who: &Session, list: &'static str) 
     }
 }
 
-pub(crate) async fn get_favorites(client: &Client, who: &Session) -> Result<Value> {
-    personal_page_list(client, who, "favorites").await
+pub(crate) async fn get_favorites(client: &Client, who: &Session, logo_width: bool) -> Result<Value> {
+    personal_page_list(client, who, "favorites", logo_width).await
 }
 
-pub(crate) async fn get_watchlist(client: &Client, who: &Session) -> Result<Value> {
-    personal_page_list(client, who, "watchlist").await
+pub(crate) async fn get_watchlist(client: &Client, who: &Session, logo_width: bool) -> Result<Value> {
+    personal_page_list(client, who, "watchlist", logo_width).await
 }
 
 pub(crate) async fn not_interested_available(client: &Client, who: &Session) -> Result<bool> {
@@ -299,8 +309,8 @@ pub(crate) async fn not_interested_available(client: &Client, who: &Session) -> 
     catalog(client, who, "notInterestedCapability", json!({})).await?.as_bool().ok_or_else(Error::invalid)
 }
 
-pub(crate) async fn get_not_interested(client: &Client, who: &Session) -> Result<Value> {
-    personal_page_list(client, who, "not-interested").await
+pub(crate) async fn get_not_interested(client: &Client, who: &Session, logo_width: bool) -> Result<Value> {
+    personal_page_list(client, who, "not-interested", logo_width).await
 }
 
 pub(crate) async fn set_not_interested(client: &Client, who: &Session, id: &str, enabled: bool,

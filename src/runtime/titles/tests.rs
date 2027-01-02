@@ -85,7 +85,7 @@ impl Fixture {
 fn one_detail_read_supplies_the_scoped_series_play_target_and_credits() {
     let f = Fixture::new();
     let mut discovery = 0;
-    for (place, photo) in [(Place::Page { logo_width: false }, "page"), (Place::Player, "player")] {
+    for (place, photo) in [(Place::Page { logo_width: false }, "page"), (Place::Player { logo_width: false }, "player")] {
         let mut reads = 0;
         let details = f.run(get_title_details(&f.client, &f.who, &f.caps, "s/2", Some("room/+"), place), |args| {
             if args["op"] == "photoWidths" {
@@ -140,7 +140,7 @@ fn optional_photo_discovery_retries_errors_caches_false_and_stops_on_forget() {
 fn a_loan_cannot_share_discovery_or_complete_a_watch_after_return() {
     let f = Fixture::new();
     let loan = f.client.loan(crate::runtime::client::fixture::as_loan(f.client.snapshot(&f.who).unwrap()), Rc::new(|| {})).unwrap();
-    let result = f.run(get_title_details(&f.client, &loan, &f.caps, "s", None, Place::Player),
+    let result = f.run(get_title_details(&f.client, &loan, &f.caps, "s", None, Place::Player { logo_width: false }),
         |_| panic!("mismatched viewer must send nothing"));
     assert_eq!(result, Err(Error::Changed));
     let watch = f.run(read_watch(&f.client, &loan, "m", None, "tv"), |args| {
@@ -223,7 +223,7 @@ fn seasons_pin_specials_zero_progress_and_episodes_pin_series_and_library() {
 fn all_personal_pages_keep_opaque_cursors_without_a_five_thousand_item_limit() {
     let f = Fixture::new();
     let mut page = 0;
-    let items = f.run(get_watchlist(&f.client, &f.who), |args| {
+    let items = f.run(get_watchlist(&f.client, &f.who, false), |args| {
         assert_eq!(args["op"], "personalPage");
         assert_eq!(args["list"], "watchlist");
         if page == 0 { assert!(args.get("cursor").is_none()); }
@@ -246,8 +246,8 @@ fn a_loop_refusal_or_viewer_change_never_returns_a_partial_list() {
             let f = Fixture::new();
             let mut calls = 0;
             let request = async {
-                if list == "favorites" { get_favorites(&f.client, &f.who).await }
-                else { get_watchlist(&f.client, &f.who).await }
+                if list == "favorites" { get_favorites(&f.client, &f.who, false).await }
+                else { get_watchlist(&f.client, &f.who, false).await }
             };
             let result = f.run(request, |args| {
                 calls += 1;
@@ -272,7 +272,7 @@ fn filmography_totals_are_independent_parallel_reads_and_keep_server_order() {
     let f = Fixture::new();
     let (client, who) = (&f.client, &f.who);
     let view = json!({"sort":"title","type":"movie"});
-    let page = f.one(get_person_filmography_page(client, who, "p:7", &view, Some("a/=")),
+    let page = f.one(get_person_filmography_page(client, who, "p:7", &view, Some("a/="), false),
         json!({"op":"filmography","id":"p:7","view":view,"cursor":"a/="}),
         json!({"items":[{"content_id":"z"},{},{"content_id":"a"}],"nextCursor":"b"}));
     assert_eq!(page["items"][0]["Id"], "z");
@@ -683,8 +683,8 @@ fn scoped_series_target_and_opaque_personal_pages_use_the_original_profile() {
     for list in ["watchlist", "favorites"] {
         let read = f.launch(move |client| async move {
             let who = client.session()?;
-            if list == "favorites" { get_favorites(&client, &who).await }
-            else { get_watchlist(&client, &who).await }
+            if list == "favorites" { get_favorites(&client, &who, false).await }
+            else { get_watchlist(&client, &who, false).await }
         });
         for cursor in [None, Some("a/+b=&")] {
             let (id, Work::Silo { server, command, .. }) = f.io.take().unwrap() else { panic!("expected page") };
@@ -732,7 +732,7 @@ fn retired_title_filmography_and_episode_reads_discard_success() {
     let (client, who) = (&f.client, &f.who);
     let view = json!({"sort":"newest"});
     let mut title = Box::pin(get_catalog_item(client, who, "film", None));
-    let mut credits = Box::pin(get_person_filmography_page(client, who, "p", &view, None));
+    let mut credits = Box::pin(get_person_filmography_page(client, who, "p", &view, None, false));
     let mut episodes = Box::pin(get_episodes(client, who, "show", 1, None));
     assert!(poll(&mut title).is_pending());
     assert!(poll(&mut credits).is_pending());
@@ -758,7 +758,7 @@ fn watchlist_replays_a_refused_read_only_for_the_same_viewer() {
     use crate::runtime::client::fixture;
     for switched in [false, true] {
         let mut f = fixture::Fixture::new(fixture::viewer());
-        let result = f.launch(|client| async move { get_watchlist(&client, &client.session()?).await });
+        let result = f.launch(|client| async move { get_watchlist(&client, &client.session()?, false).await });
         let (id, first) = f.operation("personalPage");
         if switched { f.client.forget() }
         f.reply(id, json!({"error":{"status":401}}));

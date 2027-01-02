@@ -67,6 +67,17 @@ fn check_open(source: &str, kind: &str, advertised: bool, has_logo: bool) {
     assert_eq!(detail_width, advertised, "detail width for {source}/{kind}");
     assert_eq!(detail_logo.as_str().unwrap_or_default(), listed_logo);
     assert_eq!(listed_logo.is_empty(), !has_logo);
+    if source == "home" && has_logo {
+        use crate::pictures::{Fit, Pictures};
+        let now = std::time::Instant::now();
+        let mut art = Pictures::fixture();
+        art.seed(listed_logo, 880, 162, Fit::Whole, Some(9), now);
+        let height = if kind == "film" { 156 } else { 120 };
+        let picture = art.title_logo(detail_logo.as_str().unwrap(), 500, height, now, true).unwrap();
+        assert_eq!(picture.tex, 9);
+        assert_eq!(art.held(), (1, 880 * 162 * 4));
+        assert!(!art.requested(listed_logo, 500, height, Fit::Whole));
+    }
 }
 
 #[test]
@@ -263,6 +274,60 @@ fn known_name_film() {
 #[test]
 fn known_name_series() {
     for reply in [Some(" "), Some("Untitled"), Some("Replacement"), None] { name_visit("series", reply); }
+}
+
+#[test]
+fn refreshed_grid_draws_the_known_name_at_the_new_slot_and_accepts_a_replacement() {
+    use crate::{draw, grid, pages::{Did, Screen}, view::Data, Key};
+    use std::time::{Duration, Instant};
+
+    let tv = Tv::new();
+    let cards = tv.app.ui.cards(&tv.app.ui.session().unwrap()).unwrap();
+    let data = |slot, title: Option<&str>| {
+        let rows: Vec<_> = (0..24).map(|n| {
+            let mut item = json!({"content_id":n.to_string(),"type":"movie"});
+            if n == slot {
+                item["content_id"] = "fixture".into();
+                if let Some(title) = title { item["title"] = title.into(); }
+            }
+            let item = crate::runtime::library::cards::catalog_card(&item);
+            cards.borrow_mut().card(&item, false, false).unwrap()
+        }).collect();
+        serde_json::from_value(json!({
+            "look":"browse","eyebrow":"","title":"","pills":[],"letters":[],"letter":0,
+            "query":"","words":[],"note":"","cards":rows,"more":false,"busy":false,"error":"","empty":["",""]
+        })).unwrap()
+    };
+    let now = Instant::now();
+    let mut page = grid::Page::new(data(6, Some("Known")), true);
+    let mut ui = draw::Ui::fixture();
+    let paint = |page: &mut grid::Page, ui: &mut draw::Ui, at| {
+        ui.now = at;
+        draw::no_spots();
+        draw::paint_text(|| {
+            ui.begin_motion(false);
+            page.draw(ui);
+            ui.end_motion(page.surface());
+        })
+    };
+    assert_eq!(page.key(Key::Down, now), Did::Moved);
+    let settled = now + Duration::from_secs(1);
+    let first = paint(&mut page, &mut ui, settled);
+    let original = first.iter().find(|line| line.text == "Known").unwrap();
+
+    page.renew(Data::Grid(Box::new(data(13, None))), settled);
+    let refreshed = paint(&mut page, &mut ui, settled);
+    let known = refreshed.iter().find(|line| line.text == "Known").unwrap();
+    assert_eq!(refreshed.iter().filter(|line| line.text == "Known").count(), 1);
+    assert!(known.x > original.x, "the caption follows the moved card");
+    assert!(matches!(page.key(Key::Ok, settled), Did::Title(open, _, _)
+        if open.0 == "film" && open.1 == "fixture"));
+
+    page.renew(Data::Grid(Box::new(data(13, Some("Replacement")))), settled);
+    let updated = paint(&mut page, &mut ui, settled);
+    let replacement = updated.iter().find(|line| line.text == "Replacement").unwrap();
+    assert_eq!((replacement.x, replacement.y), (known.x, known.y));
+    assert!(!updated.iter().any(|line| line.text == "Known"));
 }
 
 #[test]

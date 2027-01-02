@@ -1,15 +1,21 @@
 //! Artwork: fetched and decoded away from the drawing thread, cut to exactly the size it is drawn at, and uploaded
 //! a few at a time. The two backdrops get their shade worked in there too, so each is one layer on the screen.
 use crate::{http, perf};
-use image::{imageops, RgbaImage};
+use image::{imageops, ImageDecoder, RgbaImage};
 use plx_gfx::gfx;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const GROUND: [u8; 3] = [7, 8, 9];
 const WORKERS: usize = 4;
+// Artwork is drawn at up to 1920×1080. Leave room for 4K RGBA sources
+// while bounding the raw decode separately from the resized output budget.
+const MAX_SOURCE_EDGE: u32 = 4096;
+const MAX_DECODE_BYTES: u64 = 36 << 20;
+const MAX_LOGO_DECODE_BYTES: u64 = 48 << 20;
+static LARGE_LOGO: Mutex<()> = Mutex::new(());
 /// Pictures not drawn lately go once all of them together pass this.
 const KEEP: u64 = 72 << 20;
 // Two visible rails, up to three backdrop layers and a title logo on Home.
@@ -928,7 +934,7 @@ fn make(job: &Wish, ambient: &mut Option<[f32; 3]>) -> Option<RgbaImage> {
     if job.cancelled() { return None }
     let got = response.filter(|a| a.status == 200)?;
     let at = Instant::now();
-    let Some(raw) = decoded(&got.body) else {
+    let Some((raw, _large_logo)) = decode_picture(&got.body, key.logo()) else {
         stage(run, perf::Phase::Decode, (run != 0).then_some(at));
         return None;
     };
@@ -939,7 +945,8 @@ fn make(job: &Wish, ambient: &mut Option<[f32; 3]>) -> Option<RgbaImage> {
         Fit::Whole => {
             let s = (*w as f32 / raw.width() as f32).min(*h as f32 / raw.height() as f32);
             let to = |v: u32| ((v as f32 * s).round() as u32).max(1);
-            scaled(raw.to_rgba8(), to(raw.width()), to(raw.height()))
+            let (w, h) = (to(raw.width()), to(raw.height()));
+            scaled(raw.into_rgba8(), w, h)
         }
         Fit::Home => home_image(raw, *w, *h),
         Fit::Series => shaded(cover(raw, *w as f32, *h as f32, *w, *h, 0.35), 1.0, series_shade),
@@ -955,9 +962,28 @@ fn make(job: &Wish, ambient: &mut Option<[f32; 3]>) -> Option<RgbaImage> {
 
 /// The picture, or one line for the log about a kind that can't be read: what it is and its size, never where it
 /// came from. Once for each kind, so a server full of them doesn't fill the log.
-fn decoded(body: &[u8]) -> Option<image::DynamicImage> {
+fn decode_picture(body: &[u8], logo: bool) -> Option<(image::DynamicImage, Option<MutexGuard<'static, ()>>)> {
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    image::load_from_memory(body)
+    image::guess_format(body)
+        .and_then(|format| {
+            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(body), format);
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(MAX_SOURCE_EDGE);
+            limits.max_image_height = Some(MAX_SOURCE_EDGE);
+            limits.max_alloc = Some(if logo { MAX_LOGO_DECODE_BYTES } else { MAX_DECODE_BYTES });
+            reader.limits(limits.clone());
+            if !logo { return reader.decode().map(|pixels| (pixels, None)) }
+
+            let mut decoder = reader.into_decoder()?;
+            let bytes = decoder.total_bytes();
+            limits.reserve(bytes)?;
+            // Hold the permit through resizing, while the full-sized
+            // pixels are still live. The ceiling applies to native pixels.
+            let permit = (bytes > MAX_DECODE_BYTES)
+                .then(|| LARGE_LOGO.lock().unwrap_or_else(|e| e.into_inner()));
+            decoder.set_limits(limits)?;
+            image::DynamicImage::from_decoder(decoder).map(|pixels| (pixels, permit))
+        })
         .map_err(|_| {
             let kind = image::guess_format(body).map_or_else(|_| "unknown".to_string(), |f| format!("{f:?}"));
             let mut said = SAID.lock().unwrap();
@@ -967,6 +993,11 @@ fn decoded(body: &[u8]) -> Option<image::DynamicImage> {
             said.push(kind);
         })
         .ok()
+}
+
+#[cfg(test)]
+fn decoded(body: &[u8]) -> Option<image::DynamicImage> {
+    decode_picture(body, false).map(|(pixels, _)| pixels)
 }
 
 fn scaled(raw: RgbaImage, w: u32, h: u32) -> RgbaImage {
@@ -1645,6 +1676,67 @@ mod tests {
         assert_eq!((b.dimensions(), b.get_pixel(2, 8).0[3], b.get_pixel(13, 8).0[3]), ((16, 16), 0, 255));
         assert!(b.get_pixel(13, 8).0[1] > 150);
     }
+
+    fn png(width: u32, height: u32, color: image::ExtendedColorType) -> Vec<u8> {
+        use image::ImageEncoder;
+        let pixels = vec![0; (width * height) as usize * (usize::from(color.bits_per_pixel()) / 8)];
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(&pixels, width, height, color).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn picture_decode_limits_each_edge_even_for_a_small_pixel_buffer() {
+        let at_limit = png(4096, 1, image::ExtendedColorType::L8);
+        assert_eq!(decoded(&at_limit).unwrap().width(), 4096);
+        for (w, h) in [(4097, 1), (1, 4097)] {
+            let too_long = png(w, h, image::ExtendedColorType::L8);
+            assert!(decoded(&too_long).is_none());
+        }
+    }
+
+    #[test]
+    fn picture_decode_limits_compressed_png_by_decoded_bytes() {
+        // Both pictures have acceptable dimensions. Only 16-bit RGBA
+        // exceeds the decoded-byte limit at 2400 × 2100.
+        let rgba = png(2400, 2100, image::ExtendedColorType::Rgba8);
+        assert!(decoded(&rgba).is_some());
+        let rgba16 = png(2400, 2100, image::ExtendedColorType::Rgba16);
+        assert!(rgba16.len() < 1 << 20);
+        assert!(decoded(&rgba16).is_none());
+        let (logo, permit) = decode_picture(&rgba16, true).expect("a logo below 48 MiB");
+        assert_eq!((logo.width(), logo.height()), (2400, 2100));
+        assert!(permit.is_some());
+        assert!(matches!(LARGE_LOGO.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        drop(logo);
+        drop(permit);
+        assert!(LARGE_LOGO.try_lock().is_ok());
+
+        let too_large = png(3000, 2200, image::ExtendedColorType::Rgba16);
+        assert!(decode_picture(&too_large, true).is_none());
+    }
+
+    #[test]
+    fn picture_decode_accepts_jpeg_and_limits_its_edge() {
+        for (width, accepted) in [(1920, true), (4097, false)] {
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+                .encode(&vec![128; width as usize * 8], width, 8, image::ExtendedColorType::L8)
+                .unwrap();
+            assert_eq!(decoded(&bytes).is_some(), accepted);
+        }
+    }
+
+    #[test]
+    fn picture_decode_limits_a_webp_edge() {
+        let mut bytes = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+            .encode(&vec![128; 4097 * 4], 4097, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        assert!(decoded(&bytes).is_none());
+    }
+
     #[test]
     fn the_shade_is_the_ground_at_the_left_of_home() {
         let art = shaded(RgbaImage::from_pixel(4, 4, image::Rgba([255; 4])), 1.0, |x, y| home_shade(x, y));

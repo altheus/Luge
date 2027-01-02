@@ -107,14 +107,15 @@ impl Play {
     async fn load_cast(&self, run: &Run, series: &str) -> Option<Value> {
         let caps = self.ui.caps(&run.who).ok()?;
         let client = self.ui.client();
-        let own = titles::get_title_details(client, &run.who, &caps, run.id(), run.library(), titles::Place::Player).await.ok();
+        let logo_width = self.ui.library(&run.who).is_ok_and(|api| api.knows_logo_width());
+        let own = titles::get_title_details(client, &run.who, &caps, run.id(), run.library(), titles::Place::Player { logo_width }).await.ok();
         if !self.current(run) { return None }
         let art = self.ui.cards(&run.who).ok()?.borrow().display.title_art;
         let mut logo = own.as_ref().map(|v| media_logo_url(&run.who, &v["item"], art)).unwrap_or_default();
         let mut cast = own.as_ref().map(|v| list(&v["extras"]["cast"])).unwrap_or_default();
         let show;
         if !series.is_empty() && series != run.id() && (cast.is_empty() || logo.is_empty()) {
-            show = titles::get_title_details(client, &run.who, &caps, series, run.library(), titles::Place::Player).await.ok();
+            show = titles::get_title_details(client, &run.who, &caps, series, run.library(), titles::Place::Player { logo_width }).await.ok();
             if !self.current(run) || (show.is_none() && own.is_none()) { return None }
             if let Some(data) = show.as_ref() {
                 if cast.is_empty() { cast = list(&data["extras"]["cast"]); }

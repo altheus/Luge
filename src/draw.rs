@@ -2,8 +2,9 @@
 use crate::pictures::{Fit, Picture, Pictures};
 use plx_gfx::{gfx::{self, Zoom}, svg, text};
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::ffi::CString;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{CStr, CString};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 pub type Ink = [f32; 4];
@@ -24,13 +25,17 @@ fn top(y: f32, f: i32) -> f32 { y.round() - (text::fit::px(f) < 32) as i32 as f3
 /// `y`: the top of the line's box, as the web app measures it.
 pub fn put(s: &str, x: f32, y: f32, f: i32, ink: Ink) -> f32 {
     if s.is_empty() { return 0.0 }
+    put_line(&c(s), x, y, f, ink)
+}
+
+fn put_line(s: &CStr, x: f32, y: f32, f: i32, ink: Ink) -> f32 {
     #[cfg(test)]
     PAINTED_TEXT.with(|painted| {
         if let Some(runs) = painted.borrow_mut().as_mut() {
-            runs.push(PaintedText { alpha: ink[3], text: s.to_owned(), font: f, x, y });
+            runs.push(PaintedText { alpha: ink[3], text: s.to_string_lossy().into_owned(), font: f, x, y });
         }
     });
-    text::draw_text(c(s).as_ptr(), x.round(), top(y, f), f, ink.as_ptr(), 0, 0, Zoom::NONE)
+    text::draw_text(s.as_ptr(), x.round(), top(y, f), f, ink.as_ptr(), 0, 0, Zoom::NONE)
 }
 
 #[cfg(test)]
@@ -305,6 +310,7 @@ impl Ui {
     pub fn pressed(&self) -> bool { self.lifts.pressed && !self.away }
     pub fn begin_motion(&mut self, pressed: bool) {
         PAINT.with(|clock| clock.set(Paint { drawing: true, ..Paint::default() }));
+        self.captions.language(crate::localize::active());
         self.lifts.pressed = pressed;
         for lift in &mut self.lifts.active { lift.2 = false }
     }
@@ -543,13 +549,14 @@ pub struct Ui {
     posters: crate::pictures::LaunchPosters,
     preparation: Preparation,
     lifts: Lifts,
+    captions: Captions,
     saved_lifts: Option<Lifts>,
     pub(crate) hide_loading: bool,
     icons: HashMap<(Icon, i32, i32), u32>,
 }
 impl Ui {
     pub fn new() -> Ui { Self::with_art(Pictures::start()) }
-    fn with_art(art: Pictures) -> Ui { Ui { now: Instant::now(), away: false, notice: false, art, posters: Default::default(), preparation: Default::default(), lifts: Lifts::default(), saved_lifts: None, hide_loading: false, icons: HashMap::new() } }
+    fn with_art(art: Pictures) -> Ui { Ui { now: Instant::now(), away: false, notice: false, art, posters: Default::default(), preparation: Default::default(), lifts: Lifts::default(), captions: Captions::default(), saved_lifts: None, hide_loading: false, icons: HashMap::new() } }
     #[cfg(test)]
     pub(crate) fn fixture() -> Ui { Self::with_art(Pictures::fixture()) }
     pub(crate) fn launch_frame(&mut self, home: bool) {
@@ -621,14 +628,91 @@ impl Ui {
 /// How a card with the focus stands out: how far it grows on each side.
 pub type Grow = (f32, f32);
 
+#[derive(Default)]
+struct Captions {
+    language: Option<crate::localize::Language>,
+    lines: HashMap<u64, CaptionLine>,
+    order: VecDeque<u64>,
+}
+
+struct CaptionLine {
+    text: Box<str>,
+    spec: (u32, i32),
+    fitted: CString,
+}
+
+impl Captions {
+    fn language(&mut self, language: crate::localize::Language) {
+        if self.language != Some(language) {
+            self.language = Some(language);
+            self.lines.clear();
+            self.order.clear();
+        }
+    }
+
+    fn line(&mut self, s: &str, width: f32, font: i32, fit: impl FnOnce() -> CString) -> &CStr {
+        let spec = (width.to_bits(), font);
+        let mut hash = DefaultHasher::new();
+        (s, spec).hash(&mut hash);
+        let key = hash.finish();
+        match self.lines.get(&key) {
+            Some(line) if line.spec == spec && line.text.as_ref() == s => {}
+            occupied => {
+                if occupied.is_none() {
+                    if self.order.len() == 512 {
+                        self.lines.remove(&self.order.pop_front().unwrap());
+                    }
+                    self.order.push_back(key);
+                }
+                self.lines.insert(key, CaptionLine { text: s.into(), spec, fitted: fit() });
+            }
+        }
+        &self.lines[&key].fitted
+    }
+
+    fn paint(&mut self, s: &str, x: f32, y: f32, width: f32, font: i32, ink: Ink) {
+        if s.is_empty() { return }
+        let fit = || c(&cut(s, width, font));
+        if s.len() > 1024 {
+            put_line(&fit(), x, y, font, ink);
+        } else {
+            put_line(self.line(s, width, font, fit), x, y, font, ink);
+        }
+    }
+}
+
+#[test]
+fn caption_fitting_reuses_work_until_an_input_changes() {
+    use crate::localize::Language;
+    let mut captions = Captions::default();
+    let mut fits = 0;
+    let mut check = |cache: &mut Captions, s: &str, width, font| {
+        cache.line(s, width, font, || {
+            fits += 1;
+            c(s)
+        });
+        fits
+    };
+    let regular = face(22, 400);
+    let semibold = face(22, 600);
+    captions.language(Language::resolve_for_test("en"));
+    for _ in 0..60 {
+        assert_eq!(check(&mut captions, "A long card title", 176.0, semibold), 1);
+    }
+    assert_eq!(check(&mut captions, "A different card title", 176.0, semibold), 2);
+    assert_eq!(check(&mut captions, "A long card title", 240.0, semibold), 3);
+    assert_eq!(check(&mut captions, "A long card title", 176.0, regular), 4);
+    captions.language(Language::resolve_for_test("fr"));
+    assert_eq!(check(&mut captions, "A long card title", 176.0, semibold), 5);
+}
+
 // A title stays on its own card even on focus. Longer Home names use the hero.
-fn caption(card: &crate::view::Card, x: f32, y: f32, w: f32, on: bool, portrait: bool) {
+fn caption(cache: &mut Captions, card: &crate::view::Card, x: f32, y: f32, w: f32, on: bool, portrait: bool) {
     let font = face(22, 600);
-    let name = cut(&card.title, w, font);
-    put(&name, x, y + 21.0, font, white(if on || card.meta.is_empty() { 1.0 } else { 0.78 }));
+    cache.paint(&card.title, x, y + 21.0, w, font, white(if on || card.meta.is_empty() { 1.0 } else { 0.78 }));
     if !portrait && !card.meta.is_empty() {
         let meta = face(22, 400);
-        put(&cut(&card.meta, w, meta), x, y + 50.0, meta, white(0.7));
+        cache.paint(&card.meta, x, y + 50.0, w, meta, white(0.7));
     }
 }
 
@@ -664,7 +748,7 @@ pub fn card(ui: &mut Ui, slot: Spot, card: &crate::view::Card, x: f32, top: f32,
         badges::draw(ui, card.media_badge.as_ref(), x.round(), top.round(), w, h, card.watched);
         if !card.watched { over(card.progress, false, ax, ay, aw, ah); }
     }
-    caption(card, x, top + h, w, on, portrait);
+    caption(&mut ui.captions, card, x, top + h, w, on, portrait);
 }
 
 mod badges;

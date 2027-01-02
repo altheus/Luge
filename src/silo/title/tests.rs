@@ -95,6 +95,16 @@ fn detail_requests_the_home_logo_width_alongside_library_and_photo() {
 }
 
 #[test]
+fn player_reads_use_the_same_advertised_logo_width() {
+    let logo = "/fixture/logo/880%2B.webp?opaque=a%2Bb%2F";
+    let operation = json!({"op":"titleDetails","id":"fixture","photo":"player","logoWidth":true});
+    let path = "/catalog/items/fixture?photo_width=124&logo_width=880";
+    let result = exchange(operation, ("GET",path,Value::Null), 200,
+        json!({"id":"fixture","logo_url":logo})).ok().expect("a title response");
+    assert_eq!(result["item"]["logo_url"], logo);
+}
+
+#[test]
 fn similar_titles_request_the_same_logo_width() {
     let result = exchange(json!({"op":"similar","id":"fixture","logoWidth":true}),
         ("GET","/recommendations/similar/fixture?limit=12&logo_width=880",Value::Null),

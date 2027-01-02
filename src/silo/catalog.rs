@@ -14,13 +14,13 @@ const MISSING_CAP: &str = "/capabilities/unavailable-episodes";
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub(super) enum Operation {
-    CatalogItem { access: String, profile: Profile, id: String, library: Option<String> },
+    CatalogItem { access: String, profile: Profile, id: String, library: Option<String>, #[serde(default, rename = "logoWidth")] logo_width: bool },
     Seasons { access: String, profile: Profile, id: String, library: Option<String> },
     Episodes { access: String, profile: Profile, id: String, season: u32, library: Option<String> },
     UnavailableEpisodes { access: String, profile: Profile, id: String, library: Option<String> },
     UnavailableEpisodesCapability { access: String, profile: Profile },
-    PersonalPage { access: String, profile: Profile, list: List, cursor: Option<String> },
-    Filmography { access: String, profile: Profile, id: String, view: View, cursor: Option<String> },
+    PersonalPage { access: String, profile: Profile, list: List, cursor: Option<String>, #[serde(default, rename = "logoWidth")] logo_width: bool },
+    Filmography { access: String, profile: Profile, id: String, view: View, cursor: Option<String>, #[serde(default, rename = "logoWidth")] logo_width: bool },
     FilmographyCount { access: String, profile: Profile, id: String, kind: Option<Kind> },
 }
 
@@ -52,11 +52,15 @@ fn films(id: &str, sort: Option<Sort>, kind: Option<Kind>) -> Result<String> {
     Ok(format!("{CATALOG}?source=person&person_id={person}&{selection}{filter}"))
 }
 
+fn add_logo_width(url: &mut String, logo_width: bool) {
+    if logo_width { url.push_str(&format!("&logo_width={}", crate::TITLE_LOGO_WIDTH)); }
+}
+
 impl Client<'_> {
     pub(super) fn catalog(&self, op: Operation) -> Result<Value> {
         use Operation::*;
         match op {
-            CatalogItem { access, profile, id, library } => self.item(Access::Viewer(&access, &profile), &id, library, None, false),
+            CatalogItem { access, profile, id, library, logo_width } => self.item(Access::Viewer(&access, &profile), &id, library, None, logo_width),
             Seasons { access, profile, id, library } => {
                 let url = format!("/catalog/series/{}/seasons", segment(SEASONS, &id)?);
                 self.episodes_or_seasons(SEASONS, scoped(url, library), Access::Viewer(&access, &profile))
@@ -76,16 +80,19 @@ impl Client<'_> {
                     Err(err) => Err(err),
                 }
             }
-            PersonalPage { access, profile, list, cursor } => {
+            PersonalPage { access, profile, list, cursor, logo_width } => {
                 let path = match list {
                     List::Watchlist => "/watchlist",
                     List::Favorites => "/favorites",
                     List::NotInterested => "/not-interested",
                 };
-                self.catalog_page(path, format!("{path}?limit=200"), cursor, Access::Viewer(&access, &profile))
+                let mut url = format!("{path}?limit=200");
+                add_logo_width(&mut url, logo_width);
+                self.catalog_page(path, url, cursor, Access::Viewer(&access, &profile))
             }
-            Filmography { access, profile, id, view, cursor } => {
-                let url = films(&id, Some(view.sort), view.kind)?;
+            Filmography { access, profile, id, view, cursor, logo_width } => {
+                let mut url = films(&id, Some(view.sort), view.kind)?;
+                add_logo_width(&mut url, logo_width);
                 self.catalog_page(CATALOG, url, cursor, Access::Viewer(&access, &profile))
             }
             FilmographyCount { access, profile, id, kind } => {
@@ -240,6 +247,29 @@ mod tests {
         assert_eq!(read(more, &format!("{path}&sort=title&limit=60&type=series&cursor=a%2Bb"), 200, rows.clone()).ok().expect("a catalog response"), rows);
         let count = json!({"op":"filmographyCount","id":"p:7","kind":"movie"});
         assert_eq!(read(count, &format!("{path}&limit=1&type=movie"), 200, json!({"total":57})).ok().expect("a catalog response"), 57);
+    }
+
+    #[test]
+    fn logo_width_is_used_for_catalog_item_metadata() {
+        let logo = "/fixture/logo/880%2B.webp?opaque=a%2Bb%2F";
+        let result = read(json!({"op":"catalogItem","id":"fixture","logoWidth":true}),
+            "/catalog/items/fixture?logo_width=880", 200,
+            json!({"id":"fixture","logo_url":logo})).ok().expect("a catalog response");
+        assert_eq!(result["logo_url"], logo);
+    }
+
+    #[test]
+    fn logo_width_stays_on_paged_personal_and_filmography_reads() {
+        for (operation, path) in [
+            (json!({"op":"personalPage","list":"favorites","cursor":"a/+","logoWidth":true}),
+                "/favorites?limit=200&logo_width=880&cursor=a%2F%2B"),
+            (json!({"op":"filmography","id":"7","view":{"sort":"title"},"logoWidth":true}),
+                "/catalog?source=person&person_id=7&sort=title&limit=60&logo_width=880"),
+        ] {
+            let result = read(operation, path, 200,
+                json!({"items":[{"logo_url":"/fixture/logo/880"}]})).ok().expect("a catalog response");
+            assert_eq!(result["items"][0]["logo_url"], "/fixture/logo/880");
+        }
     }
 
     #[test]

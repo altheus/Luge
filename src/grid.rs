@@ -21,6 +21,28 @@ enum Zone { Field, Keys, Words, Pills, Cards, Letters, Bio, Tabs }
 fn on(zone: Zone, n: usize) -> Spot { (zone as u8, n) }
 /// A card's size, the step to the next, the first one's place, the step between rows and how a card grows.
 struct Shape { size: (f32, f32), step: f32, x: f32, y: f32, row: f32, grow: Grow }
+
+impl Shape {
+    fn row_y(&self, row: usize, up: f32) -> f32 { self.y + row as f32 * self.row - up }
+
+    fn drawn_rows(&self, rows: usize, up: f32) -> std::ops::Range<usize> {
+        // Keep the original inclusive warm-up boundaries and their rounding
+        // at every scroll position. Search the rows using the same coordinates.
+        let start = first_row(rows, |row| self.row_y(row, up) + self.row < -self.row);
+        let end = first_row(rows, |row| self.row_y(row, up) <= 1080.0 + self.row);
+        start..end
+    }
+}
+
+fn first_row(rows: usize, mut skip: impl FnMut(usize) -> bool) -> usize {
+    let (mut low, mut high) = (0, rows);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if skip(middle) { low = middle + 1; } else { high = middle; }
+    }
+    low
+}
+
 fn shape(look: Look) -> Shape {
     match look {
         Look::Browse => Shape { size: (240.0, 360.0), step: 280.0, x: 104.0, y: 347.0, row: 510.0, grow: (8.0, 12.0) },
@@ -513,10 +535,14 @@ impl Screen for Page {
         self.head(ui, up);
         ui.art.clip_cover(false);
         if !ui.away && self.zone == Zone::Cards { expect_cue() }
-        for (n, c) in self.data.cards.iter().enumerate() {
-            let (x, y) = (s.x + (n % self.columns()) as f32 * s.step, s.y + (n / self.columns()) as f32 * s.row - up);
+        let columns = self.columns();
+        let rows = s.drawn_rows(self.rows(), up);
+        let first = rows.start * columns;
+        let last = (rows.end * columns).min(self.data.cards.len());
+        for n in first.min(last)..last {
+            let c = &self.data.cards[n];
+            let (x, y) = (s.x + (n % columns) as f32 * s.step, s.row_y(n / columns, up));
             // One row more on each side is asked for, so it is there when it comes in.
-            if y + s.row < -s.row || y > 1080.0 + s.row { continue }
             if y + s.row < 0.0 || y > 1080.0 { ui.art.ready(c.image.as_deref().unwrap_or(""), s.size.0 as u32, s.size.1 as u32, Fit::Cover, ui.now); continue }
             spot(x, y, s.size.0, s.size.1 + 80.0, on(Zone::Cards, n));
             let focused = !ui.away && self.zone == Zone::Cards && n == self.at;
@@ -551,6 +577,37 @@ impl Screen for Page {
 mod tests {
     use super::*;
     use crate::view::{Card, Pill};
+
+    #[test]
+    fn grid_draw_range_keeps_the_same_cards_and_warm_rows() {
+        for look in [Look::Browse, Look::Collections, Look::Search, Look::Person] {
+            for poster_size in [PosterSize::Compact, PosterSize::Standard, PosterSize::Large] {
+                let mut data = wall(look, 4000);
+                data.poster_size = poster_size;
+                let page = Page::new(data, true);
+                let s = page.shape();
+                let cols = page.columns();
+                let last = s.row_y(page.rows() - 1, 0.0);
+                for up in [0.0, s.y + 2.0 * s.row, 7.3 * s.row, last - 1080.0, last + s.row] {
+                    let range = s.drawn_rows(page.rows(), up);
+                    let found = range.start * cols..(range.end * cols).min(page.data.cards.len());
+                    let expected: Vec<_> = (0..page.data.cards.len()).filter(|n| {
+                        let y = s.row_y(n / cols, up);
+                        y + s.row >= -s.row && y <= 1080.0 + s.row
+                    }).collect();
+                    assert!(found.clone().eq(expected), "{look:?}, scroll {up}");
+                    assert!(found.len() <= 7 * cols);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grid_draw_boundary_search_does_not_visit_each_row() {
+        let mut checks = 0;
+        assert_eq!(first_row(4000, |row| { checks += 1; row < 1234 }), 1234);
+        assert!(checks <= 12, "{checks} row checks");
+    }
     fn wall(look: Look, cards: usize) -> Grid {
         let card = |n: usize| Card { library: None, episode: false, id: n.to_string(), open: ("film".into(), n.to_string()), title: String::new(), meta: String::new(), image: None, media_badge: None, progress: 0.0, watched: false, logo: None, hero: None, hold: None };
         let pills = if look == Look::Browse { vec![Pill { what: "sort".into(), icon: "sort".into(), label: String::new(), dim: String::new() }] } else { vec![] };

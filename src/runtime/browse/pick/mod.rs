@@ -221,7 +221,10 @@ impl Browse {
             .map(|one| one.candidate.item.clone())) else { return };
         let (this,p,run) = (self.clone(),p.clone(),self.state.borrow().pick.run);
         self.ui.spawn(async move {
-            let result = titles::get_catalog_item(this.ui.client(),&p.who,text(&item["Id"]),item["LibraryId"].as_str()).await;
+            let logo_width = this.ui.library(&p.who).is_ok_and(|api| api.knows_logo_width());
+            let result = titles::get_catalog_item_with_logo_width(
+                this.ui.client(), &p.who, text(&item["Id"]), item["LibraryId"].as_str(), logo_width,
+            ).await;
             if let Ok(fresh) = result {
                 if this.active_pick(&p,run) && fresh["Id"] == item["Id"] {
                     let now = this.ui.now() as i64;
