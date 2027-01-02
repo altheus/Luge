@@ -2,6 +2,7 @@
 //! one prepared native source under its canonical attempt and a private source key.
 
 use crate::feed_pump::picture_confirmed;
+use plx_base::diag::timing::{Ticket, Step, TIMELINE};
 use crate::feed_resources::FeedResources;
 use crate::native_executor::{launch_native_open, play_initial_now, NativePrepared};
 use crate::shared::{SinkPhase, FEED_TX};
@@ -17,6 +18,7 @@ use std::sync::atomic::Ordering::Acquire;
 pub use plx_playback_contract::feed::FeedTransportAction;
 
 pub struct FeedDriver {
+    timing: Option<Ticket>,
     staged: HashMap<(AttemptId, SourceKey), NativePrepared>,
     active: Option<AttemptId>,
     ready_emitted: bool,
@@ -35,7 +37,7 @@ pub struct FeedDriver {
 impl FeedDriver {
     pub fn new() -> Self {
         Self {
-            staged: HashMap::new(), active: None, ready_emitted: false,
+            timing: None, staged: HashMap::new(), active: None, ready_emitted: false,
             presented_emitted: false,
             failed_emitted: false,
             startup_acceptance_emitted: false, startup_play_command: None,
@@ -143,6 +145,7 @@ impl FeedDriver {
     /// A native open is under way for `attempt`: everything the previous attempt latched is
     /// forgotten, so each attempt publishes its own ready and picture exactly once.
     fn arm_attempt(&mut self, attempt: AttemptId) {
+        self.timing = TIMELINE.capture((attempt.owner(), attempt.generation()));
         self.active = Some(attempt);
         self.ready_emitted = false;
         self.presented_emitted = false;
@@ -164,6 +167,7 @@ impl FeedDriver {
             return;
         }
         self.presented_emitted = true;
+        if let Some(ticket) = self.timing { ticket.mark(Step::Picture); }
         // The one line that says a device run reached the rule; the evidence lines before it are
         // `setMediaVideoData ... window+PLAYING` (the bind) and `sink: displayed=N` (the counter).
         plx_base::eventlog::log(&format!(

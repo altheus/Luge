@@ -61,6 +61,10 @@ impl Screen for Page {
         let top;
         if let Some(h) = &d.hero {
             if let Some(p) = h.backdrop.as_deref().and_then(|b| ui.art.get(b, 1920, 1080, Fit::Film, ui.now)) { picture(p, 0.0, 0.0, 1920.0, 1080.0, 0.0, p.shown) }
+            let logo = h.logo.as_deref().unwrap_or("");
+            let fallback = logo.is_empty() || ui.art.failed(logo, 880, 162, Fit::Whole);
+            let art = if fallback { None } else { ui.art.title_logo(logo, 880, 162, ui.now, false) };
+            ui.art.finish_focus();
             top = 968.0 - tall;
             let about = wrap(&h.overview, 900.0, face(24, 400), 3);
             let mut y = top - 36.0 - about.len() as f32 * 36.0;
@@ -75,17 +79,17 @@ impl Screen for Page {
             }
             let soft = white(0.86);
             facts(ui, &Facts { plain: soft, score: soft, dot: white(0.44), mark: soft, before: 10.0, after: 10.0, logo: (129, 17), logo_gap: 10.0, dot_face: face(24, 500) }, &h.parts, x, y + 1.0, LEFT + 900.0);
-            let logo = h.logo.as_deref().unwrap_or("");
             let title = wrap(&d.title, 900.0, face(76, 900), 2);
-            if logo.is_empty() || ui.art.failed(logo, 880, 162, Fit::Whole) {
+            if fallback {
                 y -= 26.0 + title.len() as f32 * 85.0;
                 for (n, line) in title.iter().enumerate() { put(line, LEFT, y + n as f32 * 85.0, face(76, 900), TEXT); }
             } else {
                 y -= 18.0 + 162.0;
-                if let Some(p) = ui.art.get(logo, 880, 162, Fit::Whole, ui.now) { picture(p, LEFT, y + 162.0 - p.h, p.w, p.h, 0.0, p.shown); y += 162.0 - p.h }
+                if let Some(p) = art { picture(p, LEFT, y + 162.0 - p.h, p.w, p.h, 0.0, p.shown); y += 162.0 - p.h }
             }
             put(&d.why, LEFT, y - 44.0, face(22, 600), white(0.78));
         } else {
+            ui.art.finish_focus();
             let title = wrap(&d.title, 1240.0, face(52, 900), 2);
             let text = wrap(&d.text, 820.0, face(24, 400), 3);
             // A question's hint is under its answers, what went wrong above them.

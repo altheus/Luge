@@ -11,9 +11,13 @@ HERE = Path(__file__).resolve().parent
 CATALOG = HERE / "catalog.json"
 SOURCE = HERE / "source.json"
 OUT = HERE.parent / "src/localize/table.rs"
-PLURAL = "detail.episodeCount"
+PLURALS = {"detail.episodeCount": "EPISODES", "luge.browseMissingEpisodes": "MISSING_EPISODES"}
 FORMS = ("zero", "one", "two", "few", "many", "other")
 PARAMS = {
+    "luge.setupCleartextBody": ["{address}"],
+    "luge.launchOfferTitle": ["{name}"],
+    "luge.browseAirsDate": ["{date}"],
+    "luge.browseDragRow": ["{title}"],
     "signIn.code.headline": ["{server}"],
     "detail.season": ["{number}"],
     "home.timeLeft": ["{time}"],
@@ -21,6 +25,10 @@ PARAMS = {
     "catalog.runtimeSeconds": ["{seconds}"],
     "catalog.runtimeMinutesShort": ["{minutes}"],
     "catalog.runtimeHoursMinutes": ["{hours}", "{minutes}"],
+    "luge.playerReturnToTitle": ["{title}"],
+    "luge.playerEnds": ["{time}"],
+    "luge.playerChapter": ["{number}"],
+    "luge.roomsResume": ["{time}"],
 }
 
 
@@ -90,23 +98,31 @@ def plural(msg):
 
 def combine(spec, catalog):
     """Keep Luge-specific controls out of the vendored upstream catalogue."""
-    local = read((HERE / "luge.json").read_bytes())
-    require(list(local) == list(spec["locales"]) == list(catalog), "Luge languages")
-    names = list(local["en"])
-    require(all(re.fullmatch(r"luge\.[A-Za-z0-9]+", key) for key in names), "Luge keys")
-    require(not set(names).intersection(spec["keys"]), "conflicting sources")
+    require(list(catalog) == list(spec["locales"]), "catalogue languages")
     result = {}
     for tag in catalog:
-        require(set(local[tag]) == set(names), tag + " Luge key mismatch")
-        require(all(isinstance(v, str) and v.strip() for v in local[tag].values()), tag + " Luge labels")
         require(set(catalog[tag]) <= set(spec["keys"]), tag + " upstream key mismatch")
-        result[tag] = {**catalog[tag], **local[tag]}
+        result[tag] = dict(catalog[tag])
+    names = []
+    used = set(spec["keys"])
+    for path in [HERE / "luge.json", *sorted(HERE.glob("luge-*.json"))]:
+        local = read(path.read_bytes())
+        require(list(local) == list(catalog), path.name + " languages")
+        keys = list(local["en"])
+        require(all(re.fullmatch(r"luge\.[A-Za-z0-9]+", k) for k in keys), path.name + " keys")
+        require(not used.intersection(keys), path.name + " conflicting sources")
+        for tag, labels in local.items():
+            require(set(labels) == set(keys), path.name + " " + tag + " key mismatch")
+            require(all(isinstance(v, str) and v.strip() for v in labels.values()), tag + " Luge labels")
+            result[tag].update(labels)
+        used.update(keys)
+        names.extend(keys)
     return {**spec, "keys": spec["keys"] + names}, result
 
 
 def render(spec, catalog):
     langs = list(spec["locales"])
-    keys = [k for k in spec["keys"] if k != PLURAL]
+    keys = [k for k in spec["keys"] if k not in PLURALS]
     require(langs == list(catalog) and langs[0] == "en" and len(langs) <= 255, "languages")
     require(len(set(map(variant,keys))) == len(keys), "conflicting key identifiers")
     require(set(spec["keys"]) == set(catalog["en"]), "English coverage")
@@ -136,11 +152,13 @@ def render(spec, catalog):
                 require(not ("{" in rest or "}" in rest),key)
             lines.append("        " + escape(label) + ",")
         lines.append("    ],")
-    lines += ["];", "", "pub(super) static EPISODES: [[&str; 6]; %d] = [" % len(langs)]
-    for tag, row in catalog.items():
-        values = plural(row[PLURAL]) if row.get(PLURAL) else [""] * 6
-        lines.append("    [" + ", ".join(map(escape,values)) + "], // " + tag)
     lines += ["];", ""]
+    for key, name in PLURALS.items():
+        lines.append("pub(super) static %s: [[&str; 6]; %d] = [" % (name, len(langs)))
+        for tag, row in catalog.items():
+            values = plural(row[key]) if row.get(key) else [""] * 6
+            lines.append("    [" + ", ".join(map(escape,values)) + "], // " + tag)
+        lines += ["];", ""]
     return "\n".join(lines)
 
 

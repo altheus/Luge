@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+mod controls;
+pub use controls::{note_auto_intro, note_jump, sleep_changed, sleep_press, sleep_state, solo_playback,
+    take_undo, undo_epoch, undo_receipt, SleepChoice, SleepState, UndoReceipt};
+pub(crate) use controls::{cancel_undo, feed_seek, uri_landing, uri_seek};
 mod captions;
 pub use captions::{accepts_saved, caption_event, caption_menu, caption_page, choose_caption, dismiss_captions,
     live_text, previewing, CaptionMenu, CaptionOffer, CaptionRow};
@@ -40,6 +44,8 @@ static TIMING: Mutex<Option<i32>> = Mutex::new(None);
 const NOTICE_TIME: Duration = Duration::from_secs(6);
 
 struct Film {
+    autoplay: Option<(crate::route::RouteStartAttempt, bool)>,
+    controls: controls::Controls,
     captions: captions::Captions,
     playlist: Option<String>,
     // (local P8.1 grant, viewer wants Dolby Vision), only for a P7 original.
@@ -71,6 +77,8 @@ struct Film {
 /// What the web app says about the film, ready to show. A field it left out is empty.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct About {
+    /// Local timing grant only. Never read from or written to the wire.
+    pub timing: Option<plx_base::diag::timing::Ticket>,
     /// The order's own name, which the announcement of its title had too.
     pub id: String,
     pub words: Words,
@@ -93,6 +101,9 @@ pub struct About {
 }
 
 impl About {
+    /// A process-local grant is never restored from an external order.
+    pub fn timing(&self) -> Option<plx_base::diag::timing::Ticket> { self.timing }
+
     /// What to say of the sound track the player calls `id` ([`crate::route::cur_audio_sid`]).
     pub fn audio_words(&self, id: i64) -> &str {
         self.sound(id).map_or("", |a| a.words.as_str())
@@ -247,6 +258,7 @@ pub fn about_of(order: &Order) -> About {
     distinguish(order.subtitles.iter().zip(&mut subtitles).filter(|(s, _)| !s.name.is_empty())
         .map(|(s, shown)| ((s.name.as_str(), s.second.as_str(), s.detail.as_str()), &mut shown.second)));
     About {
+        timing: order.timing.map(plx_base::diag::timing::Ticket::from_order),
         id: order.id.clone(),
         words: order.words.clone(),
         episode: order.title.episode.clone(),
@@ -328,8 +340,8 @@ pub fn still() -> Option<Still> {
 /// An order with nothing to play: what is known of a title while the server is asked for it.
 pub fn announced(id: String, title: Title, loading: Vec<String>) -> Order {
     Order {
-        id, title, loading, local_p81: false, local_audio: false, stereo_only: false, keep_audio: false, auto_audio: Vec::new(), subtitle_notice: None, picture_notice: None, try_fel: false, media: Link::default(), delivery: Delivery::File, container: String::new(), bitrate_kbps: 0, duration_ms: None, start_ms: 0,
-        video: Video::default(), audio: Vec::new(), selected_audio: None, subtitles: Vec::new(), selected_subtitle: None, secondary_candidates: Vec::new(), embedded_primaries: Vec::new(), embedded_secondaries: Vec::new(), secondary_subtitle: None, secondary_settings: None, caption_tools: None, chapters: Vec::new(),
+        timing: None, id, title, loading, local_p81: false, local_audio: false, stereo_only: false, keep_audio: false, auto_audio: Vec::new(), subtitle_notice: None, picture_notice: None, try_fel: false, media: Link::default(), delivery: Delivery::File, container: String::new(), bitrate_kbps: 0, duration_ms: None, start_ms: 0,
+        video: Video::default(), audio: Vec::new(), selected_audio: None, subtitles: Vec::new(), selected_subtitle: None, secondary_candidates: Vec::new(), embedded_primaries: Vec::new(), embedded_secondaries: Vec::new(), secondary_subtitle: None, secondary_settings: None, caption_tools: None, sleep: None, chapters: Vec::new(),
         markers: Vec::new(), previous: None, next: None, up_next: None, settings: None, words: Words::default(),
     }
 }
@@ -360,6 +372,8 @@ pub fn open(order: &Order) {
         about.wash = before.about.wash.clone();
     }
     let new = Film {
+        autoplay: None,
+        controls: controls::Controls::new(order.sleep),
         captions: captions::Captions::new(order.caption_tools.as_ref()),
         embedded, upper,
         paired, temporary_subtitle: false,
@@ -396,6 +410,36 @@ pub fn renew(media: &Link, subtitles: &BTreeMap<String, Link>) {
         }
         film.answered();
     }
+}
+
+/// The confirmed device preference belongs only to the mounted player attempt.
+pub fn autoplay(ps: &crate::route::PlaybackSession) -> Option<(crate::route::RouteStartAttempt, bool)> {
+    if !on() || ps.finished { return None }
+    let attempt = ps.attempt_view().attempt()?;
+    let guard = film();
+    let f = guard.as_ref().filter(|f| !f.closed && crate::route::playing_key_is(ps, &f.id))?;
+    f.autoplay.filter(|(shown, _)| *shown == attempt)
+}
+
+/// A pending preference is neither confirmed nor permission to start another item.
+pub fn hold_autoplay(order: &str) {
+    if let Some(f) = film().as_mut().filter(|f| !f.closed && f.id == order) {
+        f.autoplay = None;
+        if let Some(next) = &mut f.up_next { next.auto = false; }
+    }
+}
+
+/// Sleep and attention rules can still disallow an automatic start.
+pub fn publish_autoplay(order: &str, state: Option<(crate::route::RouteStartAttempt, bool, bool)>) -> bool {
+    let mut guard = film();
+    let Some(f) = guard.as_mut().filter(|f| !f.closed && f.id == order) else { return false };
+    let Some(next) = &mut f.up_next else { return false };
+    let before = (f.autoplay, next.auto);
+    f.autoplay = state.map(|(attempt, enabled, effective)| {
+        next.auto = effective;
+        (attempt, enabled)
+    });
+    before != (f.autoplay, next.auto)
 }
 
 /// When and how to offer the next episode. `None`: the player's own way.
@@ -649,6 +693,30 @@ pub(crate) fn range_factory(config: Config) -> Arc<dyn plx_net::range_io::RangeF
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoplay_is_bound_to_the_mounted_attempt_and_the_effective_rule() {
+        use crate::{player::attempt_view::Backend, route::{PlaybackSession, RouteStartAttempt}};
+        let _lock = plx_base::testlock::serial();
+        let _on = OnForTest::new();
+        let mut ps = PlaybackSession::IDLE;
+        let attempt = RouteStartAttempt::fixture();
+        ps.begin_attempt_view(attempt, Backend::Feed);
+        crate::route::seed_queue_for_test(&mut ps, "one", vec![], None);
+        let mut order = announced("one".into(), Default::default(), vec![]);
+        order.up_next = Some(UpNext { auto: false, before_end_ms: 30_000 });
+        open(&order);
+        assert!(autoplay(&ps).is_none());
+        assert!(!publish_autoplay("old", Some((attempt, true, true))));
+        assert!(publish_autoplay("one", Some((attempt, true, false))));
+        assert_eq!(autoplay(&ps), Some((attempt, true)));
+        assert!(!up_next().unwrap().auto);
+        assert!(publish_autoplay("one", Some((attempt, true, true))));
+        assert!(up_next().unwrap().auto);
+        ps.begin_attempt_view(RouteStartAttempt::fixture_n(2), Backend::Feed);
+        assert!(autoplay(&ps).is_none());
+        assert!(publish_autoplay("one", None));
+    }
 
     #[test]
     fn each_file_of_an_order_has_a_name_that_tells_nothing() {

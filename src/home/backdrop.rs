@@ -9,7 +9,7 @@ pub(super) const W: u32 = 1228;
 pub(super) const H: u32 = 626;
 pub(super) const REST: Duration = Duration::from_millis(150);
 const CAP: Duration = Duration::from_millis(320);
-const SWAP: Duration = Duration::from_millis(240);
+const SWAP: Duration = Duration::from_millis(180);
 const WASH: Duration = Duration::from_millis(700);
 
 fn smooth(elapsed: Duration, length: Duration) -> f32 {
@@ -19,7 +19,7 @@ fn smooth(elapsed: Duration, length: Duration) -> f32 {
 
 // Measure the actual overlap, even when the first eligible frame was late.
 // The band is a single uninterrupted Move since the latest focus event.
-fn eligibility(since: Instant, now: Instant, moving: impl Fn(Instant) -> bool) -> Option<Duration> {
+pub(super) fn eligibility(since: Instant, now: Instant, moving: impl Fn(Instant) -> bool) -> Option<Duration> {
     let elapsed = now.saturating_duration_since(since);
     if elapsed < REST || (elapsed < CAP && moving(now)) { return None }
     if !moving(since + REST) { return Some(Duration::ZERO) }
@@ -66,11 +66,7 @@ impl Backdrop {
         if let Some(old) = self.request.take() { perf::hero_cancel(old.id) }
     }
 
-    pub(super) fn focus(&mut self, url: String, since: Instant) {
-        // A second move inside the dwell interval is usually a held
-        // direction. Let the next horizontal stop choose the cold image.
-        let coalesce = self.request.as_ref().is_some_and(|previous|
-            since.saturating_duration_since(previous.since) < REST);
+    pub(super) fn focus(&mut self, url: String, since: Instant, coalesce: bool) {
         self.cancel();
         self.url = url;
         // Freeze at the last drawn blend. Never promote a zero-opacity layer
@@ -79,7 +75,7 @@ impl Backdrop {
         self.layers.retain(|l| l.alpha > 0.0);
         self.compact = None;
         // There is no request to time when the new card has no art.
-        if self.url.is_empty() { self.clear(); return }
+        if self.url.is_empty() { return }
         if self.layers.len() == 1 && self.layers[0].url == self.url { return }
         self.request = Some(Request {
             id: perf::hero_start(since), since, requested: false, coalesce, cached_at_start: None, visible: false,
@@ -91,6 +87,10 @@ impl Backdrop {
 
     fn clear(&mut self) {
         self.cancel();
+        self.restore();
+    }
+
+    pub(super) fn restore(&mut self) {
         self.layers.clear();
         self.fade = None;
         self.compact = None;
@@ -138,49 +138,69 @@ impl Backdrop {
             || self.ambient.moving(now))
     }
 
-    pub(super) fn draw(&mut self, ui: &mut Ui, band: &Move) {
-        let (now, still) = (ui.now, reduced());
-        if still {
-            if let Some((start, _)) = self.compact { self.compact(start + REST); }
-        } else {
-            self.compact(now);
+    pub(super) fn request(&mut self, art: &mut crate::pictures::Pictures, now: Instant, band: &Move) -> Option<crate::pictures::Picture> {
+        if self.url.is_empty() || art.failed(&self.url, W, H, Fit::Home) { return None }
+        if self.request.is_none() && art.there(&self.url, W, H, Fit::Home).is_none() {
+            self.layers.retain(|l| l.url != self.url);
+            self.request = Some(Request { id: perf::hero_start(now), since: now,
+                requested: false, coalesce: false, cached_at_start: None, visible: false });
         }
-        // On return from a hidden page, validate the target before retiring
-        // the base. Pictures may have evicted it while Home was off screen.
-        if self.fade.is_some() && ui.art.there(&self.url, W, H, Fit::Home).is_none() {
+        let Some(req) = &mut self.request else { return art.get(&self.url, W, H, Fit::Home, now) };
+        let resident = art.there(&self.url, W, H, Fit::Home).is_some();
+        if !req.requested {
+            let at_rest = if self.layers.is_empty() || (!req.coalesce && !band.moving(now)) {
+                Some(Duration::ZERO)
+            } else {
+                eligibility(req.since, now, |at| band.moving(at))
+            };
+            let cached = *req.cached_at_start.get_or_insert(resident);
+            if let Some(extra) = at_rest {
+                perf::hero_request(req.id, now, cached, extra);
+                req.requested = true;
+            }
+        }
+        if req.requested || !req.coalesce || band.moving(req.since) || resident {
+            art.get(&self.url, W, H, Fit::Home, now)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn update(&mut self, art: &mut crate::pictures::Pictures, now: Instant,
+        still: bool, show: bool, ready: bool, failed: bool,
+    ) {
+        // Keep a frozen blend while the next title is waiting. Resolve the
+        // bottom of a three-layer blend before adding a fourth layer.
+        if show {
+            if still {
+                if let Some((start, _)) = self.compact { self.compact(start + REST); }
+            } else {
+                self.compact(now);
+            }
+        }
+        if self.fade.is_some() && art.there(&self.url, W, H, Fit::Home).is_none() {
             self.layers.pop();
             self.fade = None;
         }
-        if let Some(req) = self.request.as_mut().filter(|_| self.fade.is_none()) {
-            if !req.requested {
-                let hold = if still || self.layers.is_empty() { Some(Duration::ZERO) }
-                    else { eligibility(req.since, now, |at| band.moving(at)) };
-                if let Some(extra) = hold {
-                    let cached = req.cached_at_start.unwrap_or_else(|| ui.art.there(&self.url, W, H, Fit::Home).is_some());
-                    perf::hero_request(req.id, now, cached, extra);
-                    req.requested = true;
-                } else {
-                    // Singles and row changes may start immediately. Rapid
-                    // moves can reuse a warm result without fetching each
-                    // intervening image. First paint and reduced motion
-                    // already bypass dwell above.
-                    req.cached_at_start.get_or_insert_with(|| ui.art.there(&self.url, W, H, Fit::Home).is_some());
-                    if !req.coalesce || band.moving(req.since) {
-                        ui.art.get(&self.url, W, H, Fit::Home, now);
-                    }
-                    ui.wake();
-                }
-            }
-            if req.requested {
-                if ui.art.failed(&self.url, W, H, Fit::Home) {
-                    self.clear();
-                } else if ui.art.get(&self.url, W, H, Fit::Home, now).is_some() {
-                    let colour = ui.art.ambient(&self.url, W, H).unwrap_or_default();
-                    self.ready(now, still, colour);
-                }
+        if show {
+            if self.url.is_empty() || failed {
+                self.clear();
+            } else if ready && self.fade.is_none() && self.layers.last().is_none_or(|last| last.url != self.url || last.alpha < 1.0)
+                && self.layers.len() < 3 {
+                let colour = art.ambient(&self.url, W, H).unwrap_or_default();
+                self.ready(now, still, colour);
             }
         }
         self.advance(now, still);
+    }
+
+    #[cfg(test)]
+    pub(super) fn opacity(&self, url: &str) -> f32 {
+        self.layers.iter().rev().find(|layer| layer.url == url).map_or(0.0, |layer| layer.alpha)
+    }
+
+    pub(super) fn draw(&mut self, ui: &mut Ui) {
+        let (now, still) = (ui.now, reduced());
         let mut drawn = false;
         let mut target_drawn = false;
         for layer in &self.layers {
@@ -277,7 +297,7 @@ mod tests {
 
     fn initial(now: Instant) -> Backdrop {
         let mut b = Backdrop::default();
-        b.focus("a".into(), now);
+        b.focus("a".into(), now, false);
         b.ready(now, false, [0.0; 3]);
         assert_eq!(b.layers[0].alpha, 1.0);
         assert!(b.fade.is_none());
@@ -289,7 +309,7 @@ mod tests {
         let now = Instant::now();
         let mut b = initial(now);
         for (t, expected) in [(200,false),(290,true),(370,true),(512,true),(662,false)] {
-            b.focus(t.to_string(),now + ms(t));
+            b.focus(t.to_string(), now + ms(t), expected);
             let next = b.request.as_ref().unwrap();
             assert_eq!(next.coalesce,expected);
             assert_eq!(next.since,now + ms(t));
@@ -303,18 +323,18 @@ mod tests {
     fn loading_and_supersession_leave_the_base_opaque_until_actual_readiness() {
         let now = Instant::now();
         let mut b = initial(now);
-        b.focus("late".into(), now);
-        b.focus("c".into(), now + ms(200));
+        b.focus("late".into(), now, false);
+        b.focus("c".into(), now + ms(200), false);
         let ready = now + ms(900);
         b.advance(ready, false);
         assert_eq!(b.layers.len(), 1);
         assert_eq!(b.layers[0].url, "a");
         b.ready(ready, false, [1.0; 3]);
         assert_eq!(b.layers[1].alpha, 0.0);
-        b.advance(ready + ms(60), false);
+        b.advance(ready + ms(45), false);
         assert_eq!(b.layers[0].alpha, 1.0);
         assert!((b.layers[1].alpha - 0.15625).abs() < 0.0001);
-        b.advance(ready + ms(240), false);
+        b.advance(ready + ms(180), false);
         assert_eq!(b.layers.len(), 1);
         assert_eq!(b.layers[0].url, "c");
         assert_eq!(b.layers[0].alpha, 1.0);
@@ -328,14 +348,14 @@ mod tests {
         let mut b = initial(t);
         for n in 0..100 {
             let before: Vec<_> = b.layers.iter().map(|l| l.alpha).collect();
-            b.focus(if n % 2 == 0 { "b".into() } else { "a".into() }, t);
+            b.focus(if n % 2 == 0 { "b".into() } else { "a".into() }, t, false);
             b.compact(t);
             assert_eq!(before, b.layers.iter().map(|l| l.alpha).collect::<Vec<_>>());
             t += REST;
             b.compact(t);
             b.ready(t, false, [0.5; 3]);
             assert!(b.layers.len() <= 3);
-            t += ms(120);
+            t += ms(90);
             b.advance(t, false);
             assert_eq!(b.layers[0].alpha, 1.0);
             assert!((b.layers.last().unwrap().alpha - 0.5).abs() < 0.0001);
@@ -346,22 +366,24 @@ mod tests {
     fn missing_failed_and_reduced_art_leave_no_residual_motion() {
         let now = Instant::now();
         let mut b = initial(now);
-        b.focus("b".into(), now);
+        b.focus("b".into(), now, false);
         b.ready(now, false, [1.0; 3]);
         b.advance(now + ms(40), true);
         b.ambient.finish(now + ms(40), true);
         assert_eq!(b.layers.len(), 1);
         assert_eq!(b.layers[0].url, "b");
         assert!(!b.moving(now + ms(40)));
-        b.focus("c".into(), now);
+        b.focus("c".into(), now, false);
         b.ready(now, true, [0.0; 3]);
         assert!(b.fade.is_none() && b.ambient.start.is_none());
-        b.focus("failed".into(), now);
+        b.focus("failed".into(), now, false);
         b.clear();
         assert!(b.request.is_none() && b.layers.is_empty());
-        b.focus("d".into(), now);
+        b.focus("d".into(), now, false);
         b.ready(now, false, [0.5; 3]);
-        b.focus(String::new(), now);
+        b.focus(String::new(), now, false);
+        assert!(!b.layers.is_empty());
+        b.clear();
         assert!(b.request.is_none() && b.layers.is_empty());
     }
 

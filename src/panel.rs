@@ -40,20 +40,29 @@ fn action_title(name: &str, fit: impl Fn(&str) -> String) -> Vec<String> {
     lines
 }
 
-pub struct Panel { data: List, title: Vec<String>, action_entry: Option<u64>, on: usize, slide: Move, /** The pointer chose the line: nothing moves under it. */ pointed: bool }
+pub struct Panel { data: List, title: Vec<String>, action_entry: Option<u64>, on: usize, slide: Move, /** The pointer chose the line: nothing moves under it. */ pointed: bool, input: Option<crate::start::Page> }
 fn under(line: &Line) -> Vec<String> {
     if line.under.is_empty() { return vec![] }
     let room = if line.tick > 0 { 384.0 } else { 420.0 };
     wrap(&line.under, room, face(22, 400), 2)
 }
-fn tall(line: &Line) -> f32 { if line.heading { 50.0 } else { 48.0 + under(line).len() as f32 * 26.0 } }
+fn extra_height(px: i32, weight: i32) -> f32 {
+    (plx_gfx::text::fit::px(face(px, weight)) - px).max(0) as f32
+}
+fn row_extra() -> f32 { extra_height(22, 400) }
+fn title_step() -> f32 { 30.0 + extra_height(24, 600) }
+fn tall(line: &Line) -> f32 {
+    if line.heading { 50.0 + extra_height(22, 600) }
+    else { 48.0 + row_extra() + under(line).len() as f32 * (26.0 + row_extra()) }
+}
 impl Panel {
     pub fn new(data: List) -> Panel {
         let on = if data.at >= 0 { data.at as usize } else { 0 };
         let action_entry = data.action_menu.then_some(data.revision);
         let fit = |s: &str| cut(s, 426.0, face(24, 600));
         let title = if data.action_menu { action_title(&data.title, fit) } else { Vec::new() };
-        let mut p = Panel { action_entry, title, on: 0, slide: Move::at(0.0), pointed: false, data };
+        let input = data.input.as_ref().map(|step| crate::start::Page::new(step.clone()));
+        let mut p = Panel { action_entry, title, on: 0, slide: Move::at(0.0), pointed: false, data, input };
         p.on = p.from(on.min(p.data.lines.len().saturating_sub(1)), 1).or(p.from(0, 1)).unwrap_or(0);
         p.slide = Move::at(p.wanted());
         p
@@ -76,21 +85,36 @@ impl Panel {
         None
     }
     fn words(&self) -> Vec<String> { if self.data.text.is_empty() { vec![] } else { wrap(&self.data.text, 426.0, face(22, 400), 4) } }
-    fn title_extra(&self) -> f32 { self.title.len().saturating_sub(1) as f32 * 30.0 }
+    fn title_extra(&self) -> f32 { self.title.len().saturating_sub(1) as f32 * title_step() }
     /// From the box's top to its first line.
-    fn head(&self) -> f32 { (if self.data.eyebrow.is_empty() { 58.0 } else { 84.0 }) + self.title_extra() + self.words().len() as f32 * 28.0 + if self.data.text.is_empty() { 0.0 } else { 8.0 } }
+    fn head(&self) -> f32 {
+        let eyebrow = if self.data.eyebrow.is_empty() { 0.0 } else { 26.0 + extra_height(22, 600) };
+        58.0 + eyebrow + extra_height(24, 600) + self.title_extra()
+            + self.words().len() as f32 * (28.0 + row_extra())
+            + if self.data.text.is_empty() { 0.0 } else { 8.0 }
+    }
     fn all(&self) -> f32 { self.data.lines.iter().map(tall).sum() }
     fn high(&self) -> f32 { (self.head() + 9.0 + self.all() + 10.0).min(MOST) }
     fn wanted(&self) -> f32 {
         let room = self.high() - self.head() - 19.0;
         let top: f32 = self.data.lines[..self.on.min(self.data.lines.len())].iter().map(tall).sum();
-        (top + 24.0 - room / 2.0).clamp(0.0, (self.all() - room).max(0.0)).round()
+        let centre = self.data.lines.get(self.on).map_or(24.0, |line| tall(line) / 2.0);
+        (top + centre - room / 2.0).clamp(0.0, (self.all() - room).max(0.0)).round()
     }
     pub fn point(&mut self, n: usize) -> bool {
+        if let Some(input) = &mut self.input { return input.point(n) }
         self.pointed = true;
         std::mem::replace(&mut self.on, n.min(self.data.lines.len().saturating_sub(1))) != self.on
     }
     pub fn key(&mut self, key: Key, now: Instant) -> Did {
+        if let Some(input) = &mut self.input {
+            return match input.key(key) {
+                crate::start::Did::Moved => Did::Moved,
+                crate::start::Did::Call("typed", Some(value)) => Did::Call(Action::two("panelText", self.data.revision, value)),
+                crate::start::Did::Call("typeBack", _) => Did::Call(Action::one("panelBack", self.data.revision)),
+                _ => Did::Nothing,
+            }
+        }
         self.pointed &= key == Key::Ok;
         let to = match key {
             Key::Ok => return Did::Call(Action::two("choose", self.data.revision, self.on)),
@@ -112,15 +136,15 @@ impl Panel {
         let d = &self.data;
         spot(X, y, W, h, WALL);
         let mut top = y + 20.0;
-        if !d.eyebrow.is_empty() { spaced(&d.eyebrow, X + 27.0, y + 17.0, face(22, 600), dim(0.6), 3.0); top = y + 46.0 }
+        if !d.eyebrow.is_empty() { spaced(&d.eyebrow, X + 27.0, y + 17.0, face(22, 600), dim(0.6), 3.0); top = y + 46.0 + extra_height(22, 600) }
         if !d.action_menu {
             put(&cut(&d.title, 426.0, face(24, 600)), X + 27.0, top, face(24, 600), dim(1.0));
         }
         for (n, line) in self.title.iter().enumerate() {
-            put(line, X + 27.0, top + n as f32 * 30.0, face(24, 600), dim(1.0));
+            put(line, X + 27.0, top + n as f32 * title_step(), face(24, 600), dim(1.0));
         }
-        top += self.title_extra();
-        for (n, line) in self.words().iter().enumerate() { put(line, X + 27.0, top + 36.0 + n as f32 * 28.0, face(22, 400), dim(0.7)); }
+        top += self.title_extra() + extra_height(24, 600);
+        for (n, line) in self.words().iter().enumerate() { put(line, X + 27.0, top + 36.0 + n as f32 * (28.0 + row_extra()), face(22, 400), dim(0.7)); }
         let from = y + self.head();
         fill(X + 17.0, from, 446.0, 1.0, 0.0, dim(0.12));
         let (first, last) = (from + 5.0, y + h - 6.0);
@@ -142,23 +166,31 @@ impl Panel {
         if on { fill(X + 15.0, y - 2.0, 450.0, h + 4.0, 10.0, dim(0.3)); fill(X + 17.0, y, 446.0, h, 8.0, faint(TEXT, alpha)) }
         let ink = if on { faint(INK, alpha) } else if line.danger { faint(rgb(255, 188, 193), alpha) } else { dim(0.92) };
         let mut x = X + 30.0;
+        let middle = y + (row_extra() / 2.0).round();
         if line.tick > 0 {
-            let r = if line.round { 11.0 } else { 5.0 };
-            outline(x, y + 13.0, 22.0, 22.0, r, 2.0, faint(ink, alpha * if line.tick == 2 { 1.0 } else { 0.4 }), faint(ink, 0.0));
-            if line.tick == 2 { if line.round { fill(x + 6.0, y + 19.0, 10.0, 10.0, 5.0, ink) } else { ui.icon(Icon::Check, x + 2.0, y + 15.0, 18, 18, ink) } }
+            if line.tick == 4 {
+                ui.icon(Icon::Check, x, middle + 13.0, 22, 22, ink);
+            } else if line.tick <= 2 {
+                let r = if line.round { 11.0 } else { 5.0 };
+                outline(x, middle + 13.0, 22.0, 22.0, r, 2.0, faint(ink, alpha * if line.tick == 2 { 1.0 } else { 0.4 }), faint(ink, 0.0));
+                if line.tick == 2 {
+                    if line.round { fill(x + 6.0, middle + 19.0, 10.0, 10.0, 5.0, ink) }
+                    else { ui.icon(Icon::Check, x + 2.0, middle + 15.0, 18, 18, ink) }
+                }
+            }
             x += 36.0;
         }
         let mut end = X + 450.0;
-        if line.more { end = X + 427.0; ui.icon(Icon::Chevron, X + 434.0, y + 15.0, 18, 18, faint(ink, alpha * 0.55)) }
+        if line.more { end = X + 427.0; ui.icon(Icon::Chevron, X + 434.0, middle + 15.0, 18, 18, faint(ink, alpha * 0.55)) }
         if !line.value.is_empty() {
             let room = value_width(end - x, wide(&line.label, face(22, 400)));
             let value = cut(&line.value, room, face(22, 400));
             end -= wide(&value, face(22, 400)).round();
-            put(&value, end, y + 11.0, face(22, 400), faint(ink, alpha * 0.68));
+            put(&value, end, y + 9.0, face(22, 400), faint(ink, alpha * 0.68));
             end -= 12.0;
         }
-        put(&cut(&line.label, end - x, face(22, 400)), x, y + 11.0, face(22, 400), ink);
-        for (n, words) in under(line).iter().enumerate() { put(words, x, y + 39.0 + n as f32 * 26.0, face(22, 400), faint(ink, alpha * 0.65)); }
+        put(&cut(&line.label, end - x, face(22, 400)), x, y + 9.0, face(22, 400), ink);
+        for (n, words) in under(line).iter().enumerate() { put(words, x, y + 37.0 + row_extra() + n as f32 * (26.0 + row_extra()), face(22, 400), faint(ink, alpha * 0.65)); }
     }
 }
 
@@ -172,6 +204,8 @@ pub struct Overlay {
     action_entry: Option<u64>,
 }
 impl Overlay {
+    pub(crate) fn moving(&self, now: Instant) -> bool { self.menu.moving(now) || self.scrim.moving(now) }
+
     pub fn new() -> Self {
         Self { menu: Move::at(0.0), scrim: Move::at(0.0), height: 0.0, action_entry: None }
     }
@@ -199,9 +233,14 @@ impl Overlay {
         self.sample(height, now)
     }
 
-    pub fn draw(&mut self, ui: &mut Ui, panel: Option<&Panel>) {
-        let entry = panel.and_then(|p| p.action_entry);
-        let (alpha, shade) = self.presentation(panel.map(|p| p.high().round()), entry, ui.now);
+    pub fn draw(&mut self, ui: &mut Ui, mut panel: Option<&mut Panel>) {
+        if let Some(input) = panel.as_mut().and_then(|p| p.input.as_mut()) {
+            no_spots();
+            input.draw(ui);
+            return
+        }
+        let entry = panel.as_ref().and_then(|p| p.action_entry);
+        let (alpha, shade) = self.presentation(panel.as_ref().map(|p| p.high().round()), entry, ui.now);
         if shade > 0.0 { fill(0.0, 0.0, 1920.0, 1080.0, 0.0, [0.0, 0.0, 0.0, 0.55 * shade]) }
         if panel.is_none() && alpha == 0.0 { return }
         let h = self.height;
@@ -300,7 +339,7 @@ mod tests {
     }
 
     fn line(label: &str, heading: bool) -> Line { Line { label: label.into(), heading, value: String::new(), more: false, tick: 0, round: false, danger: false, under: String::new() } }
-    fn list(at: i32) -> List { List { action_menu: false, revision: 1, reset: false, eyebrow: String::new(), title: "t".into(), text: String::new(), at, lines: vec![line("a", false), line("H", true), line("b", false)] } }
+    fn list(at: i32) -> List { List { input: None, action_menu: false, revision: 1, reset: false, eyebrow: String::new(), title: "t".into(), text: String::new(), at, lines: vec![line("a", false), line("H", true), line("b", false)] } }
     #[test]
     fn right_opens_submenus_and_left_returns_the_full_revision() {
         let now = Instant::now();

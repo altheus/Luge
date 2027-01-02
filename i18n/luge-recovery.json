@@ -1,0 +1,236 @@
+{
+  "en": {
+    "luge.newAddress": "Use a new address",
+    "luge.allSignIn": "Every household will need to sign in again on this TV.",
+    "luge.restart": "Luge needs to restart",
+    "luge.exit": "Exit"
+  },
+  "es": {
+    "luge.newAddress": "Usar otra dirección",
+    "luge.allSignIn": "Todos los hogares tendrán que volver a iniciar sesión en este televisor.",
+    "luge.restart": "Es necesario reiniciar Luge",
+    "luge.exit": "Salir"
+  },
+  "de": {
+    "luge.newAddress": "Neue Adresse verwenden",
+    "luge.allSignIn": "Alle Haushalte müssen sich auf diesem Fernseher erneut anmelden.",
+    "luge.restart": "Luge muss neu gestartet werden",
+    "luge.exit": "Beenden"
+  },
+  "fr": {
+    "luge.newAddress": "Utiliser une autre adresse",
+    "luge.allSignIn": "Chaque foyer devra se reconnecter sur ce téléviseur.",
+    "luge.restart": "Luge doit redémarrer",
+    "luge.exit": "Quitter"
+  },
+  "pt-BR": {
+    "luge.newAddress": "Usar outro endereço",
+    "luge.allSignIn": "Todas as famílias precisarão entrar novamente nesta TV.",
+    "luge.restart": "O Luge precisa reiniciar",
+    "luge.exit": "Sair"
+  },
+  "nl": {
+    "luge.newAddress": "Nieuw adres gebruiken",
+    "luge.allSignIn": "Alle huishoudens moeten zich opnieuw aanmelden op deze tv.",
+    "luge.restart": "Luge moet opnieuw starten",
+    "luge.exit": "Afsluiten"
+  },
+  "it": {
+    "luge.newAddress": "Usa un nuovo indirizzo",
+    "luge.allSignIn": "Ogni nucleo familiare dovrà accedere di nuovo su questa TV.",
+    "luge.restart": "È necessario riavviare Luge",
+    "luge.exit": "Esci"
+  },
+  "pl": {
+    "luge.newAddress": "Użyj nowego adresu",
+    "luge.allSignIn": "Wszystkie gospodarstwa domowe będą musiały ponownie zalogować się na tym telewizorze.",
+    "luge.restart": "Uruchom Luge ponownie",
+    "luge.exit": "Wyjdź"
+  },
+  "tr": {
+    "luge.newAddress": "Yeni adres kullan",
+    "luge.allSignIn": "Tüm hanelerin bu TV’de yeniden oturum açması gerekecek.",
+    "luge.restart": "Luge yeniden başlatılmalı",
+    "luge.exit": "Çıkış"
+  },
+  "sv": {
+    "luge.newAddress": "Använd en ny adress",
+    "luge.allSignIn": "Alla hushåll måste logga in igen på den här tv:n.",
+    "luge.restart": "Luge måste startas om",
+    "luge.exit": "Avsluta"
+  },
+  "da": {
+    "luge.newAddress": "Brug en ny adresse",
+    "luge.allSignIn": "Alle husstande skal logge ind igen på dette tv.",
+    "luge.restart": "Luge skal genstartes",
+    "luge.exit": "Afslut"
+  },
+  "nb": {
+    "luge.newAddress": "Bruk en ny adresse",
+    "luge.allSignIn": "Alle husstander må logge inn på nytt på denne TV-en.",
+    "luge.restart": "Luge må startes på nytt",
+    "luge.exit": "Avslutt"
+  },
+  "fi": {
+    "luge.newAddress": "Käytä uutta osoitetta",
+    "luge.allSignIn": "Kaikkien kotitalouksien on kirjauduttava uudelleen tällä televisiolla.",
+    "luge.restart": "Luge on käynnistettävä uudelleen",
+    "luge.exit": "Poistu"
+  },
+  "cs": {
+    "luge.newAddress": "Použít novou adresu",
+    "luge.allSignIn": "Všechny domácnosti se na tomto televizoru budou muset znovu přihlásit.",
+    "luge.restart": "Luge je třeba restartovat",
+    "luge.exit": "Ukončit"
+  },
+  "hr": {
+    "luge.newAddress": "Upotrijebi novu adresu",
+    "luge.allSignIn": "Sva će se kućanstva morati ponovno prijaviti na ovom televizoru.",
+    "luge.restart": "Potrebno je ponovno pokrenuti Luge",
+    "luge.exit": "Izađi"
+  },
+  "ru": {
+    "luge.newAddress": "Новый адрес",
+    "luge.allSignIn": "Всем семьям придётся снова войти на этом телевизоре.",
+    "luge.restart": "Нужно перезапустить Luge",
+    "luge.exit": "Выйти"
+  },
+  "uk": {
+    "luge.newAddress": "Нова адреса",
+    "luge.allSignIn": "Усім родинам доведеться знову ввійти на цьому телевізорі.",
+    "luge.restart": "Потрібно перезапустити Luge",
+    "luge.exit": "Вийти"
+  },
+  "ja": {
+    "luge.newAddress": "新しいアドレスを使う",
+    "luge.allSignIn": "すべての世帯がこのテレビでもう一度ログインする必要があります。",
+    "luge.restart": "Luge を再起動してください",
+    "luge.exit": "終了"
+  },
+  "ko": {
+    "luge.newAddress": "새 주소 사용",
+    "luge.allSignIn": "모든 가구가 이 TV에서 다시 로그인해야 합니다.",
+    "luge.restart": "Luge를 다시 시작해야 합니다",
+    "luge.exit": "종료"
+  },
+  "zh-Hans": {
+    "luge.newAddress": "使用新地址",
+    "luge.allSignIn": "所有家庭都需要在这台电视上重新登录。",
+    "luge.restart": "需要重启 Luge",
+    "luge.exit": "退出"
+  },
+  "zh-Hant": {
+    "luge.newAddress": "使用新位址",
+    "luge.allSignIn": "所有家庭都必須在這台電視上重新登入。",
+    "luge.restart": "需要重新啟動 Luge",
+    "luge.exit": "離開"
+  },
+  "ar": {
+    "luge.newAddress": "استخدام عنوان جديد",
+    "luge.allSignIn": "سيتعين على كل أسرة تسجيل الدخول مجددًا على هذا التلفاز.",
+    "luge.restart": "يجب إعادة تشغيل Luge",
+    "luge.exit": "خروج"
+  },
+  "hu": {
+    "luge.newAddress": "Új cím használata",
+    "luge.allSignIn": "Minden háztartásnak újra be kell jelentkeznie ezen a tévén.",
+    "luge.restart": "A Luge újraindítása szükséges",
+    "luge.exit": "Kilépés"
+  },
+  "ro": {
+    "luge.newAddress": "Folosește o adresă nouă",
+    "luge.allSignIn": "Toate gospodăriile vor trebui să se conecteze din nou pe acest televizor.",
+    "luge.restart": "Luge trebuie repornit",
+    "luge.exit": "Ieșire"
+  },
+  "sk": {
+    "luge.newAddress": "Použiť novú adresu",
+    "luge.allSignIn": "Všetky domácnosti sa budú musieť na tomto televízore znova prihlásiť.",
+    "luge.restart": "Luge treba reštartovať",
+    "luge.exit": "Ukončiť"
+  },
+  "sl": {
+    "luge.newAddress": "Uporabi nov naslov",
+    "luge.allSignIn": "Vsa gospodinjstva se bodo morala na tem televizorju znova prijaviti.",
+    "luge.restart": "Luge je treba znova zagnati",
+    "luge.exit": "Izhod"
+  },
+  "bg": {
+    "luge.newAddress": "Нов адрес",
+    "luge.allSignIn": "Всички домакинства ще трябва да влязат отново на този телевизор.",
+    "luge.restart": "Luge трябва да се рестартира",
+    "luge.exit": "Изход"
+  },
+  "el": {
+    "luge.newAddress": "Χρήση νέας διεύθυνσης",
+    "luge.allSignIn": "Όλα τα νοικοκυριά θα πρέπει να συνδεθούν ξανά σε αυτή την τηλεόραση.",
+    "luge.restart": "Απαιτείται επανεκκίνηση του Luge",
+    "luge.exit": "Έξοδος"
+  },
+  "ca": {
+    "luge.newAddress": "Utilitza una adreça nova",
+    "luge.allSignIn": "Totes les llars hauran de tornar a iniciar sessió en aquest televisor.",
+    "luge.restart": "Cal reiniciar Luge",
+    "luge.exit": "Surt"
+  },
+  "lt": {
+    "luge.newAddress": "Naudoti naują adresą",
+    "luge.allSignIn": "Visi namų ūkiai turės iš naujo prisijungti šiame televizoriuje.",
+    "luge.restart": "Reikia iš naujo paleisti „Luge“",
+    "luge.exit": "Išeiti"
+  },
+  "lv": {
+    "luge.newAddress": "Izmantot jaunu adresi",
+    "luge.allSignIn": "Visām mājsaimniecībām šajā televizorā būs jāpierakstās vēlreiz.",
+    "luge.restart": "Luge ir jārestartē",
+    "luge.exit": "Iziet"
+  },
+  "et": {
+    "luge.newAddress": "Kasuta uut aadressi",
+    "luge.allSignIn": "Kõik leibkonnad peavad selles teleris uuesti sisse logima.",
+    "luge.restart": "Luge tuleb taaskäivitada",
+    "luge.exit": "Välju"
+  },
+  "vi": {
+    "luge.newAddress": "Dùng địa chỉ mới",
+    "luge.allSignIn": "Mọi hộ gia đình sẽ phải đăng nhập lại trên TV này.",
+    "luge.restart": "Cần khởi động lại Luge",
+    "luge.exit": "Thoát"
+  },
+  "pt-PT": {
+    "luge.newAddress": "Usar um novo endereço",
+    "luge.allSignIn": "Todos os agregados familiares terão de voltar a iniciar sessão nesta TV.",
+    "luge.restart": "É necessário reiniciar o Luge",
+    "luge.exit": "Sair"
+  },
+  "id": {
+    "luge.newAddress": "Gunakan alamat baru",
+    "luge.allSignIn": "Semua rumah tangga harus masuk lagi di TV ini.",
+    "luge.restart": "Luge perlu dimulai ulang",
+    "luge.exit": "Keluar"
+  },
+  "ms": {
+    "luge.newAddress": "Gunakan alamat baharu",
+    "luge.allSignIn": "Semua isi rumah perlu log masuk semula pada TV ini.",
+    "luge.restart": "Luge perlu dimulakan semula",
+    "luge.exit": "Keluar"
+  },
+  "he": {
+    "luge.newAddress": "שימוש בכתובת חדשה",
+    "luge.allSignIn": "כל משקי הבית יצטרכו להתחבר מחדש בטלוויזיה הזו.",
+    "luge.restart": "יש להפעיל מחדש את Luge",
+    "luge.exit": "יציאה"
+  },
+  "hi": {
+    "luge.newAddress": "नया पता इस्तेमाल करें",
+    "luge.allSignIn": "सभी परिवारों को इस टीवी पर फिर से साइन इन करना होगा।",
+    "luge.restart": "Luge को फिर से शुरू करना होगा",
+    "luge.exit": "बाहर निकलें"
+  },
+  "th": {
+    "luge.newAddress": "ใช้ที่อยู่ใหม่",
+    "luge.allSignIn": "ทุกครัวเรือนจะต้องลงชื่อเข้าใช้อีกครั้งบนทีวีเครื่องนี้",
+    "luge.restart": "ต้องเริ่ม Luge ใหม่",
+    "luge.exit": "ออก"
+  }
+}

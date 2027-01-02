@@ -1,6 +1,6 @@
 //! Page messages from the Rust controllers carry text ready for drawing.
 use crate::action::Action;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Page kind and identifier.
 pub type Open = (String, String);
@@ -60,6 +60,10 @@ pub enum MediaBadges {
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Card {
+    #[serde(default)]
+    pub library: Option<String>,
+    #[serde(default)]
+    pub episode: bool,
     pub id: String,
     pub open: Open,
     pub title: String,
@@ -70,8 +74,10 @@ pub struct Card {
     pub media_badge: Option<MediaBadges>,
     pub progress: f32,
     pub watched: bool,
+    #[serde(default)]
+    pub logo: Option<String>,
     pub hero: Option<Hero>,
-    /// Only a title menu or the menu for a specific Home row.
+    /// Only a title, Home row or request-record menu.
     #[serde(default, deserialize_with = "card_menu")]
     pub hold: Option<Action>,
 }
@@ -81,6 +87,8 @@ fn card_menu<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Action
     match (action.name.as_str(), action.args.as_slice()) {
         ("titleMenu", [id]) if id.is_string() => Ok(Some(action)),
         ("cardMenu", [row, id]) if row.is_string() && id.is_string() => Ok(Some(action)),
+        ("requestHold", [key, record]) if key.as_str().is_some_and(|s| s.starts_with("request:"))
+            && record.as_str().is_some_and(|s| !s.is_empty()) => Ok(Some(action)),
         _ => Err(serde::de::Error::custom("invalid card menu")),
     }
 }
@@ -103,9 +111,29 @@ pub struct Row {
     pub explore: Option<Open>,
     pub cards: Vec<Card>,
 }
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PosterSize { Compact, #[default] Standard, Large }
+
+impl PosterSize {
+    pub fn scale(self) -> f32 {
+        match self { Self::Compact => 0.86, Self::Standard => 1.0, Self::Large => 1.2 }
+    }
+}
+
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct Rails {
+    #[serde(default)]
+    pub poster_size: PosterSize,
     pub rows: Vec<Row>,
+    #[serde(default)]
+    pub empty: Option<EmptyRails>,
+}
+#[derive(Deserialize, Clone, Debug)]
+pub struct EmptyRails {
+    pub title: String,
+    #[serde(default)]
+    pub settings: bool,
 }
 #[derive(Deserialize, Clone, Debug)]
 pub struct Person {
@@ -150,6 +178,10 @@ pub struct Film {
 }
 #[derive(Deserialize, Clone, Debug)]
 pub struct Series {
+    #[serde(default)]
+    pub seasons_failed: bool,
+    #[serde(default)]
+    pub focus_episode: bool,
     /// Something of it was watched.
     pub started: bool,
     pub season: usize,
@@ -166,6 +198,12 @@ pub struct Season {
 pub struct Episode {
     #[serde(default)]
     pub request_season: Option<String>,
+    #[serde(default)]
+    pub gap_run: Option<String>,
+    #[serde(default)]
+    pub gap_tail: bool,
+    #[serde(default)]
+    pub spans: Vec<EpisodeSpan>,
     /// Empty for one the server doesn't have.
     pub id: String,
     pub title: String,
@@ -180,6 +218,12 @@ pub struct Episode {
     pub left: Option<Left>,
     pub play: String,
     pub resume: bool,
+}
+#[derive(Deserialize, Clone, Debug)]
+pub struct EpisodeSpan {
+    pub id: String,
+    pub number: u64,
+    pub overview: String,
 }
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -234,6 +278,8 @@ pub struct Who {
 #[derive(Deserialize, Clone, Debug)]
 pub struct Grid {
     #[serde(default)]
+    pub poster_size: PosterSize,
+    #[serde(default)]
     pub person: Option<Who>,
     #[serde(default)]
     pub tabs: Vec<Vec<Tab>>,
@@ -281,7 +327,7 @@ pub struct Line {
     pub heading: bool,
     pub value: String,
     pub more: bool,
-    /// 0 none, 1 room for one, 2 there.
+    /// 0 none, 1–2 checkbox or radio, 3–4 single-choice marker. The higher value in each pair is selected.
     pub tick: u8,
     pub round: bool,
     pub danger: bool,
@@ -290,6 +336,8 @@ pub struct Line {
 }
 #[derive(Deserialize, Clone, Debug)]
 pub struct List {
+    #[serde(default)]
+    pub input: Option<crate::start::Step>,
     #[serde(default)]
     pub action_menu: bool,
     pub revision: u64,
@@ -353,6 +401,8 @@ pub enum Over {
 }
 #[derive(Deserialize, Clone, Debug)]
 pub struct Settings {
+    #[serde(default)]
+    pub limited: bool,
     pub who: Account,
     pub version: String,
     pub sections: Vec<Section>,
@@ -363,11 +413,30 @@ pub struct Settings {
 }
 /// Home Sections (`src/runtime/arrange.rs`).
 #[derive(Deserialize, Clone, Debug)]
-pub struct Arrange { pub pages: Vec<Shelf>, pub title: String, pub about: String, pub rows: Vec<Shown>, pub message: String, pub notice: String, pub note: String }
+pub struct Arrange {
+    pub pages: Vec<Shelf>,
+    pub title: String,
+    pub about: String,
+    pub rows: Vec<Shown>,
+    pub message: String,
+    pub notice: String,
+    pub note: String,
+    #[serde(default)]
+    pub resettable: bool,
+    #[serde(default)]
+    pub addable: bool,
+}
 #[derive(Deserialize, Clone, Debug)]
 pub struct Shelf { pub name: String, pub on: bool }
 #[derive(Deserialize, Clone, Debug)]
-pub struct Shown { pub id: String, pub title: String, pub shown: bool, pub detail: String }
+pub struct Shown {
+    pub id: String,
+    pub title: String,
+    pub shown: bool,
+    pub detail: String,
+    #[serde(default)]
+    pub custom: bool,
+}
 /// Pick Something for Us: a question, or a title (`hero`).
 #[derive(Deserialize, Clone, Debug)]
 pub struct Pick {

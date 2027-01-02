@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 
 const LANGUAGE: &str = "playback.subtitle_language";
+pub(crate) const FALLBACK: &str = "playback.subtitle_fallback_language";
 const MODE: &str = "playback.subtitle_mode";
 const FORCED: &str = "playback.show_forced_subtitles";
 pub(crate) const KEYS: [&str; 3] = [LANGUAGE, MODE, FORCED];
@@ -140,6 +141,9 @@ impl Preferences {
         let mut context = json!({"preferredLanguage":wanted, "mode":mode, "showForced":forced});
         let signature = match pick { Some(p) => p.get("track_signature"), None => signature };
         if let Some(value) = signature { context["signature"] = value.clone(); }
+        if let Some(fallback) = word(&detail["effective_subtitle_fallback_language"]) {
+            context["fallbackLanguage"] = fallback.into();
+        }
         Some(context)
     }
 }

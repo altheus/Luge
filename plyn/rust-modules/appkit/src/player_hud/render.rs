@@ -657,20 +657,24 @@ fn walk<H: Host>(
                         web_look::draw_info(q, f.meta, look.said(), f.ps, f.model, f.measure);
                         super::web_cast::draw(f, df, row, q, look, moved);
                     }
-                    DrawOp::Text { .. } => web_look::draw_title(q, f.meta, look.said(), f.model, f.measure),
+                    DrawOp::Text { bind, rect, .. } if bind == web_look::SHELF_BIND => {
+                        // the strip has the pictures once it is open
+                        web_look::draw_shelf(q, *rect, f.open != 0, f.meta, f.ps, f.model, look.words(), f.measure);
+                    }
+                    DrawOp::Text { .. } => web_look::draw_title(q, f.meta, look, f.model, f.measure),
                     DrawOp::Control(c) => {
                         if let Some(i) = state.row_ids.iter().position(|id| id.as_deref() == Some(c.id.as_str())) {
                             let focused = f.focus == GROUP_ROW && usize::try_from(f.btn) == Ok(i) && f.model.menu.is_none();
                             let open = c.act.is_some() && f.model.menu == c.act;
                             let face = row.presentation.button(i, focused, open, f.now, reduced);
-                            web_look::draw_button(q, look, i, c.rect, face, f.model);
+                            web_look::draw_button(q, look, i, c.rect, face, f.model, f.measure);
                         }
                     }
                     DrawOp::Playbar { track, .. } => {
                         let mut live = Playbar::live(f.model, f.busy, f.focus, row.since_play_ms(f.now), f.now);
                         live.pos_ns = row.spring.apply(live.pos_ns, f.now);
                         let focus = row.presentation.bar(live.knob == super::classic::Knob::Focused, f.now, reduced);
-                        web_look::draw_bar(q, *track, &live, focus, f.model.buffered_ns, f.meta, f.measure);
+                        web_look::draw_bar(q, *track, &live, focus, f.model, f.meta, Some(look.words()), f.measure);
                         bar = Some((live, *track));
                     }
                     _ => {}
@@ -919,7 +923,7 @@ fn classic_glyph(act: Option<HudCommand>, m: &HudModel) -> Icon {
             SeekBy::Setting(super::command::SeekDir::Forward) => Icon::FastForward,
         },
         Some(HudCommand::FromBeginning) => Icon::Restart,
-        Some(HudCommand::GoToDetail | HudCommand::ToggleStats | HudCommand::ToggleSection(_)) => Icon::Info,
+        Some(HudCommand::ReturnTitle | HudCommand::Shelf(_) | HudCommand::GoToDetail | HudCommand::ToggleStats | HudCommand::ToggleSection(_)) => Icon::Info,
         Some(HudCommand::Close) => Icon::Close,
         // Spool's own row draws itself (`web_look`)
         Some(HudCommand::OpenTracks(TrackTab::Subtitles)) | Some(HudCommand::WebPlayer) | None => Icon::Cc,

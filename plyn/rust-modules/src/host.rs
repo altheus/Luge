@@ -67,9 +67,12 @@ pub use crate::app::{
 };
 /// Spool's own pages in front of its films, in this process: see [`Pages`].
 pub use crate::app::{set_pages, Pages, Passthrough, Recovery};
+mod shelf;
+pub use shelf::{ShelfId, ShelfKind, ShelfPermit, ShelfPick, ShelfReply, ShelfRequest, ShelfRow};
 pub use plx_screens::legal::set_store_privacy_provider;
 pub use plx_screens::registry::{ExtensionAction, ExtensionMenuRow};
 pub use plx_base::task::MainThread;
+pub use plx_appkit::player_hud::web_words::{say as say_control_words, Words as ControlWords};
 pub use plx_machine::machine::Edge;
 pub use plx_os::tv::Services;
 pub use plx_shell_sdl::event::{Lifecycle, PointerEdge};
@@ -92,6 +95,26 @@ pub fn boot_ffmpeg() {
 /// (such as Tizen's `layout::LAYOUT.payload_dir()`), returning whether the bundled ABI verified.
 pub fn boot_ffmpeg_at(dir: &std::path::Path) -> bool {
     crate::app::adapters::backends::boot_ffmpeg_at(dir)
+}
+
+/// Start the TV face inventory without reading fonts on the caller's thread.
+pub fn warm_caption_families() {
+    plx_media::player::text_style::warm_caption_families();
+}
+
+/// Whether the TV has a usable native face for this optional caption family.
+pub fn caption_font_family_available(family: spool_handoff::SubtitleFamily) -> bool {
+    plx_media::player::text_style::caption_font_family_available(family)
+}
+
+/// The page-audio adapter can play MP3 only through the verified bundled decoder.
+pub fn theme_mp3_available() -> bool {
+    plx_media_codecs::mp3_pcm::decoder_available()
+}
+
+/// Decode the independently fetched theme into the theme sink's PCM format.
+pub fn decode_theme_mp3(bytes: &[u8]) -> Option<std::sync::Arc<[u8]>> {
+    plx_media_codecs::mp3_pcm::decode_mp3_to_stereo_48k(bytes).ok().map(Into::into)
 }
 
 /// Match the policy for original Spool tracks without starting a player or
@@ -413,7 +436,7 @@ mod surface_pin_tests {
          (Target shape 8's interface bullet and the W7 entry), then add it to HOST_ITEMS with the `cfg` its item carries.";
 
     /// Every name `host.rs` makes `pub` are exactly HOST_ITEMS, each under exactly its `cfg`. The first groups are the interface of a platform's own types and entry; the Feed helpers stay until W11b moves Feed composition behind `PacketSink`.
-    const HOST_ITEMS: [(&str, &str); 57] = [
+    const HOST_ITEMS: [(&str, &str); 70] = [
         // What a platform builds, implements and reports input through, and the entry that boots it.
         ("Platform", ""),
         ("Shell", ""),
@@ -446,10 +469,26 @@ mod surface_pin_tests {
         ("set_pages", ""),
         ("Passthrough", ""),
         ("Recovery", ""),
+        // Retire the local shelf requests and their reply channel with embedded Pages.
+        ("ShelfId", ""),
+        ("ShelfKind", ""),
+        ("ShelfPermit", ""),
+        ("ShelfPick", ""),
+        ("ShelfReply", ""),
+        ("ShelfRequest", ""),
+        ("ShelfRow", ""),
         // Read-only Spool capability snapshot. Retire this with the hosted
         // Pages audio report or when its complete policy lives in plx_os.
         ("spool_audio_caps", ""),
+        ("caption_font_family_available", ""),
+        ("warm_caption_families", ""),
+        ("theme_mp3_available", ""),
+        ("decode_theme_mp3", ""),
         ("set_store_privacy_provider", ""),
+        // The words on Spool's player controls, which the pages have the translations of. Retire these with the hosted
+        // Pages, or when the player has the languages itself.
+        ("say_control_words", ""),
+        ("ControlWords", ""),
         // The hosted contract's exit half: a hosted platform's callbacks, its stop and its watchdog go through these. They
         // are the application's own types and stay (they do not retire); the C ABI that drives them is the platform's.
         ("HostGate", ""),

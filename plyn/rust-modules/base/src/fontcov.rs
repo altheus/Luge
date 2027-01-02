@@ -328,11 +328,9 @@ fn parse_format12_13(t: &[u8], many_to_one: bool, cov: &mut Coverage) -> Option<
     Some(())
 }
 
-/// Coverage of the font in `r`, unioned across every Unicode cmap subtable it carries. The test
-/// seam: it takes any `Read + Seek`, which is what lets the decoder be driven from a `Cursor` over
-/// a synthetic sfnt — shapes no shipped font has, like a cmap entry pointing at glyph 0.
-/// Production reads a path and goes through [`of_file`], which closes the file sooner.
-#[cfg(any(test, feature = "test-support"))]
+/// Unicode coverage of an already loaded font. Caption inventory checks the
+/// same bytes it will use for rendering. For paths use [`of_file`] instead,
+/// so the file closes before decoding the cmap.
 pub fn of_reader<R: Read + Seek>(r: &mut R) -> Result<Coverage, CovErr> {
     decode(&cmap_bytes(r)?)
 }

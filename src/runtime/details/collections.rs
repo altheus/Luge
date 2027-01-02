@@ -136,7 +136,7 @@ impl Page {
         let verb = if edit.add { "Add" } else { "Remove" };
         let prep = if edit.add { "to" } else { "from" };
         let title = self.title.borrow();
-        let name = text(&title.film.detail["Name"]);
+        let name = crate::runtime::library::cards::item_heading(&title.film.detail);
         let prompt = format!("{verb} “{name}” {prep} “{}”?", edit.name);
         drop(title);
         let page = self.clone();

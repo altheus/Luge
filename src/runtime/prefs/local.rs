@@ -174,3 +174,25 @@ pub(crate) fn subtitle_matches_device(store: &Store, profile: Option<&str>, avai
 pub(crate) fn set_subtitle_matches_device(store: &mut Store, profile: Option<&str>, on: bool) {
     store.set(caption_key(profile), u8::from(on).to_string());
 }
+
+// Account and profile IDs can repeat across server mounts. A borrowed
+// profile cannot read or change the device preference of its owner.
+pub(crate) const DEVICE_CAPTION_STYLE: &str = "luge-device-caption-style-v1|";
+
+fn device_caption_key(who: &crate::runtime::client::Session) -> Option<String> {
+    if who.temporary() { return None }
+    let user = who.fields()["userId"].as_str()?;
+    let profile = who.fields()["profileId"].as_str().unwrap_or_default();
+    Some(format!("{DEVICE_CAPTION_STYLE}{}", json!([who.server(), user, profile])))
+}
+
+pub(crate) fn device_caption_choice(store: &Store, who: &crate::runtime::client::Session) -> bool {
+    device_caption_key(who).and_then(|key| store.get(&key)).as_deref() == Some("1")
+}
+
+pub(crate) fn write_device_caption_choice(store: &mut Store, who: &crate::runtime::client::Session, enabled: bool) {
+    if let Some(key) = device_caption_key(who) {
+        if enabled { store.set(key, "1".into()); }
+        else { store.remove(&key); }
+    }
+}

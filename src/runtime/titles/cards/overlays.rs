@@ -2,6 +2,9 @@ use super::{badges::Badges, resolution_badge, text, Cards};
 use crate::runtime::prefs::settings::{badge_item, badge_on, TECHNICAL};
 use serde_json::{json, Value};
 
+// This remains the key of a saved badge-image override in every locale.
+const UPCOMING_IMAGE_KEY: &str = "Upcoming";
+
 fn list(value: &Value) -> &[Value] { value.as_array().map(Vec::as_slice).unwrap_or_default() }
 
 fn clean(value: &Value) -> Option<&str> {
@@ -26,7 +29,7 @@ impl Cards {
 }
 
 impl Badges {
-    pub(super) fn project(&mut self, item: &Value, wide: bool) -> Option<Value> {
+    pub(super) fn project(&mut self, item: &Value, wide: bool, lang: crate::localize::Language) -> Option<Value> {
         let request = text(&item["Id"]).starts_with("request:");
         let remaining = item["RemainingEpisodes"].as_u64().filter(|n| *n > 0 && !wide
             && item["UserData"]["Played"] != true && matches!(text(&item["Type"]), "Series" | "Season"));
@@ -60,7 +63,10 @@ impl Badges {
                     "original_language" => text(&item["BadgeLanguage"]).to_owned(),
                     _ => label.clone(),
                 };
-                let mut row = self.label(id, &label, position, prefs, &key);
+                let display = if id == "show_status" && label == UPCOMING_IMAGE_KEY {
+                    lang.word(crate::localize::Key::DetailUpcomingTag)
+                } else { &label };
+                let mut row = self.label(id, display, position, prefs, &key);
                 if id == "resolution_hdr_audio" && label.contains(' ') {
                     if let Some(audio) = clean(&summary["audio"]).filter(|a| label != *a) {
                         row["second"] = audio.into();
@@ -158,7 +164,7 @@ fn value(item: &Value, id: &str) -> Option<String> {
             Some(match raw.to_ascii_lowercase().as_str() {
                 "returning" | "returning series" | "continuing" | "in_production" | "in production" => "Returning",
                 "ended" => "Ended", "cancelled" | "canceled" => "Cancelled",
-                "upcoming" | "planned" => "Upcoming", _ => raw,
+                "upcoming" | "planned" => UPCOMING_IMAGE_KEY, _ => raw,
             })
         }
         "request_status" => clean(&item["RequestStatus"]),

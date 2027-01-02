@@ -194,7 +194,7 @@ fn home_uses_matching_preview_ids_and_preserves_card_library_through_explore() {
     assert_eq!(row["items"][0]["CardBackdropUrl"], "/large");
     assert_eq!(row["items"][1]["CardBackdropUrl"], "/small");
     let page = server.drive(api.get_section_browse_page(row, Some("a/+b")), |_, path, _| {
-        assert_eq!(path, "/catalog?source=section&section_id=a%2Fb+%3F&scope=home&limit=100&skip_total=true&cursor=a%2F%2Bb&poster_width=272");
+        assert_eq!(path, "/catalog?source=section&section_id=a%2Fb+%3F&scope=home&limit=100&skip_total=true&cursor=a%2F%2Bb&poster_width=272&logo_width=880");
         (200, json!({"items":[{"content_id":"m"},{}],"page":{"has_more":true,"next_cursor":"next"}}))
     }).unwrap();
     assert_eq!(page["items"][0]["LibraryId"], "73");
@@ -280,7 +280,7 @@ fn browse_post_keeps_boolean_facets_and_collection_order_has_no_sort() {
         "scope":{"source":"library_collection","collectionId":"r/+"}, "sort":"collection", "letter":"#"});
     let page = server.drive(api.get_library_items_page(Some(73), &options), |method, path, body| {
         if path == "/images/capabilities" { return (200, widths()) }
-        assert_eq!((method, path), ("POST", "/catalog/query?poster_width=256"));
+        assert_eq!((method, path), ("POST", "/catalog/query?poster_width=256&logo_width=880"));
         assert_eq!(body.unwrap(), json!({"type":"movie","limit":40,"skip_total":true,"source":"library_collection",
             "collection_id":"r/+","library_id":"73","name_prefix":"#","groups":options["groups"],"match":"all"}));
         (200, json!({"items":[{"content_id":"m"}]}))
@@ -289,7 +289,7 @@ fn browse_post_keeps_boolean_facets_and_collection_order_has_no_sort() {
     assert!(page.get("nextCursor").is_none());
     let options = json!({"order":"desc", "cursor":"a =+&🙂"});
     server.drive(api.get_library_items_page(Some(0), &options), |method, path, body| {
-        assert_eq!((method, path), ("GET", "/catalog?source=query&library_id=0&limit=100&skip_total=true&cursor=a+%3D%2B%26%F0%9F%99%82&sort=-title&poster_width=256"));
+        assert_eq!((method, path), ("GET", "/catalog?source=query&library_id=0&limit=100&skip_total=true&cursor=a+%3D%2B%26%F0%9F%99%82&sort=-title&poster_width=256&logo_width=880"));
         assert!(body.is_none());
         (200, json!({"items":[]}))
     }).unwrap();
@@ -345,7 +345,8 @@ fn global_search_keeps_duplicate_title_ids_and_retries_failed_image_discovery() 
     for retry in [false, true] {
         let cards = server.drive(async {
             let caps = api.search_capabilities().await.unwrap_or_default();
-            let params = api.search_params("A +~!",caps["video_with_episodes_scope"] == true).await?;
+            let kind = if caps["video_with_episodes_scope"] == true { "video_with_episodes" } else { "video" };
+            let params = api.search_params("A +~!",kind).await?;
             Ok::<_,crate::runtime::client::Error>(api.search_page(params,None).await?["items"].take())
         }, |_, path, _| {
             match path {
@@ -355,7 +356,7 @@ fn global_search_keeps_duplicate_title_ids_and_retries_failed_image_discovery() 
                 _ => {}
             }
             let expected = if retry {
-                "/catalog?poster_width=282&type=video_with_episodes&source=query&q=A+%2B%7E%21&limit=100&skip_total=true"
+                "/catalog?poster_width=282&logo_width=880&type=video_with_episodes&source=query&q=A+%2B%7E%21&limit=100&skip_total=true"
             } else {
                 "/catalog?type=video&source=query&q=A+%2B%7E%21&limit=100&skip_total=true"
             };
@@ -401,7 +402,7 @@ fn boxes_history_and_for_you_keep_keys_and_server_order() {
     assert_eq!(boxed["items"][0]["LibraryId"], "7 +");
     server.drive(api.get_history_page(Some("c/2")), |_, path, _| {
         if path == "/images/capabilities" { return (200, widths()) }
-        assert_eq!(path, "/history?limit=100&cursor=c%2F2&poster_width=272");
+        assert_eq!(path, "/history?limit=100&cursor=c%2F2&poster_width=272&logo_width=880");
         (200, json!({"items":[]}))
     }).unwrap();
     let rows = server.drive(api.get_for_you_rails(), |_, path, _| {
@@ -429,6 +430,22 @@ fn filters_and_ratings_keep_direct_and_technical_sources_distinct() {
         (200, json!({"sources":[{"source":"rt_critic"}, {"source":"imdb"}]}))
     }).unwrap();
     assert_eq!(ratings["sources"], json!(["rt_critic", "imdb"]));
+}
+
+#[test]
+fn calendar_requests_known_logo_width_and_keeps_the_returned_address() {
+    let (api, mut server) = fixture();
+    server.drive(api.artwork_width_params(&[]), |_, path, _| {
+        assert_eq!(path, "/images/capabilities");
+        (200, widths())
+    }).unwrap();
+    let calendar = server.drive(api.get_calendar("2027-01-02", "2027-01-03", "all", "UTC"), |_, path, _| {
+        assert_eq!(path, "/calendar?start=2027-01-02&end=2027-01-03&filter=all&timezone=UTC&logo_width=880");
+        (200, json!({"events":[{"date":"2027-01-02","items":[
+            {"type":"movie","content_id":"fixture","logo_url":"/fixture/logo/880"}
+        ]}]}))
+    }).unwrap();
+    assert_eq!(calendar[0]["items"][0]["logoUrl"], "/fixture/logo/880");
 }
 
 #[test]
@@ -553,6 +570,32 @@ fn discovery_search_and_detail_return_only_explicit_actions() {
         (200, media.clone())
     }).unwrap();
     assert_eq!(&detail, item);
+}
+
+#[test]
+fn discovery_detail_omits_relationships_when_every_recommendation_is_filtered() {
+    let (api, mut server) = fixture();
+    let item = json!({"title":"Sample", "mediaType":"movie", "tmdbId":42});
+    for valid in [false,true] {
+        let detail = server.drive(api.requests_while(&|| true).get_request_detail(&item), |method, path, _| {
+            assert_eq!((method,path),("GET","/requests/detail/movie/42"));
+            let mut rows = vec![
+                json!({"title":"Sample","media_type":"movie","tmdb_id":42}),
+                json!({"title":"Unknown type","media_type":"other","tmdb_id":43}),
+                json!({"title":"No identity","media_type":"series","tmdb_id":0})
+            ];
+            if valid { rows.push(json!({"title":"Another","media_type":"series","tmdb_id":42})); }
+            (200,json!({"title":"Sample","media_type":"movie","tmdb_id":42,"recommendations":rows}))
+        }).unwrap();
+        if valid {
+            let related = detail["related"].as_array().unwrap();
+            assert_eq!(related.len(),1);
+            assert_eq!(related[0]["title"],"Another");
+            assert_eq!(related[0]["mediaType"],"series");
+        } else {
+            assert!(detail.get("related").is_none());
+        }
+    }
 }
 
 #[test]

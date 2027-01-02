@@ -609,6 +609,11 @@ impl Motion {
         Some(Show { ms, alpha, scale: self.pop.at(now), knob_x, prev })
     }
 
+    /// Is any of the card on screen?
+    pub fn card_visible(&self, now: u32) -> bool {
+        self.card_on || self.card.at(now) > 0.0
+    }
+
     /// The card fading out after a scrub ended: the last still, where it was, until it is gone.
     pub fn exit(&self, now: u32) -> Option<Show> {
         if self.live || self.card_on {

@@ -27,7 +27,8 @@ fn latest_week_projects_shared_cards_and_keeps_marks() {
     tv.idle();
     tv.f.answer(request, 200, json!({"events":[{"date":date,"items":[
         {"content_id":"episode","type":"episode","title":"Series","episode_title":"Extra",
-         "badges":["season_finale"],"air_time":"8 pm","watched":true,"unused":"private"}
+         "badges":["season_finale"],"air_time":"8 pm","watched":true,"unused":"private"},
+        {"content_id":"next","type":"episode","title":"Event","episode_title":"  ","episode_number":3}
     ]}]}));
     let frame = tv.page();
     assert_eq!(frame["busy"], false);
@@ -36,6 +37,9 @@ fn latest_week_projects_shared_cards_and_keeps_marks() {
     assert_eq!(card["open"], json!(["film","episode"]));
     assert_eq!(card["title"], "Extra");
     assert_eq!(card["watched"], true);
+    let next = &frame["cards"][1]["card"];
+    assert_eq!(next["title"], "Event");
+    assert_eq!(next["meta"], "E03");
     assert!(card.get("UserData").is_none() && !frame.to_string().contains("private"));
     tv.idle();
 }

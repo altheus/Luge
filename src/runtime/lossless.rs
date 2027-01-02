@@ -150,9 +150,10 @@ impl Controller {
         if !current(ui, who) { return }
         let login = ui.saved().edit(|registry,store| registry.selected_lifetime(store));
         if let Some(login) = login.filter(|_| owner(who, rows)) {
-            if !self.primary(ui,who) { self.end_viewer(); }
+            if !self.primary(ui,who) { ui.end_debug(); self.end_viewer(); }
             self.authority.replace(Some((login, who.fields()["profileId"].as_str().unwrap_or_default().into())));
         } else {
+            ui.end_debug();
             self.end_viewer();
         }
     }

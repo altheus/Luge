@@ -83,7 +83,7 @@ pub fn stage(id: u64, phase: Phase, duration: Duration) {
 }
 pub fn hide_artwork() { record(ticket(), Session::cancel_hero) }
 pub fn player_displaced(n: u32) {
-    if n > 0 { record(ticket(), |s| s.changed += u64::from(n)) }
+    if n > 0 { record(ticket(), |s| s.displaced(u64::from(n))) }
 }
 pub fn focus_replaced(player: bool) { record(ticket(), |s| s.replace_focus(player)) }
 
@@ -139,6 +139,16 @@ pub fn hero_cancel(id: u64) {
     if id != 0 { record(ticket(), |s| {
         if s.hero.as_ref().is_some_and(|h| h.id == id) { s.cancel_hero() }
     }) }
+}
+
+/// A first visible submission no later than this after its input is timely.
+const TIMELY: Duration = Duration::from_millis(50);
+
+/// Display refreshes an interval spans, to the nearest period. A tie goes
+/// down, so one and a half periods are one slot.
+fn refreshes(elapsed: Duration, period: Duration) -> u64 {
+    let period = period.as_nanos().max(1);
+    ((elapsed.as_nanos() + (period - 1) / 2) / period).min(u128::from(u64::MAX)) as u64
 }
 
 // Fixed-size histograms, 0.1 ms resolution at common refresh intervals,
@@ -266,6 +276,15 @@ struct Session {
     warm: u64,
     cold: u64,
     reused: u64,
+    // Focus moves. One still waiting counts in `moves` and nowhere else.
+    moves: u64,
+    timely: u64,
+    dropped_before: u64,
+    dropped_after: u64,
+    // Moving submissions against the refreshes they spanned.
+    fresh: u64,
+    slots: u64,
+    unpaced: u64,
 }
 
 impl Session {
@@ -276,6 +295,7 @@ impl Session {
             frames: Times::default(), hud: Times::default(), first: Times::default(), finish: Times::default(),
             dwell: Times::default(), row: Times::default(), art: Default::default(), visible: Times::default(),
             complete: Times::default(), cadence: Times::default(), late: 0, changed: 0, abandoned: 0, warm: 0, cold: 0, reused: 0,
+            moves: 0, timely: 0, dropped_before: 0, dropped_after: 0, fresh: 0, slots: 0, unpaced: 0,
         }
     }
     fn mark_reused(&mut self, id: u64) {
@@ -296,7 +316,14 @@ impl Session {
         if let Some(pending) = self.pending.take() {
             if let Some(view) = pending.owner { self.groups.at(view).changed += 1 }
             self.changed += 1;
+            if pending.seen { self.dropped_after += 1 } else { self.dropped_before += 1 }
         }
+    }
+    // Moves replaced before they could be submitted never became pending.
+    fn displaced(&mut self, count: u64) {
+        self.changed += count;
+        self.moves += count;
+        self.dropped_before += count;
     }
     fn replace_focus(&mut self, player: bool) {
         // An input can lose its owner while the previous frame is still fading.
@@ -322,6 +349,7 @@ impl Session {
     fn begin_input(&mut self, at: Instant, player: bool, owner: Option<Surface>) {
         if at < self.since { return }
         self.cancel_focus();
+        self.moves += 1;
         self.pending = Some(Pending { at, owner, player, seen: false });
     }
     fn request(&mut self, id: u64, now: Instant, cached: bool, hold: Duration) {
@@ -354,6 +382,7 @@ impl Session {
                     self.first.add(elapsed);
                     self.groups.at(view).first.add(elapsed);
                     pending.seen = true;
+                    if elapsed <= TIMELY { self.timely += 1 }
                 }
                 if moving {
                     self.pending = Some(pending);
@@ -393,6 +422,14 @@ impl Session {
                     // Allow half an interval for swap jitter. This counts
                     // late submissions, not dropped display frames.
                     if elapsed > p + p / 2 { self.late += 1 }
+                    // A second submission inside one refresh adds nothing.
+                    let spanned = refreshes(elapsed, p);
+                    if spanned > 0 {
+                        self.fresh += 1;
+                        self.slots += spanned;
+                    }
+                } else {
+                    self.unpaced += 1;
                 }
             }
         }
@@ -419,6 +456,12 @@ impl Session {
         ];
         lines.push(format!("Already loading at focus · {} · prior work excluded", self.reused));
         self.groups.report(&mut lines);
+        lines.push(format!("Observed focus moves {} · visible within 50 ms {}", self.moves, self.timely));
+        lines.push(format!("Moves interrupted before submission {} · after {}", self.dropped_before, self.dropped_after));
+        lines.push(if self.slots > 0 {
+            format!("Moving refreshes with a new submission · {} of {}", self.fresh, self.slots)
+        } else { "Moving refreshes unknown · no stable display period".into() });
+        lines.push(format!("Moving intervals left out, refresh unknown or changing · {}", self.unpaced));
         lines
     }
 }
@@ -627,5 +670,129 @@ mod tests {
         assert!(s.hero.is_none());
         s.interrupt();
         assert_eq!(s.abandoned,0);
+    }
+
+    fn moves(s: &Session) -> (u64, u64, u64, u64) {
+        (s.moves, s.timely, s.dropped_before, s.dropped_after)
+    }
+
+    #[test]
+    fn every_move_counts_once_whether_or_not_it_reached_a_submission() {
+        let zero = Instant::now();
+        let mut s = Session::new(zero);
+        for press in 0..100 {
+            let start = zero + ms(press * 100);
+            s.input(start, false);
+            if press < 9 { continue }
+            s.frame = Some(PageFrame::new(press == 9, press == 9, true));
+            s.submit(start + ms(16), None, false);
+        }
+        assert_eq!(moves(&s), (100, 91, 9, 1));
+        assert_eq!((s.first.count, s.finish.count, s.changed), (91, 90, 10));
+        let lines = s.summary();
+        assert!(lines.contains(&"Observed focus moves 100 · visible within 50 ms 91".to_string()));
+        assert!(lines.contains(&"Moves interrupted before submission 9 · after 1".to_string()));
+    }
+
+    #[test]
+    fn fifty_milliseconds_is_timely_once_and_a_waiting_move_stays_counted() {
+        let zero = Instant::now();
+        let mut s = Session::new(zero);
+        for (n, wait) in [(0, ms(50)), (1, ms(50) + Duration::from_nanos(1))] {
+            let start = zero + ms(n * 100);
+            s.input(start, false);
+            for frame in [wait, wait + ms(1)] {
+                s.frame = Some(PageFrame::new(true, true, true));
+                s.submit(start + frame, None, false);
+            }
+        }
+        assert_eq!(moves(&s), (2, 1, 0, 1));
+        s.input(zero + ms(300), false);
+        assert_eq!(moves(&s), (3, 1, 0, 2));
+        // Late visibility and a clipped destination are never timely.
+        s.frame = Some(PageFrame::new(true, true, false));
+        s.submit(zero + ms(310), None, false);
+        s.interrupt();
+        assert_eq!(moves(&s), (3, 1, 1, 2));
+    }
+
+    #[test]
+    fn reversals_displacements_and_visibility_boundaries_keep_one_count_each() {
+        let zero = Instant::now();
+        let mut s = Session::new(zero);
+        s.input(zero, false);
+        s.frame = Some(PageFrame::new(true, true, true));
+        s.submit(zero + ms(8), None, false);
+        s.input(zero + ms(9), false); // reversed after it was seen
+        s.input(zero + ms(10), false); // and again before a frame
+        s.interrupt();
+        s.interrupt();
+        assert_eq!(moves(&s), (3, 1, 2, 1));
+        s.displaced(3);
+        s.input(zero + ms(20), true);
+        s.present(zero + ms(30), None, true, false, false);
+        s.replace_focus(true);
+        assert_eq!(moves(&s), (7, 2, 5, 1));
+        assert_eq!(s.changed, 6);
+        // A key from before the page came back into view is not observed.
+        s.since = zero + ms(100);
+        s.input(zero + ms(99), false);
+        assert_eq!(s.moves, 7);
+    }
+
+    #[test]
+    fn a_long_gap_adds_the_refreshes_it_missed() {
+        let zero = Instant::now();
+        let mut s = Session::new(zero);
+        let period = Duration::from_nanos(16_666_667);
+        for i in 0..=20 {
+            let slot = if i < 20 { i } else { 25 };
+            s.frame = Some(PageFrame::new(true, true, true));
+            s.submit(zero + period * slot, Some(period), false);
+        }
+        assert_eq!((s.frames.count, s.late), (20, 1));
+        assert_eq!((s.fresh, s.slots, s.unpaced), (20, 25, 0));
+        assert!(s.summary().contains(&"Moving refreshes with a new submission · 20 of 25".to_string()));
+    }
+
+    #[test]
+    fn refreshes_round_to_the_nearest_period_with_the_tie_going_down() {
+        for period in [ms(20), Duration::from_nanos(16_666_667)] {
+            let half = period / 2;
+            let tick = Duration::from_nanos(1);
+            assert_eq!(refreshes(Duration::ZERO, period), 0);
+            assert_eq!(refreshes(period, period), 1);
+            assert_eq!(refreshes(period + half, period), 1);
+            assert_eq!(refreshes(period + half + tick * 2, period), 2);
+        }
+        assert_eq!(refreshes(ms(30), ms(20)), 1);
+        assert_eq!(refreshes(ms(30) + Duration::from_nanos(1), ms(20)), 2);
+    }
+
+    #[test]
+    fn refreshes_are_only_counted_while_one_surface_moves_at_a_stable_period() {
+        let zero = Instant::now();
+        let mut s = Session::new(zero);
+        let draw = |s: &mut Session, at: u64, view: Surface, active: bool, period: Option<u64>| {
+            s.view = view;
+            s.frame = Some(PageFrame::new(active, active, true));
+            s.submit(zero + ms(at), period.map(ms), false);
+        };
+        draw(&mut s, 0, Surface::Home, true, Some(20));
+        draw(&mut s, 20, Surface::Home, true, Some(20));
+        draw(&mut s, 25, Surface::Home, true, Some(20)); // same refresh
+        assert_eq!((s.fresh, s.slots), (1, 1));
+        s.interrupt(); // hidden
+        draw(&mut s, 5_000, Surface::Home, true, Some(20));
+        draw(&mut s, 5_020, Surface::Home, false, Some(20)); // settles
+        draw(&mut s, 9_000, Surface::Home, true, Some(20)); // after idle
+        draw(&mut s, 9_020, Surface::Menu, true, Some(20)); // other surface
+        assert_eq!((s.fresh, s.slots, s.unpaced), (2, 2, 0));
+        draw(&mut s, 9_040, Surface::Menu, true, Some(10)); // period changes
+        draw(&mut s, 9_060, Surface::Menu, true, None); // unknown
+        draw(&mut s, 9_080, Surface::Menu, true, Some(500)); // invalid
+        assert_eq!((s.fresh, s.slots, s.unpaced), (2, 2, 3));
+        let unknown = Session::new(zero).summary();
+        assert!(unknown.contains(&"Moving refreshes unknown · no stable display period".to_string()));
     }
 }

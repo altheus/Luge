@@ -168,7 +168,11 @@ impl Inbox {
                     let args = json!({"id":id,"profile":self.who.profile()});
                     let raw = self.ui.client().guarded(&self.who, "catalogItem", args, &current).await?;
                     if !current() { return Err(Error::Changed) }
-                    let card = catalog_card(&raw);
+                    let mut card = catalog_card(&raw);
+                    if raw["library_id"].is_string() || raw["library_id"].is_number() {
+                        card["LibraryId"] = raw["library_id"].as_str().map(String::from)
+                            .unwrap_or_else(|| raw["library_id"].to_string()).into();
+                    }
                     let kind = match card["Type"].as_str() {
                         Some("Series") => "series",
                         Some("Movie" | "Episode") => "film",
@@ -176,7 +180,7 @@ impl Inbox {
                     };
                     if card["Id"].as_str() != Some(id.as_str()) { return Err(Error::invalid()) }
                     self.ui.close();
-                    self.ui.page("go", "", json!([kind,id]));
+                    self.ui.go_verified(&self.who, kind, id, card);
                 }
                 let focus = i + usize::from(!page.cursors.is_empty())
                     + usize::from(page.rows.iter().any(|r| r.unread));

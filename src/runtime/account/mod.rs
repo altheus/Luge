@@ -10,7 +10,7 @@ mod registry;
 pub(crate) use isolation::Cleanup;
 #[cfg(test)]
 pub(crate) use isolation::NAVIGATION_KEY;
-pub(crate) use registry::{Registry, Renewal, Selection};
+pub(crate) use registry::{Registry, Renewal, Selection, network_disabled};
 
 use crate::store::Store;
 use serde_json::Value;

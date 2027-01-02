@@ -9,6 +9,7 @@ use crate::runtime::catalog::{
 use serde_json::{json, Value};
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 use crate::localize::{Key, Language};
+use crate::runtime::library::cards::{heading_text, item_heading};
 
 fn text(value: &Value) -> &str { value.as_str().unwrap_or_default() }
 
@@ -82,7 +83,8 @@ pub(crate) fn meta(language: Language, item: &Value, narrow: bool) -> String {
         "Season" => language.word(Key::DetailTypeSeason),
         "Episode" => {
             let label = coordinates(item, false);
-            let series = text(&item["SeriesName"]);
+            let series = heading_text(&item["SeriesName"]).unwrap_or_default();
+            let series = if series.trim() == text(&item["Name"]).trim() { "" } else { series };
             let fallback = language.word(Key::DetailTypeEpisode);
             return if narrow { joined(&label, series, fallback) } else { joined(series, &label, fallback) }
         }
@@ -148,6 +150,16 @@ mod overlays;
 #[cfg(test)]
 mod badge_tests;
 
+pub(crate) const EPISODE_SPOILERS: [&str; 2] = [
+    "catalog.hide_unwatched_episode_images",
+    "catalog.hide_unwatched_episode_overviews",
+];
+
+pub(crate) fn spoiler_values(values: &Value) -> Option<(bool, bool)> {
+    let [images, descriptions] = EPISODE_SPOILERS;
+    Some((values[images]["value"].as_bool()?, values[descriptions]["value"].as_bool()?))
+}
+
 pub(crate) struct Cards {
     client: Client,
     who: Session,
@@ -156,9 +168,13 @@ pub(crate) struct Cards {
     items: HashMap<(String, Option<String>), Value>,
     latest: HashMap<String, Option<String>>,
     pub(crate) display: DisplayPrefs,
+    pub(crate) poster_size: crate::view::PosterSize,
     badges: badges::Badges,
     hide_images: bool,
     hide_descriptions: bool,
+    spoiler_revision: u64,
+    spoilers_resolved: bool,
+    spoilers_reading: bool,
 }
 
 impl Cards {
@@ -172,16 +188,38 @@ impl Cards {
         Self {
             client: client.clone(), who: who.clone(), language,
             items: HashMap::new(), latest: HashMap::new(), display: DisplayPrefs::default(),
+            poster_size: if who.fields()["profileIsChild"] == true { crate::view::PosterSize::Large } else { Default::default() },
             badges: badges::Badges::default(),
             hide_images: true, hide_descriptions: true,
+            spoiler_revision: 0, spoilers_resolved: false, spoilers_reading: false,
         }
     }
 
     pub(crate) fn protect_episodes(&mut self, images: bool, descriptions: bool) -> bool {
+        self.spoiler_revision += 1;
+        self.spoilers_resolved = true;
+        self.spoilers_reading = false;
         let changed = self.hide_images != images || self.hide_descriptions != descriptions;
         self.hide_images = images;
         self.hide_descriptions = descriptions;
         changed
+    }
+
+    pub(crate) fn spoiler_revision(&self) -> u64 { self.spoiler_revision }
+
+    pub(crate) fn spoilers_unresolved(&self) -> bool { !self.spoilers_resolved }
+
+    pub(crate) fn begin_spoiler_retry(&mut self) -> Option<u64> {
+        if self.spoilers_resolved || self.spoilers_reading { return None }
+        self.spoilers_reading = true;
+        self.spoiler_revision += 1;
+        Some(self.spoiler_revision)
+    }
+
+    pub(crate) fn finish_spoiler_retry(&mut self, revision: u64, values: Option<(bool, bool)>) -> bool {
+        if self.spoiler_revision != revision { return false }
+        self.spoilers_reading = false;
+        values.is_some_and(|(images, descriptions)| self.protect_episodes(images, descriptions))
     }
 
     pub(crate) fn mark(&mut self, mark: &WatchMark) {
@@ -241,12 +279,15 @@ impl Cards {
 
     fn visible_hero(&self, item: &Value) -> Value {
         let episode = text(&item["Type"]).eq_ignore_ascii_case("episode");
+        let name = item_heading(item);
         let mut parts = Vec::new();
-        if episode {
+        let title = if episode {
             if !item["ParentIndexNumber"].is_null() && !item["IndexNumber"].is_null() {
                 parts.push(json!({"text":coordinates(item, true)}));
             }
-            if item["Name"] != item["SeriesName"] { parts.push(json!({"text":item["Name"]})); }
+            let title = heading_text(&item["SeriesName"]).unwrap_or(name);
+            if name.trim() != title.trim() { parts.push(json!({"text":name})); }
+            title
         } else {
             let year = year(item);
             if !year.is_empty() { parts.push(json!({"text":year})); }
@@ -258,8 +299,8 @@ impl Cards {
                 .filter_map(Value::as_str).find(|s| !s.trim().is_empty()) {
                 parts.push(json!({"text":genre}));
             }
-        }
-        let title = if episode && !item["SeriesName"].is_null() { &item["SeriesName"] } else { &item["Name"] };
+            name
+        };
         let logo = if self.display.title_art { self.image(item, &["LogoUrl"]) } else { String::new() };
         let data = &item["UserData"];
         let seconds = |value: &Value| value.as_f64().unwrap_or_default() / 10_000_000.0;
@@ -277,16 +318,19 @@ impl Cards {
 
     fn project(&mut self, item: &Value, wide: bool, with_hero: bool) -> Value {
         // Use the same label in the card, its destination and the Home backdrop.
-        let mut named;
-        let item = if item.is_object() && text(&item["Name"]).trim().is_empty() {
-            named = item.clone();
-            named["Name"] = if item["CollectionCard"].is_object() { "Collection" } else { "Untitled" }.into();
-            &named
-        } else { item };
         let id = text(&item["Id"]);
         let library = item["LibraryId"].as_str().map(str::to_owned);
         self.latest.insert(id.into(), library.clone());
-        self.items.insert((id.into(), library), item.clone());
+        let key = (id.into(), library);
+        let mut stored = item.clone();
+        if let Some(prior) = self.items.get(&key) {
+            crate::runtime::library::cards::preserve_names(&mut stored, prior);
+        }
+        if stored.is_object() && heading_text(&stored["Name"]).is_none() {
+            stored["Name"] = item_heading(item).into();
+            stored["NameMissing"] = true.into();
+        }
+        let item = &stored;
         let title = matches!(text(&item["Type"]), "Movie" | "Series" | "Episode")
             && !item["CollectionCard"].is_object() && !item["BoxSet"].is_object() && !id.starts_with("request:");
         let visible = self.for_display(item);
@@ -301,9 +345,22 @@ impl Cards {
             "id":id, "open":leads(item), "hold":hold, "title":item["Name"], "meta":meta(self.language(), item, !wide),
             "image":image, "progress":progress, "watched":item["UserData"]["Played"] == true, "hero":hero
         });
-        if title || item["Type"] == "Season" || id.starts_with("request:") {
-            if let Some(badges) = self.badges.project(item, wide) { card["mediaBadge"] = badges; }
+        if title || item["Type"] == "Season" {
+            if let Some(library) = item["LibraryId"].as_str() { card["library"] = library.into(); }
         }
+        if title {
+            if super::parent_show(item).is_some() {
+                card["episode"] = true.into();
+            } else if !with_hero && self.display.title_art {
+                let logo = self.image(&visible, &["LogoUrl"]);
+                if !logo.is_empty() { card["logo"] = logo.into(); }
+            }
+        }
+        if title || item["Type"] == "Season" || id.starts_with("request:") {
+            let language = self.language();
+            if let Some(badges) = self.badges.project(item, wide, language) { card["mediaBadge"] = badges; }
+        }
+        self.items.insert(key, stored);
         card
     }
 

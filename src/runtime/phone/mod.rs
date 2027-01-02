@@ -167,6 +167,12 @@ impl Phone {
         }
     }
 
+    pub(crate) fn retire_households(&self) {
+        let epoch = self.state.borrow().epoch + 1;
+        self.state.replace(State { epoch, ..Default::default() });
+        self.host.phones(json!({"do":"retireHouseholds"}));
+    }
+
     pub(crate) fn forget(&self) {
         // Forget can be queued behind the publication of a new viewer.
         if self.viewer().is_none() { self.away(); }

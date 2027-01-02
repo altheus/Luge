@@ -6,11 +6,12 @@ pub(super) struct Sheet {
     pub back: Action,
     pub phone: bool,
     pub performance: bool,
+    pub debug: bool,
 }
 
 impl Sheet {
     pub fn new(doc: Value, actions: Vec<Action>) -> Self {
-        Self { doc, actions, back: Action::Close, phone: false, performance: false }
+        Self { doc, actions, back: Action::Close, phone: false, performance: false, debug: false }
     }
 }
 
@@ -102,7 +103,7 @@ impl Editor {
 
     pub(super) fn ask(&self, title: &str, words: &str, yes: &str, action: Action) {
         self.over(Sheet::new(json!({"kind":"ask","title":title,"text":words,
-            "buttons":[{"label":"Cancel","danger":false},{"label":yes,"danger":true}]}), vec![Action::Close, action]));
+            "buttons":[{"label":self.ui.language().word(crate::localize::Key::CommonCancel),"danger":false},{"label":yes,"danger":true}]}), vec![Action::Close, action]));
     }
 
     fn groups(&self, s: &mut State, id: &str) -> Vec<Group> {
@@ -137,7 +138,8 @@ impl Editor {
     }
 
     pub(super) fn playback_loaded(&self) {
-        if self.sync_video() { self.render(); }
+        let language_changed = self.state.borrow().rendered_language != Some(self.ui.language());
+        if self.sync_video() || language_changed { self.render(); }
     }
 
     // Startup can finish while this visit is hidden or a write is pending.
@@ -165,6 +167,7 @@ impl Editor {
         let account = list(&active["accounts"]).iter().find(|a| a["id"] == active["activeAccountId"])
             .map(|a| text(&a["username"])).unwrap_or_default();
         let mut s = self.state.borrow_mut();
+        s.rendered_language = Some(self.ui.language());
         let mut runs = HashMap::new();
         let mut keys = Vec::new();
         let mut sections = Vec::new();
@@ -197,12 +200,13 @@ impl Editor {
         } else if !account.is_empty() && account != name { account }
         else { lang.caption(crate::localize::Key::SettingsAccountSignedIn, "Signed in") };
         if s.over.as_ref().is_some_and(|sheet| {
-            (sheet.performance && !s.adult)
+            (sheet.debug && (!self.debug_allowed(&s) || !self.ui.debug_active()))
+                || (sheet.performance && !s.adult)
                 || (sheet.phone && (!s.adult || self.host.phone_security() != "sealed"))
         }) {
             s.over = None;
         }
-        let mut doc = json!({"who":{"name":name,"under":under,"image":picture,"initial":initial},
+        let mut doc = json!({"limited":self.host.entry().family_limited(),"who":{"name":name,"under":under,"image":picture,"initial":initial},
             "version":format!("{} {}", app(), version()),"sections":sections,"over":s.over.as_ref().map(|o| &o.doc)});
         if s.has(LOOK) { doc["preview"] = s.preview(); }
         drop(s);
@@ -211,7 +215,6 @@ impl Editor {
             // The simulator checks only the ordered opaque row keys.
             #[cfg(feature = "sim")]
             eprintln!("settings rows: {listed}");
-            self.settings.log("log", "Settings updated");
         }
         self.ui.page("settings", "", doc);
     }

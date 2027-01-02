@@ -24,6 +24,7 @@ mod ass_subtitles;
 mod room_ask;
 pub mod room_panel;
 mod seek_jump;
+mod timeline;
 mod web_pill;
 mod live;
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod live_tests;
 pub mod zap;
 pub mod input;
 pub mod overlay;
+pub mod shelf;
 #[cfg(test)]
 pub(crate) mod overlay_tests;
 #[cfg(test)]
@@ -89,7 +91,7 @@ pub const WORD: &str = "player";
 pub const SHAPE: &str =
     "PlayerScreen{hud:{focus:i32,btn:i32,tab:i32,until:u32,dismissed:bool,visible_at_press:bool,\
      exit_armed:bool,back_leaves_at_press:bool,offer:Option<(u32,i64)>,was_standin:bool},back_motion:{position:Option<(f32,f32)>,anchor:Option<Option<(f32,f32)>>},scrub:{dir:i32,hold:bool,reveal:bool,drag:bool,\
-     ns:i64},seek_burst:Option<(i64,u32)>,auto_skip:{elapsed:u32,consumed:bool,presented:bool,in_flight:bool,offer:Option<(u64,u32,u32,u32,i64,i64,bool)>,drawn:Option<(u64,u32,u32,u32,i64,i64,bool)>,declined_pair:Option<(u64,u32,u32,u32,i64,i64,bool)>},transport_tap:bool,origin:Option<u32>,repair_alert:{open:bool,confirm:bool,scroll:u32},live:{zap:u32,art:u32,banner:Option<u32>}}";
+     ns:i64},seek_burst:Option<(i64,u32)>,auto_skip:{elapsed:u32,consumed:bool,presented:bool,in_flight:bool,offer:Option<(u64,u32,u32,u32,i64,i64,bool)>,drawn:Option<(u64,u32,u32,u32,i64,i64,bool)>,declined_pair:Option<(u64,u32,u32,u32,i64,i64,bool)>,skipped_intro:Option<(u64,u32,u32,i64)>},transport_tap:bool,origin:Option<u32>,repair_alert:{open:bool,confirm:bool,scroll:u32},live:{zap:u32,art:u32,banner:Option<u32>}}";
 
 /// **The page this playback was launched from**, as the container's own identity.
 ///
@@ -162,6 +164,8 @@ impl BackMotion {
 pub struct PlayerScreen {
     room_line: plx_appkit::watch_party::LineShown,
     auto_skip: plx_appkit::skip_policy::OfferTimer,
+    // Returning to an automatically skipped intro must not restart its countdown.
+    skipped_intro: Option<plx_appkit::skip_policy::OfferId>,
     drawn_watch: Option<plx_appkit::skip_policy::OfferId>,
     declined_pair: Option<plx_appkit::skip_policy::OfferId>,
     entry: EntryId,
@@ -192,6 +196,9 @@ pub struct PlayerScreen {
     pub row: HudMotion,
     // What the last draw actually submitted, including a noninteractive exit.
     hud_paint: Option<(u32, bool)>,
+    // Pointer coordinates belong to the page actually painted, including its visit and revision.
+    shelf_paint: Option<shelf::Snapshot>,
+    armed_return: Option<(plx_media::route::RouteStartAttempt, u64)>,
     /// The Up Next auto-advance countdown (`up_next`'s `DEADLINE`/`CANCELLED`).
     pub up_next: Countdown,
     /// This frame's control-row occupant, sampled by the loop and pushed here (`slot()`'s own
@@ -200,6 +207,8 @@ pub struct PlayerScreen {
     /// that the same frame then declined to draw). The page also swaps its own row in
     /// `dismiss_offer`, and the loop re-resolves it right after.
     pub slot: ControlSlot,
+    /// The attempt that supplied the pair, before Back replaces it with discs.
+    next_attempt: Option<plx_media::route::RouteStartAttempt>,
     /// Who owns the "pipeline is working" signal this frame — resolved once, after `player::pump`,
     /// and handed to both the transport and the read-out so they can never both light.
     pub busy: plx_appkit::player_hud::Busy,
@@ -267,8 +276,11 @@ impl PlayerScreen {
             repeat: RepeatGate::IDLE,
             row: HudMotion::new(),
             hud_paint: None,
+            shelf_paint: None,
+            armed_return: None,
+            next_attempt: None,
             up_next: Countdown::default(),
-            auto_skip: Default::default(), drawn_watch: None, declined_pair: None,
+            auto_skip: Default::default(), skipped_intro: None, drawn_watch: None, declined_pair: None,
             room_line: Default::default(),
             room_ask: None,
             room_asks: Default::default(),
@@ -310,7 +322,11 @@ impl PlayerScreen {
     }
 
     pub fn set_model(&mut self, model: HudModel) {
+        if model.covered || self.model.playback_id != model.playback_id {
+            self.clear_timeline();
+        }
         if self.model.playback_id != model.playback_id {
+            self.next_attempt = None;
             self.back_motion = BackMotion::default();
         }
         self.model = model;
@@ -367,6 +383,7 @@ impl PlayerScreen {
         self.transport_tap = false;
         self.auto_skip.reset();
         self.drawn_watch = None;
+        self.next_attempt = None;
         self.declined_pair = None;
         self.scrub.cancel();
         self.row.reset_title();
@@ -643,6 +660,11 @@ impl PlayerScreen {
                 mix(u64::from(now));
             }
         }
+        if let Some((position, duration)) = self.timeline(ps, now) {
+            mix(position as u64);
+            mix(duration as u64);
+            mix(self.model.buffered_ns as u64);
+        }
         if self.auto_skip.pending() && self.auto_skip_visible() && self.model.advancing && !self.model.paused {
             mix(u64::from(now));
         }
@@ -849,7 +871,38 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
     /// this the stop landed on `key_ok`'s final `else` and toggled play/pause, and the drag flag
     /// was a field of the loop's pointer machine whose producer had become unreachable.
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
+        let shelf = H::screen_inputs(cx).player_shelf.as_ref().filter(|v| v.opener.entry == self.entry);
+        if matches!(ev, ScreenEvent::Tick(_)) && shelf != self.shelf_paint.as_ref() {
+            fx.invalidate(plx_machine::present::Provenance::Input);
+        }
+        if let Some(view) = shelf {
+            self.hud.extend(cx.tick.ms, input::HUD_LINGER_MS);
+            match ev {
+                ScreenEvent::Input(input) => {
+                    let action = match input.kind {
+                        InputKind::Key { key, sym, wcode, edge, .. } => {
+                            let key = consts::classify_input(key, sym, wcode);
+                            if !matches!(key, consts::Key::Ok | consts::Key::Back | consts::Key::Up | consts::Key::Down
+                                | consts::Key::Left { .. } | consts::Key::Right { .. }) { return Handled::No }
+                            view.press(key, edge)
+                        }
+                        InputKind::Pointer { x, y, .. } | InputKind::Click { x, y, .. }
+                            if self.shelf_paint.as_ref() == Some(view) =>
+                            view.point(x, y, matches!(input.kind, InputKind::Click { .. })),
+                        _ => None,
+                    };
+                    if let Some(action) = action { Self::ask(fx, PlayerReq::Shelf(action)); }
+                    return Handled::Yes;
+                }
+                ScreenEvent::PressCommit(_) | ScreenEvent::Activate(_) => return Handled::Yes,
+                _ => {}
+            }
+        }
         self.set_presentation(H::screen_inputs(cx).player_presentation.clone());
+        if matches!(ev, ScreenEvent::Cover | ScreenEvent::Suspend | ScreenEvent::WillLeave(_) | ScreenEvent::Unmount)
+            || player_hud::readout_owns_frame(self.busy) {
+            self.clear_timeline();
+        }
         if self.room_line.follow(&H::screen_inputs(cx).watch_party, cx.tick.ms) {
             self.hud.extend(cx.tick.ms, input::HUD_LINGER_MS);
             fx.invalidate(plx_machine::present::Provenance::Input);
@@ -926,6 +979,10 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 Handled::Yes
             }
             ScreenEvent::App(AppMsg::AutoSkipResolved { id, outcome }) => {
+                if *outcome == plx_appkit::skip_policy::OfferOutcome::Applied
+                    && id.marker.kind == plx_data::metadata::MarkerKind::Intro && self.auto_skip.id() == Some(*id) {
+                    self.skipped_intro = Some(*id);
+                }
                 self.auto_skip.resolve(*id, *outcome);
                 Handled::Yes
             }
@@ -969,7 +1026,8 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 Handled::Yes
             }
             ScreenEvent::App(AppMsg::PlayerSlot { slot, primary }) => {
-                self.slot = self.pill_slot(*slot, H::session(cx), cx.tick.ms);
+                let slot = self.pill_slot(*slot, H::session(cx), cx.tick.ms);
+                self.set_control_slot(slot, H::session(cx));
                 if *primary {
                     self.hud.nav.btn = self.row_primary();
                     Self::repair_focus(fx, GROUP_ROW);
@@ -982,7 +1040,7 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 // Previous when the queue has no successor. Previous is index 0, and index 0 of
                 // the automatic pair is Watch, so the countdown reads the seat as a decline.
                 let slot = &self.pill_slot(*slot, H::session(cx), *now);
-                self.slot = *slot;
+                self.set_control_slot(*slot, H::session(cx));
                 let offer = slot.offer();
                 let fresh = offer.is_some() && offer != self.hud.last_offer;
                 if offer.is_some() { self.hud.last_offer = offer; }
@@ -1015,9 +1073,7 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                     player_hud::command::HudCommand::Seek(by) => {
                         let interval = H::screen_inputs(cx).preference::<plx_plex::plex::session::SkipIntervalPref>();
                         let step = by.step_ns(player_hud::skip_step_ns(by.forward(), interval));
-                        if let Some(target) = self.jump_by(H::session(cx), step, true, *now) {
-                            Self::ask(fx, PlayerReq::CommitSeek(target));
-                        }
+                        self.request_jump(H::session(cx), step, true, *now, fx);
                     }
                     _ => {}
                 }
@@ -1253,6 +1309,32 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                         // edge belongs to; `hud.nav` only mirrors it.
                         let focused = cx.focus.current.map(|k| k.elem);
                         let classified = consts::classify_input(*key, *sym, *wcode);
+                        // Decide before note_fresh_press clears dismissal. Only a fresh
+                        // down can exit, so repeats and a late up can never spend this Back twice.
+                        if *edge == Edge::Down && !at_edge && matches!(classified, consts::Key::Back)
+                            && self.timeline(ps, input.at.ms).is_some() {
+                            self.clear_timeline();
+                            self.back_cursor(crate::registry::BackCursorChange::Hide, fx);
+                            fx.invalidate(plx_machine::present::Provenance::Input);
+                            return Handled::Yes;
+                        }
+                        // SDL Menu and Application (context menu). Some remotes send the
+                        // scancode alone. Never reinterpret a recognised transport key.
+                        if classified == consts::Key::Other && self.web() && !plx_media::route::is_live(ps)
+                            && playback_menu_key(*sym, *wcode) {
+                            if *edge == Edge::Down && !at_edge && self.hud_policy == HudPolicy::Normal
+                                && !self.start.covers() && !self.model.covered && !self.hud.veiled
+                                && !self.hud.sections.any() && !self.scrub.is_live() && self.pill.is_none()
+                                && (self.slot.is_discs() || self.slot.is_up_next_pair()) && matches!(self.busy, player_hud::Busy::None)
+                                && self.model.menu.is_none() && !self.model.stats {
+                                self.end_jump_gesture();
+                                self.hud.note_fresh_press(ps, input.at.ms, H::transport_paused(cx));
+                                self.hud.extend(input.at.ms, input::HUD_LINGER_MS);
+                                self.publish();
+                                Self::ask(fx, PlayerReq::Command(HudCommand::OpenMore(player_hud::command::MorePage::Root)));
+                            }
+                            return Handled::Yes;
+                        }
                         if *edge == Edge::Down && !at_edge {
                             if *key != plx_machine::machine::Key::Other || consts::is_remote_bound(*sym, *wcode) {
                                 self.hud.note_fresh_press(ps, input.at.ms, H::transport_paused(cx));
@@ -1322,6 +1404,16 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
     }
 }
 
+fn playback_menu_key(sym: u32, scancode: u32) -> bool {
+    const APPLICATION: u32 = 101;
+    const MENU: u32 = 118;
+    const SCANCODE_MASK: u32 = 1 << 30;
+    match sym {
+        0 => matches!(scancode, APPLICATION | MENU),
+        _ => sym == SCANCODE_MASK | APPLICATION || sym == SCANCODE_MASK | MENU,
+    }
+}
+
 /// **The ratingKey of the item the session is playing**, `None` when it holds none (a URL playback has no key).
 /// What a player control that restarts or finishes the playing item names as its accessibility subject
 /// ([`PlayerScreen::control_subject`]).
@@ -1351,6 +1443,19 @@ fn continues_seek_burst(key: consts::Key, command: Option<player_hud::command::H
 }
 
 impl PlayerScreen {
+    fn set_control_slot(&mut self, slot: ControlSlot, ps: &plx_media::route::PlaybackSession) {
+        self.slot = slot;
+        self.next_attempt = if slot.is_up_next_pair() { ps.attempt_view().attempt() } else { None };
+    }
+
+    fn dismiss_next<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+        if self.slot.is_up_next_pair() {
+            if let Some(attempt) = self.next_attempt.take() {
+                Self::ask(fx, PlayerReq::DismissNext(attempt));
+            }
+        }
+    }
+
     fn pair_declined(&self) -> bool {
         self.declined_pair.is_some_and(|id| id.scope == self.model.marker_prefs.scope
             && id.entry == self.entry.0 && id.playback == self.model.playback_id
@@ -1366,6 +1471,12 @@ impl PlayerScreen {
         self.up_next.cancel();
         self.auto_skip.cancel();
     }
+    fn return_at(&self, elem: Option<u32>) -> Option<(plx_media::route::RouteStartAttempt, u64)> {
+        let index = player_hud::row_index(elem?)?;
+        if self.row_command(index) != Some(HudCommand::ReturnTitle) { return None }
+        self.compiled.web()?.return_offer.as_ref().map(|(attempt, key, _)| (*attempt, *key))
+    }
+
     fn hold_pair_for_next(&mut self, elem: Option<u32>) {
         if self.slot.is_timed_pair() && elem.and_then(player_hud::row_index) == Some(up_next::BTN_NEXT) {
             self.decline_pair();
@@ -1388,6 +1499,7 @@ impl PlayerScreen {
             if id.scope == self.model.marker_prefs.scope && id.entry == self.entry.0
                 && id.playback == self.model.playback_id
                 && self.slot.offer() == Some((id.marker.kind, id.marker.start_ms)) {
+                self.dismiss_next(fx);
                 self.decline_pair();
                 self.hud.nav.focus = GROUP_ROW;
                 self.hud.nav.btn = up_next::BTN_CREDITS;
@@ -1421,6 +1533,9 @@ impl PlayerScreen {
         let id = marker.filter(|m| self.model.marker_prefs.mode(m.kind) == plx_plex::plex::session::MarkerSkipMode::Automatic)
             .map(|marker| plx_appkit::skip_policy::OfferId { scope: self.model.marker_prefs.scope,
                 entry: self.entry.0, playback: self.model.playback_id, marker });
+        let id = id.filter(|id| !self.skipped_intro.is_some_and(|old| old.playback == id.playback
+            && old.scope == id.scope && old.entry == id.entry && old.marker.kind == id.marker.kind
+            && old.marker.start_ms == id.marker.start_ms));
         if self.model.seeking || self.scrub.ns >= 0 { self.auto_skip.reset(); }
         // Taking hold of the Up Next pair refuses its countdown (`countdown_may_run` reads the
         // cursor as a steady state: every way of leaving Next is that). The automatic intro's
@@ -1658,6 +1773,7 @@ impl PlayerScreen {
                 }
                 self.hud.nav.btn = btn;
                 self.seat_elem(fx, e);
+                self.armed_return = self.return_at(Some(e));
                 self.arm_control_row(e, fx);
                 Handled::Yes
             }
@@ -1976,6 +2092,7 @@ impl PlayerScreen {
         let vis = self.hud.visible_at_press;
         let focused = focused.filter(|_| vis);
         let mut handled = Handled::Yes;
+        self.armed_return = self.return_at(focused);
         self.hold_pair_for_next(focused);
         if focused.and_then(player_hud::row_index) == Some(up_next::BTN_CREDITS) && self.cancel_watch(now, fx) {
             // Watch is intent now, never a deferred press on a row that can change under it.
@@ -2034,13 +2151,35 @@ impl PlayerScreen {
     /// Nothing happens when the engine is not on an enabled control of the row any more (the row
     /// changed under the press).
     fn row_pressed<H: AppLike>(&mut self, focused: Option<u32>, now: u32, fx: &mut Effects<'_, H>) {
+        // A new launch may replace the offer while the button is dipping.
+        if let Some((attempt, key)) = self.armed_return.take() {
+            if self.return_at(focused) == Some((attempt, key)) {
+                let opener = FocusKey { entry: self.entry, elem: focused.unwrap() };
+                Self::ask(fx, PlayerReq::Shelf(shelf::Input::ReturnTitle { attempt, key, opener }));
+            }
+            return;
+        }
         let Some(ordinal) = focused.and_then(player_hud::row_index).filter(|&i| self.row_enabled(i)) else {
             return;
         };
         self.hud.nav.btn = ordinal;
         if let Some(pill) = self.pill.as_mut().filter(|pill| pill.held) { pill.taken = true; }
-        if ordinal == up_next::BTN_CREDITS && self.cancel_watch(now, fx) { return; }
+        if ordinal == up_next::BTN_CREDITS {
+            if self.cancel_watch(now, fx) { return; }
+            if self.slot.is_up_next_pair() && self.next_attempt.is_some() {
+                self.dismiss_next(fx);
+                self.decline_pair();
+                return;
+            }
+        }
         match self.row_command(ordinal) {
+            Some(HudCommand::ReturnTitle) => {} // No fresh arm.
+            Some(HudCommand::Shelf(offered)) => {
+                if let Some((attempt, _)) = self.compiled.web().and_then(|look| look.shelf).filter(|(_, kind)| *kind == offered) {
+                    let opener = FocusKey { entry: self.entry, elem: player_hud::control_elem(ordinal) };
+                    Self::ask(fx, PlayerReq::Shelf(shelf::Input::Open { attempt, offered, opener }));
+                }
+            }
             Some(command) => Self::ask(fx, PlayerReq::Command(command)),
             None => Self::ask(fx, PlayerReq::StandIn),
         }
@@ -2227,6 +2366,7 @@ impl PlayerScreen {
         now: u32,
         fx: &mut Effects<'_, H>,
     ) {
+        self.dismiss_next(fx);
         self.auto_skip.cancel();
         if let Some(id) = self.drawn_watch.filter(|id| id.marker == marker) {
             Self::ask(fx, PlayerReq::CancelAutoSkip(id));
@@ -2842,8 +2982,15 @@ impl PlayerScreen {
     pub fn menu_anchor(&self, kind: overlay::OverlayKind, chapters: bool) -> Option<Rect> {
         let command = match kind {
             overlay::OverlayKind::Tracks { .. } => "open_tracks",
+            overlay::OverlayKind::More { page: Some(plx_appkit::more_menu::MorePage::Next(_)) } => "next",
             overlay::OverlayKind::More { .. } => "open_more",
             _ => return None,
+        };
+        // Spool's own row names what its buttons do and has no command of a package's
+        let opens = |c: &plx_appkit::hud_format::compile::ControlRect| match (c.act, kind) {
+            (act, overlay::OverlayKind::More { page: Some(plx_appkit::more_menu::MorePage::Next(_)) }) => act == Some(HudCommand::Next),
+            (Some(HudCommand::OpenTracks(_)), overlay::OverlayKind::Tracks { .. }) | (Some(HudCommand::OpenMore(_)), overlay::OverlayKind::More { .. }) => true,
+            _ => c.command == command,
         };
         let (state, skip) = player_hud::geometry::frame_state_content(&self.compiled, self.hud.sections.bits(), self.eff_slot(), chapters, self.model.is_episode, self.model.paused)?;
         let state = state.skip_variant(skip);
@@ -2853,8 +3000,8 @@ impl PlayerScreen {
             .flatten()
             .and_then(|id| id.as_deref())
             .and_then(index_of)
-            .filter(|&i| state.controls[i].command == command);
-        let opener = held.or_else(|| state.controls.iter().position(|c| c.command == command));
+            .filter(|&i| opens(&state.controls[i]));
+        let opener = held.or_else(|| state.controls.iter().position(opens));
         Some(opener.and_then(|i| state.menu_anchor(i)).unwrap_or(state.standin.row))
     }
 
@@ -2905,7 +3052,11 @@ impl PlayerScreen {
     /// ([`HudMotion::caption_rise`](player_hud::motion::HudMotion::caption_rise)). It is read on every drawn
     /// frame, so it asks the compile for the value itself and builds no report.
     fn caption_band(&self) -> plx_media::player::text_style::HudBand {
-        self.compiled.band().with_rise(self.row.caption_rise())
+        let band = self.compiled.band();
+        if self.web() && self.model.menu.is_some() && self.hud.sections.bits() == 0 {
+            return plx_appkit::player_hud::web_look::under_menu(band);
+        }
+        band.with_rise(self.row.caption_rise())
     }
 
     /// Which of the HUD's three transport groups holds `elem` — the failure row and the repair
@@ -3441,6 +3592,7 @@ impl LogicalState for PlayerScreen {
             .u32(id.marker.kind as u32).u64(id.marker.start_ms as u64).u64(id.marker.end_ms as u64).bool(id.marker.final_seg); });
         c.option(self.declined_pair.as_ref(), |c, id| { c.u64(id.scope).u32(id.entry).u32(id.playback)
             .u32(id.marker.kind as u32).u64(id.marker.start_ms as u64).u64(id.marker.end_ms as u64).bool(id.marker.final_seg); });
+        c.option(self.skipped_intro.as_ref(), |c, id| { c.u64(id.scope).u32(id.entry).u32(id.playback).u64(id.marker.start_ms as u64); });
         c.bool(self.transport_tap);
         c.option(self.origin.as_ref(), |c, o| {
             c.u32(o.entry.0);
@@ -3494,7 +3646,7 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
     /// `draw`'s own (`hud_drawn` and the transport's middle).
     fn prepare(&mut self, _b: &mut Budget, cx: &Cx<'_, H>) {
         let ps = H::session(cx);
-        if self.middle_up() && self.hud_drawn(ps, cx.tick.ms) {
+        if H::screen_inputs(cx).player_shelf.is_none() && self.middle_up() && self.hud_drawn(ps, cx.tick.ms) {
             // `model` is the app's snapshot of the PREVIOUS frame, and a held scrub moves the
             // target by seconds a frame: the one field the page already holds fresher (its `Tick`
             // ran before this pass), so the prewarm and the draw agree on it.
@@ -3512,7 +3664,9 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
         // `sections.any()`), whether or not the transport's middle is drawn. The Timing
         // capsule is the exception: it HIDES the transport rather than sharing its read time, so
         // captions stay at their normal `SUB_BASE_Y` even while it is up (`Self::subs_lift`).
-        let subs_lift = self.subs_lift(ps, now);
+        let timeline = self.timeline(ps, now);
+        let picker = H::screen_inputs(f.cx).player_shelf.as_ref().filter(|v| v.opener.entry == self.entry);
+        let subs_lift = picker.is_some() || timeline.is_some() || self.subs_lift(ps, now);
         // A live channel's art ground stands over the video plane's hole until its first frame, under the
         // captions and the banner (`live.rs`).
         let live = plx_media::route::is_live(ps);
@@ -3525,12 +3679,14 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
             self.start.draw(f.painter, H::metadata(f.cx), look.said(), sid, plx_media::spool::notice().is_some(), now, f.cx.measure);
         }
         // The band the layout occupies, a value from its geometry this frame, not a constant.
-        let band = self.caption_band();
+        let band = if picker.is_some() { player_hud::HudBand::from_controls_top(shelf::PANEL.y) } else { self.caption_band() };
         // **Captions draw above an open section** (`docs/hud-plugins.md`, "Captions"): while a section draws
         // something (open, or fading out, `HudMotion::sections_visible`) they are the frame's last layer under
         // the read-outs, so its ground and scrim cannot cover them; on a frame it draws nothing (held at appear 0,
         // or faded) they stay where they always were, under the transport's scrim.
-        let over_section = self.row.sections_visible();
+        // In Spool's look they are over the transport too, which they stand clear of: its shade is there for the
+        // controls, and never dims what the viewer reads. Only a scrub's picture takes their place.
+        let over_section = self.row.sections_visible() || self.web() && !self.row.preview_visible(now);
         // Info in Spool's web look is read where the captions stand: they wait until it is closed.
         let captions = !(self.web() && self.hud.sections.contains(Section::Info));
         if captions && !over_section {
@@ -3551,10 +3707,26 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
         // at all, and the tabs, which ask their section's toggle at once with no dip to wait for.
         let hud_drawn = self.hud_drawn(ps, now);
         self.hud_paint = None;
-        if live {
+        self.shelf_paint = picker.cloned();
+        if let Some(view) = picker {
+            let words = self.compiled.web().map(|look| look.words().clone()).unwrap_or_default();
+            view.draw(f.painter, f.measure, &words);
+            // Keep the opener as the dispatcher's owner. A click inside the panel, including
+            // gaps, must not become a bare-video click or a synthetic OK on a hidden cursor.
+            f.stop(f.painter, Stop {
+                key: view.opener, rect: shelf::PANEL, rest_rect: shelf::PANEL, clip: shelf::PANEL,
+                hover: Hover::Ignore, activate: Activate::Direct,
+            });
+            self.hud_paint = Some((now, false));
+            f.report_presentation(AppMsg::PlayerPresented { watch: None, paired: false });
+        } else if live {
             self.draw_live_banner(ps, H::lineup(f.cx), now, f);
         } else if hud_drawn {
             self.draw_hud(ps, now, f, H::metadata(f.cx));
+        } else if let (Some((position, duration)), Some(look)) = (timeline, self.compiled.web()) {
+            self.row.reset_title();
+            player_hud::web_look::draw_timeline(f.painter, look, H::metadata(f.cx), &self.model, (position, duration), f.measure);
+            self.hud_paint = Some((now, false));
         } else if let Some(look) = self.compiled.web().filter(|_| {
             self.hud_policy == HudPolicy::Normal && !self.repair_alert.visible() && !self.start.covers()
                 && !self.model.covered && !self.model.loading && !self.model.seeking
@@ -3582,7 +3754,7 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
             );
             self.repair_alert.draw(cancel, affirm, f.measure, f.route_navigation(), f.press);
         }
-        self.record_stops(f, hud_drawn);
+        if picker.is_none() { self.record_stops(f, hud_drawn); }
     }
     fn render(&self) -> RenderStrategy {
         RenderStrategy::VideoPlane
@@ -4579,6 +4751,11 @@ pub(crate) mod step_ladder_tests {
             let (handled, reqs) = press(&mut page, 0, wcode, Edge::Down);
             assert_eq!(handled, Handled::Yes);
             assert_eq!(reqs, vec![PlayerReq::Transport(want)], "wcode {wcode}");
+            for edge in [Edge::Repeat, Edge::Up] {
+                let (handled, reqs) = press(&mut page, 0, wcode, edge);
+                assert_eq!(handled, Handled::Yes);
+                assert!(reqs.is_empty(), "held or released transport key {wcode}");
+            }
         }
     }
 
@@ -4708,6 +4885,33 @@ pub(crate) mod step_ladder_tests {
             assert_eq!(visible(&page), Some(marker));
             let _ = bound_press(&mut page, 0, WCODE_BACK);
             assert_eq!(visible(&page), None);
+        }
+    }
+
+    #[test]
+    fn dismiss_next_uses_the_shown_attempt_for_back_and_watch_credits_only() {
+        let _guard = plx_base::testlock::serial();
+        let ps = super::overlay_tests::playback_session(70_000_000_000, 120_000_000_000);
+        let attempt = ps.attempt_view().attempt().unwrap();
+        for slot in [ControlSlot::UpNext(credits()), ControlSlot::AutomaticUpNext(credits())] {
+            let mut page = offered(credits(), true);
+            page.set_control_slot(slot, &ps);
+            let (_, reqs) = bound_press(&mut page, 0, WCODE_BACK);
+            assert_eq!(reqs, [PlayerReq::DismissNext(attempt), PlayerReq::DismissOffer(credits())]);
+            assert!(page.slot.is_discs());
+            for btn in [up_next::BTN_CREDITS, up_next::BTN_NEXT] {
+                let mut page = offered(credits(), true);
+                page.set_control_slot(slot, &ps);
+                let mut rig = Rig::on(&page, ENTRY);
+                rig.seat_on(player_hud::control_elem(btn));
+                let (_, reqs) = rig.deliver(&mut page, ScreenEvent::PressCommit(plx_machine::machine::PressId(1)));
+                if btn == up_next::BTN_CREDITS {
+                    assert_eq!(reqs, [PlayerReq::DismissNext(attempt)]);
+                    assert!(page.pair_declined());
+                } else {
+                    assert_eq!(reqs, [PlayerReq::StandIn]);
+                }
+            }
         }
     }
 
@@ -4997,7 +5201,7 @@ pub(crate) mod step_ladder_tests {
         use plx_ui::consts::SDLK_RIGHT;
         let _g = plx_base::testlock::serial();
         let secs = std::num::NonZeroI32::new(45).unwrap();
-        let look = web_look::Look::new(web_look::Offer { next: true, audio: true, subtitles: true, back: secs, forward: secs });
+        let look = web_look::Look::new(web_look::Offer { next: true, audio: true, subtitles: true, back: secs, forward: secs, chapters: false });
         let mut page = PlayerScreen::new(ENTRY, std::sync::Arc::new(plx_appkit::player_hud::loaded::classic_for_test().dressed(look)));
         fresh(&mut page);
         let mut rig = Rig::on(&page, ENTRY);
@@ -5016,6 +5220,48 @@ pub(crate) mod step_ladder_tests {
         assert!(page.hud.dismissed, "closing this film's own capsule still dismisses its controls");
     }
 
+    #[test]
+    fn playback_menu_key_opens_once_and_respects_the_current_owner() {
+        use plx_appkit::player_hud::web_look::{Offer, Look};
+        let _g = plx_base::testlock::serial();
+        let step = std::num::NonZeroI32::new(10).unwrap();
+        let look = Look::new(Offer { next: true, audio: true, subtitles: true, back: step, forward: step, chapters: false });
+        let hud = std::sync::Arc::new(player_hud::loaded::classic_for_test().dressed(look));
+        for (sym, code) in [(0x4000_0076, 118), (0x4000_0065, 101), (0, 118), (0, 101)] {
+            let mut page = PlayerScreen::new(ENTRY, hud.clone());
+            page.hud.hide(false);
+            let (_, reqs) = press(&mut page, sym, code, Edge::Down);
+            assert_eq!(reqs, [PlayerReq::Command(HudCommand::OpenMore(player_hud::command::MorePage::Root))]);
+            assert!(!page.hud.dismissed);
+            for edge in [Edge::Repeat, Edge::Up] {
+                assert!(press(&mut page, sym, code, edge).1.is_empty());
+            }
+            for slot in [ControlSlot::UpNext(credits()), ControlSlot::AutomaticUpNext(credits())] {
+                page.slot = slot;
+                page.hud.nav.focus = GROUP_ROW;
+                page.hud.nav.btn = up_next::BTN_NEXT;
+                for edge in [Edge::Down, Edge::Repeat, Edge::Up] {
+                    let (_, reqs) = press(&mut page, sym, code, edge);
+                    if edge == Edge::Down {
+                        assert_eq!(reqs, [PlayerReq::Command(HudCommand::OpenMore(player_hud::command::MorePage::Root))]);
+                    } else { assert!(reqs.is_empty()); }
+                }
+                super::overlay_tests::check_menu_release_and_back(plx_media::route::idle_session_for_test(),
+                    player_hud::command::MorePage::Root, sym, code);
+                assert_eq!((page.hud.nav.focus, page.hud.nav.btn), (GROUP_ROW, up_next::BTN_NEXT));
+                assert!(page.slot.is_up_next_pair());
+            }
+            page.scrub.ns = 1_000_000_000;
+            assert!(press(&mut page, sym, code, Edge::Down).1.is_empty());
+            assert_eq!(page.scrub.ns, 1_000_000_000);
+            page.scrub.cancel();
+            page.model.covered = true;
+            assert!(press(&mut page, sym, code, Edge::Down).1.is_empty());
+        }
+        assert!(!playback_menu_key(0, 504));
+        assert!(!playback_menu_key(101, 118));
+    }
+
     /// Spool's web look answers the keys the web player's way: the ring rests on Play, Down from a button opens
     /// what is under the row, and with the controls hidden OK only brings them up and Down opens Info.
     #[test]
@@ -5023,7 +5269,7 @@ pub(crate) mod step_ladder_tests {
         use plx_appkit::player_hud::{command::HudCommand, web_look};
         let _g = plx_base::testlock::serial();
         let ten = std::num::NonZeroI32::new(10).unwrap();
-        let offer = web_look::Offer { next: true, audio: true, subtitles: true, back: ten, forward: ten };
+        let offer = web_look::Offer { next: true, audio: true, subtitles: true, back: ten, forward: ten, chapters: false };
         let look = web_look::Look::new(offer);
         let mut page = PlayerScreen::new(ENTRY, std::sync::Arc::new(plx_appkit::player_hud::loaded::classic_for_test().dressed(look)));
         fresh(&mut page);
@@ -5052,7 +5298,7 @@ pub(crate) mod step_ladder_tests {
         use plx_ui::consts::{SDLK_LEFT, SDLK_RIGHT};
         let _g = plx_base::testlock::serial();
         let ten = std::num::NonZeroI32::new(10).unwrap();
-        let look = web_look::Look::new(web_look::Offer { next: true, audio: true, subtitles: true, back: ten, forward: ten });
+        let look = web_look::Look::new(web_look::Offer { next: true, audio: true, subtitles: true, back: ten, forward: ten, chapters: false });
         let mut page = PlayerScreen::new(ENTRY, std::sync::Arc::new(plx_appkit::player_hud::loaded::classic_for_test().dressed(look)));
         fresh(&mut page);
         page.hud.nav = page.home_nav();
@@ -5106,7 +5352,7 @@ pub(crate) mod step_ladder_tests {
         use plx_ui::consts::{SDLK_LEFT, SDLK_RIGHT};
         let _g = plx_base::testlock::serial();
         let ten = std::num::NonZeroI32::new(10).unwrap();
-        let offer = web_look::Offer { next: true, audio: true, subtitles: true, back: ten, forward: ten };
+        let offer = web_look::Offer { next: true, audio: true, subtitles: true, back: ten, forward: ten, chapters: false };
         let dressed = |cast| {
             let look = web_look::Look::new(offer).saying(web_look::Said { cast, ..Default::default() });
             std::sync::Arc::new(plx_appkit::player_hud::loaded::classic_for_test().dressed(look))
@@ -7305,6 +7551,23 @@ mod caption_order_tests {
         plx_ui::draw_census::capture_runs(|| Screen::<TestHost>::draw(page, &mut frame)).into_iter().map(|r| r.text).collect()
     }
 
+    /// Spool's shade is there for the controls: what the viewer reads is over it, with nothing open too.
+    #[test]
+    fn in_spools_look_a_caption_draws_over_the_transport() {
+        let _g = plx_base::testlock::serial();
+        plx_media::player::sidecar::reset();
+        plx_media::player::sidecar::fail_for_test(9, std::time::Duration::ZERO);
+        let notice = plx_media::player::sidecar::notice().expect("the notice is up").to_string();
+        let ten = std::num::NonZeroI32::new(10).unwrap();
+        let look = plx_appkit::player_hud::web_look::Look::new(plx_appkit::player_hud::web_look::Offer { next: true, audio: true, subtitles: true, back: ten, forward: ten, chapters: false });
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test().dressed(look).into());
+        page.set_hud_policy(HudPolicy::Lifted);
+        let drawn = runs(&mut page);
+        assert!(drawn.len() > 1, "the transport is drawn: {drawn:?}");
+        assert_eq!(drawn.last(), Some(&notice), "{drawn:?}");
+        plx_media::player::sidecar::reset();
+    }
+
     #[test]
     fn a_caption_draws_over_an_open_section_and_under_the_transport_otherwise() {
         let _g = plx_base::testlock::serial();
@@ -7463,6 +7726,25 @@ mod automatic_marker_tests {
             &mut Effects::new(&mut out, MachineId::Instance(InstanceId(3)), &mut present));
         out.into_iter().filter_map(|e| if let Fx::App(AppFx::Player(req)) = e.fx { Some(req) } else { None }).collect()
     }
+    #[test]
+    fn a_return_to_an_applied_intro_does_not_repeat_the_skip() {
+        let _guard = plx_base::testlock::serial();
+        let (mut page, meta, id) = page();
+        let session = super::overlay_tests::playback_session(10_000_000_000, 120_000_000_000);
+        let mut rig = Rig::on_session(&page, EntryId(42), &session);
+        page.auto_skip.presented();
+        assert!(matches!(step(&mut page, &meta, 10_000_000).as_slice(), [PlayerReq::AutoSkip { .. }]));
+        rig.deliver(&mut page, ScreenEvent::App(AppMsg::AutoSkipResolved {
+            id, outcome: plx_appkit::skip_policy::OfferOutcome::Applied,
+        }));
+        page.auto_skip.reset();
+        assert!(step(&mut page, &meta, 0).is_empty());
+        assert_eq!(page.auto_skip.id(), None);
+        page.model.playback_id += 1;
+        assert!(step(&mut page, &meta, 0).is_empty());
+        assert!(page.auto_skip.pending());
+    }
+
     #[test]
     fn an_unreported_position_arms_no_automatic_skip() {
         let _guard = plx_base::testlock::serial();

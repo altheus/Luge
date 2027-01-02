@@ -488,6 +488,8 @@ pub fn launch_native_open(
 
     let (lead_at_start, lead_pending) = shared.take_initial_pcm_lead(native_epoch);
     let eng = Engine {
+        timing: plx_base::diag::timing::TIMELINE.capture((attempt.owner(), attempt.generation())),
+        timing_play: None, seek_picture: Default::default(),
         shared,
         attempt,
         native_epoch,
@@ -1147,6 +1149,9 @@ pub fn play_initial_now(mt: &MainThread, eng: &mut Engine) -> Option<bool> {
                     eng.packet_sink.mirror_display_playstate(mt, eng.stage, true);
                 }
                 eng.prime_play = false;
+                if let Some(ticket) = eng.timing {
+                    ticket.mark(plx_base::diag::timing::Step::Prime);
+                }
                 plx_base::eventlog::log("SMP Play");
                 return Some(true);
             }
@@ -1401,7 +1406,8 @@ pub fn try_prime(
         }
         // Drain any pre-Play events (queued during Flush/Segment) before snapshotting the Play
         // clock baseline so stale pre-Play Position callbacks cannot falsely advance it after Play.
-        if eng.segment_landing.as_ref().is_some_and(|seek| seek.play.is_none()) {
+        let picture = eng.seek_picture.waiting.as_mut().filter(|seek| seek.play.is_none());
+        if picture.is_some() || eng.segment_landing.as_ref().is_some_and(|seek| seek.play.is_none()) {
             let mut pre_play = Vec::new();
             eng.packet_sink.drain_events(mt, &mut pre_play);
             if !pre_play.is_empty() {
@@ -1411,11 +1417,14 @@ pub fn try_prime(
         // Snapshot before the call so a callback delivered synchronously by Play counts, but
         // one queued during Flush/Segment does not establish the new clock by itself.
         let landing = eng.segment_landing.as_mut().filter(|seek| seek.play.is_none());
-        let baseline = landing.is_some().then(|| crate::feed_state::SegmentPlay {
+        let snapshot = || crate::feed_state::SegmentPlay {
             position_tick: shared.dg_pos_ticks.load(Ordering::Acquire),
             displayed: shared.sink_mailbox.displayed_sequence(),
             waiting_since: None,
-        });
+        };
+        let baseline = landing.is_some().then(snapshot);
+        let observed = picture.is_some().then(snapshot);
+        let witness = eng.timing.filter(|ticket| ticket.op != 0).map(|_| snapshot());
         let played = if feed_until_prepared && sink_phase == SinkPhase::Prepared {
             eng.packet_sink.start(mt) == Verb::Ok
         } else {
@@ -1431,6 +1440,11 @@ pub fn try_prime(
                     eng.hls_video_headroom_granted = false;
                 }
                 eng.prime_play = false;
+                if let Some(ticket) = eng.timing {
+                    ticket.mark(plx_base::diag::timing::Step::Prime);
+                }
+                eng.timing_play = witness;
+                if let Some(picture) = picture { picture.play = observed; }
                 shared.seeking.store(false, Ordering::Relaxed); // playback resumed at the new position → HUD spinner off
                 if let Some(seek) = landing {
                     seek.play = baseline;
@@ -1684,6 +1698,9 @@ fn feed_stream(
                                                                                     // callbacks fenced across BufferFull/error and arm only below, after this exact
                                                                                     // retained keyframe has returned `O` from sf_feed.
                 eng.presentation_rearm_pending = completing_in_place_seek && segment_installed;
+                if let Some(ticket) = eng.timing.filter(|t| t.op != 0) {
+                    ticket.mark(plx_base::diag::timing::Step::Key);
+                }
                 plx_base::eventlog::log(&format!(
                     "rebase: first post-seek keyframe pts={pts} -> pts_shift={} irap={}",
                     shared.pts_shift.load(Ordering::Relaxed),
@@ -2539,6 +2556,7 @@ mod neutral_open_tests {
         TEST_SHARED.first_audio_pts.store(0, Ordering::Release);
         TEST_SHARED.applied_rate_permille.store(crate::shared::RATE_NORMAL, Ordering::Relaxed);
         let mut eng = Engine {
+            timing: None, timing_play: None, seek_picture: Default::default(),
             shared: &TEST_SHARED,
             attempt: plx_playback_contract::AttemptId::new(1, 1),
             native_epoch: prepared.native_start.epoch(),
@@ -2673,6 +2691,7 @@ mod neutral_open_tests {
         TEST_SHARED.load_no_audio.store(true, Ordering::Release);
 
         let mut eng = Engine {
+            timing: None, timing_play: None, seek_picture: Default::default(),
             shared: &TEST_SHARED,
             attempt: plx_playback_contract::AttemptId::new(3, 1),
             native_epoch: prepared.native_start.epoch(),
@@ -2788,6 +2807,7 @@ mod neutral_open_tests {
         assert_eq!(aq::aq_push(qv_p, sample.as_ptr(), sample.len() as c_int, 60_000_000_000, 1, 1), 0);
 
         let mut eng = Engine {
+            timing: None, timing_play: None, seek_picture: Default::default(),
             shared: &TEST_SHARED,
             attempt: plx_playback_contract::AttemptId::new(1, 2),
             native_epoch: 1,
@@ -3653,6 +3673,7 @@ mod neutral_open_tests {
         assert_eq!(TEST_SHARED.first_audio_pts.load(Ordering::Acquire), t1);
 
         let mut eng = Engine {
+            timing: None, timing_play: None, seek_picture: Default::default(),
             shared: &TEST_SHARED,
             attempt: plx_playback_contract::AttemptId::new(1, 1),
             native_epoch,

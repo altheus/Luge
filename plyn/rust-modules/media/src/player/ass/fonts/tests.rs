@@ -332,3 +332,44 @@ fn every_language_has_exactly_one_bucket_and_the_claim_holds() {
         assert!(faces().iter().all(|f| !subs_cov(f).contains(cp)), "a face covers U+{cp:04X}; update `uncovered`");
     }
 }
+
+
+#[test]
+fn caption_family_rejects_missing_unusable_and_mismatched_faces() {
+    use super::*;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg/subfont-arimo-bold.ttf");
+    let bytes = std::fs::read(path).unwrap();
+    assert!(family_face("Arimo", bytes.clone()).is_some());
+    assert!(family_face("Droid Serif", bytes.clone()).is_none());
+    assert!(family_face("Arimo", bytes[..100].to_vec()).is_none());
+    assert!(family_face("Arimo", Vec::new()).is_none());
+}
+
+#[test]
+fn ordered_caption_families_use_only_available_faces_in_both_text_origins() {
+    use super::*;
+    use crate::player::{text_ass, text_style::TextStyle};
+    use spool_handoff::{Paint, SubtitleFamily::*};
+
+    let make = |family| TextStyle::ordered(spool_handoff::SubtitleLook {
+        family, size_px: 45, gap_px: 123, top: false,
+        text: Paint { rgb: [100; 3], alpha: 150 }, outline: None, shadow: false, boxed: None,
+    }, None);
+    let sidecar = text_ass::script_from_srt("1\n00:00:00,000 --> 00:00:01,000\nTest\n");
+    let baseline = make(None);
+    assert_eq!(make(Some(SansSerif)), baseline);
+    for family in [Serif, Monospace] {
+        with_family_fixture(family, None, || assert_eq!(make(Some(family)), baseline));
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg/subfont-arimo-bold.ttf");
+        let fixture = family_face("Arimo", std::fs::read(path).unwrap()).unwrap();
+        with_family_fixture(family, Some(fixture), || {
+            let style = make(Some(family));
+            assert_ne!(style.generation(), baseline.generation());
+            assert_eq!(style.colours(), baseline.colours());
+            assert_eq!(style.position, baseline.position);
+            assert_eq!(style.size, baseline.size);
+            assert!(text_ass::header(&style).contains(",Arimo,"));
+            assert!(sidecar.assemble(&style).contains(",Arimo,"));
+        });
+    }
+}

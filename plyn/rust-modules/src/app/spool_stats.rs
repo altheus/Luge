@@ -89,6 +89,7 @@ pub(crate) struct Stats {
     shown: bool,
     next: u32,
     rows: Vec<Vec<Row>>,
+    timed: Option<plx_base::diag::timing::Ticket>,
     /// Measured at the first draw of the rows.
     place: Cell<Option<web_stats::Layout>>,
 }
@@ -127,6 +128,7 @@ impl Stats {
         if self.video {
             self.video = false;
             self.rows.clear();
+            self.timed = None;
             self.place.set(None);
         }
     }
@@ -150,23 +152,38 @@ impl Stats {
         if self.video && !video { self.clear_signal(); }
         self.video = video;
         self.shown = on;
+        let revoked = self.timed.is_some_and(|ticket| !on || video || !ticket.live());
+        if revoked {
+            self.timed = None;
+            self.rows.clear();
+            self.place.set(None);
+        }
         if !on { return false }
         let snapshot = if video {
             self.signal.frame(ps, pa, paused || stalled || state != PlaybackState::Playing)
         } else { None };
-        if opened {
+        if opened || revoked {
             self.arrival = Arrival::default();
         } else if (now.wrapping_sub(self.next) as i32) < 0 && !self.signal.dirty() {
             return false;
         }
         self.next = now.wrapping_add(EVERY_MS);
         let d = plx_media::player::diag(ps, pa);
-        let rows = if video {
+        let mut rows = if video {
             self.signal.rows(self.film.as_deref(), snapshot, &d)
         } else {
             self.arrival.sample(now, d.net_rx);
             self.look(ps, meta, &d, now)
         };
+        self.timed = None;
+        if !video {
+            if let Some(ticket) = self.film.as_deref().and_then(About::timing) {
+                if let Some(report) = ticket.report() {
+                    rows.push(report);
+                    self.timed = Some(ticket);
+                }
+            }
+        }
         let changed = rows != self.rows;
         if changed {
             self.rows = rows;
@@ -192,7 +209,7 @@ impl Stats {
     }
 
     pub(crate) fn draw(&self, measure: &dyn Measure) {
-        if !self.shown || self.rows.is_empty() {
+        if !self.shown || self.rows.is_empty() || self.timed.is_some_and(|ticket| !ticket.live()) {
             return;
         }
         let place = self.place.get().unwrap_or_else(|| web_stats::place(&self.rows, measure));

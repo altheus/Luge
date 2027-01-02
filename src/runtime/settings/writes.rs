@@ -20,7 +20,7 @@ impl Editor {
         let revision = s.begin_edit(key, Snapshot::Setting(before, source));
         s.error.clear();
         let field = s.field(key);
-        let clear = value.is_null() && key != RATE && !(device && key == LANGUAGE);
+        let clear = value.is_null() && key != RATE && !(device && matches!(key, LANGUAGE | FALLBACK));
         let wire = (!clear).then_some(&value);
         let request = match field {
             Some(field) if !api::is_client_local(field) => self.ui.client().device_id().and_then(|id| {
@@ -44,7 +44,7 @@ impl Editor {
         Edit { key, revision, chosen, device, request }
     }
 
-    fn refresh(&self, key: &str) {
+    pub(super) fn refresh(&self, key: &str) {
         if matches!(key, api::OVERLAY_KEY | api::OVERLAYS | api::CUSTOM) {
             if let Ok(cards) = self.ui.cards(&self.who) { cards.borrow_mut().invalidate_badges(); }
         }
@@ -54,7 +54,7 @@ impl Editor {
             let _ = self.host.browse().with_home_cache(&self.who, |cache| cache.clear());
             if self.ui.at("rails", "home") { self.ui.again(); }
         }
-        if key == AUDIO || subtitles::is_preference_key(key) { self.ui.watches().invalidate(None); }
+        if matches!(key, AUDIO | FALLBACK) || subtitles::is_preference_key(key) { self.ui.watches().invalidate(None); }
         if subtitles::is_preference_key(key) {
             self.spawn(|e| async move { e.host.details().load_subtitle_preferences(&e.who).await; });
         }
@@ -65,6 +65,8 @@ impl Editor {
 
     async fn finish(&self, edit: Edit) -> bool {
         let Edit { key, revision, chosen, device, request } = edit;
+        let holding = request.as_ref().ok().and_then(Option::as_ref)
+            .filter(|_| held::eligible(key)).cloned();
         let result = match request {
             Ok(Some(change)) => self.submit_until(change, &|| !self.state.borrow().awaiting(key, revision)).await,
             Ok(None) => Ok(()),
@@ -72,9 +74,17 @@ impl Editor {
         };
         if !self.live() { return false }
         let mut s = self.state.borrow_mut();
+        let baseline = holding.as_ref().and_then(|_| s.confirmed_setting(key));
+        let intended = match &chosen { Snapshot::Setting(value,_) => value.clone(), _ => None };
         let Some(resolved) = s.resolve(key, revision, result.is_ok().then_some(chosen)) else { return false };
         if resolved.latest {
             if let Err(error) = &result {
+                if !self.who.temporary() && !s.saving.contains(key) && held::retryable(error) {
+                    if let (Some((before,source)),Some(intended),Some(request)) = (baseline,intended,holding) {
+                        let revision = s.revision(key);
+                        s.held.insert(key,held::Change {before,source,intended,request,revision});
+                    }
+                }
                 s.error = error.text(if device { "This TV could not save the change." }
                     else { "This change could not be saved." });
             }

@@ -420,3 +420,255 @@ fn back_from_identifier_returns_to_code_and_retires_the_form() {
     send(&app, "startBack", "");
     assert!(!returned.current(&app));
 }
+
+fn network_request(app: &Entry, f: &mut Fixture) -> u64 {
+    f.saved.edit(|r,s| r.clear_session(s, HOME, Some("reader"))).unwrap();
+    app.sign_in(HOME,false,"");
+    f.tasks.drain();
+    let _ = f.operation("needsSetup");
+    let invites = f.operation("invites").0;
+    let _ = f.operation("pair");
+    f.reply(invites,json!({"ok":false}));
+    let discovery = f.operation("providers").0;
+    f.reply(discovery,json!({"ok":[{"id":"plugin:5:lan","installation":"5","name":"Example"}]}));
+    send(app,"password","");
+    let menu = last_panel(app);
+    assert!(text(&menu["lines"][1],"label").contains("Example"));
+    assert!(f.io.take().is_none());
+    app.ui.choose(app.ui.current_panel(),1);
+    f.tasks.drain();
+    f.operation("networkLogin").0
+}
+
+#[test]
+fn network_login_waits_for_explicit_result_consent_and_revokes_every_decline() {
+    for case in ["cancel","back","timeout","stale","accept"] {
+        let (_disk, mut f, app) = saved(false);
+        let post = network_request(&app,&mut f);
+        if case=="stale" { app.advance(); }
+        let mut candidate = grant(HOME,"second");
+        candidate["username"] = "Second account".into();
+        f.reply(post,json!({"ok":candidate}));
+        assert!(f.saved.saved(HOME,"second").is_none());
+        if case!="stale" {
+            let page = last_panel(&app);
+            assert!(text(&page,"title") == "Second account" && text(&page,"text").contains(HOME));
+            assert_eq!(page["at"],0);
+            let Some((timer,Work::Timer(_))) = f.io.take() else { panic!("missing consent timeout") };
+            let revision = app.ui.current_panel();
+            match case {
+                "cancel" => app.ui.choose(revision,0),
+                "back" => app.ui.panel_back(revision),
+                "accept" => app.ui.choose(revision,1),
+                _ => {}
+            }
+            f.io.deliver(timer,Reply::Elapsed);
+            f.tasks.drain();
+            app.ui.choose(revision,1);
+        }
+        let mut revoked = 0;
+        while let Some((_,work)) = f.io.take() {
+            if let Work::Silo {command,..} = work {
+                if command["op"]=="signOut" {
+                    assert!(command["access"]=="replacement" && command["profiles"]==false);
+                    revoked += 1;
+                }
+            }
+        }
+        assert_eq!(revoked,usize::from(case!="accept"),"{case}");
+        assert_eq!(f.saved.saved(HOME,"second").is_some(),case=="accept","{case}");
+    }
+}
+
+#[test]
+fn network_discovery_is_unavailable_during_child_recovery() {
+    let (_disk, mut f, app) = saved(true);
+    recover(&app);
+    f.tasks.drain();
+    f.operation("pair");
+    assert!(app.state.borrow().providers.is_empty() && f.io.take().is_none());
+}
+
+#[test]
+fn network_consent_is_bound_to_the_original_server_and_page() {
+    let (_disk, mut f, app) = saved(false);
+    let post = network_request(&app,&mut f);
+    f.reply(post,json!({"ok":grant(HOME,"second")}));
+    let Some((timer,Work::Timer(_))) = f.io.take() else { panic!("missing consent timeout") };
+    let revision = app.ui.current_panel();
+    away(&f,false);
+    f.saved.edit(|r,s| r.activate(s,"second",1)).unwrap();
+    app.ui.choose(revision,1);
+    f.io.deliver(timer,Reply::Elapsed);
+    f.tasks.drain();
+    let Some((_,Work::Silo{server,command,..})) = f.io.take() else { panic!("no revocation") };
+    assert!(server==HOME && command["op"]=="signOut" && f.io.take().is_none());
+    assert!(f.saved.saved(HOME,"second").is_none() && app.destination().unwrap().url==AWAY);
+}
+
+#[test]
+fn abandoned_network_login_warns_if_logout_cannot_be_confirmed() {
+    let (_disk, mut f, app) = saved(false);
+    let post = network_request(&app,&mut f);
+    app.advance();
+    f.reply(post,json!({"ok":grant(HOME,"second")}));
+    let revoke = f.operation("signOut").0;
+    f.reply(revoke,json!({"ok":{"profiles":[],"ended":false}}));
+    let mut warned = false;
+    while let Some(effect) = app.ui.take() {
+        if let Effect::Notice(words) = effect { warned |= words.contains("may still"); }
+    }
+    assert!(warned);
+}
+
+fn network_household(pin: bool) -> Value {
+    json!([{"id":"one","name":"Junior","isChild":true,"hasPin":false},
+           {"id":"adult","name":"Adult","isChild":false,"hasPin":pin}])
+}
+
+fn child_network_menu(app: &Entry, f: &mut Fixture, pin: bool, unknown: bool) -> Value {
+    let mut child = viewer();
+    if unknown { child.as_object_mut().unwrap().remove("profileIsChild"); }
+    else { child["profileIsChild"] = true.into(); }
+    f.replace(child);
+    away(f,false);
+    app.approve_destination();
+    app.change_account();
+    f.tasks.drain();
+    let get = f.operation("profiles").0;
+    f.reply(get,json!({"ok":network_household(pin)}));
+    last_panel(app)
+}
+
+#[test]
+fn no_network_provider_after_regular_add_for_child_or_unknown_viewer() {
+    for unknown in [false,true] {
+        let (_disk, mut f, app) = saved(true);
+        let menu = child_network_menu(&app,&mut f,false,unknown);
+        let lines = rows(&menu["lines"]);
+        assert!(!lines.iter().any(|r| r["under"]=="Adult"));
+        let add = lines.iter().rposition(|r| r["label"]=="Add an account").unwrap();
+        app.ui.choose(app.ui.current_panel(),add);
+        f.tasks.drain();
+        f.operation("needsSetup");
+        let invites = f.operation("invites").0;
+        f.operation("pair");
+        f.reply(invites,json!({"ok":false}));
+        assert!(f.io.take().is_none() && !app.network_scope());
+        app.state.borrow_mut().providers = vec![json!({"name":"stale"})];
+        send(&app,"password","");
+        assert!(app.state.borrow().front["kind"]=="type" && !app.network_scope());
+    }
+}
+
+#[test]
+fn adult_network_pin_belongs_to_one_household_and_one_visit() {
+    for case in ["cancel","changed","wrong","sleep","no longer adult","accepted","back"] {
+        let (_disk, mut f, app) = saved(true);
+        let menu = child_network_menu(&app,&mut f,true,false);
+        let choice = rows(&menu["lines"]).iter().rposition(|r| r["under"]=="Adult").unwrap();
+        app.ui.choose(app.ui.current_panel(),choice);
+        assert!(app.state.borrow().front["kind"]=="pin");
+        if case=="changed" {
+            let mut other = viewer();
+            other["profileId"]="another".into();
+            f.replace(other);
+        }
+        send(&app,if case=="cancel" {"pinBack"} else {"pin"},"1234");
+        f.tasks.drain();
+        if matches!(case,"cancel"|"changed") {
+            assert!(app.state.borrow().network_permit.is_none());
+            while let Some((_,w))=f.io.take() {
+                if let Work::Silo{command,..}=w { assert!(command["op"]!="verifyPin" && command["op"]!="networkLogin"); }
+            }
+            continue;
+        }
+        let (verify,command)=f.operation("verifyPin");
+        assert!(command["id"]=="adult");
+        if case=="sleep" { app.visibility(false,30,false); }
+        if case=="wrong" {
+            f.reply(verify,json!({"error":{"status":403}}));
+            assert!(app.state.borrow().front["kind"]=="pin" && !app.network_scope());
+            continue;
+        }
+        f.reply(verify,json!({"ok":"verified"}));
+        if case=="sleep" { assert!(f.io.take().is_none() && !app.network_scope()); continue; }
+        let get=f.operation("profiles").0;
+        let mut people=network_household(true);
+        if case=="no longer adult" { people[1]["isChild"]=true.into(); }
+        f.reply(get,json!({"ok":people}));
+        if case=="no longer adult" { assert!(app.state.borrow().network_permit.is_none()); continue; }
+        assert!(app.network_scope(),"{case}");
+        f.operation("needsSetup");
+        let invites=f.operation("invites").0;
+        f.operation("pair");
+        f.reply(invites,json!({"ok":false}));
+        let get=f.operation("providers").0;
+        f.reply(get,json!({"ok":[{"id":"plugin:5:lan","installation":"5","name":"Example"}]}));
+        send(&app,"password","");
+        let rev=app.ui.current_panel();
+        if case=="back" { app.ui.panel_back(rev); assert!(!app.network_scope()); }
+        app.ui.choose(rev,1);
+        app.ui.choose(rev,1);
+        f.tasks.drain();
+        if case=="accepted" { f.operation("networkLogin"); }
+        assert!(f.io.take().is_none());
+    }
+}
+
+#[cfg(feature = "player")]
+#[test]
+fn return_policy_owns_first_presented_page() {
+    use profile::Launch::*;
+    for (policy, elapsed, due) in [
+        (Automatic, 43_200_001, false), (EveryTime, 1, true),
+        (AfterHour, 3_599_999, false), (AfterHour, 3_600_000, true),
+        (AfterTwelveHours, 43_199_999, false), (AfterTwelveHours, 43_200_000, true),
+    ] {
+        let (_disk, mut f, app) = saved(false);
+        f.saved.edit(|_, store| policy.write(store));
+        app.visibility(true, 1, true);
+        app.visibility(false, 1000, false);
+        app.visibility(true, 1000 + elapsed, true);
+        f.tasks.drain();
+        let mut messages = vec![];
+        while let Some(effect) = app.ui.take() {
+            if let Effect::Page(kind, id, data) = effect {
+                messages.push(crate::view::Message::read(&kind, id, &data.to_string()).unwrap());
+            }
+        }
+        crate::inside::opening::check_return(messages, due);
+    }
+}
+
+#[cfg(feature = "player")]
+#[test]
+fn retained_menu_return_requires_a_viewer_decision() {
+    for (player, policy, due) in [
+        (false, profile::Launch::EveryTime, true), (false, profile::Launch::Automatic, false),
+        (true, profile::Launch::EveryTime, true), (true, profile::Launch::Automatic, false),
+    ] {
+        let (_disk, mut f, app) = saved(false);
+        f.saved.edit(|_, store| policy.write(store));
+        app.visibility(true, 1, true);
+        app.visibility(false, 1000, false);
+        crate::inside::opening::check_menu_return(due, player, |action| {
+            assert_eq!(action.name, "profileVisibility");
+            assert_eq!(action.args[0], true);
+            assert!(app.action(&action.name, &action.args));
+            f.tasks.drain();
+            if due && action.args[1] == true {
+                let load = f.operation("profiles").0;
+                f.reply(load, json!({"ok":[]}));
+                assert_eq!(app.state.borrow().front["kind"], "profiles");
+            }
+            let mut messages = vec![];
+            while let Some(effect) = app.ui.take() {
+                if let Effect::Page(kind, id, data) = effect {
+                    messages.push(crate::view::Message::read(&kind, id, &data.to_string()).unwrap());
+                }
+            }
+            messages
+        });
+    }
+}

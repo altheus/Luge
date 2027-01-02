@@ -56,7 +56,7 @@ impl Client<'_> {
     pub(super) fn catalog(&self, op: Operation) -> Result<Value> {
         use Operation::*;
         match op {
-            CatalogItem { access, profile, id, library } => self.item(Access::Viewer(&access, &profile), &id, library, None),
+            CatalogItem { access, profile, id, library } => self.item(Access::Viewer(&access, &profile), &id, library, None, false),
             Seasons { access, profile, id, library } => {
                 let url = format!("/catalog/series/{}/seasons", segment(SEASONS, &id)?);
                 self.episodes_or_seasons(SEASONS, scoped(url, library), Access::Viewer(&access, &profile))
@@ -77,7 +77,11 @@ impl Client<'_> {
                 }
             }
             PersonalPage { access, profile, list, cursor } => {
-                let path = match list { List::Watchlist => "/watchlist", List::Favorites => "/favorites" };
+                let path = match list {
+                    List::Watchlist => "/watchlist",
+                    List::Favorites => "/favorites",
+                    List::NotInterested => "/not-interested",
+                };
                 self.catalog_page(path, format!("{path}?limit=200"), cursor, Access::Viewer(&access, &profile))
             }
             Filmography { access, profile, id, view, cursor } => {
@@ -94,11 +98,15 @@ impl Client<'_> {
 
     // Both endpoints are full collections. The wire records carry progress,
     // spans and edition details that the common card mapper also needs.
-    pub(super) fn item(&self, viewer: Access<'_>, id: &str, library: Option<String>, photo: Option<u16>) -> Result<Value> {
+    pub(super) fn item(&self, viewer: Access<'_>, id: &str, library: Option<String>, photo: Option<u16>, logo: bool) -> Result<Value> {
         let mut url = scoped(format!("/catalog/items/{}", segment(TITLE, id)?), library);
         if let Some(width) = photo {
             url.push(if url.contains('?') { '&' } else { '?' });
             url.push_str(&format!("photo_width={width}"));
+        }
+        if logo {
+            url.push(if url.contains('?') { '&' } else { '?' });
+            url.push_str(&format!("logo_width={}", crate::TITLE_LOGO_WIDTH));
         }
         let item = self.json(TITLE, &url, Request::Get, viewer)?;
         let key = if item["content_id"].is_null() { &item["id"] } else { &item["content_id"] };

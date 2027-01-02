@@ -22,8 +22,7 @@
 //! `overlay_swallows_key` answering `false` for exactly those three keys so the press FELL THROUGH
 //! to the ordinary transport arms. A surface cannot fall through — the dispatcher hands it the key
 //! and the ladder never sees it — so it FORWARDS instead: `PlayerReq::Transport`, which the loop
-//! spends on the same toggle, leaving this panel untouched. `More` keeps the old
-//! swallow-everything answer for the same reason it always did. `More`'s Quality row is a page
+//! spends on the same toggle, leaving this panel untouched. `More`'s Quality row is a page
 //! (`ui::page_stack`): BACK, LEFT at the edge and a title click pop it, RIGHT and OK push it, and
 //! only BACK at the root dismisses; its replay canon carries the page path like Tracks'.
 //!
@@ -143,6 +142,7 @@ impl OverlayKind {
         match self {
             OverlayKind::Tracks { tab: 0 } => Some(HudCommand::OpenTracks(TrackTab::Audio)),
             OverlayKind::Tracks { .. } => Some(HudCommand::OpenTracks(TrackTab::Subtitles)),
+            OverlayKind::More { page: Some(plx_appkit::more_menu::MorePage::Next(_)) } => Some(HudCommand::Next),
             OverlayKind::More { .. } => Some(HudCommand::OpenMore(MorePage::Root)),
             OverlayKind::Timing | OverlayKind::SecondaryTiming { .. } | OverlayKind::WatchParty => None,
         }
@@ -161,8 +161,7 @@ impl OverlayKind {
     /// `app::bridge::player_hud_policy`, plan `subtitle-menu-capsule` §4). Only the Timing capsule
     /// HIDES it: it sits at the caption's own band, over the scrubber, so the transport and the
     /// capsule must never both be drawn. The other panels leave it up and lift the captions clear
-    /// of it — the same distinction their own `survives_failure`/`swallows_transport` answer for
-    /// different questions.
+    /// of it.
     pub fn hud_policy(self) -> HudPolicy {
         match self {
             OverlayKind::Timing | OverlayKind::SecondaryTiming { .. } => HudPolicy::Hidden,
@@ -186,17 +185,7 @@ impl OverlayKind {
     /// and are gone with the transport — the same rule `app/run.rs`'s `panels` guard applied when
     /// they were routes.
     pub fn survives_failure(self) -> bool {
-        matches!(self, OverlayKind::More { .. })
-    }
-
-    /// **Does this panel swallow a TRANSPORT key rather than letting it reach the toggle?**
-    ///
-    /// The successor of `app::playback::overlay_swallows_key`'s `key` term, and the same answer:
-    /// the modal panels let PAUSE/PLAY/PLAYPAUSE through and keep themselves up; `More` is
-    /// deliberately excluded from that exception — it was reported and reproduced against
-    /// the other panels, and its own arm never consulted the predicate at all.
-    pub fn swallows_transport(self) -> bool {
-        matches!(self, OverlayKind::More { .. })
+        matches!(self, OverlayKind::More { .. }) && self.button() != Some(plx_appkit::player_hud::command::HudCommand::Next)
     }
 }
 
@@ -220,6 +209,8 @@ impl LogicalState for PlayerOverlayArg {
                     None => 0,
                     Some(plx_appkit::more_menu::MorePage::Quality) => 1,
                     Some(plx_appkit::more_menu::MorePage::Speed) => 2,
+                    Some(plx_appkit::more_menu::MorePage::Sleep) => 3,
+                    Some(plx_appkit::more_menu::MorePage::Next(_)) => 4,
                 });
             }
             OverlayKind::Timing | OverlayKind::SecondaryTiming { .. } | OverlayKind::WatchParty => {}
@@ -859,7 +850,7 @@ impl PlayerOverlayScreen {
     /// left to the engine's own `Activate`/press machinery (§7.4; see [`Self::activate`]). BACK
     /// dismisses — except on a Tracks or More sub-page, where it pops one page first (the root, and the
     /// other panels, dismiss). Tracks and More close silently, exactly as the old ladder did.
-    fn key<H: AppLike + crate::registry::MetadataLike>(
+    fn key<H: crate::registry::PlayerLike + crate::registry::MetadataLike>(
         &mut self,
         ps: &plx_media::route::PlaybackSession,
         cx: &Cx<'_, H>,
@@ -873,7 +864,10 @@ impl PlayerOverlayScreen {
         use consts::Key;
         // Transport first, above every panel's own arms: this is the rule that outranks modality.
         if matches!(key, Key::Pause | Key::Play | Key::PlayPause) {
-            if self.kind.swallows_transport() {
+            // Keep the separate Next confirmation and terminal recovery modal.
+            if matches!(self.kind, OverlayKind::More { page: Some(plx_appkit::more_menu::MorePage::Next(_)) })
+                || (self.kind.survives_failure()
+                    && plx_appkit::player_hud::transport_hidden(&H::screen_inputs(cx).player_presentation)) {
                 return Handled::Yes;
             }
             if edge == Edge::Down {
@@ -964,6 +958,13 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Machine<H> 
         // The frame's publication of the playback session (spec §2.3): a screen reads the Player
         // machine's decisions here and asks for a change through an effect, never by writing them.
         let ps = H::session(cx);
+        if matches!(self.kind, OverlayKind::More { page: Some(plx_appkit::more_menu::MorePage::Next(_)) })
+            && matches!(ev, ScreenEvent::Tick(_) | ScreenEvent::Activate(_) | ScreenEvent::PressCommit(_))
+            && H::screen_inputs(cx).watch_party.in_room()
+        {
+            self.dismiss(fx);
+            return Handled::Yes;
+        }
         match ev {
             ScreenEvent::App(crate::registry::AppMsg::PlayerOverlayTrackRow(row)) => {
                 if !self.seat_track_row(*row) { plx_base::eventlog::log("submenuosc: requested row is absent"); }
@@ -1090,6 +1091,10 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Machine<H> 
                     return Handled::Yes;
                 }
                 let dt = tick.dt();
+                if matches!(&self.panel, Panel::More(p) if p.next_expired(ps)) {
+                    self.dismiss(fx);
+                    return Handled::Yes;
+                }
                 let mut installed = false;
                 match &mut self.panel {
                     Panel::Tracks(p) => {
@@ -1257,10 +1262,11 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Focusable<H
                 let ps = H::session(cx);
                 use plx_appkit::more_menu::Action;
                 let subject = match p.action_at(key) {
+                    Some(Action::ConfirmNext { .. }) => plx_media::route::up_next(ps).map(|next| next.rk.clone()),
                     Some(Action::Hud(command)) => command.plays_rk(ps),
                     Some(Action::SetQuality(_)) => super::quality_pick_subject(ps),
                     // exhaustive, so a new action cannot reach here without deciding whether it acts on a title
-                    Some(Action::None | Action::Signal | Action::ToggleStats | Action::SetSpeed(_) | Action::SendDiagnostics | Action::OpenWatchParty) | None => None,
+                    Some(Action::SetAutoplay { .. } | Action::ReturnToPosition { .. } | Action::SetSleep { .. } | Action::None | Action::Signal | Action::ToggleStats | Action::SetSpeed(_) | Action::SendDiagnostics | Action::OpenWatchParty) | None => None,
                 };
                 Some(match subject {
                     Some(rk) => row.with_subject(rk),

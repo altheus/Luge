@@ -5,6 +5,14 @@ use crate::{
     runtime::{Driver, Native, PinReply, PinWork, Reply, Work}, silo, store::Store, view::*,
 };
 use serde_json::{json, Value};
+#[cfg(feature = "player")]
+use plxnative_modules::host::ShelfKind;
+
+#[cfg(feature = "player")]
+pub(crate) type AutoplaySave = std::sync::Weak<std::sync::OnceLock<Option<&'static str>>>;
+
+#[cfg(feature = "player")]
+type ShelfOffer = std::sync::RwLock<Option<(String, Option<ShelfKind>, Option<(u64, Arc<str>)>, Option<(bool, bool, u64)>)>>;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use spool_handoff::{Command, Event};
@@ -18,21 +26,58 @@ const ASKERS: usize = 6;
 #[cfg(any(test, feature = "tv"))]
 mod unlock;
 
+// A menu or keyboard can prevent starting a film, but the viewer check
+// must run as soon as the pages own the screen, even under a modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Availability {
+    Hidden,
+    Player,
+    Pages { free: bool },
+}
+
+impl Availability {
+    pub(crate) fn profile_visibility(self) -> Action {
+        Action::two("profileVisibility", self != Self::Hidden, matches!(self, Self::Pages { .. }))
+    }
+}
+
 enum In {
     Action(Action),
+    #[cfg(any(test, feature = "tv"))]
+    AfterSetup(crate::runtime::SetupVisibility),
     Show(Open, usize, bool),
-    Foreground(bool, bool),
+    ShowTitle(Open, usize, Option<String>),
+    Foreground(Availability, Option<Sender<()>>, u64),
+    ShutdownTheme(Sender<()>),
     Event(Event),
     #[cfg(feature = "player")]
     ReaderStopped { final_close: bool },
     Group(Value),
     #[cfg(feature = "player")]
     Retry(Value),
+    #[cfg(feature = "player")]
+    SetAutoplay(String, bool, crate::core::AutoplaySave),
+    #[cfg(feature = "player")]
+    DismissNext(String),
+    #[cfg(feature = "player")]
+    Shelf(plxnative_modules::host::ShelfRequest, PendingWork),
     Fetched(Recipient, Option<http::Answer>),
     Silo(u64, Value, bool),
     Pin(u64, PinReply),
     Socket(crate::socket::Event),
     Phone(Value),
+}
+
+impl In {
+    // Polls are uncounted. Shelf requests own a guard even if the inbox is discarded.
+    fn counted(&self) -> bool {
+        match self {
+            Self::Silo(_, _, true) => false,
+            #[cfg(feature = "player")]
+            Self::Shelf(..) => false,
+            _ => true,
+        }
+    }
 }
 
 // Directory requests and page requests have separate ticket spaces.
@@ -77,6 +122,8 @@ pub(crate) fn qr(text: &str) -> Vec<String> {
 #[derive(Clone)]
 pub struct Core {
     tx: Sender<In>,
+    #[cfg(feature = "player")]
+    shelf_order: std::sync::Weak<ShelfOffer>,
     pub prompt: crate::prompt::Prompt,
 }
 
@@ -88,7 +135,8 @@ pub fn settled() -> bool { OPEN.load(SeqCst) == 0 }
 impl Core {
     #[cfg(test)]
     pub(crate) fn fixture() -> Self {
-        Self { tx: mpsc::channel().0, prompt: Default::default() }
+        Self { tx: mpsc::channel().0, prompt: Default::default(),
+            #[cfg(feature = "player")] shelf_order: Default::default() }
     }
 
     /// `store`: what the browser would hold in localStorage.
@@ -98,6 +146,10 @@ impl Core {
         let answers = tx.clone();
         let prompt = crate::prompt::Prompt::default();
         let shown = prompt.clone();
+        #[cfg(feature = "player")]
+        let published: Arc<ShelfOffer> = Arc::default();
+        #[cfg(feature = "player")]
+        let shelf_order = Arc::downgrade(&published);
         // The player may ask before the thread runs. Only restore preferences
         // after the active store and any required PIN check are ready.
         #[cfg(any(test, feature = "tv"))]
@@ -108,21 +160,23 @@ impl Core {
         prepare(&mut store);
         std::thread::Builder::new().name("core".into()).stack_size(1 << 20).spawn(move || {
             #[cfg(any(test, feature = "tv"))]
-            if let Some(opening) = opening {
-                let Some(unlocked) = unlock::open(opening, &out, &rx) else { return };
-                store = unlocked;
-                prepare(&mut store);
-                // Discard input queued for setup, including the first
-                // begin. The new driver receives one fresh begin.
-                while let Ok(event) = rx.try_recv() {
-                    if !matches!(event, In::Silo(_, _, true)) { OPEN.fetch_sub(1, SeqCst); }
-                }
-                enqueue(&answers, In::Action(Action::new("begin")));
-            }
-            run(store, rx, answers, out, orders, shown)
+            let initial = if let Some(opening) = opening {
+                let Some((loaded, events)) = startup(opening, &out, &rx) else { return };
+                store = loaded;
+                events
+            } else { Vec::new() };
+            #[cfg(not(any(test, feature = "tv")))]
+            let initial = Vec::new();
+            run(store, rx, initial, answers, out, orders, shown, #[cfg(feature = "player")] published)
         }).expect("the core's thread");
-        Core { tx, prompt }
+        Core { tx, prompt, #[cfg(feature = "player")] shelf_order }
     }
+    pub(crate) fn shutdown_theme(&self) {
+        let (done, wait) = mpsc::channel();
+        enqueue(&self.tx, In::ShutdownTheme(done));
+        let _ = wait.recv();
+    }
+
     pub fn begin(&self) { self.action(Action::new("begin")); }
 
     pub fn start_action(&self, revision: u64, what: &str, with: Option<&str>) {
@@ -134,11 +188,51 @@ impl Core {
     pub fn show(&self, open: &Open, depth: usize, returning: bool) {
         enqueue(&self.tx, In::Show(open.clone(), depth, returning));
     }
+    pub fn show_title(&self, open: &Open, depth: usize, library: Option<String>) {
+        enqueue(&self.tx, In::ShowTitle(open.clone(), depth, library));
+    }
     pub fn event(&self, event: &Event) { enqueue(&self.tx, In::Event(event.clone())); }
     #[cfg(feature = "player")]
     pub(crate) fn reader_stopped(&self, final_close: bool) { enqueue(&self.tx, In::ReaderStopped { final_close }); }
     #[cfg(feature = "player")]
-    pub fn foreground(&self, visible: bool, free: bool) { enqueue(&self.tx, In::Foreground(visible, free)); }
+    pub fn foreground(&self, state: Availability, reply: Option<Sender<()>>) {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        enqueue(&self.tx, In::Foreground(state, reply, at.as_millis() as u64));
+    }
+    #[cfg(feature = "player")]
+    pub(crate) fn autoplay(&self, order: &str) -> Option<(bool, bool, u64)> {
+        let owner = self.shelf_order.upgrade()?;
+        let current = owner.try_read().ok()?;
+        let (id, _, _, state) = current.as_ref()?;
+        (id == order).then_some(*state).flatten()
+    }
+    #[cfg(feature = "player")]
+    pub(crate) fn set_autoplay(&self, order: &str, enabled: bool, reply: crate::core::AutoplaySave) {
+        enqueue(&self.tx, In::SetAutoplay(order.to_owned(), enabled, reply));
+    }
+    #[cfg(feature = "player")]
+    pub(crate) fn dismiss_next(&self, order: &str) {
+        enqueue(&self.tx, In::DismissNext(order.to_owned()));
+    }
+    #[cfg(feature = "player")]
+    pub(crate) fn shelf_available(&self, order: &str) -> Option<ShelfKind> {
+        // Drawing never waits on Core. Its last publisher disappearing also revokes the offer.
+        let owner = self.shelf_order.upgrade()?;
+        let current = owner.try_read().ok()?;
+        let (id, kind, _, _) = current.as_ref()?;
+        (id == order).then_some((*kind)?)
+    }
+    #[cfg(feature = "player")]
+    pub(crate) fn return_offer(&self, order: &str) -> Option<(u64, Arc<str>)> {
+        let owner = self.shelf_order.upgrade()?;
+        let current = owner.try_read().ok()?;
+        let (id, _, offer, _) = current.as_ref()?;
+        (id == order).then(|| offer.clone()).flatten()
+    }
+    #[cfg(feature = "player")]
+    pub(crate) fn shelf(&self, request: plxnative_modules::host::ShelfRequest) -> bool {
+        self.tx.send(In::Shelf(request, PendingWork::new())).is_ok()
+    }
     #[cfg(feature = "player")]
     pub fn retry(&self, offer: &plxnative_modules::host::Recovery) {
         enqueue(&self.tx, In::Retry(json!({"do":"retry", "n":offer.run,
@@ -156,18 +250,40 @@ impl Core {
     }
 }
 
+#[cfg(any(test, feature = "tv"))]
+fn startup(opening: crate::store::cxgx::Opening, out: &Sender<Message>, rx: &Receiver<In>) -> Option<(Store, Vec<In>)> {
+    let mut history = crate::runtime::SetupVisibility::default();
+    let mut store = unlock::open(opening, out, rx, &mut history)?;
+    prepare(&mut store);
+    // Setup actions expire, but the latest visibility change still
+    // owns the return decision. Run it after a fresh begin and
+    // before newer events, using the ordinary settle/reply path.
+    let mut foreground = None;
+    while let Ok(event) = rx.try_recv() {
+        if event.counted() { OPEN.fetch_sub(1, SeqCst); }
+        if let In::Foreground(state, _, at) = &event {
+            history.note(*state, *at);
+            foreground = Some(event);
+        }
+    }
+    let mut initial = vec![In::AfterSetup(history)];
+    initial.extend(foreground);
+    OPEN.fetch_add(initial.len(), SeqCst);
+    Some((store, initial))
+}
+
 fn prepare(store: &mut Store) {
     follow(store.get(SETTINGS).as_deref());
     still(store.get(STILL).as_deref());
     store.observe(preference);
 }
 
-// Keep the bounded shutdown wait open while the reader stops.
-struct ReaderPending;
-impl ReaderPending {
+// Keep shutdown pending through reader retirement or delivery of a shelf request.
+struct PendingWork;
+impl PendingWork {
     fn new() -> Self { OPEN.fetch_add(1, SeqCst); Self }
 }
-impl Drop for ReaderPending {
+impl Drop for PendingWork {
     fn drop(&mut self) { OPEN.fetch_sub(1, SeqCst); }
 }
 
@@ -244,7 +360,16 @@ struct Loop {
     timers: BTreeMap<(Instant, u64), ()>,
     socket: crate::socket::Socket,
     remote: Option<Remote>,
-    retiring: Option<ReaderPending>,
+    retiring: Option<PendingWork>,
+    #[cfg(feature = "player")]
+    shelf_order: Arc<ShelfOffer>,
+}
+
+fn send_player_command(orders: &Sender<Command>, command: Command, stop_page_audio: impl FnOnce()) {
+    if matches!(command, Command::Opening { .. } | Command::Play { .. } | Command::PlaySaved { .. }) {
+        stop_page_audio();
+    }
+    let _ = orders.send(command);
 }
 
 impl Loop {
@@ -268,7 +393,9 @@ impl Loop {
         let store = &self.native.store;
         match output {
             silo::Out::Group(order) => { let _ = self.pages.send(Message::Group(order)); }
-            silo::Out::Player(command) => { let _ = self.orders.send(command); }
+            silo::Out::Player(command) => {
+                send_player_command(&self.orders, command, || self.driver.stop_page_audio_for_film());
+            }
             #[cfg(feature = "player")]
             silo::Out::Page(message) if message["is"] == "recovery" => {
                 let _ = self.pages.send(Message::Recovery(message));
@@ -315,6 +442,36 @@ impl Loop {
     }
 
     fn settle(&mut self) {
+        self.settle_work();
+        #[cfg(feature = "player")]
+        {
+            // Publish only after all ready work has settled, including changes to viewer and run.
+            let store = self.native.store.borrow();
+            let blocked = store.fenced();
+            #[cfg(any(test, feature = "tv"))]
+            let blocked = blocked || store.pin_required();
+            drop(store);
+            let films = self.native.films.borrow();
+            let offer = films.play.as_ref().filter(|_| !blocked).and_then(|p| {
+                let id = p.order_id.as_str();
+                let kind = self.driver.shelf_available(id);
+                let back = self.driver.return_offer(id);
+                let auto = p.order.as_ref().and_then(|o| {
+                    let rule = o.up_next?;
+                    let revision = o.sleep?.revision;
+                    self.driver.autoplay(id).map(|enabled| (enabled, rule.auto, revision))
+                });
+                (kind.is_some() || back.is_some() || auto.is_some()).then_some((id, kind, back, auto))
+            });
+            if self.shelf_order.read().is_ok_and(|current|
+                current.as_ref().map(|(id, kind, back, auto)| (id.as_str(), *kind, back.as_ref(), *auto)) !=
+                offer.as_ref().map(|(id, kind, back, auto)| (*id, *kind, back.as_ref(), *auto))) {
+                *self.shelf_order.write().unwrap() = offer.map(|(id, kind, back, auto)| (id.to_owned(), kind, back, auto));
+            }
+        }
+    }
+
+    fn settle_work(&mut self) {
         loop {
             self.driver.drain();
             // The refresh that just completed may be the sole working login.
@@ -335,23 +492,42 @@ impl Loop {
         // Cover the short gap before the native receipt or its timeout.
         // Release only after the resulting HTTP work has been dispatched.
         if self.native.films.borrow().desk.waiting_for_reader() {
-            self.retiring.get_or_insert_with(ReaderPending::new);
+            self.retiring.get_or_insert_with(PendingWork::new);
         } else {
             self.retiring = None;
         }
     }
 
-    fn receive(&mut self, event: In, at: Instant) {
+    fn receive(&mut self, event: In, at: Instant) -> Option<PendingWork> {
         let clock = self.native.clock();
         let films = &self.native.films;
         let io = &self.driver.io;
         match event {
             In::Action(action) => self.driver.action(action),
+            #[cfg(any(test, feature = "tv"))]
+            In::AfterSetup(history) => self.driver.after_setup(history),
+            In::ShowTitle(open, depth, library) => self.driver.show_title(&open, depth, library),
             In::Show(open, depth, returning) => self.driver.show(&open, depth, returning),
-            In::Foreground(visible, free) => {
-                films.borrow_mut().foreground(clock, visible, free);
-                self.driver.action(Action::two("profileVisibility", visible, free));
-                if !visible { self.driver.background(); }
+            In::ShutdownTheme(done) => {
+                self.driver.shutdown_theme();
+                let _ = done.send(());
+            }
+            In::Foreground(state, _, when) => {
+                let visible = state != Availability::Hidden;
+                films.borrow_mut().foreground(clock, visible, matches!(state, Availability::Pages { free: true }));
+                let mut action = state.profile_visibility();
+                action.args.insert(1, when.into());
+                self.driver.action(action);
+                if visible { self.driver.foreground(); } else { self.driver.background(); }
+            }
+            #[cfg(feature = "player")]
+            In::SetAutoplay(order, enabled, reply) => self.driver.set_autoplay(order, enabled, reply),
+            #[cfg(feature = "player")]
+            In::DismissNext(order) => films.borrow_mut().dismiss_next(&order),
+            #[cfg(feature = "player")]
+            In::Shelf(request, pending) => {
+                self.driver.shelf(request);
+                return Some(pending)
             }
             #[cfg(feature = "player")]
             In::Retry(intent) => { self.native.film(intent); }
@@ -373,9 +549,10 @@ impl Loop {
             In::Silo(id, data, _) => io.deliver(id, Reply::Native(Rc::new(data))),
             In::Pin(id, result) => io.deliver(id, Reply::Pin(Rc::new(result))),
         }
+        None
     }
 
-    fn listen(&mut self, rx: &Receiver<In>) {
+    fn listen(&mut self, rx: &Receiver<In>, mut initial: impl Iterator<Item = In>) {
         let mut busy = Duration::ZERO;
         self.settle();
         loop {
@@ -390,16 +567,23 @@ impl Loop {
             let film = self.native.films.borrow().next().map(|ms| self.native.began + Duration::from_millis(ms));
             let next = self.timers.keys().next().map(|k| k.0).into_iter()
                 .chain(self.native.phones.borrow().next()).chain(film).min();
-            let got = match next {
-                Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
-                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            let got = match (initial.next(), next) {
+                (Some(event), _) => Ok(event),
+                (None, Some(at)) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+                (None, None) => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             let at = Instant::now();
             match got {
                 Ok(event) => {
-                    let counted = !matches!(event, In::Silo(_, _, true));
-                    self.receive(event, at);
+                    let counted = event.counted();
+                    let reply = match &event {
+                        In::Foreground(_, reply, _) => reply.clone(),
+                        _ => None,
+                    };
+                    let _pending = self.receive(event, at);
                     self.settle();
+                    // The chooser's waiting screen must already be in the page queue.
+                    if let Some(reply) = reply { let _ = reply.send(()); }
                     if counted { OPEN.fetch_sub(1, SeqCst); }
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -425,27 +609,50 @@ impl Loop {
     }
 }
 
-fn run(store: Store, rx: Receiver<In>, events: Sender<In>, pages: Sender<Message>, orders: Sender<Command>, prompt: crate::prompt::Prompt) {
+fn run(store: Store, rx: Receiver<In>, initial: Vec<In>, events: Sender<In>, pages: Sender<Message>, orders: Sender<Command>, prompt: crate::prompt::Prompt,
+    #[cfg(feature = "player")] shelf_order: Arc<ShelfOffer>) {
     let native = Native::new(store, prompt);
     #[cfg(feature = "player")]
     native.films.borrow_mut().desk.use_reader_receipts();
     let driver = Driver::new(native.clone(), pages.clone());
     let mut running = Loop {
         native, driver, ask: askers(events.clone()), events, pages, orders,
+        #[cfg(feature = "player")] shelf_order,
         timers: BTreeMap::new(), socket: Default::default(), remote: None, retiring: None,
     };
-    running.listen(&rx);
+    let mut initial = initial.into_iter();
+    running.listen(&rx, &mut initial);
     #[cfg(any(test, feature = "tv"))]
     if running.native.store.borrow().fenced() {
         let _ = running.orders.send(Command::Stop);
         let out = running.pages.clone();
+        let recovery = running.native.store.borrow().recovery_restart();
         drop(running);
-        unlock::failed(&out, &rx);
+        // A fenced begin stops the driver before the retained return.
+        // Only the recovery page may acknowledge that request.
+        unlock::recover(&out, &rx, recovery, initial);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn theme_release_completes_before_the_film_command_is_visible() {
+        let (orders, player) = std::sync::mpsc::channel();
+        let mut events = Vec::new();
+        super::send_player_command(&orders, super::Command::Opening {
+            order_id: "synthetic".into(), title: Default::default(), loading: Vec::new(),
+            wash: None, reduce_motion: false,
+        }, || {
+            assert!(player.try_recv().is_err());
+            events.push("theme device release returned");
+        });
+        assert!(matches!(player.try_recv(), Ok(super::Command::Opening { .. })));
+        events.push("film opening command received");
+        assert_eq!(events, ["theme device release returned", "film opening command received"]);
+        println!("{}", events.join(" -> "));
+    }
+
     use super::*;
     #[test]
     fn script_home_marker_waits_for_real_cards_and_fires_once() {
@@ -572,4 +779,43 @@ mod tests {
         assert_eq!(zone(Some("BST-1".into()), dir.join("none")), "");
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// Dispatch renderer input through the real loop with no background workers.
+#[cfg(test)]
+pub(crate) struct TestLoop(Loop, Receiver<In>);
+
+#[cfg(test)]
+impl TestLoop {
+    pub(crate) fn new(native: Native, driver: Driver) -> (Self, Core) {
+        let (events, rx) = mpsc::channel();
+        let core = Core { tx: events.clone(), ..Core::fixture() };
+        let running = Loop {
+            native, driver, events, ask: mpsc::channel().0, pages: mpsc::channel().0,
+            orders: mpsc::channel().0, timers: BTreeMap::new(), socket: Default::default(),
+            remote: None, retiring: None,
+            #[cfg(feature = "player")] shelf_order: Default::default(),
+        };
+        (Self(running, rx), core)
+    }
+
+    pub(crate) fn dispatch(&mut self) -> &mut Driver {
+        let event = self.1.try_recv().expect("expected renderer input");
+        if event.counted() { OPEN.fetch_sub(1, SeqCst); }
+        self.0.receive(event, Instant::now());
+        &mut self.0.driver
+    }
+}
+
+#[cfg(all(test, feature = "player"))]
+pub(crate) fn recording_core() -> (Core, impl Fn() -> Vec<Action>, Receiver<(Availability, Sender<()>)>) {
+    let (answers, pending) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    (Core { tx, ..Core::fixture() }, move || {
+        rx.try_iter().filter_map(|event| {
+            if event.counted() { OPEN.fetch_sub(1, SeqCst); }
+            if let In::Foreground(state, Some(reply), _) = &event { answers.send((*state, reply.clone())).unwrap(); }
+            if let In::Action(action) = event { Some(action) } else { None }
+        }).collect()
+    }, pending)
 }

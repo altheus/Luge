@@ -240,7 +240,9 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
             return false;
         }
         plx_base::diag::spans::span("pump", || unsafe { playback_tick(app, fr) });
+        app.bridge.attach_shelf(&app.pages, app.spool.as_ref().map(|s| s.shelf_input()));
         super::spool::tick(app, fr.now);
+        app.bridge.publish_shelf();
         clock_and_press(app, fr);
         plx_base::diag::spans::span("land", || unsafe { land_results(app, fr) });
         app.instr.mark(plx_base::diag::heartbeat::Phase::Results); // results
@@ -320,6 +322,14 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
             pending_extension_play,
         ) };
         drop(bridge);
+        // Spool sampled before dispatch. Record the resulting hide or show
+        // now, before another frame can reopen an expired transport.
+        if app.spool.as_mut().is_some_and(|s| s.return_title.live(fr.now).is_some()) {
+            let visible = return_controls_visible(app, fr.now);
+            if let Some(spool) = &mut app.spool {
+                spool.return_title.controls(fr.now, visible);
+            }
+        }
         app.drain_extension_actions(fr.now);
         let mut bridge = app.runtime.bridge(&mut app.bridge);
         let pages = &mut app.pages;
@@ -541,23 +551,39 @@ fn refresh_hud(app: &mut App) {
     }
 }
 
+/// Sample the mounted transport itself, including pause, sections and explicit
+/// dismissal. A fading drawing or the passive skip timeline cannot hold a return.
+pub(super) fn return_controls_visible(app: &App, now: u32) -> bool {
+    super::bridge::player(&app.pages).is_some_and(|player| {
+        player.hud.visible(&app.player.session, now,
+            viewer_paused_for(&app.player.session, &app.adapters.player))
+    })
+}
+
 /// Lay the HUD out as Spool's web player, for what this film offers. The offer is compared on every player frame
 /// and laid out only when it changed: a new film, or a track that came late.
 fn wear_web_look(app: &mut App) {
     use plx_appkit::player_hud::web_look::{Look, Offer, Said};
     let mut bridge = app.runtime.bridge(&mut app.bridge);
     let next = plx_appkit::player_hud::Controls::now(&app.player.session, bridge.room_allows()).next;
+    let shelf = bridge.retained.available_shelf().filter(|(a, _)| Some(*a) == app.player.session.attempt_view().attempt());
+    let return_offer = bridge.retained.available_return()
+        .filter(|(a, _, _)| Some(*a) == app.player.session.attempt_view().attempt());
     let offer = Offer::of(bridge.metadata_view(), next, plx_media::spool::skip_ns(false), plx_media::spool::skip_ns(true));
     let (about, cast, sound) = (plx_media::spool::about(), plx_media::spool::cast(), plx_media::route::cur_audio_sid(&app.player.session));
     let base_only = super::spool_stats::vision(&app.player.session) == plx_appkit::player_hud::web_stats::Vision::BaseOnly;
     let Some(hud) = app.hud.as_ref() else { return };
+    let words = plx_appkit::player_hud::web_words::now();
     // between two films there is nothing to say, and the last words stay
-    let same = |look: &Look| look.offer() == offer && about.as_ref().is_none_or(|about| look.said().is(about, cast.as_ref(), sound, base_only));
+    let same = |look: &Look| look.shelf == shelf && look.return_offer == return_offer && look.offer() == offer && std::sync::Arc::ptr_eq(look.words(), &words) && about.as_ref().is_none_or(|about| look.said().is(about, cast.as_ref(), sound, base_only));
     if hud.compiled.web().is_some_and(same) {
         return;
     }
     let said = about.map(|about| Said { about, cast, sound, base_only }).or_else(|| hud.compiled.web().map(|look| look.said().clone())).unwrap_or_default();
-    let compiled = std::sync::Arc::new(hud.compiled.dressed(Look::new(offer).saying(said)));
+    let mut look = Look::new(offer);
+    look.shelf = shelf;
+    look.return_offer = return_offer;
+    let compiled = std::sync::Arc::new(hud.compiled.dressed(look.naming(words, bridge.measure()).saying(said)));
     let hud = plx_appkit::player_hud::loaded::LoadedHud { compiled, ..hud.clone() };
     adopt_hud(&mut bridge, &mut app.hud, hud);
 }
@@ -1437,6 +1463,8 @@ unsafe fn ingest_host_event(app: &mut App, fr: &mut Frame, event: HostEvent,
             super::spool::launch::cancel(app);
         }
         if was_visible != app.window_activity.allow_present(true) {
+            // A key can follow this edge in the same event batch, before the next tick.
+            super::spool::window_visibility(app);
             super::spool::check_window(app);
         }
         plx_telemetry::telemetry::window::lifecycle(code, playing);
@@ -1697,9 +1725,18 @@ unsafe fn ingest_key(app: &mut App, press: KeyPress) {
     // panels and the CH▲/CH▼ pager, which still spell their own key tests.
     let key = classify(sym, wcode);
     let received = super::spool::received(app, key);
-    if key != Key::PointerHidden && super::spool::page_key(app, sym, wcode, state) {
-        return;
-    }
+    let state = if key != Key::PointerHidden && app.spool.is_some() {
+        let Some(edge) = super::spool::route_key(app, sym, wcode, state) else {
+            // A consumed up still ends the physical hold. Do not dispatch it
+            // to the old player or commit a press on the new page.
+            if state & 0xff != 1 {
+                on_key_up(sym, &mut app.down_sym);
+                app.held_direction.release(clock::now(), sym);
+            }
+            return;
+        };
+        if edge == plx_machine::machine::Edge::Down { state & !0x100 } else { state }
+    } else { state };
     // LG can report its own pointer hide as a key-shaped SDL event. It is
     // a notification, so it must not wake the HUD or spend Back's exit latch.
     if key == Key::PointerHidden {
@@ -1758,7 +1795,9 @@ unsafe fn ingest_key(app: &mut App, press: KeyPress) {
     // A repeat is only a repeat if we watched the key go down. See `App::down_sym`:
     // the system keyboard eats key-ups, so the driver stamps 0x100 on presses that are
     // the FIRST of their own gesture, and dropping those loses one press in two.
-    if state & 0x100 != 0 && sym == app.down_sym {
+    // Spool already resolved all outstanding keys, including zero-symbol
+    // transport keys. Only standalone ingress uses the legacy symbol slot.
+    if state & 0x100 != 0 && (app.spool.is_some() || sym == app.down_sym) {
         if tree_owns_key {
             if held_direction_takes(app, key, press.pair(), plx_machine::machine::Edge::Repeat, tree_tick.ms) {
                 return;
@@ -7818,6 +7857,137 @@ pub(in crate::app) mod lifecycle_regression_tests {
         frame(&mut app, 0);
         let fr = Frame::begin(&app.player.session, app.runtime.metadata_view());
         (app, fr)
+    }
+
+    #[test]
+    fn live_keys_player_repeat_survives_another_tap() {
+        use plx_machine::machine::Edge::{Down, Repeat, Up};
+        use plx_screens::registry::PlayerReq::Transport;
+        use plx_ui::consts::Action::{Ok, Play};
+        let _serial = plx_base::testlock::serial();
+        for (a, b) in [(Ok, Play), (Play, Ok)] {
+            let (mut app, mut fr) = mounted_player();
+            app.spool = Some(super::super::spool::Start::Alone.begin());
+            app.spool.as_mut().unwrap().test_player_phase(true);
+            for (ms, key, edge) in [(120, a, Down), (200, b, Down), (230, b, Up), (700, a, Repeat), (800, a, Up)] {
+                clock::set_replay(ms);
+                deliver_key(&mut app, &mut fr, false, key, edge);
+                deliver_inputs(&mut app, ms);
+                let want = (edge == Down).then_some(Transport((key == Play).then_some(true)));
+                assert_eq!(asked_of_the_player(&mut app), want.as_slice(), "{key:?} {edge:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn live_keys_native_transport_after_known_release() {
+        use plx_media::player::{attempt_view::{AttemptFacts, Backend}, PlaybackState};
+        use plx_screens::registry::PlayerReq;
+        let _serial = plx_base::testlock::serial();
+        let mut failures = Vec::new();
+        for paused in [false, true] {
+            for code in [450, 72, 261, 413, 120, 260] {
+                let run = |marked: bool| {
+                    let (mut app, mut fr) = mounted_player();
+                    app.spool = Some(super::super::spool::Start::Alone.begin());
+                    app.spool.as_mut().unwrap().test_player_phase(true);
+                    let id = plx_media::route::RouteStartAttempt::fixture();
+                    app.player.session.begin_attempt_view(id, Backend::Uri);
+                    let status = if paused { PlaybackState::Paused } else { PlaybackState::Playing };
+                    assert!(app.player.session.ingest_attempt_facts(id, Backend::Uri,
+                        AttemptFacts { status: Some(status), ..Default::default() }));
+                    super::publish_frame(&mut app.runtime.bridge(&mut app.bridge), &app.player.session, true, Some(paused));
+                    let door = Door::Native(0, code);
+                    for down in [true, false] {
+                        // End the previous Stop in the input layer without exiting the mounted film.
+                        door_edge(&mut app, &mut fr, &door, down);
+                        if down && matches!(code, 413 | 120 | 260) { app.inputs.clear(); }
+                        deliver_inputs(&mut app, if down { 120 } else { 136 });
+                    }
+                    let prior = asked_of_the_player(&mut app);
+                    assert_eq!(prior.len(), usize::from(!matches!(code, 413 | 120 | 260)), "{code} prior: {prior:?}");
+                    let mut observed = Vec::new();
+                    for ms in [1000, 1550, 1800] {
+                        clock::set_replay(ms);
+                        if ms == 1000 && !marked {
+                            door_edge(&mut app, &mut fr, &door, true);
+                        } else {
+                            app.ev = encode_key_repeat(crate::app::events::host_flavor(), 0, code);
+                            event(&mut app, &mut fr, SDL_KEYDOWN);
+                        }
+                        deliver_inputs(&mut app, ms);
+                        observed.push(asked_of_the_player(&mut app));
+                    }
+                    door_edge(&mut app, &mut fr, &door, false);
+                    deliver_inputs(&mut app, 1820);
+                    assert!(asked_of_the_player(&mut app).is_empty());
+                    // This mounted fixture stops before the next Spool tick.
+                    // Account for its exit without leaving work for another test.
+                    #[cfg(feature = "spool-only")]
+                    if matches!(code, 413 | 120 | 260) {
+                        super::super::spool::take_test_leave();
+                    }
+                    observed
+                };
+                let ordinary = run(false);
+                let marked = run(true);
+                let want = match code {
+                    450 => PlayerReq::Transport(Some(true)),
+                    72 => PlayerReq::Transport(Some(false)),
+                    261 => PlayerReq::Transport(None),
+                    _ => PlayerReq::Exit,
+                };
+                if ordinary != [vec![want], vec![], vec![]] || marked != ordinary {
+                    failures.push((paused, code, ordinary, marked));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "(paused, code, ordinary, marked): {failures:?}");
+    }
+
+    #[test]
+    fn retired_release_rearms_a_repeat_marked_player_ok() {
+        use plx_machine::machine::Edge;
+        use plx_ui::consts::{Action, SDLK_RETURN};
+        use plx_screens::registry::PlayerReq;
+        let _serial = plx_base::testlock::serial();
+        let (mut app, mut fr) = mounted_player();
+        app.spool = Some(super::super::spool::Start::Alone.begin());
+        app.spool.as_mut().unwrap().test_player_phase(true);
+        deliver_key(&mut app, &mut fr, false, Action::Ok, Edge::Down);
+        assert_eq!(app.down_sym, SDLK_RETURN);
+        deliver_inputs(&mut app, 120);
+        let first = asked_of_the_player(&mut app);
+        app.spool.as_mut().unwrap().test_player_phase(false);
+        deliver_key(&mut app, &mut fr, false, Action::Ok, Edge::Up);
+        assert!(app.inputs.is_empty());
+        let released = app.down_sym;
+        app.spool.as_mut().unwrap().test_player_phase(true);
+        clock::set_replay(10_000);
+        deliver_key(&mut app, &mut fr, false, Action::Ok, Edge::Repeat);
+        deliver_inputs(&mut app, 10_016);
+        let second = asked_of_the_player(&mut app);
+        let toggle = vec![PlayerReq::Transport(None)];
+        assert_eq!((first, released, second), (toggle.clone(), 0, toggle));
+    }
+
+    #[test]
+    fn retired_release_ends_a_deferred_direction_without_dispatching_up() {
+        use plx_machine::machine::Edge;
+        use plx_ui::consts::Action;
+        let _serial = plx_base::testlock::serial();
+        clock::set_replay(100);
+        let mut app = home_app();
+        let mut fr = Frame::begin(&app.player.session, app.runtime.metadata_view());
+        app.spool = Some(super::super::spool::Start::Alone.begin());
+        app.spool.as_mut().unwrap().test_player_phase(true);
+        deliver_key(&mut app, &mut fr, false, Action::Right, Edge::Down);
+        assert_eq!(app.inputs.len(), 1);
+        app.inputs.clear();
+        app.spool.as_mut().unwrap().test_player_phase(false);
+        deliver_key(&mut app, &mut fr, false, Action::Right, Edge::Up);
+        assert!(app.inputs.is_empty());
+        assert_eq!(app.held_direction.tick(480, 110), None);
     }
 
     /// What the player page asked the performer for, less the HUD's own housekeeping.

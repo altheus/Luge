@@ -28,6 +28,10 @@ pub const THEME_PCM_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 const MP3_DECODER_NAME: &CStr = c"mp3";
 
+pub fn decoder_available() -> bool {
+    abi_ok() && !unsafe { avcodec_find_decoder_by_name(MP3_DECODER_NAME.as_ptr()) }.is_null()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MpegVersion {
     Mpeg1,

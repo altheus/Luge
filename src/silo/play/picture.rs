@@ -81,6 +81,11 @@ fn remap(from: &Value, to: &Value, choices: &Value) -> Option<Value> {
 }
 
 pub(crate) fn version<'a>(open: &Value, watch: &'a Value, choices: &mut Value) -> Option<&'a Value> {
+    decision(open, watch, choices).map(|(file, _)| file)
+}
+
+pub(super) fn decision<'a>(open: &Value, watch: &'a Value, choices: &mut Value)
+    -> Option<(&'a Value, Option<super::Reason>)> {
     let cap = num(&open["cap"]).map_or(2160, |n| n as u32);
     let first = pick::version(watch, choices, cap)?;
     let key = id(&first["file_id"]);
@@ -91,13 +96,13 @@ pub(crate) fn version<'a>(open: &Value, watch: &'a Value, choices: &mut Value) -
         || Parts::of(watch, first).is_some()
         || !choices["audioIndex"].is_null() && !id(&choices["fileId"]).is_empty()
             && id(&choices["fileId"]) != key {
-        return Some(first)
+        return Some((first, None))
     }
     let Some(mut cut) = pick::editions(watch).into_iter()
-        .find(|cut| cut.files.iter().any(|f| id(&f["file_id"]) == key)) else { return Some(first) };
+        .find(|cut| cut.files.iter().any(|f| id(&f["file_id"]) == key)) else { return Some((first, None)) };
     let usable = |f: &Value| playable(open,f) && (!choices["audioIndex"].is_null() || pick::main_available(f));
     let keep = usable(first);
-    if keep && (range(first) != 1 || open["video"]["hdr"] != true) { return Some(first) }
+    if keep && (range(first) != 1 || open["video"]["hdr"] != true) { return Some((first, None)) }
     // Silo can repackage AVC or HEVC without changing the picture. Prefer
     // an equivalent native copy, but don't trade away 4K just for its
     // container. Direct Play Only explicitly rules out that server route.
@@ -111,11 +116,14 @@ pub(crate) fn version<'a>(open: &Value, watch: &'a Value, choices: &mut Value) -
             && (!repack || pick::resolution(file) >= pick::resolution(first)
                 && range(file) >= range(first) && pick::file_rate(file) >= pick::file_rate(first))
     });
-    let candidate = if keep { first } else if let Some(best) = cut.auto(cap) { best } else { return Some(first) };
+    let candidate = if keep { first } else if let Some(best) = cut.auto(cap) { best } else { return Some((first, None)) };
     let best = prefer_hdr(open, &mut cut, candidate, cap);
-    if id(&best["file_id"]) == key { return Some(first) }
+    if id(&best["file_id"]) == key { return Some((first, None)) }
     *choices = remap(first, best, choices)?;
-    Some(best)
+    let reason = if keep { super::Reason::Fidelity }
+        else if repack { super::Reason::NativeCopy }
+        else { super::Reason::Incompatible };
+    Some((best, Some(reason)))
 }
 
 // Only break an SDR choice at the same resolution. Among intact HDR
@@ -130,6 +138,40 @@ fn prefer_hdr<'a>(open: &Value, cut: &mut pick::Edition<'a>, candidate: &'a Valu
         _ => false,
     });
     cut.auto(cap).unwrap_or(candidate)
+}
+
+/// Account for the actual selected edition only. Never report an exact
+/// bitrate, a title, an edition label or a server identifier.
+pub(super) fn selection_step(open: &Value, watch: &Value, selected: &Value, override_reason: Option<super::Reason>) -> super::Step {
+    use super::{Reason, Step};
+    let files = list(&watch["versions"]);
+    let key = id(&selected["file_id"]);
+    let ordinal = files.iter().position(|f| id(&f["file_id"]) == key);
+    let known = !key.is_empty() && files.iter().filter(|f| id(&f["file_id"]) == key).count() == 1;
+    let copy = ordinal.and_then(|i| u16::try_from(i + 1).ok()).filter(|_| known).unwrap_or(0);
+    let copies = u16::try_from(files.len()).unwrap_or(0);
+    let why = || {
+        let choices = &open["choices"];
+        if copy == 0 || copies == 0 { return None }
+        if yes(&choices["pinsVersion"]) && id(&choices["fileId"]) == key { return Some(Reason::ViewerPick) }
+        let cap = num(&open["cap"]).map_or(2160, |n| n as u32);
+        if override_reason.is_some() { return override_reason }
+        if !id(&choices["fileId"]).is_empty() { return None }
+        let first = selected;
+        let cut = pick::editions(watch).into_iter().find(|c| c.files.contains(&first))?;
+        if cut.auto(cap)? != selected { return None }
+        if cut.files.len() == 1 { return Some(Reason::OnlyCopy) }
+        let mut peers = cut.files.iter().filter(|f| **f != first && pick::resolution(f) == pick::resolution(first));
+        if let Some(peer) = peers.next() {
+            let rate = pick::file_rate(first)?;
+            if std::iter::once(peer).chain(peers).all(|f| pick::file_rate(f).is_some_and(|r| r < rate)) {
+                return Some(Reason::Bitrate)
+            }
+            return None;
+        }
+        (pick::resolution(first) > 0).then_some(Reason::Resolution)
+    };
+    Step::Choice { copy, copies, reason: why().unwrap_or(Reason::Unknown) }
 }
 
 pub(super) fn try_fel(open: &mut Value, file: &Value) {
@@ -276,6 +318,28 @@ mod tests {
 
     fn panel(hdr10: bool, dv: bool) -> Value {
         json!({"video":{"detected":true, "hdr":hdr10 || dv, "hdr10":hdr10, "dolbyVision":dv}})
+    }
+
+    #[test]
+    fn report_uses_the_winning_branch_and_refuses_ambiguous_ordinals() {
+        use super::super::{Reason, Step};
+        let mut open = panel(true, true);
+        let mut file = json!({"file_id":1, "container":"avi", "codec_video":"h264",
+            "resolution":"1080p", "bitrate":8000});
+        let mut watch = json!({"versions":[file]});
+        file["container"] = "mkv".into();
+        file["file_id"] = 2.into();
+        watch["versions"].as_array_mut().unwrap().push(file.clone());
+        let report = |open: &Value, watch: &Value| {
+            let (winner, change) = decision(open, watch, &mut open["choices"].clone()).unwrap();
+            selection_step(open, watch, winner, change)
+        };
+        open["choices"] = json!({});
+        assert_eq!(report(&open, &watch), Step::Choice { copy: 2, copies: 2, reason: Reason::NativeCopy });
+        open["choices"] = json!({"fileId":2,"pinsVersion":true});
+        assert_eq!(report(&open, &watch), Step::Choice { copy: 2, copies: 2, reason: Reason::ViewerPick });
+        watch["versions"].as_array_mut().unwrap().push(file);
+        assert_eq!(report(&open, &watch), Step::Choice { copy: 0, copies: 3, reason: Reason::Unknown });
     }
 
     #[test]

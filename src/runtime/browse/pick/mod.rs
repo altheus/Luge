@@ -176,6 +176,8 @@ impl Browse {
                 let Ok(cards) = self.ui.cards(&p.who) else { return };
                 let Ok(mut card) = cards.borrow_mut().card(&item,false,false) else { return };
                 self.state.borrow_mut().pick.interrupt();
+                let target = (text(&card["open"][0]).into(), text(&card["open"][1]).into());
+                self.ui.select_copy(&p.who, target, item["LibraryId"].as_str().map(String::from));
                 self.ui.page("go","",card["open"].take());
             }
             Button::Previous => {

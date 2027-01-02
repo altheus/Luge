@@ -33,6 +33,10 @@ use plx_machine::machine::{
 use plx_ui::screen::{At, By, Focusable, Placed, ScreenEvent};
 #[path = "hud_pins_tests.rs"] mod hud_pins;
 
+pub(super) fn named_chapters() -> impl Drop {
+    hud_pins::Chaptered::install()
+}
+
 pub(super) struct TestHost;
 impl Host for TestHost {
     type Arg = plx_ui::fixture::FixtureArg;
@@ -297,6 +301,10 @@ fn cx() -> Cx<'static, TestHost> {
 /// Deliver one event through the surface. Returns `(handled, the app requests it raised, whether
 /// it asked the container to dismiss it)` — the three things every test below reads back.
 fn deliver(page: &mut PlayerOverlayScreen, ev: ScreenEvent<TestHost>) -> (Handled, Vec<PlayerReq>, bool) {
+    deliver_on(page, ev, plx_media::route::idle_session_for_test())
+}
+
+fn deliver_on(page: &mut PlayerOverlayScreen, ev: ScreenEvent<TestHost>, ps: &plx_media::route::PlaybackSession) -> (Handled, Vec<PlayerReq>, bool) {
     if let ScreenEvent::FocusMoved { to, .. } = &ev {
         ENGINE_FOCUS.with(|f| f.set(Some(*to)));
     }
@@ -304,7 +312,7 @@ fn deliver(page: &mut PlayerOverlayScreen, ev: ScreenEvent<TestHost>) -> (Handle
     let mut present = plx_machine::present::Present::new();
     let handled = page.step(
         &ev,
-        &cx(),
+        &Cx { views: ps, ..cx() },
         &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present),
     );
     let mut reqs = Vec::new();
@@ -321,7 +329,12 @@ fn deliver(page: &mut PlayerOverlayScreen, ev: ScreenEvent<TestHost>) -> (Handle
 
 /// One key press through the surface.
 fn press(page: &mut PlayerOverlayScreen, sym: u32, wcode: u32, edge: Edge) -> (Handled, Vec<PlayerReq>, bool) {
-    deliver(
+    press_on(page, sym, wcode, edge, plx_media::route::idle_session_for_test())
+}
+
+fn press_on(page: &mut PlayerOverlayScreen, sym: u32, wcode: u32, edge: Edge,
+    ps: &plx_media::route::PlaybackSession) -> (Handled, Vec<PlayerReq>, bool) {
+    deliver_on(
         page,
         ScreenEvent::Input(InputEvent {
             kind: InputKind::Key {
@@ -333,7 +346,7 @@ fn press(page: &mut PlayerOverlayScreen, sym: u32, wcode: u32, edge: Edge) -> (H
             },
             at: Tick { ms: 1_000, dt_us: 0 },
             source: Source::Sdl,
-        }),
+        }), ps,
     )
 }
 
@@ -444,22 +457,34 @@ fn stop_stays_swallowed_by_the_three_reading_panels() {
     }
 }
 
-/// `More` keeps the old swallow-everything answer, for the reason it always had: the transport
-/// exception was reported and reproduced against the other three, and this popover's rows include
-/// the failure read-out's own recovery path.
 #[test]
-fn the_options_popover_keeps_the_old_swallow_everything_behaviour() {
+fn playback_menu_transport_forwards_once_and_keeps_the_panel_open() {
     let ps = plx_media::route::PlaybackSession::IDLE;
-    for wcode in [WCODE_PAUSE, WCODE_PLAY, WCODE_PLAYPAUSE] {
-        let mut page = PlayerOverlayScreen::new(&ps, plx_data::stores::metadata::MetadataStore::default().view(), ENTRY, OverlayKind::More { page: None });
-        let (handled, reqs, dismissed) = press(&mut page, 0, wcode, Edge::Down);
-        assert_eq!(handled, Handled::Yes);
-        assert!(
-            reqs.is_empty(),
-            "More is excluded from the transport exception (wcode {wcode})",
-        );
-        assert!(!dismissed);
+    for root in [None, Some(MorePage::Quality), Some(MorePage::Speed)] {
+        let mut page = PlayerOverlayScreen::new(&ps, test_store().view(), ENTRY, OverlayKind::More { page: root });
+        for (code, target) in [(WCODE_PAUSE, Some(false)), (WCODE_PLAY, Some(true)), (WCODE_PLAYPAUSE, None)] {
+            for edge in [Edge::Down, Edge::Repeat, Edge::Up] {
+                let (handled, reqs, dismissed) = press(&mut page, 0, code, edge);
+                assert_eq!(handled, Handled::Yes);
+                assert!(!dismissed);
+                if edge == Edge::Down { assert_eq!(reqs, [PlayerReq::Transport(target)]); }
+                else { assert!(reqs.is_empty()); }
+            }
+        }
     }
+}
+
+pub(super) fn check_menu_release_and_back(ps: &plx_media::route::PlaybackSession,
+    root: plx_appkit::player_hud::command::MorePage, sym: u32, code: u32) {
+    let mut menu = PlayerOverlayScreen::new(ps, plx_data::stores::metadata::MetadataStore::default().view(),
+        ENTRY, OverlayKind::More { page: root.page() });
+    for edge in [Edge::Repeat, Edge::Up] {
+        let (_, requests, dismissed) = press(&mut menu, sym, code, edge);
+        assert!(requests.is_empty() && !dismissed);
+    }
+    let (handled, requests, dismissed) = press(&mut menu, 0, WCODE_BACK, Edge::Down);
+    assert_eq!(handled, Handled::Yes);
+    assert!(requests.is_empty() && dismissed, "Back must close only the playback menu");
 }
 
 #[test]
@@ -1678,4 +1703,119 @@ fn picker_receipts_consume_only_an_initial_direction_delivery() {
     send(Source::Sdl, Key::Up, Edge::Repeat, false);
     moved();
     assert_eq!(take_moves(), (1, Some(later)));
+}
+
+fn next_fixture(ps: &mut plx_media::route::PlaybackSession, order: &str, episode: &str) {
+    let sid = plx_media::route::cur_sid(ps);
+    let row = |rk: String, item_id, title: &str| plx_plex::plex::QueueRow {
+        sid, rk, item_id, title: title.into(), kind: "episode".into(), ..Default::default()
+    };
+    let mut next = row(format!("{order}:next"), 2, episode);
+    // Silo also represents a mixed-shuffle film with a main title and empty sub.
+    next.show_title = if episode.is_empty() { "A film" } else { "Series" }.into();
+    let descriptor = plx_media::route::UpNext {
+        rk: next.rk.clone(), ep_title: next.title.clone(), show_title: next.show_title.clone(),
+        ..Default::default()
+    };
+    plx_media::route::seed_queue_for_test(ps, order, vec![row(order.into(), 1, "First"), next], Some(descriptor));
+}
+
+#[test]
+fn next_chooser_needs_a_fresh_confirmation_and_back_preserves_pause() {
+    let _serial = plx_base::testlock::serial();
+    use plx_appkit::more_menu::{Action, NextPrompt};
+    use plx_media::player::PlaybackState;
+    for state in [PlaybackState::Playing, PlaybackState::Paused] {
+        let mut ps = playback_session(30_000_000_000, 90_000_000_000);
+        derive_state(&mut ps, state);
+        assert!(NextPrompt::read(&ps).is_none());
+        for episode in ["التالي", ""] {
+            next_fixture(&mut ps, "a", episode);
+            let snapshot = ps.publication();
+            assert!(!plx_media::route::queue_neighbors(&snapshot).1);
+            assert!(NextPrompt::read(&snapshot).is_some());
+            let attempt = NextPrompt::read(&ps).unwrap().attempt;
+            let kind = OverlayKind::More { page: Some(MorePage::Next(attempt)) };
+            assert!(!kind.survives_failure());
+            let open = || {
+                let mut page = PlayerOverlayScreen::new(&snapshot, test_store().view(), ENTRY, kind);
+                let tick = ScreenEvent::Tick(Tick { ms: 132, dt_us: 16_000 });
+                let (_, reqs, dismissed) = deliver_on(&mut page, tick, &ps.publication());
+                assert!(!dismissed && matches!(reqs.as_slice(), [PlayerReq::ExtendHud(_)]));
+                page
+            };
+            let mut page = open();
+            for edge in [Edge::Repeat, Edge::Up] {
+                let (handled, reqs, dismissed) = press_on(&mut page, SDLK_RETURN, 0, edge, &ps.publication());
+                assert_eq!(handled, Handled::Yes);
+                assert!(reqs.is_empty() && !dismissed);
+            }
+            for key in [SDLK_UP, SDLK_DOWN, plx_ui::consts::SDLK_RIGHT, plx_ui::consts::SDLK_LEFT] {
+                let (_, reqs, dismissed) = press_on(&mut page, key, 0, Edge::Down, &ps.publication());
+                assert!(reqs.is_empty() && !dismissed);
+            }
+            let (_, reqs, dismissed) = press_on(&mut page, 0, WCODE_BACK, Edge::Down, &ps.publication());
+            assert!(reqs.is_empty() && dismissed);
+            assert_eq!(plx_media::player::state(&ps), state);
+            let mut page = open();
+            let key = MoreRow::Act(Action::ConfirmNext { attempt }).key().0;
+            let (_, reqs, dismissed) = deliver_on(&mut page, ScreenEvent::Activate(key), &ps.publication());
+            assert!(dismissed);
+            assert!(matches!(reqs.as_slice(), [PlayerReq::More(Action::ConfirmNext { attempt: a }), PlayerReq::ExtendHud(_)] if *a == attempt));
+            assert!(deliver_on(&mut page, ScreenEvent::Activate(key), &ps.publication()).1.iter().all(|r| matches!(r, PlayerReq::ExtendHud(_))));
+        }
+    }
+}
+
+#[test]
+fn next_chooser_does_not_retarget_after_a_route_or_neighbor_change() {
+    let _serial = plx_base::testlock::serial();
+    use plx_appkit::more_menu::{Action, NextPrompt};
+    for change in 0..6 {
+        let mut ps = playback_session(1, 100);
+        derive_state(&mut ps, plx_media::player::PlaybackState::Playing);
+        next_fixture(&mut ps, "a", "Second");
+        let attempt = NextPrompt::read(&ps).unwrap().attempt;
+        let kind = OverlayKind::More { page: Some(MorePage::Next(attempt)) };
+        let mut page = PlayerOverlayScreen::new(&ps.publication(), test_store().view(), ENTRY, kind);
+        match change {
+            0 => next_fixture(&mut ps, "b", "Second"),
+            1 => next_fixture(&mut ps, "a", "Different"),
+            2 => ps.finished = true,
+            3 => plx_media::route::mark_live_for_test(&mut ps),
+            4 => publish_party_fixture(party(true, 2)),
+            _ => ps.begin_attempt_view(plx_media::route::RouteStartAttempt::fixture_n(2), plx_media::player::attempt_view::Backend::Feed),
+        }
+        let key = MoreRow::Act(Action::ConfirmNext { attempt }).key().0;
+        let (_, reqs, dismissed) = deliver_on(&mut page, ScreenEvent::Activate(key), &ps.publication());
+        publish_party_fixture(Default::default());
+        assert!(reqs.iter().all(|r| matches!(r, PlayerReq::ExtendHud(_))) && dismissed, "change {change}: {reqs:?}");
+    }
+}
+
+#[test]
+fn next_chooser_preserves_recorded_more_codes_and_uses_a_distinct_action_key() {
+    let _serial = plx_base::testlock::serial();
+    use super::overlay::PlayerOverlayArg;
+    use plx_machine::machine::{Canon, LogicalState};
+    let attempt = plx_media::route::RouteStartAttempt::fixture();
+    for (page, code) in [(None, 0), (Some(MorePage::Quality), 1), (Some(MorePage::Speed), 2),
+        (Some(MorePage::Sleep), 3), (Some(MorePage::Next(attempt)), 4)] {
+        let mut expected = Canon::new();
+        expected.u32(1);
+        expected.u8(code);
+        let mut actual = Canon::new();
+        PlayerOverlayArg { kind: OverlayKind::More { page } }.write(&mut actual);
+        assert_eq!(actual.finish(), expected.finish());
+    }
+    let mut ps = playback_session(1, 100);
+    derive_state(&mut ps, plx_media::player::PlaybackState::Playing);
+    next_fixture(&mut ps, "a", "Second");
+    let kind = OverlayKind::More { page: Some(MorePage::Next(attempt)) };
+    let page = PlayerOverlayScreen::new(&ps.publication(), test_store().view(), ENTRY, kind);
+    let mut expected = Canon::new();
+    expected.str("more");
+    expected.u32(0);
+    expected.u32(9);
+    assert_eq!(page.hash(), expected.finish());
 }

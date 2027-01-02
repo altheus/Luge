@@ -6,6 +6,8 @@
 use super::events::PointerEdge;
 pub(super) mod launch;
 mod recovery;
+mod shelf;
+pub(in crate::app) use shelf::{ShelfInput, ShelfView};
 mod submission;
 pub(super) use submission::{after_draw, begin_measurement, check_window, direction, received, submitted};
 pub use recovery::Recovery;
@@ -49,6 +51,10 @@ pub trait Pages: Send {
     /// One receipt for each Stop consumed from the embedded peer, in order.
     /// Final close covers any undelivered commands once the reader is gone.
     fn reader_stopped(&mut self, _final_close: bool) {}
+    /// The app-owned SDL teardown waits for the page audio worker before quitting SDL.
+    fn shutdown_app_audio(&mut self) {}
+    /// The pages are waiting for a return decision or its first draw.
+    fn page_input_blocked(&self) -> bool { false }
     /// A key while they are in front: pressed, repeated because it is held, or released. A release
     /// comes only for a press they were given, and not at all when a film took the screen between the two.
     fn key(&mut self, key: plx_ui::consts::Key, edge: Edge);
@@ -89,7 +95,17 @@ pub trait Pages: Send {
     /// A pending handoff has no actionable offer yet.
     fn draw_recovery(&self, _offer: Option<&Recovery>) {}
     fn retry_hit(&self, _x: f32, _y: f32) -> bool { false }
-    /// The host coordinates Play, Pause and Seek across a group of screens.
+    /// Saved preference and effective continuation after playback holds.
+    fn autoplay(&self, _order: &str) -> Option<(bool, bool, u64)> { None }
+    fn set_autoplay(&self, _order: &str, _enabled: bool, _reply: std::sync::Weak<AutoplayReply>) {}
+    fn dismiss_next(&self, _order: &str) {}
+    /// Only embedded owners that can confirm this exact order may expose the picker.
+    fn shelf_available(&self, _order: &str) -> Option<crate::host::ShelfKind> { None }
+    /// A filtered name and an opaque key bound to this exact destination.
+    fn return_offer(&self, _order: &str) -> Option<(u64, std::sync::Arc<str>)> { None }
+    /// Optional embedded shelf. False means the request was not accepted.
+    fn shelf(&self, _request: crate::host::ShelfRequest) -> bool { false }
+    /// Whether this order is controlled by a room.
     fn grouped(&self, _order: &str) -> bool { false }
     fn group_press(&self, _order: &str, _press: Command) {}
     /// Once a frame. True: they want to be drawn. `front`: they are the ones on the screen.
@@ -149,34 +165,44 @@ pub(super) fn page_pointer_hidden(app: &mut App) {
     }
 }
 
-/// The key is for the pages. `state`: low byte 1 is down, 0x100 a repeat. A release goes on to the
-/// loop's own bookkeeping as well.
-pub(super) fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool {
-    let Some(spool) = app.spool.as_mut() else { return false };
+pub(super) fn window_visibility(app: &mut App) {
+    if let Some(spool) = app.spool.as_mut() {
+        let visible = app.window_activity.allow_present(true);
+        if !visible && spool.pages_in_front() { spool.launch_input.retire_keys(); }
+        if let Some(pages) = &mut spool.pages { pages.foreground(visible); }
+    }
+}
+
+/// Return the normalized edge only when the player owns it. Page releases
+/// still get physical cleanup in ingest, without reaching a hidden player.
+pub(super) fn route_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> Option<Edge> {
+    let spool = app.spool.as_mut()?;
     use plx_ui::consts::Key;
     let key = plx_ui::consts::classify(sym, wcode);
-    if key == Key::Ok && spool.launch_input.ok(state, spool.launch.is_some()) {
+    if (key == Key::Ok && spool.launch_input.ok(state, spool.launch.is_some()))
+        || spool.launch_input.media(key, state, spool.launch.is_some(), spool.pages_in_front()) {
         if let Some(launch) = spool.launch.as_mut() { launch.skip(); }
         damage(app);
-        return true;
+        return None;
     }
-    if !spool.pages_in_front() {
-        if spool.recovery.covers() {
-            // Back leaves in one press even if the hidden transport was up.
+    use launch::Owner;
+    let owner = if spool.pages_in_front() {
+        if spool.pages.as_ref().is_some_and(|p| p.page_input_blocked()) { Owner::Retired } else { Owner::Pages }
+    } else if (spool.recovery.covers() && matches!(key, Key::Back | Key::Stop | Key::Up | Key::Down | Key::Left { .. } | Key::Right { .. }))
+        || (key == Key::Ok && (spool.recovery.current.is_some() || spool.recovery.covers())) {
+        Owner::Recovery
+    } else { Owner::Player };
+    let mut edge = spool.launch_input.return_key(key, state, owner)?;
+    if owner == Owner::Player { return Some(edge) }
+    if owner == Owner::Recovery {
+        if edge == Edge::Down {
             match key {
-                Key::Back | Key::Stop => {
-                    if state & 0x1ff == 1 { ask(Ask::Leave); }
-                    return true;
-                }
-                Key::Up | Key::Down | Key::Left { .. } | Key::Right { .. } => return true,
+                Key::Back | Key::Stop => { ask(Ask::Leave); }
+                Key::Ok => spool.retry_recovery(),
                 _ => {}
             }
         }
-        if (spool.recovery.current.is_some() || spool.recovery.covers()) && key == Key::Ok {
-            if state & 0x1ff == 1 { spool.retry_recovery(); }
-            return true;
-        }
-        return false;
+        return None;
     }
     // Navigation and Back reach their usual owners during the faster fade.
     if let Some(launch) = spool.launch.as_mut().filter(|_| state & 0xff == 1 && key != Key::PointerHidden) {
@@ -190,14 +216,13 @@ pub(super) fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool 
         let expired = pointer.last_back.is_some_and(|last|
             now.wrapping_sub(last) > plx_appkit::player_hud::SCRUB_REPEAT_RESTART_MS);
         pointer.last_back = (state & 0xff == 1).then_some(now);
-        if expired && spool.held == Some(sym) { spool.held = None; }
+        if expired && edge == Edge::Repeat { edge = Edge::Down; }
         if pointer.dismissing {
-            if state & 0x1ff == 0x101 && !expired { return true }
+            if state & 0x1ff == 0x101 && !expired { return None }
             pointer.dismissing = false;
-            if state & 0xff != 1 { return true }
+            if state & 0xff != 1 { return None }
         }
     }
-    let Some(edge) = page_edge(&mut spool.held, sym, state) else { return false };
     let arrow = matches!(key, Key::Up | Key::Down | Key::Left { alt: false } | Key::Right { alt: false });
     let dismiss = key == Key::Back && edge == Edge::Down && spool.pointer.visible.is_some();
     if (arrow && edge != Edge::Up) || dismiss {
@@ -207,31 +232,25 @@ pub(super) fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool 
         app.ptr.enter_dpad();
         spool.pointer.hide();
         if dismiss && !spool.pages.as_ref().is_some_and(|p| p.keyboard()) {
-            spool.held = None;
             spool.pointer.dismissing = true;
-            return true;
+            return None;
         }
     }
     if sym == plx_ui::consts::SDLK_BACKSPACE {
         if let Some(pages) = spool.pages.as_mut().filter(|_| edge != Edge::Up) { pages.text(None) }
-        return edge != Edge::Up;
+        return None;
     }
-    match plx_ui::consts::classify(sym, wcode) {
-        plx_ui::consts::Key::Exit if edge != Edge::Up => return ask(Ask::Exit),
+    match key {
+        plx_ui::consts::Key::Exit if edge != Edge::Up => return (!ask(Ask::Exit)).then_some(edge),
         plx_ui::consts::Key::Exit => {}
         key => if let Some(pages) = &mut spool.pages { pages.key(key, edge) },
     }
-    edge != Edge::Up
+    None
 }
 
-/// What a key event is for the pages; `held` is the key they were given and that is still down.
-/// The driver marks some first presses as repeats (`App::down_sym`): one is only a repeat of that key.
-fn page_edge(held: &mut Option<u32>, sym: u32, state: u32) -> Option<Edge> {
-    if state & 0xff != 1 {
-        return held.take_if(|down| *down == sym).map(|_| Edge::Up);
-    }
-    let again = held.replace(sym) == Some(sym) && state & 0x100 != 0;
-    Some(if again { Edge::Repeat } else { Edge::Down })
+#[cfg(all(test, feature = "sim", feature = "play-feed"))]
+fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool {
+    route_key(app, sym, wcode, state).is_none()
 }
 
 /// The pointer is the pages'. They say themselves when they have to be drawn again.
@@ -336,15 +355,22 @@ impl Group {
     }
 }
 
+// Only this mounted attempt owns the completion. Dropping it revokes late saves.
+type AutoplayReply = std::sync::OnceLock<Option<&'static str>>;
+
 /// What the viewer did, or the film, that isn't the player's to answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ask {
+    DismissNext { attempt: plx_media::route::RouteStartAttempt },
+    SetAutoplay { attempt: plx_media::route::RouteStartAttempt, enabled: bool },
+    SetSleep { playback: u32, choice: plx_media::spool::SleepChoice },
     Leave,
     /// The remote's EXIT key.
     Exit,
     Ended,
     /// The player's own countdown to the next episode ran out.
     CountedDown,
+    ConfirmNext { attempt: plx_media::route::RouteStartAttempt },
     Next,
     Previous,
     /// Go on with the film in Spool's own player.
@@ -352,6 +378,11 @@ pub(crate) enum Ask {
 }
 
 static ASKED: Mutex<Vec<Ask>> = Mutex::new(Vec::new());
+
+#[cfg(all(test, feature = "sim", feature = "play-feed", feature = "spool-only"))]
+pub(super) fn take_test_leave() {
+    assert_eq!(ASKED.lock().unwrap().pop(), Some(Ask::Leave));
+}
 
 /// True when Spool answers this, and the caller has nothing left to do.
 pub(crate) fn ask(what: Ask) -> bool {
@@ -433,6 +464,11 @@ struct Seen {
     reopen: bool,
 }
 
+fn intro_origin(marker: Marker, before: u32, after: u32) -> Option<i64> {
+    if !marker.auto_skip || marker.kind != spool_handoff::MarkerKind::Intro || before == after { return None }
+    i64::try_from(marker.start_ms).ok()?.checked_mul(1_000_000)
+}
+
 /// The parts to skip without asking, each once.
 #[derive(Default)]
 struct Skips {
@@ -498,6 +534,8 @@ impl Replay {
 /// Turns frames into events, for one order.
 #[derive(Default)]
 struct Report {
+    dismissed_next: bool,
+    saving: Option<(plx_media::route::RouteStartAttempt, Arc<AutoplayReply>)>,
     id: String,
     at_ms: u64,
     started: bool,
@@ -687,6 +725,8 @@ struct Sentence {
 }
 
 pub(crate) struct Spool {
+    pub(super) return_title: super::return_title::ReturnTitle,
+    shelf: std::rc::Rc<std::cell::RefCell<shelf::Slot>>,
     launch: Option<launch::Launch>,
     pub(super) boot_events: Vec<[u8; 128]>,
     launch_input: launch::Input,
@@ -695,8 +735,6 @@ pub(crate) struct Spool {
     server: Option<Server>,
     pages: Option<Box<dyn Pages>>,
     measurement: submission::Measurement,
-    /// The key that went down in the pages and is still down.
-    held: Option<u32>,
     pointer: PagePointer,
     recovery: recovery::Overlay,
     /// Came, and the film before it is still on its way out.
@@ -763,6 +801,8 @@ impl Start {
     /// Opens the way to the web app. Without one the screen says why, and the player closes.
     pub(super) fn begin(self) -> Spool {
         let mut spool = Spool {
+            return_title: Default::default(),
+            shelf: Default::default(),
             launch: None,
             boot_events: Vec::new(),
             launch_input: launch::Input::default(),
@@ -770,7 +810,6 @@ impl Start {
             server: None,
             pages: None,
             measurement: submission::Measurement::default(),
-            held: None,
             pointer: PagePointer::default(),
             recovery: recovery::Overlay::default(),
             coming: None,
@@ -835,6 +874,7 @@ pub(super) fn tick(app: &mut App, now: u32) {
 /// The system closes the app.
 pub(super) fn quit(app: &mut App) {
     let Some(mut spool) = app.spool.take() else { return };
+    spool.retire_shelf();
     // Firmware can tear down the context concurrently with a close. Leave any
     // incomplete launch resources to process cleanup, like the glass surfaces.
     if let Some(launch) = spool.launch.take() { std::mem::forget(launch); }
@@ -858,6 +898,12 @@ pub(super) fn quit(app: &mut App) {
         && plx_base::clock::vclock_ms().wrapping_sub(start) < QUIT_FINISH.as_millis() as u32
     {
         std::thread::sleep(Duration::from_millis(10));
+    }
+    // webOS firmware owns SDL_Quit and can already be closing its context.
+    if app.platform.shell.sdl().quit == plx_shell_sdl::SdlQuit::App {
+        if let Some(pages) = spool.pages.as_mut() {
+            pages.shutdown_app_audio();
+        }
     }
 }
 
@@ -887,6 +933,8 @@ impl Spool {
 
     /// Ends whatever plays. The page stays and shows that it waits.
     fn stop(&mut self, app: &mut App) {
+        self.report.saving = None;
+        self.retire_shelf();
         plx_media::player::secondary::abandon_restore();
         self.retiring.stop(|| {
             playback::stop_player_resources(&mut app.player, &mut app.adapters.player, &mut app.repause_at, &mut app.pages);
@@ -898,6 +946,7 @@ impl Spool {
     }
 
     fn retry_recovery(&mut self) {
+        self.retire_shelf();
         if let (Some(pages), Some(offer)) = (&self.pages, self.recovery.retry()) {
             pages.retry(offer);
         }
@@ -918,6 +967,11 @@ impl Spool {
         matches!(self.phase, Phase::Pages)
     }
 
+    #[cfg(all(test, feature = "sim", feature = "play-feed"))]
+    pub(super) fn test_player_phase(&mut self, playing: bool) {
+        if playing { self.phase = Phase::Playing; } else { self.show_pages(); }
+    }
+
     /// The film is over and the pages are in front again, as they were left.
     fn to_pages(&mut self, app: &mut App) {
         self.stop(app);
@@ -931,9 +985,9 @@ impl Spool {
         self.later.clear();
         self.sentence = None;
         self.report = Report::default();
+        self.launch_input.retire_keys();
         self.phase = Phase::Pages;
         self.pointer = PagePointer::default();
-        self.held = None;
         self.recovery = recovery::Overlay::default();
         self.sound.refresh();
         plx_media::spool::set_loading(None);
@@ -965,6 +1019,7 @@ impl Spool {
     }
 
     fn frame(&mut self, app: &mut App, now: u32) {
+        self.return_title.controls(now, super::run::return_controls_visible(app, now));
         // Later launch parameters are not for a player that runs, and none of them are Plex's.
         drop(plx_os::tv::launch::take_all());
         if let Phase::Leaving { until, stay, told } = &self.phase {
@@ -975,13 +1030,13 @@ impl Spool {
             return;
         }
         if super::bridge::player(&app.pages).is_none() {
+            self.retire_shelf();
             return; // Its page comes with the first frame.
         }
         let front = self.pages_in_front();
         if let Some(pages) = self.pages.as_mut() { pages.foreground(app.window_activity.allow_present(true)); }
         if !front {
             self.pointer = PagePointer::default();
-            self.held = None;
         }
         if self.pages.as_mut().is_some_and(|pages| pages.tick(front)) && front {
             damage(app);
@@ -1016,6 +1071,9 @@ impl Spool {
         let id = self.coming.as_ref().map_or(self.report.id.as_str(), |o| o.id.as_str());
         let next = self.pages.as_ref().and_then(|p| p.recovery());
         if self.recovery.update(id, next) { damage(app); }
+        let local = self.coming.is_none() && self.sentence.is_none() && matches!(self.phase, Phase::Playing)
+            && !self.report.failed && self.pages.as_ref().is_none_or(|pages| !pages.grouped(&self.report.id));
+        plx_media::spool::solo_playback(local);
         self.watch(app, now);
         self.phone_offer(app, now);
         if let Some(pages) = self.pages.as_deref() {
@@ -1028,8 +1086,72 @@ impl Spool {
             super::log(&format!("spool: loading {loading:?}"));
             damage(app);
         }
-        for what in std::mem::take(&mut *ASKED.lock().unwrap_or_else(|e| e.into_inner())) {
+        let solo = local && app.runtime.watch_party.driver.seat() == super::watch_party::Seat::Alone;
+        let mut asked = std::mem::take(&mut *ASKED.lock().unwrap_or_else(|e| e.into_inner()));
+        // A press on the visible offer wins over either terminal event in this batch.
+        for &what in &asked {
+            if let Ask::DismissNext { attempt } = what {
+                if solo && self.owns_next(&app.player.session, attempt) && !self.report.dismissed_next {
+                    if let Some(pages) = &self.pages {
+                        pages.dismiss_next(&self.report.id);
+                        self.report.dismissed_next = true;
+                    }
+                }
+            }
+        }
+        // Explicit Next must reach the host before an EOF that would otherwise stop playback.
+        if asked.iter().any(|a| matches!(a, Ask::Ended | Ask::CountedDown)) {
+            asked.sort_by_key(|a| matches!(a, Ask::Ended | Ask::CountedDown));
+        }
+        if let Some((attempt, reply)) = &self.report.saving {
+            if !solo || !self.owns_next(&app.player.session, *attempt) {
+                self.report.saving = None;
+            } else if let Some(warning) = reply.get().copied() {
+                if let Some(words) = warning { plx_media::spool::say(words.into()); damage(app); }
+                self.report.saving = None;
+            } else if Arc::weak_count(reply) == 0 {
+                // Core retired the request without delivering it to this viewer.
+                self.report.saving = None;
+            }
+        }
+        let ps = &app.player.session;
+        let autoplay = ps.attempt_view().attempt().and_then(|attempt| {
+            let pages = self.pages.as_ref()?;
+            if !solo || self.report.saving.is_some() || !self.can_confirm_next(ps, attempt) { return None }
+            let (enabled, effective, revision) = pages.autoplay(&self.report.id)?;
+            // A newer sleep choice takes precedence over a delayed preference reply.
+            if self.order.as_ref()?.sleep?.revision != revision { return None }
+            Some((attempt, enabled, effective && !self.report.dismissed_next))
+        });
+        if plx_media::spool::publish_autoplay(&self.report.id, autoplay) {
+            if let Some((_, _, effective)) = autoplay {
+                if let Some(next) = self.order.as_mut().and_then(|o| o.up_next.as_mut()) { next.auto = effective; }
+            }
+            damage(app);
+        }
+        for what in asked {
             match what {
+                Ask::DismissNext { .. } => {}
+                Ask::SetAutoplay { attempt, enabled } => {
+                    if autoplay.is_some_and(|(current, old, _)| current == attempt && old != enabled)
+                        && self.live_attempt(&app.player.session, attempt) {
+                        if let Some(pages) = self.pages.as_ref().filter(|_| self.report.saving.is_none()) {
+                            let reply = Arc::new(AutoplayReply::new());
+                            pages.set_autoplay(&self.report.id, enabled, Arc::downgrade(&reply));
+                            self.report.saving = Some((attempt, reply));
+                            plx_media::spool::hold_autoplay(&self.report.id);
+                            if let Some(next) = self.order.as_mut().and_then(|o| o.up_next.as_mut()) { next.auto = false; }
+                            damage(app);
+                        }
+                    }
+                }
+                Ask::SetSleep { playback, choice } => {
+                    if self.report.started && !self.report.failed && self.coming.is_none() && matches!(self.phase, Phase::Playing) {
+                        if let Some(event) = plx_media::spool::sleep_press(&app.player.session, &self.report.id, playback, choice) {
+                            self.emit(event);
+                        }
+                    }
+                }
                 Ask::Leave => return self.leave(app, now, false),
                 Ask::Exit => return self.leave(app, now, true),
                 Ask::Ended => self.ended(app, now),
@@ -1039,11 +1161,19 @@ impl Spool {
                         plx_screens::registry::AppMsg::PlayerCancelNext { decline: false });
                     self.wish(now, Want::Next, true);
                 }
+                Ask::ConfirmNext { attempt } => {
+                    if local && app.runtime.watch_party.driver.seat() == super::watch_party::Seat::Alone
+                        && self.can_confirm_next(&app.player.session, attempt)
+                    {
+                        self.wish(now, Want::Next, false);
+                    }
+                }
                 Ask::Next => self.wish(now, Want::Next, false),
                 Ask::Previous => self.wish(now, Want::Previous, false),
                 Ask::WebPlayer => self.wish(now, Want::WebPlayer, false),
             }
         }
+        self.shelf_tick(app);
         self.speak(app, now);
         if let Phase::Waiting { until } | Phase::Parting { until } = self.phase {
             // Do not abandon an announced film while the host is retrying it.
@@ -1072,7 +1202,36 @@ impl Spool {
         }
     }
 
+    // The host can replace the order or retry its route between OK and this frame.
+    // play_order clears the old attempt and installs one immutable neighbour per order.
+    fn can_confirm_next(&self, ps: &plx_media::route::PlaybackSession, attempt: plx_media::route::RouteStartAttempt) -> bool {
+        self.owns_next(ps, attempt) && matches!(plx_media::player::state(ps), PlaybackState::Playing | PlaybackState::Paused)
+    }
+
+    fn live_attempt(&self, ps: &plx_media::route::PlaybackSession, attempt: plx_media::route::RouteStartAttempt) -> bool {
+        self.owns_attempt(ps, attempt) && matches!(plx_media::player::state(ps), PlaybackState::Playing | PlaybackState::Paused)
+    }
+
+    fn owns_next(&self, ps: &plx_media::route::PlaybackSession, attempt: plx_media::route::RouteStartAttempt) -> bool {
+        self.owns_attempt(ps, attempt) && self.order.as_ref().is_some_and(|o| o.next.is_some())
+            && plx_media::route::queue_neighbors(ps).1
+    }
+
+    fn owns_attempt(&self, ps: &plx_media::route::PlaybackSession, attempt: plx_media::route::RouteStartAttempt) -> bool {
+        use plx_media::route;
+        let Some(order) = &self.order else { return false };
+        let view = ps.attempt_view();
+        matches!(self.phase, Phase::Playing) && self.coming.is_none() && self.sentence.is_none()
+            && self.report.started && !self.report.failed && self.report.link.is_none()
+            && !self.recovery.covers() && !order.id.is_empty() && order.id == self.report.id
+            && view.attempt() == Some(attempt) && !ps.finished && view.facts().ended != Some(true)
+            && view.facts().runtime_failure.is_none() && route::failure(ps).is_none() && !route::is_live(ps)
+            && !matches!(plx_media::player::state(ps), PlaybackState::Idle | PlaybackState::Error)
+            && route::playing_key_is(ps, &order.id)
+    }
+
     fn wish(&mut self, now: u32, what: Want, auto: bool) {
+        if auto && what == Want::Next && (self.report.dismissed_next || self.report.saving.is_some()) { return }
         if matches!(self.phase, Phase::Playing) && self.coming.is_none() {
             if let Some(event) = self.report.want(now, what, auto) {
                 self.emit(event);
@@ -1084,7 +1243,7 @@ impl Spool {
         let (Phase::Playing, Some(order)) = (&self.phase, &self.order) else { return };
         let auto = order.up_next.map_or_else(
             || plx_media::route::next_episode_mode() != plx_media::route::NextEpisodeMode::Off, |rule| rule.auto);
-        let goes_on = order.next.is_some() && auto;
+        let goes_on = order.next.is_some() && auto && !self.report.dismissed_next && self.report.saving.is_none();
         self.emit(Event::Ended { order_id: self.report.id.clone(), at_ms: self.report.at_ms });
         if goes_on {
             self.wish(now, Want::Next, true);
@@ -1169,6 +1328,16 @@ impl Spool {
                     self.report.link = None;
                 }
             }
+            Command::SleepChanged { order_id, menu, auto_next } => {
+                if self.report.id == order_id && self.coming.is_none() && !self.report.failed
+                    && plx_media::spool::sleep_changed(&order_id, menu, auto_next) {
+                    if let Some(order) = &mut self.order {
+                        order.sleep = Some(menu);
+                        if let Some(next) = &mut order.up_next { next.auto = auto_next; }
+                    }
+                    damage(app);
+                }
+            }
             Command::CaptionTools { order_id, epoch, menu } => {
                 if self.report.id == order_id && plx_media::spool::caption_page(&order_id, epoch, menu) {
                     damage(app);
@@ -1188,6 +1357,8 @@ impl Spool {
                 if order_id != self.report.id || self.coming.is_some() {
                     return;
                 }
+                // A refusal dismisses the offer before this frame drains local presses.
+                ASKED.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| !matches!(a, Ask::ConfirmNext { .. }));
                 if self.report.failed { self.recovery = recovery::Overlay::default(); }
                 let message = if message.is_empty() { "Spool can't do that.".to_owned() } else { message };
                 if self.report.link.is_some() && plx_media::spool::link_refused() {
@@ -1402,14 +1573,26 @@ impl Spool {
             plx_media::player::secondary::clear();
             other = None;
         }
+        // A confirmed clock can arrive one pump before the HUD leaves
+        // Seeking. Report that picture even while the bar holds its target.
+        let feed = ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Feed);
+        let readout = ps.readout();
+        let unconfirmed_seek = feed && readout.unconfirmed_seek_target().is_some();
+        let position = if feed && !unconfirmed_seek && readout.paused()
+            && readout.seek_display_ns().is_some() && readout.raw().frames > 0
+            && readout.raw().seek_landed_epoch == readout.seek_epoch()
+        {
+            plx_media::player::observed_position_ns(ps)
+        } else {
+            plx_media::player::intended_pos_known_ns(ps)
+        };
         let mut seen = Seen {
             audio_pending: plx_media::player::audio_pick_pending() || !picture
                 || !matches!(plx_media::player::state(ps), PlaybackState::Playing | PlaybackState::Paused),
             restoring,
             node_lost,
-            at_ms: plx_media::player::intended_pos_known_ns(ps).filter(|_| shown).map(|ns| (ns.max(0) / 1_000_000) as u64),
-            unconfirmed_seek: ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Feed)
-                && ps.readout().unconfirmed_seek_target().is_some(),
+            at_ms: position.filter(|_| shown).map(|ns| (ns.max(0) / 1_000_000) as u64),
+            unconfirmed_seek,
             picture,
             state: state_of(plx_media::player::state(ps), held),
             tracks: (
@@ -1472,6 +1655,9 @@ impl Spool {
         let changed_text = !seen.restoring && self.report.tracks.as_ref().is_some_and(|t| t.1 != chosen || t.2 != seen.tracks.2);
         let was_failed = self.report.failed;
         for event in self.report.frame(now, &seen) {
+            if matches!(event, Event::Started { .. }) {
+                self.shelf.borrow_mut().picture = app.player.session.attempt_view().attempt().map(|a| (a, now));
+            }
             self.emit(event);
         }
         if self.report.started && !self.report.failed && !seen.restoring {
@@ -1608,8 +1794,13 @@ impl Spool {
         let Some(marker) = silo::marker(order, &order.markers[part]) else { return };
         let App { player, adapters, pages, runtime, bridge: retained, repause_at, refresh_hubs, .. } = &mut *app;
         // The same as a press on the button, which is gone with it.
+        let before = plx_media::spool::undo_epoch(&player.session);
         playback::perform_skip_prompt(player, &mut adapters.player, repause_at, plx_appkit::skip_pill::prompt_for(marker),
             refresh_hubs, pages, &mut runtime.bridge(retained));
+        let skipped = order.markers[part];
+        if let Some(ns) = intro_origin(skipped, before, plx_media::spool::undo_epoch(&player.session)) {
+            plx_media::spool::note_auto_intro(&player.session, ns);
+        }
         damage(app);
     }
 }
@@ -1665,6 +1856,7 @@ mod tests {
         struct StubPages {
             keys: Arc<Mutex<Vec<(Key, Edge)>>>,
             kbd: Arc<AtomicBool>,
+            blocked: Arc<AtomicBool>,
         }
         struct EmptyPeer;
         impl Peer for EmptyPeer {
@@ -1677,8 +1869,9 @@ mod tests {
             fn point(&mut self, _: f32, _: f32, _: PointerEdge) {}
             fn wheel(&mut self, _: bool) {}
             fn keyboard(&self) -> bool { self.kbd.load(Ordering::Relaxed) }
+            fn page_input_blocked(&self) -> bool { self.blocked.load(Ordering::Relaxed) }
+            fn draw(&mut self) { self.blocked.store(false, Ordering::Relaxed); }
             fn tick(&mut self, _: bool) -> bool { false }
-            fn draw(&mut self) {}
             fn still(&self) -> Option<plx_media::spool::Still> { None }
             fn settled(&self) -> bool { true }
         }
@@ -1687,9 +1880,36 @@ mod tests {
         let kbd = Arc::new(AtomicBool::new(false));
         let (platform, shell) = crate::app::platform::SwapShell::platform();
         let mut app = crate::app::run::lifecycle_rig_support::app_on(platform);
-        let mut spool = Start::Pages(Box::new(StubPages { keys: keys.clone(), kbd: kbd.clone() })).begin();
+        let blocked = Arc::new(AtomicBool::new(false));
+        let mut spool = Start::Pages(Box::new(StubPages {
+            keys: keys.clone(), kbd: kbd.clone(), blocked: blocked.clone(),
+        })).begin();
         spool.launch = None;
         app.spool = Some(spool);
+
+        // A cancelled renderer leaves boot replay and its held keys behind.
+        for code in [plx_ui::consts::WCODE_PLAY, plx_ui::consts::WCODE_PLAYPAUSE] {
+            let spool = app.spool.as_mut().unwrap();
+            spool.launch_input = launch::Input::embedded();
+            spool.boot_events.push([0; 128]);
+            assert!(draw_pages(&mut app.spool));
+            assert!(page_key(&mut app, 0, code, 1));
+            assert!(keys.lock().unwrap().is_empty(), "boot replay reached a page");
+            app.spool.as_mut().unwrap().boot_events.clear();
+            assert!(draw_pages(&mut app.spool));
+            for state in [0x101, 0x101, 0] { assert!(page_key(&mut app, 0, code, state)); }
+            assert!(keys.lock().unwrap().is_empty());
+            assert!(page_key(&mut app, 0, code, 1));
+            page_key(&mut app, 0, code, 0);
+            assert_eq!(keys.lock().unwrap().len(), 2);
+            keys.lock().unwrap().clear();
+            let spool = app.spool.as_mut().unwrap();
+            spool.phase = Phase::Playing;
+            spool.launch_input = launch::Input::embedded();
+            assert!(!page_key(&mut app, 0, code, 1));
+            assert!(!page_key(&mut app, 0, code, 0));
+            app.spool.as_mut().unwrap().show_pages();
+        }
 
         let back = |app: &mut App| {
             assert!(page_key(app, SDLK_ESCAPE, 0, 1));
@@ -1735,6 +1955,212 @@ mod tests {
         app.spool.as_mut().unwrap().show_pages();
         back(&mut app);
         assert_eq!(keys.lock().unwrap().len(), 2);
+        keys.lock().unwrap().clear();
+
+        // Warm return, after launch. Interleaved keys must not turn a raw
+        // repeat into a new press once the first page draw has completed.
+        use plx_ui::consts::{SDLK_RETURN, WCODE_PLAY, WCODE_PLAYPAUSE, WCODE_EXIT};
+        app.spool.as_mut().unwrap().launch_input = launch::Input::default();
+        let held = [(SDLK_RETURN, 0), (SDLK_ESCAPE, 0), (SDLK_LEFT, 0), (SDLK_RIGHT, 0),
+            (SDLK_UP, 0), (SDLK_DOWN, 0), (0, WCODE_PLAY), (0, WCODE_PLAYPAUSE)];
+        blocked.store(true, Ordering::Relaxed);
+        for (sym, code) in held {
+            for state in [1, 0x101] { assert!(page_key(&mut app, sym, code, state)); }
+        }
+        assert_eq!(page_key(&mut app, 0, WCODE_EXIT, 1), plx_media::spool::on());
+        if plx_media::spool::on() { assert_eq!(ASKED.lock().unwrap().pop(), Some(Ask::Exit)); }
+        page_key(&mut app, 0, WCODE_EXIT, 0);
+        assert!(draw_pages(&mut app.spool));
+        for (sym, code) in held {
+            for state in [0x101, 0x101, 0] { assert!(page_key(&mut app, sym, code, state)); }
+            assert!(keys.lock().unwrap().is_empty());
+            assert!(page_key(&mut app, sym, code, 1));
+            page_key(&mut app, sym, code, 0);
+            let key = plx_ui::consts::classify(sym, code);
+            assert_eq!(*keys.lock().unwrap(), [(key, Edge::Down), (key, Edge::Up)]);
+            keys.lock().unwrap().clear();
+        }
+        blocked.store(true, Ordering::Relaxed);
+        app.spool.as_mut().unwrap().phase = Phase::Playing;
+        for (sym, code) in held {
+            for state in [1, 0x101, 0] { assert!(!page_key(&mut app, sym, code, state)); }
+        }
+        app.spool.as_mut().unwrap().show_pages();
+        assert!(draw_pages(&mut app.spool));
+
+        // A retired media key and a new one can both have symbol zero.
+        let mut overlaps = Vec::new();
+        for (old, fresh) in [(WCODE_PLAY, WCODE_PLAYPAUSE), (WCODE_PLAYPAUSE, WCODE_PLAY)] {
+            app.spool.as_mut().unwrap().phase = Phase::Playing;
+            assert!(!page_key(&mut app, 0, old, 1));
+            app.spool.as_mut().unwrap().show_pages();
+            assert!(draw_pages(&mut app.spool));
+            assert!(page_key(&mut app, 0, fresh, 1));
+            for state in [0x101, 0] {
+                assert!(page_key(&mut app, 0, old, state));
+                assert!(page_key(&mut app, 0, fresh, 0x101));
+            }
+            page_key(&mut app, 0, fresh, 0);
+            let key = plx_ui::consts::classify(0, fresh);
+            let got = std::mem::take(&mut *keys.lock().unwrap());
+            if got != [(key, Edge::Down), (key, Edge::Repeat), (key, Edge::Repeat), (key, Edge::Up)] {
+                overlaps.push((key, got));
+            }
+        }
+        assert!(overlaps.is_empty(), "expected one fresh press per gesture: {overlaps:?}");
+
+        // Both keys are live. Test both release orders and repeat each
+        // surviving key after the other comes up.
+        let mut wrong = vec![];
+        for a in held {
+            for b in held.into_iter().filter(|b| *b != a) {
+                for (first, last) in [(b, a), (a, b)] {
+                    let mut expected = vec![];
+                    for ((sym, code), state, edge) in [
+                        (a, 1, Edge::Down), (b, 1, Edge::Down), (first, 0, Edge::Up),
+                        (last, 0x101, Edge::Repeat), (last, 0, Edge::Up),
+                    ] {
+                        page_key(&mut app, sym, code, state);
+                        expected.push((plx_ui::consts::classify(sym, code), edge));
+                    }
+                    let got = std::mem::take(&mut *keys.lock().unwrap());
+                    if got != expected { wrong.push((a, b, first, got)); }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "wrong edges: {wrong:?}");
+
+        // A page gesture cannot become a player gesture. Release either
+        // key first, with the other still held across the handoff.
+        for a in held {
+            for b in held.into_iter().filter(|b| *b != a) {
+                for (first, last) in [(a, b), (b, a)] {
+                    for (sym, code) in [a, b] { assert!(page_key(&mut app, sym, code, 1)); }
+                    keys.lock().unwrap().clear();
+                    app.spool.as_mut().unwrap().phase = Phase::Playing;
+                    assert!(page_key(&mut app, first.0, first.1, 0));
+                    assert!(page_key(&mut app, last.0, last.1, 0x101));
+                    assert_eq!(route_key(&mut app, first.0, first.1, 0x101), Some(Edge::Down));
+                    assert!(page_key(&mut app, last.0, last.1, 0));
+                    assert_eq!(route_key(&mut app, first.0, first.1, 0x101), Some(Edge::Repeat));
+                    assert_eq!(route_key(&mut app, first.0, first.1, 0), Some(Edge::Up));
+                    app.spool.as_mut().unwrap().show_pages();
+                    assert!(keys.lock().unwrap().is_empty());
+                }
+            }
+        }
+
+        // No key event between the player's down and the completed page draw.
+        // Collect every misrouted key so one failure cannot mask the others.
+        let mut leaked = Vec::new();
+        for (sym, code) in held {
+            let spool = app.spool.as_mut().unwrap();
+            spool.phase = Phase::Playing;
+            blocked.store(true, Ordering::Relaxed);
+            let recovery_back = sym == SDLK_ESCAPE;
+            if recovery_back {
+                let mut report = Report { id: "film".into(), started: true, ..Report::default() };
+                let event = report.fail(Failure::Network, "Lost".into(), false, None, None).unwrap();
+                spool.recovery.observe(&report, &event);
+                assert!(spool.recovery.covers());
+            }
+            assert_eq!(page_key(&mut app, sym, code, 1), recovery_back);
+            if recovery_back && plx_media::spool::on() {
+                assert_eq!(ASKED.lock().unwrap().pop(), Some(Ask::Leave));
+            }
+            app.spool.as_mut().unwrap().show_pages();
+            assert!(draw_pages(&mut app.spool));
+            assert!(!blocked.load(Ordering::Relaxed));
+            for state in [0x101, 0x101, 0] { page_key(&mut app, sym, code, state); }
+            leaked.extend(keys.lock().unwrap().drain(..));
+            assert!(page_key(&mut app, sym, code, 1));
+            page_key(&mut app, sym, code, 0);
+            let key = plx_ui::consts::classify(sym, code);
+            assert_eq!(*keys.lock().unwrap(), [(key, Edge::Down), (key, Edge::Up)]);
+            keys.lock().unwrap().clear();
+        }
+
+        // Even a Back restart timeout cannot transfer a pre-hide press.
+        assert!(page_key(&mut app, SDLK_ESCAPE, 0, 1));
+        keys.lock().unwrap().clear();
+        for event in [0x104, 0x106] {
+            app.window_activity.event(event);
+            window_visibility(&mut app);
+        }
+        app.spool.as_mut().unwrap().pointer.last_back = Some(super::super::clock::now()
+            .wrapping_sub(plx_appkit::player_hud::SCRUB_REPEAT_RESTART_MS + 1));
+        assert!(draw_pages(&mut app.spool));
+        for state in [0x101, 0] { page_key(&mut app, SDLK_ESCAPE, 0, state); }
+        leaked.extend(keys.lock().unwrap().drain(..));
+        back(&mut app);
+        assert_eq!(*keys.lock().unwrap(), [(Key::Back, Edge::Down), (Key::Back, Edge::Up)]);
+        assert!(leaked.is_empty(), "old presses reached the new page: {leaked:?}");
+    }
+
+    #[cfg(all(feature = "sim", feature = "play-feed", feature = "spool-only"))]
+    #[test]
+    fn recovery_accepts_one_repeat_marked_first_press_after_release() {
+        use plx_ui::consts::{Key, SDLK_ESCAPE, SDLK_RETURN, WCODE_STOP};
+        use std::sync::atomic::AtomicUsize;
+        let _serial = plx_base::testlock::serial();
+        assert!(plx_media::spool::on());
+        struct Page(Arc<AtomicUsize>);
+        struct EmptyPeer;
+        impl Peer for EmptyPeer {
+            fn next_command(&mut self) -> Option<Command> { None }
+            fn emit(&mut self, _: Event) {}
+        }
+        impl Pages for Page {
+            fn peer(&mut self) -> Box<dyn Peer> { Box::new(EmptyPeer) }
+            fn key(&mut self, key: Key, edge: Edge) { panic!("leaked {key:?} {edge:?}"); }
+            fn retry(&self, _: &Recovery) { self.0.fetch_add(1, Ordering::Relaxed); }
+            fn point(&mut self, _: f32, _: f32, _: PointerEdge) {}
+            fn wheel(&mut self, _: bool) {}
+            fn draw(&mut self) {}
+            fn tick(&mut self, _: bool) -> bool { false }
+            fn still(&self) -> Option<plx_media::spool::Still> { None }
+            fn settled(&self) -> bool { true }
+        }
+        let mut missed = Vec::new();
+        for (sym, code) in [(SDLK_ESCAPE, 0), (0, WCODE_STOP), (SDLK_RETURN, 0)] {
+            let retries = Arc::new(AtomicUsize::new(0));
+            let (platform, _) = crate::app::platform::SwapShell::platform();
+            let mut app = crate::app::run::lifecycle_rig_support::app_on(platform);
+            crate::app::bridge::nav_push(&mut app.pages, plx_screens::registry::AppArg::Player);
+            crate::app::run::lifecycle_rig_support::frame(&mut app, 16);
+            let mut spool = Start::Pages(Box::new(Page(retries.clone()))).begin();
+            spool.launch = None;
+            spool.launch_input = launch::Input::default();
+            spool.phase = Phase::Playing;
+            app.spool = Some(spool);
+            for state in [1, 0] { assert!(!page_key(&mut app, sym, code, state)); }
+            let spool = app.spool.as_mut().unwrap();
+            let mut report = Report { id: "film".into(), started: true, ..Report::default() };
+            let event = report.fail(Failure::Network, "Lost".into(), false, None, None).unwrap();
+            spool.recovery.observe(&report, &event);
+            let offer = Recovery { run: 1, origin: "film".into(), order: "film".into(),
+                generation: "one".into(), exhausted: true };
+            spool.recovery.update("film", Some(&offer));
+            assert!(spool.recovery.covers());
+            assert!(ASKED.lock().unwrap().is_empty());
+            for _ in 0..3 {
+                assert!(page_key(&mut app, sym, code, 0x101));
+                let asks = ASKED.lock().unwrap();
+                let ok = if sym == SDLK_RETURN {
+                    asks.is_empty() && retries.load(Ordering::Relaxed) == 1
+                } else {
+                    asks.as_slice() == [Ask::Leave] && retries.load(Ordering::Relaxed) == 0
+                };
+                if !ok { missed.push(plx_ui::consts::classify(sym, code)); break; }
+            }
+            if sym != SDLK_RETURN && !ASKED.lock().unwrap().is_empty() {
+                tick(&mut app, 32);
+                assert!(app.spool.as_ref().unwrap().pages_in_front());
+                assert!(draw_pages(&mut app.spool));
+                for state in [0x101, 0] { assert!(page_key(&mut app, sym, code, state)); }
+            }
+        }
+        assert!(missed.is_empty(), "wrong recovery action count for {missed:?}");
     }
 
     fn order() -> Order {
@@ -1742,6 +2168,234 @@ mod tests {
             Command::Play { order } => *order,
             _ => panic!("the example plays something"),
         }
+    }
+
+    #[cfg(feature = "play-feed")]
+    fn mount_next(spool: &mut Spool, ps: &mut plx_media::route::PlaybackSession, id: &str,
+                  attempt: plx_media::route::RouteStartAttempt, state: PlaybackState) {
+        use plx_plex::plex::QueueRow;
+        let mut mounted = order();
+        mounted.id = id.into();
+        mounted.next = Some(Default::default());
+        spool.sentence = None;
+        spool.phase = Phase::Playing;
+        spool.report = Report::new(&mounted);
+        spool.report.started = true;
+        spool.order = Some(Box::new(mounted));
+        ps.begin_attempt_view(attempt, plx_media::player::attempt_view::Backend::Feed);
+        plx_media::route::seed_queue_for_test(ps, id, vec![
+            QueueRow { rk: id.into(), ..Default::default() },
+            QueueRow { rk: format!("{id}:next"), ..Default::default() },
+        ], None);
+        plx_media::player::swap_state_for_test(ps, state);
+    }
+
+    #[cfg(feature = "play-feed")]
+    #[test]
+    fn confirm_next_requires_the_mounted_attempt_report_and_neighbour() {
+        use plx_media::route::RouteStartAttempt as Attempt;
+        let _serial = plx_base::testlock::serial();
+        let mut spool = Start::Alone.begin();
+        let mut ps = plx_media::route::PlaybackSession::default();
+        let attempt = Attempt::fixture();
+        mount_next(&mut spool, &mut ps, "a", attempt, PlaybackState::Playing);
+        assert!(spool.can_confirm_next(&ps, attempt));
+        assert!(!spool.can_confirm_next(&ps, Attempt::fixture_n(2)));
+        spool.report.started = false;
+        assert!(!spool.can_confirm_next(&ps, attempt));
+        spool.report.started = true;
+        spool.report.failed = true;
+        assert!(!spool.can_confirm_next(&ps, attempt));
+        spool.report.failed = false;
+        spool.coming = Some(Box::new(order()));
+        assert!(!spool.can_confirm_next(&ps, attempt));
+        spool.coming = None;
+        spool.report.id = "b".into();
+        assert!(!spool.can_confirm_next(&ps, attempt));
+        spool.report.id = "a".into();
+        spool.order.as_mut().unwrap().next = None;
+        assert!(!spool.can_confirm_next(&ps, attempt));
+        mount_next(&mut spool, &mut ps, "a", attempt, PlaybackState::Paused);
+        assert!(spool.can_confirm_next(&ps, attempt));
+        plx_media::route::seed_queue_for_test(&mut ps, "a", vec![], None);
+        assert!(!spool.can_confirm_next(&ps, attempt));
+        mount_next(&mut spool, &mut ps, "a", attempt, PlaybackState::Error);
+        assert!(!spool.can_confirm_next(&ps, attempt));
+    }
+
+    #[cfg(all(feature = "sim", feature = "play-feed"))]
+    #[test]
+    fn dismiss_next_and_preference_replies_cannot_cross_attempts() {
+        use plx_media::route::RouteStartAttempt as Attempt;
+        let _serial = plx_base::testlock::serial();
+        let (mut app, mut spool, _, _) = shelf_fixture();
+        crate::app::bridge::nav_push(&mut app.pages, plx_screens::registry::AppArg::Player);
+        crate::app::run::lifecycle_rig_support::frame(&mut app, 16);
+        assert!(super::super::bridge::player(&app.pages).is_some());
+        let (a, b) = (Attempt::fixture(), Attempt::fixture_n(2));
+        let reply = Arc::new(AutoplayReply::new());
+        let pending = Arc::downgrade(&reply);
+        spool.report.saving = Some((a, reply));
+        for state in [PlaybackState::Buffering, PlaybackState::Seeking, PlaybackState::Paused] {
+            plx_media::player::swap_state_for_test(&mut app.player.session, state);
+            spool.frame(&mut app, 64);
+            assert!(pending.upgrade().is_some(), "{state:?}");
+        }
+        app.player.session.begin_attempt_view(b, plx_media::player::attempt_view::Backend::Feed);
+        ASKED.lock().unwrap().push(Ask::DismissNext { attempt: a });
+        spool.frame(&mut app, 80);
+        assert!(pending.upgrade().is_none());
+        assert!(!spool.report.dismissed_next);
+        mount_next(&mut spool, &mut app.player.session, "a", b, PlaybackState::Playing);
+        ASKED.lock().unwrap().push(Ask::DismissNext { attempt: b });
+        spool.frame(&mut app, 96);
+        assert!(spool.report.dismissed_next);
+        mount_next(&mut spool, &mut app.player.session, "b", a, PlaybackState::Playing);
+        assert!(!spool.report.dismissed_next);
+    }
+
+    #[cfg(all(feature = "sim", feature = "play-feed"))]
+    fn shelf_fixture() -> (App, Spool, ShelfInput, std::sync::mpsc::Receiver<crate::host::ShelfRequest>) {
+        use crate::host::ShelfRequest;
+        use plx_media::route::RouteStartAttempt as Attempt;
+        struct Page(std::sync::mpsc::Sender<ShelfRequest>);
+        impl Pages for Page {
+            fn peer(&mut self) -> Box<dyn Peer> { unreachable!() }
+            fn key(&mut self, _: plx_ui::consts::Key, _: Edge) {}
+            fn point(&mut self, _: f32, _: f32, _: PointerEdge) {}
+            fn wheel(&mut self, _: bool) {}
+            fn tick(&mut self, _: bool) -> bool { false }
+            fn draw(&mut self) {}
+            fn still(&self) -> Option<plx_media::spool::Still> { None }
+            fn settled(&self) -> bool { true }
+            fn shelf_available(&self, order: &str) -> Option<crate::host::ShelfKind> {
+                match order {
+                    "a" => Some(crate::host::ShelfKind::Episodes),
+                    "movie" => Some(crate::host::ShelfKind::OnDeck),
+                    _ => None,
+                }
+            }
+            fn shelf(&self, request: ShelfRequest) -> bool { self.0.send(request).is_ok() }
+        }
+
+        let mut app = crate::app::run::lifecycle_rig_support::app();
+        let mut spool = Start::Alone.begin();
+        mount_next(&mut spool, &mut app.player.session, "a", Attempt::fixture(), PlaybackState::Paused);
+        let handle = spool.shelf_input();
+        spool.shelf_tick(&app);
+        assert!(handle.open(Attempt::fixture()).is_none());
+        let (send, input) = std::sync::mpsc::channel();
+        spool.pages = Some(Box::new(Page(send)));
+        spool.shelf_tick(&app);
+        (app, spool, handle, input)
+    }
+
+    #[cfg(all(feature = "sim", feature = "play-feed"))]
+    mod detached_shelf;
+
+    #[cfg(all(feature = "sim", feature = "play-feed"))]
+    #[test]
+    fn shelf_revokes_before_cancel_and_rechecks_after_preparation() {
+        use crate::host::{ShelfPick, ShelfReply, ShelfRequest, ShelfRow};
+        use plx_media::route::RouteStartAttempt as Attempt;
+        let _serial = plx_base::testlock::serial();
+        for case in 0..10 {
+            let (mut app, mut spool, handle, input) = shelf_fixture();
+            let id = handle.open(Attempt::fixture()).unwrap();
+            assert!(matches!(handle.view(id), ShelfView::Opening));
+            spool.shelf_tick(&app);
+            let ShelfRequest::Open { permit, reply, .. } = input.try_recv().unwrap() else { panic!() };
+            let rows = vec![ShelfRow { key: 6, main: "Next".into(), sub: String::new() }];
+            assert!(reply.try_send(ShelfReply::Ready { id, kind: crate::host::ShelfKind::Episodes, revision: 3, rows }).is_ok());
+            spool.shelf_tick(&app);
+            let pick = ShelfPick { id, revision: 3, key: 6 };
+            assert!(!handle.select(ShelfPick { key: 4, ..pick }));
+            assert!(handle.select(pick));
+            assert!(!handle.select(pick));
+            assert!(matches!(handle.view(id), ShelfView::Preparing));
+            spool.shelf_tick(&app);
+            assert!(matches!(input.try_recv(), Ok(ShelfRequest::Select(p)) if p == pick));
+            let prepared = if case == 3 { ShelfPick { revision: 9, ..pick } } else { pick };
+            if case == 4 { drop(reply); } else {
+                assert!(reply.try_send(ShelfReply::Prepared(prepared)).is_ok());
+            }
+            match case {
+                0 => { handle.cancel(id); assert!(!permit.live()); }
+                1 => mount_next(&mut spool, &mut app.player.session, "a", Attempt::fixture_n(2), PlaybackState::Paused),
+                2 => app.runtime.watch_party.driver = crate::app::watch_party::WatchParty::in_room_for_test(),
+                5 => { drop(input); spool.shelf_tick(&app); assert!(!permit.live()); continue }
+                _ => {}
+            }
+            spool.shelf_tick(&app);
+            if case >= 6 {
+                assert!(matches!(input.try_recv(), Ok(ShelfRequest::Commit { pick: p, .. }) if p == pick));
+                assert!(permit.live());
+                assert!(matches!(handle.view(id), ShelfView::Committing));
+                if case == 7 {
+                    drop(spool);
+                    assert!(!permit.claim());
+                    assert!(matches!(handle.view(id), ShelfView::Retired));
+                    assert!(handle.open(Attempt::fixture()).is_none());
+                    continue
+                }
+                handle.cancel(crate::host::ShelfId { request: 2, ..id });
+                assert!(permit.live());
+                match case {
+                    8 => mount_next(&mut spool, &mut app.player.session, "a", Attempt::fixture_n(2), PlaybackState::Paused),
+                    9 => app.runtime.watch_party.driver = crate::app::watch_party::WatchParty::in_room_for_test(),
+                    _ => { handle.cancel(id); assert!(!permit.live()); }
+                }
+                spool.shelf_tick(&app);
+            }
+            assert!(!permit.claim());
+            assert!(matches!(input.try_recv(), Ok(ShelfRequest::Cancel(cancel)) if cancel == id));
+            assert!(matches!(handle.view(id), ShelfView::Retired));
+        }
+    }
+
+    #[cfg(all(feature = "sim", feature = "play-feed"))]
+    #[test]
+    fn confirm_next_queued_before_retry_replacement_room_or_refusal_cannot_advance() {
+        use crate::app::run::lifecycle_rig_support as rig;
+        use plx_media::route::RouteStartAttempt as Attempt;
+        let _serial = plx_base::testlock::serial();
+        let mut app = rig::app();
+        crate::app::bridge::nav_push(&mut app.pages, plx_screens::registry::AppArg::Player);
+        rig::frame(&mut app, 16);
+        let mut spool = Start::Alone.begin();
+        struct Host(std::sync::mpsc::Sender<String>);
+        impl Peer for Host {
+            fn next_command(&mut self) -> Option<Command> { None }
+            fn emit(&mut self, event: Event) {
+                if let Event::Wanted { order_id, what: Want::Next, auto: false, .. } = event {
+                    self.0.send(order_id).unwrap();
+                }
+            }
+        }
+        let (send, received) = std::sync::mpsc::channel();
+        spool.peer = Some(Box::new(Host(send)));
+        let queue = |attempt| ASKED.lock().unwrap().push(Ask::ConfirmNext { attempt });
+        let (a, b) = (Attempt::fixture(), Attempt::fixture_n(2));
+        for (id, state) in [("a", PlaybackState::Playing), ("b", PlaybackState::Paused)] {
+            mount_next(&mut spool, &mut app.player.session, "a", a, PlaybackState::Playing);
+            queue(a);
+            mount_next(&mut spool, &mut app.player.session, id, b, state);
+            spool.frame(&mut app, 32);
+            assert!(received.try_recv().is_err());
+            queue(b);
+            queue(b);
+            spool.frame(&mut app, 48);
+            assert_eq!(received.try_iter().collect::<Vec<_>>(), [id]);
+            queue(b);
+            spool.obey(&mut app, 64, Command::Refused { order_id: id.into(), message: String::new() });
+            spool.frame(&mut app, 64);
+            assert!(received.try_recv().is_err());
+        }
+        queue(b);
+        app.runtime.watch_party.driver = crate::app::watch_party::WatchParty::in_room_for_test();
+        spool.frame(&mut app, 80);
+        assert!(received.try_recv().is_err());
+        assert!(ASKED.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1816,13 +2470,32 @@ mod tests {
 
     #[test]
     fn the_pages_are_told_a_press_its_repeats_and_its_release() {
-        let mut held = None;
-        let mut all = |keys: &[(u32, u32)]| keys.iter().map(|&(sym, state)| page_edge(&mut held, sym, state)).collect::<Vec<_>>();
+        let mut input = launch::Input::default();
+        let mut all = |keys: &[(u32, u32)]| keys.iter().map(|&(sym, state)|
+            input.return_key(plx_ui::consts::classify(sym, 0), state, launch::Owner::Pages)).collect::<Vec<_>>();
         let (down, again, up) = (Some(Edge::Down), Some(Edge::Repeat), Some(Edge::Up));
         assert_eq!(all(&[(13, 1), (13, 0x101), (13, 0x101), (13, 0)]), [down, again, again, up]);
         assert_eq!(all(&[(13, 0), (13, 0x101), (13, 0)]), [None, down, up], "a release of nothing, and a first press marked as a repeat");
         assert_eq!(all(&[(13, 1), (13, 1)]), [down, down], "its release never came");
-        assert_eq!(all(&[(14, 1), (13, 0), (14, 0)]), [down, None, up], "another key ended it");
+        assert_eq!(all(&[(14, 1), (13, 0), (14, 0)]), [down, up, up], "each key has its own release");
+    }
+
+    #[test]
+    fn live_keys_lost_release_and_recovery_handoff() {
+        use launch::Owner::{Player, Recovery};
+        use plx_ui::consts::Key;
+        for key in [Key::Back, Key::Stop, Key::Ok] {
+            for (from, to) in [(Player, Recovery), (Recovery, Player)] {
+                let mut input = launch::Input::default();
+                assert_eq!(input.return_key(key, 1, from), Some(Edge::Down));
+                assert_eq!(input.return_key(key, 0x101, to), None);
+                assert_eq!(input.return_key(key, 0x101, from), None);
+                assert_eq!(input.return_key(key, 1, to), Some(Edge::Down));
+                assert_eq!(input.return_key(key, 0x101, to), Some(Edge::Repeat));
+                assert_eq!(input.return_key(key, 0, to), Some(Edge::Up));
+                assert_eq!(input.return_key(key, 0x101, from), Some(Edge::Down));
+            }
+        }
     }
 
     #[test]
@@ -2140,6 +2813,18 @@ mod tests {
         let failed = Seen { failure: Some((Failure::Network, "gone".into())), ..playing(0) };
         assert!(matches!(&report.frame(1, &failed)[..], [Event::Failed { at_ms: 7_000, why: Failure::Network, renewal_rejected: false, .. }]));
         assert!(report.frame(2, &failed).is_empty() && report.frame(9_000, &playing(1)).is_empty());
+    }
+
+    #[test]
+    fn only_a_dispatched_automatic_intro_returns_to_its_marker_start() {
+        use spool_handoff::MarkerKind::{Intro, Credits, Recap};
+        let m = Marker { kind: Intro, start_ms: 230, end_ms: 5_000, auto_skip: true };
+        assert_eq!(intro_origin(m, 1, 2), Some(230_000_000));
+        assert_eq!(intro_origin(m, 1, 1), None);
+        for other in [Marker { kind: Recap, ..m }, Marker { kind: Credits, ..m },
+            Marker { auto_skip: false, ..m }, Marker { start_ms: u64::MAX, ..m }] {
+            assert_eq!(intro_origin(other, 1, 2), None);
+        }
     }
 
     #[test]

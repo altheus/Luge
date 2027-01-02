@@ -656,11 +656,17 @@ fn paint(hex: &Value, bright: f64, opacity: f64) -> Paint {
     let alpha = opacity.clamp(0.0, 100.0) / 100.0;
     Paint { rgb: [part(16), part(8), part(0)], alpha: (alpha * 255.0).round() as u8 }
 }
-/// The web app's sizes and places on a page of 1920x1080. The font is left out: the player has the television's only.
+/// The web app's sizes and places on a page of 1920x1080.
 fn look(by: &Value, bright: f64) -> SubtitleLook {
     let opacity = |key: &str| num(&by[key]).unwrap_or(100.0);
     let behind = text(&by["backgroundStyle"]);
     SubtitleLook {
+        family: match text(&by["fontFamily"]) {
+            "sans-serif" => Some(SubtitleFamily::SansSerif),
+            "serif" => Some(SubtitleFamily::Serif),
+            "monospace" => Some(SubtitleFamily::Monospace),
+            _ => None,
+        },
         size_px: match text(&by["fontSize"]) { "small" => 35, "medium" => 43, "xlarge" => 69, "xxlarge" => 86, _ => 54 },
         gap_px: if by["position"] == "lower-third" { 250 } else { 90 },
         top: by["position"] == "top",
@@ -718,12 +724,13 @@ pub fn order(p: Parts) -> Order {
     let duration = ms(either(&plan["source"]["duration_seconds"], &file["duration"]));
     let media = media(p.way, plan, p.sign_in);
     let mut order = Order {
+        timing: None,
         id: p.id.into(), local_p81: false, local_audio: false, stereo_only: false, keep_audio: false, auto_audio: Vec::new(), delivery: Delivery::File, container: container(plan, file), bitrate_kbps: whole(either(&plan["source"]["bitrate_kbps"], &file["bitrate"])),
         duration_ms: (duration > 0).then_some(duration), start_ms: p.at_ms, words: words(p.active, file, &video, dolby_vision, media.monitor_node), media, video,
         selected_audio: p.sound.map(sound_id).filter(|id| audio.iter().any(|a| a.id == *id)), audio,
         selected_subtitle: p.subtitle.map(subtitle_id).and_then(known),
         secondary_candidates: Vec::new(), embedded_primaries: Vec::new(), embedded_secondaries: Vec::new(),
-        secondary_subtitle: None, secondary_settings: None, caption_tools: None,
+        secondary_subtitle: None, secondary_settings: None, caption_tools: None, sleep: None,
         subtitle_notice: None, picture_notice: None, try_fel: p.opening["video"]["always7"] == true,
         chapters: list(&file["chapters"]).iter().enumerate().map(|(n, c)| Chapter {
             start_ms: ms(&c["start_seconds"]), title: if text(&c["title"]).is_empty() { format!("Chapter {}", n + 1) } else { text(&c["title"]).into() }, image: p.way.maybe(&c["thumbnail_url"]),
@@ -948,6 +955,22 @@ mod tests {
         assert_eq!(order.up_next, Some(UpNext { auto: true, before_end_ms: 0 }));
     }
     #[test]
+    fn caption_families_use_only_known_names_and_accept_older_orders() {
+        for name in ["sans-serif", "serif", "monospace", "unrecognised"] {
+            let appearance = look(&json!({"fontFamily":name}), 100.);
+            let mut wire = serde_json::to_value(appearance).unwrap();
+            if name == "unrecognised" {
+                assert!(wire.get("family").is_none());
+            } else {
+                assert_eq!(wire["family"], name);
+            }
+            assert_eq!(serde_json::from_value::<SubtitleLook>(wire.clone()).unwrap(), appearance);
+            wire.as_object_mut().unwrap().remove("family");
+            assert_eq!(serde_json::from_value::<SubtitleLook>(wire).unwrap().family, None);
+        }
+    }
+
+    #[test]
     fn caption_brightness_uses_the_resolved_range_including_a_late_plan() {
         let dv = video(&Value::Null, &json!({"video_tracks":[{"dv_profile":8,"dv_bl_compat_id":2}]}));
         assert_eq!(brightness(&dv, false), "sdr");
@@ -956,6 +979,24 @@ mod tests {
         assert_eq!(brightness(&hdr, false), "hdr");
         let sdr = video(&json!({"source":{"dynamic_range":"sdr"}}), &json!({"hdr":true}));
         assert_eq!(brightness(&sdr, true), "sdr");
+    }
+
+    #[test]
+    fn brightness_is_applied_to_manual_tv_caption_style_in_all_ranges() {
+        let reply = json!({"returnValue":true,"settings":{"captionStyle":"manual",
+            "captionSize":"standard","captionTextColor":"white","captionTextOpacity":"transparent",
+            "captionBgColor":"black","captionBgOpacity":"transparent",
+            "captionEdgeType":"none","captionEdgeColor":"black"}});
+        let mut own = crate::runtime::prefs::style::parse_appearance(&json!({"textOpacity":80}));
+        let patch = crate::runtime::prefs::style::caption_style(&reply).unwrap();
+        crate::runtime::play::device_captions::apply_style(&mut own, patch);
+        let levels = json!({"sdr":90,"hdr":50,"dolbyVision":25});
+        for (signal, expected) in [(json!({}), 230), (json!({"hdr":true}), 128),
+            (json!({"video_tracks":[{"dv_profile":8,"dv_bl_compat_id":2}]}), 64)] {
+            let order = made(signal, json!({"look":own,"bright":levels}), json!({}));
+            assert_eq!(order.settings.unwrap().subtitle_look.unwrap().text,
+                Paint { rgb: [expected; 3], alpha: 204 });
+        }
     }
 
     #[test]

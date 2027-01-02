@@ -104,6 +104,115 @@ fn wake(app: &Entry) {
 }
 
 #[test]
+fn server_rename_uses_the_selected_row_without_connecting() {
+    let (_disk, mut f, app) = saved(false);
+    away(&f, false);
+    app.accounts(false);
+    let account_panel = || {
+        let mut panel = None;
+        while let Some(effect) = app.ui.take() {
+            if let Effect::Page(kind, _, doc) = effect {
+                if kind == "panel" { panel = Some(doc); }
+            }
+        }
+        panel.unwrap()
+    };
+    let accounts = account_panel();
+    let rename = rows(&accounts["lines"]).iter().position(|line| line["label"] == "Rename Server").unwrap();
+    app.ui.choose(app.ui.current_panel(),rename);
+    let panel = account_panel();
+    let at = rows(&panel["lines"]).iter().position(|line| line["value"] == AWAY).unwrap();
+    app.ui.choose(app.ui.current_panel(),at);
+    let edit = app.state.borrow().front.clone();
+    assert_eq!(edit["kind"],"type");
+    assert_eq!(edit["title"],"Rename Server");
+    if let Some(folder) = std::env::var_os("LUGE_CAPTURE_SETTINGS") {
+        let folder = std::path::PathBuf::from(folder);
+        fs::write(folder.join("rename-server-menu-runtime.json"),panel.to_string()).unwrap();
+        fs::write(folder.join("rename-server-entry-runtime.json"),edit.to_string()).unwrap();
+    }
+    send(&app,"typed","Film room");
+    let returned = account_panel();
+    assert_eq!(returned["at"],at);
+    assert!(rows(&returned["lines"]).iter().any(|line| line["label"] == "Film room"));
+    assert_eq!(app.destination().unwrap().url,HOME);
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
+}
+
+#[test]
+fn explicit_http_needs_confirmation_before_the_first_probe() {
+    let (_disk, mut f, app) = saved(false);
+    app.ask_server("", "", None);
+    let address = "http://example.test:8096/Media";
+    send(&app,"serverOptions",address);
+    let mut menu = None;
+    while let Some(effect) = app.ui.take() {
+        if let Effect::Page(kind,_,doc) = effect {
+            if kind == "panel" { menu = Some(doc); }
+        }
+    }
+    let menu = menu.unwrap();
+    assert_eq!(menu["lines"][0]["value"],"HTTP");
+    assert_eq!(menu["lines"][1]["value"],"8096");
+    app.ui.choose(app.ui.current_panel(),2);
+
+    send(&app,"server",address);
+    let mut warning = None;
+    while let Some(effect) = app.ui.take() {
+        if let Effect::Page(kind,_,doc) = effect {
+            if kind == "panel" { warning = Some(doc); }
+        }
+    }
+    let warning = warning.unwrap();
+    assert!(warning["text"].as_str().unwrap().contains(address));
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
+    if let Some(folder) = std::env::var_os("LUGE_CAPTURE_SETTINGS") {
+        let folder = std::path::PathBuf::from(folder);
+        let start = app.state.borrow().front.clone();
+        fs::write(folder.join("setup-server-runtime.json"),start.to_string()).unwrap();
+        fs::write(folder.join("setup-advanced-runtime.json"),menu.to_string()).unwrap();
+        fs::write(folder.join("setup-cleartext-runtime.json"),warning.to_string()).unwrap();
+    }
+    app.ui.choose(app.ui.current_panel(),0);
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
+    send(&app,"server",address);
+    app.ui.choose(app.ui.current_panel(),1);
+    f.tasks.drain();
+    assert!(matches!(f.io.take(),Some((_,Work::Timer(_)))));
+    let _ = f.operation("checkAddress");
+}
+
+#[test]
+fn launch_offer_applies_once_after_an_explicit_unprotected_profile_pick() {
+    for remember in [false,true] {
+        let (_disk, mut f, app) = saved(false);
+        profile::arm_launch_offer(&mut f.saved.store.borrow_mut());
+        assert!(profile::launch_offer_pending(&f.saved.store.borrow()));
+        chooser(&app,&mut f,false);
+        send(&app,"profile","primary");
+        assert!(app.ui.panel_is("Open Manager automatically?"),"front {:?}, pending {}, locked {}",
+            app.state.borrow().front["kind"],profile::launch_offer_pending(&f.saved.store.borrow()),app.locked());
+        if let Some(folder) = std::env::var_os("LUGE_CAPTURE_SETTINGS") {
+            let folder = std::path::PathBuf::from(folder);
+            let start = app.state.borrow().front.clone();
+            fs::write(folder.join("launch-start-runtime.json"),start.to_string()).unwrap();
+            while let Some(effect) = app.ui.take() {
+                if let Effect::Page(kind,_,doc) = effect {
+                    if kind == "panel" { fs::write(folder.join("launch-offer-runtime.json"),doc.to_string()).unwrap(); }
+                }
+            }
+        }
+        app.ui.choose(app.ui.current_panel(),usize::from(remember));
+        let store = f.saved.store.borrow();
+        assert!(!profile::launch_offer_pending(&store));
+        assert_eq!(profile::Launch::read(&store), if remember { profile::Launch::Automatic } else { profile::Launch::EveryTime });
+    }
+}
+
+#[test]
 fn setup_fields_validate_unicode_and_preserve_password_spacing() {
     assert!(signin::address(" example.test/Media/// ") == "https://example.test/Media");
     assert!(signin::address(" HTTP://example.test/ ") == "HTTP://example.test");
@@ -381,7 +490,8 @@ fn a_downgrade_is_durable_before_dispatch_and_late_errors_do_not_reopen_the_edit
     let (patch, command) = f.operation("updateProfile");
     assert!(command["manager"]["id"] == "primary" && command["manager"].get("token").is_none());
     assert!(command["fields"]["is_child"] == true);
-    app.ui.panel_back(app.ui.current_panel());
+    assert!(app.ui.current_panel() == 0 && app.family_limited());
+    send(&app, "startBack", "");
     let revision = app.state.borrow().revision;
     f.reply(patch,json!({"error":{"status":409}}));
     assert!(app.state.borrow().revision == revision && app.ui.current_panel() == 0);
@@ -529,3 +639,4 @@ mod recheck;
 mod permissions;
 mod transitions;
 mod farm;
+mod family;

@@ -259,12 +259,26 @@ impl Ui {
         self.effective_until(who, keys, &|| false).await
     }
 
-    async fn effective_until(&self, who: &Session, keys: &[&str], retired: &dyn Fn() -> bool) -> Result<Value> {
+    pub(in crate::runtime) async fn effective_until(&self, who: &Session, keys: &[&str], retired: &dyn Fn() -> bool) -> Result<Value> {
         let projection = settings::effective_request(&self.client().device_id()?, keys);
         let path = projection["path"].as_str().ok_or_else(Error::invalid)?;
         let request = Request::get(path).television();
         let reply = self.client().response(who, &request, retired).await?;
         settings::effective_rows(&request.json(&reply)?).ok_or_else(Error::invalid)
+    }
+
+    pub(crate) fn accept_poster_size(&self, who: &Session, row: &Value) {
+        use crate::{runtime::account::profile, view::PosterSize};
+        let Some(value) = row.get("value") else { return };
+        let Ok(cards) = self.cards(who) else { return };
+        let next = match profile::poster_size(value,row["source"].as_str(),who.fields()["profileIsChild"] == true) {
+            "compact" => PosterSize::Compact, "large" => PosterSize::Large, _ => PosterSize::Standard
+        };
+        let mut cards = cards.borrow_mut();
+        if cards.poster_size == next { return }
+        cards.poster_size = next;
+        drop(cards);
+        if matches!(self.open().0.as_str(), "rails" | "grid") { self.again(); }
     }
 
     pub fn load_resolution(&self, who: &Session) {
@@ -274,28 +288,43 @@ impl Ui {
             let state = &ui.0.services.playback;
             let retired = || state.borrow().quality.begin() != generation;
             if retired() { return }
-            let keys = ["playback.preferred_quality", HDR, DOLBY_VISION, crate::localize::APP_LANGUAGE];
+            let poster = crate::runtime::account::profile::CARD_PRESENTATION;
+            let keys = ["playback.preferred_quality", HDR, DOLBY_VISION, poster, crate::localize::APP_LANGUAGE];
             let mut rows = ui.effective_until(&who, &keys, &retired).await;
             if retired() || ui.client().check(&who).is_err() { return }
-            // Older contracts can reject an unknown key for the whole projection.
-            // Keep the existing video request intact on those servers.
-            if matches!(&rows, Err(e) if e.answered(422) || e.answered(400)) {
+            // Older contracts reject an unknown key for the whole projection. Read the
+            // video choices alone, then each optional key, so one cannot cost another.
+            let rejected = |e: &Error| e.answered(422) || e.answered(400);
+            let isolated = matches!(&rows, Err(e) if rejected(e));
+            if isolated {
                 rows = ui.effective_until(&who, &keys[..3], &retired).await;
                 if retired() || ui.client().check(&who).is_err() { return }
             }
             let mut prefs = state.borrow_mut();
             prefs.quality.loaded(generation, rows.as_ref().ok());
-            if let Ok(rows) = rows {
-                prefs.hdr = prefs.hdr.or_else(|| rows[HDR]["value"].as_bool());
-                prefs.dolby_vision = prefs.dolby_vision.or_else(|| rows[DOLBY_VISION]["value"].as_bool());
-                drop(prefs);
-                let choice = crate::localize::preference(&rows);
-                if ui.0.language.replace(choice) != choice {
-                    ui.emit(super::Effect::Language(choice));
+            let Ok(mut rows) = rows else { return };
+            prefs.hdr = prefs.hdr.or_else(|| rows[HDR]["value"].as_bool());
+            prefs.dolby_vision = prefs.dolby_vision.or_else(|| rows[DOLBY_VISION]["value"].as_bool());
+            drop(prefs);
+            let mut language_unread = false;
+            if isolated {
+                for key in [poster, crate::localize::APP_LANGUAGE] {
+                    let one = ui.effective_until(&who, &[key], &retired).await;
+                    if retired() || ui.client().check(&who).is_err() { return }
+                    match one {
+                        Ok(mut one) => rows[key] = one[key].take(),
+                        Err(e) if rejected(&e) => {}
+                        Err(_) => language_unread |= key == crate::localize::APP_LANGUAGE,
+                    }
                 }
-                let read = ui.0.services.playback_loaded.borrow().clone();
-                if let Some(read) = read { read(&who); }
             }
+            ui.accept_poster_size(&who, &rows[poster]);
+            let choice = crate::localize::preference(&rows);
+            if !language_unread && ui.0.language.replace(choice) != choice {
+                ui.emit(super::Effect::Language(choice));
+            }
+            let read = ui.0.services.playback_loaded.borrow().clone();
+            if let Some(read) = read { read(&who); }
         });
     }
 }

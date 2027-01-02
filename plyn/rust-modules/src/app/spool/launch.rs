@@ -81,13 +81,20 @@ impl Timeline {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Owner { Pages, Player, Recovery, Retired }
+
 /// Keep activation suppression independent of GL lifetime. A lifecycle event
 /// or a failed draw can destroy the renderer before SDL replays the boot queue.
 #[derive(Default)]
 pub(super) struct Input {
     pub(super) before_page: bool,
     ok: bool,
+    play: bool,
+    play_pause: bool,
     pointer: bool,
+    // Physical presses outlive the page repeat and pointer state.
+    held_keys: Vec<(plx_ui::consts::Key, Owner)>,
 }
 
 impl Input {
@@ -99,6 +106,45 @@ impl Input {
         if state & 0xff != 1 { return std::mem::take(&mut self.ok); }
         self.ok = self.before_page || covered || (self.ok && state & 0x100 != 0);
         self.ok
+    }
+
+    pub(super) fn media(&mut self, key: plx_ui::consts::Key, state: u32, covered: bool, pages: bool) -> bool {
+        use plx_ui::consts::Key;
+        let held = match key {
+            Key::Play => &mut self.play,
+            Key::PlayPause => &mut self.play_pause,
+            _ => return false,
+        };
+        if state & 0xff != 1 { return std::mem::take(held); }
+        *held = (pages && (self.before_page || covered)) || (*held && state & 0x100 != 0);
+        *held
+    }
+
+    pub(super) fn retire_keys(&mut self) {
+        for (_, owner) in &mut self.held_keys { *owner = Owner::Retired; }
+    }
+
+    // Only the owner of the down can receive repeats or the release. Once
+    // ownership changes, even returning to that owner cannot revive a hold.
+    pub(super) fn return_key(&mut self, key: plx_ui::consts::Key, state: u32, owner: Owner) -> Option<super::Edge> {
+        use super::Edge;
+        let down = state & 0xff == 1;
+        if key == plx_ui::consts::Key::Exit { return Some(if down { Edge::Down } else { Edge::Up }) }
+        let live = owner != Owner::Retired;
+        if let Some(i) = self.held_keys.iter().position(|(k, _)| *k == key) {
+            if !down { return (self.held_keys.swap_remove(i).1 == owner && live).then_some(Edge::Up) }
+            let previous = &mut self.held_keys[i].1;
+            if state & 0x100 != 0 {
+                if *previous != owner { *previous = Owner::Retired; }
+                return (*previous != Owner::Retired).then_some(Edge::Repeat)
+            }
+            // An unmarked down replaces a press whose release was lost.
+            *previous = owner;
+        } else {
+            if !down { return None }
+            self.held_keys.push((key, owner));
+        }
+        live.then_some(Edge::Down)
     }
 
     pub(super) fn pointer(&mut self, edge: PointerEdge, covered: bool) -> bool {

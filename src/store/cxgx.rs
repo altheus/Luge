@@ -66,8 +66,14 @@ impl Store {
 }
 
 pub(crate) enum Opening {
+    #[cfg(test)]
+    Fixture(Box<dyn FnOnce() -> Store + Send>),
     Database(std::path::PathBuf),
-    Identify { media: std::path::PathBuf, seed: String },
+    Identify {
+        media: std::path::PathBuf, seed: String,
+        #[cfg(test)]
+        probe: Option<Box<dyn FnMut() -> Option<String> + Send>>,
+    },
 }
 
 impl Store {
@@ -75,7 +81,7 @@ impl Store {
         if id == "io.github.altheus.luge" {
             let opening = match reply.map(classify).unwrap_or(Model::Retry) {
                 Model::CxGx => Some(Opening::Database(media.into())),
-                Model::Retry => Some(Opening::Identify { media: media.into(), seed: seed.into() }),
+                Model::Retry => Some(Opening::Identify { media: media.into(), seed: seed.into(), #[cfg(test)] probe: None }),
                 Model::Other => None,
             };
             if opening.is_some() { return Self { opening, ..Default::default() } }

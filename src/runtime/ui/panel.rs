@@ -9,6 +9,7 @@ pub(super) struct Panel {
     title: String,
     selectable: Vec<bool>,
     choose: Rc<dyn Fn(usize)>,
+    input: Option<Rc<dyn Fn(&str)>>,
     back: Option<Rc<dyn Fn()>>,
 }
 
@@ -17,7 +18,13 @@ fn string<'a>(object: &'a Value, key: &str) -> &'a str {
 }
 
 fn project(line: &Value) -> Value {
-    let tick = match line["on"].as_bool() { None => 0, Some(false) => 1, Some(true) => 2 };
+    let tick = match (line["selected"].as_bool(), line["on"].as_bool()) {
+        (Some(true), _) => 4,
+        (Some(false), _) => 3,
+        (None, Some(true)) => 2,
+        (None, Some(false)) => 1,
+        (None, None) => 0,
+    };
     json!({
         "label":string(line,"label"), "value":string(line,"value"), "under":string(line,"under"),
         "heading":line["heading"] == true, "more":line["more"] == true, "tick":tick,
@@ -34,16 +41,34 @@ impl Ui {
         // Keep the controller identity stable when a translated caption is shown.
         let caption = list["caption"].as_str().unwrap_or(title);
         let shown = Panel {
-            title: title.into(), revision, choose: Rc::new(choose), back,
+            title: title.into(), revision, choose: Rc::new(choose), back, input: None,
             selectable: lines.iter().map(|line| line["heading"] != true).collect(),
         };
         self.0.panel.replace(Some(shown));
-        self.page("panel", "", json!({
+        let mut frame = json!({
             "action_menu":list["action_menu"] == true,
             "revision":revision, "reset":list["resetFocus"] == true, "at":list["at"].as_i64().unwrap_or(-1),
             "eyebrow":string(&list,"eyebrow"), "title":caption, "text":string(&list,"text"), "lines":lines,
-        }));
+        });
+        if let Some(input) = list.get("input") { frame["input"] = input.clone(); }
+        self.page("panel", "", frame);
         revision
+    }
+
+    pub(crate) fn panel_text(&self, title: &str, text: &str, value: &str, label: &str,
+        submit: impl Fn(&str) + 'static, back: Rc<dyn Fn()>) {
+        let version = self.panel(json!({"title":title,"input":{"kind":"type","title":title,
+            "text":text,"value":value,"label":label}}), |_| {}, Some(back));
+        if let Some(panel) = self.0.panel.borrow_mut().as_mut().filter(|p| p.revision == version) {
+            panel.input = Some(Rc::new(submit));
+        }
+    }
+
+    pub(crate) fn submit_panel_text(&self, revision: u64, value: &str) {
+        if value.len() > 200 || value.chars().any(char::is_control) { return }
+        let action = self.0.panel.borrow().as_ref().filter(|p| p.revision == revision)
+            .and_then(|p| p.input.clone());
+        if let Some(action) = action { action(value) }
     }
 
     pub fn current_panel(&self) -> u64 {

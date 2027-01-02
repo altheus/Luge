@@ -8056,6 +8056,36 @@ pub fn cur_memory_note(ps: &PlaybackSession) -> bool {
 pub fn cur_rk(ps: &PlaybackSession) -> String {
     ps.cur_rk.clone()
 }
+/// Check a mounted order without copying the current key for each frame.
+pub fn playing_key_is(ps: &PlaybackSession, key: &str) -> bool {
+    ps.cur_rk == key
+}
+
+/// The queue item ID and fallback rating key, valid only for this session read.
+pub(super) fn current_queue_keys(ps: &PlaybackSession) -> (&str, &str) {
+    (&ps.pq_item_id, &ps.cur_rk)
+}
+
+#[test]
+fn queue_neighbors_keep_item_identity_and_rating_key_fallback() {
+    use super::queue_neighbors;
+    use plx_plex::plex::QueueRow;
+    let mut ps = PlaybackSession::IDLE;
+    ps.cur_rk = "same".into();
+    ps.queue = [17, 18].map(|item_id| QueueRow {
+        item_id, rk: "same".into(), sid: ps.cur_sid, ..Default::default()
+    }).into();
+    assert!(playing_key_is(&ps, "same"));
+    assert!(!playing_key_is(&ps, "other"));
+    ps.pq_item_id = "18".into();
+    assert_eq!(queue_neighbors(&ps), (true, false));
+    for id in ["17", "", "missing", "0", "99"] {
+        ps.pq_item_id = id.into();
+        assert_eq!(queue_neighbors(&ps), (false, true), "{id}");
+    }
+    ps.cur_rk = "absent".into();
+    assert_eq!(queue_neighbors(&ps), (false, false));
+}
 /// The playing version's `mediaIndex` — see [`PlaybackSession::cur_media_index`].
 fn cur_media_index(ps: &PlaybackSession) -> usize {
     ps.cur_media_index

@@ -68,6 +68,94 @@ fn load(tv: &mut Tv, mine: Value) {
 }
 
 #[test]
+fn own_request_hold_confirms_the_exact_record_and_never_targets_discover_cards() {
+    let mut tv = Tv::new();
+    load(&mut tv,json!([
+        {"id":"pending/a","title":"One","media_type":"movie","tmdb_id":1,"state":"pending","outcome":"active"},
+        {"id":"processing","title":"Two","media_type":"movie","tmdb_id":2,"state":"in_progress","outcome":"active"},
+        {"id":"failed","title":"Three","media_type":"movie","tmdb_id":3,"state":"failed","outcome":"failed"}
+    ]));
+    tv.act("requestHold",&[json!("request:movie:1"),json!("failed")]);
+    let frame = tv.last("rails");
+    capture("request-list",&frame);
+    let own = list(&frame["rows"][0]["cards"]);
+    assert_eq!(own[1]["hold"]["args"],json!(["request:movie:1","pending/a"]));
+    assert!(own[2]["hold"].is_null());
+    assert_eq!(own[3]["hold"]["args"],json!(["request:movie:3","failed"]));
+    assert!(frame["rows"][1]["cards"][0]["hold"].is_null());
+    assert_eq!(tv.app.ui.current_panel(),0);
+    tv.act("requestHold",&[json!("request:movie:1"),json!("pending/a")]);
+    let menu = tv.last("panel");
+    assert_eq!(menu["lines"][0]["label"],"Cancel Request");
+    capture("request-card-hold",&menu);
+    tv.choose(0);
+    capture("request-card-confirm",&tv.last("panel"));
+    tv.drain();
+    assert!(!tv.queue.iter().any(|(_, work)| matches!(work,Work::Fetch {method,..} if *method != "GET")));
+    tv.choose(1);
+    tv.answer("/requests/pending%2Fa/cancel",json!({
+        "id":"pending/a","title":"One","media_type":"movie","tmdb_id":1,"state":"cancelled","outcome":"cancelled"
+    }));
+    assert!(tv.last("rails")["rows"][0]["cards"][1]["hold"].is_null());
+}
+
+#[test]
+fn failed_request_detail_retries_the_same_title_before_enabling_writes() {
+    let mut tv = Tv::new();
+    load(&mut tv,json!([]));
+    tv.act("request",&[json!("request:movie:1")]);
+    let request = tv.fetch("/requests/detail/movie/1");
+    tv.f.answer(request,503,json!({}));
+    let panel = tv.last("panel");
+    assert_eq!(panel["lines"][0]["label"],"Retry");
+    assert!(!list(&panel["lines"]).iter().any(|row| row["label"] == "Request"));
+    tv.choose(0);
+    tv.answer("/requests/detail/movie/1",json!({
+        "title":"One","media_type":"movie","tmdb_id":1,"request":{"requestable":true}
+    }));
+    assert_eq!(tv.last("panel")["lines"][0]["label"],"Request");
+}
+
+#[test]
+fn request_detail_offline_explains_how_to_recover() {
+    let mut tv = Tv::new();
+    load(&mut tv,json!([]));
+    tv.act("request",&[json!("request:movie:1")]);
+    let read = tv.fetch("/requests/detail/movie/1");
+    tv.f.io.deliver(read,Reply::Http(None));
+    tv.f.tasks.drain();
+    let panel = tv.last("panel");
+    assert_eq!(panel["text"],"Can't reach the server. Check your connection and try again.");
+    assert_eq!(panel["lines"][0]["label"],"Retry");
+}
+
+#[test]
+fn related_request_back_restores_the_parent_choice() {
+    let mut tv = Tv::new();
+    load(&mut tv,json!([]));
+    tv.act("request",&[json!("request:movie:1")]);
+    tv.answer("/requests/detail/movie/1",json!({
+        "title":"One","media_type":"movie","tmdb_id":1,"request":{"requestable":true},
+        "recommendations":[
+            {"title":"One","media_type":"movie","tmdb_id":1},
+            {"title":"Two","media_type":"movie","tmdb_id":2},
+            {"title":"Invalid","media_type":"movie","tmdb_id":0}
+        ]
+    }));
+    let parent = tv.last("panel");
+    let at = list(&parent["lines"]).iter().position(|line| line["label"] == "Two").unwrap();
+    assert!(!list(&parent["lines"]).iter().any(|line| line["label"] == "Invalid"));
+    tv.choose(at);
+    tv.answer("/requests/detail/movie/2",json!({"title":"Two","media_type":"movie","tmdb_id":2}));
+    assert_eq!(tv.last("panel")["title"],"Two");
+    tv.back();
+    let restored = tv.last("panel");
+    assert_eq!(restored["title"],"One");
+    assert_eq!(restored["at"],at);
+    assert_eq!(restored["reset"],true);
+}
+
+#[test]
 fn requests_have_a_search_lead_scoped_artwork_and_a_detail_gate_before_submission() {
     let mut tv = Tv::new();
     load(&mut tv,json!([]));
@@ -99,9 +187,9 @@ fn late_detail_cannot_replace_another_panel_even_for_the_same_title() {
     let current = tv.app.ui.current_panel();
     tv.f.answer(late,200,json!({"title":"One","availability":"available","library_content_id":"old"}));
     assert_eq!(tv.app.ui.current_panel(),current);
-    tv.answer("/requests/detail/",json!({"title":"One","availability":"available","library_content_id":"new","media_type":"series"}));
+    tv.answer("/requests/detail/",json!({"title":"One","availability":"available","library_content_id":"new","media_type":"movie","tmdb_id":1}));
     tv.choose(0);
-    assert_eq!(tv.last("go"),json!(["series","new"]));
+    assert_eq!(tv.last("go"),json!(["film","new"]));
 }
 
 #[test]

@@ -13,6 +13,9 @@ mod pending;
 mod performance;
 mod rows;
 mod help;
+mod interface;
+mod theme;
+mod held;
 #[cfg(feature = "player")]
 mod audio;
 #[cfg(feature = "player")]
@@ -62,7 +65,6 @@ pub(crate) struct Settings {
     visit: Cell<u64>,
     next_phone: Cell<u64>,
     sheet_revision: Cell<u64>,
-    log_timer: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -74,12 +76,19 @@ struct State {
     writes: HashMap<String, u64>,
     saving: HashSet<String>,
     pending: HashMap<&'static str, pending::Pending>,
+    held: HashMap<&'static str, held::Change>,
     error: String,
+    rendered_language: Option<crate::localize::Language>,
     load_error: String,
     retrying: bool,
+    // Which discovery read may still settle the video skip check.
+    reads: u64,
+    video_skips: Check,
     role: String,
     overlay_config: Option<Value>,
     adult: bool,
+    not_interested_available: Option<bool>,
+    theme_available: Option<bool>,
     #[cfg(feature = "player")]
     primary: bool,
     #[cfg(feature = "player")]
@@ -95,6 +104,9 @@ struct State {
     over: Option<Sheet>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Check { #[default] Read, Running, Failed }
+
 impl State {
     fn fresh() -> Self {
         Self { values: json!({}), look: style::default_appearance(), ..Self::default() }
@@ -103,6 +115,7 @@ impl State {
     fn bump(&mut self, key: &str) -> u64 {
         // A scope change or reset supersedes any ordinary edits.
         self.pending.remove(key);
+        self.held.remove(key);
         let version = self.writes.entry(key.to_owned()).or_default();
         *version += 1;
         *version
@@ -145,6 +158,7 @@ enum Action {
     #[cfg(feature = "player")]
     Fel,
     Retry,
+    RetrySkips,
     Choose(&'static str, String),
     Save(&'static str, Value),
     Inherit(Vec<&'static str>),
@@ -164,6 +178,13 @@ enum Action {
     ResetLimit,
     LaunchPicker,
     SetLaunch(Launch),
+    PosterSize(crate::view::PosterSize),
+    ThemeMode(Option<&'static str>),
+    HeldMenu(&'static str),
+    RetryHeld(&'static str, u64),
+    DiscardHeld(&'static str, u64),
+    AppLanguagePicker,
+    SetAppLanguage(Option<crate::localize::Language>),
     Navigate(&'static str),
     Pin(&'static str),
     Devices(devices::Command),
@@ -179,7 +200,6 @@ enum Action {
     Licenses,
     Logging(bool),
     Logs,
-    ClearLogs,
     Performance(performance::Command),
 }
 
@@ -190,10 +210,11 @@ fn version() -> &'static str { include_str!("../../../brand/version").trim() }
 
 impl Settings {
     pub(crate) fn new(ui: Ui, host: Rc<dyn Host>) -> Rc<Self> {
+        support::retire_history(&ui);
         let settings = Rc::new(Self {
             ui, host, state: RefCell::new(State::fresh()), owner: RefCell::default(),
             login: RefCell::default(), epoch: Cell::default(), visit: Cell::default(), next_phone: Cell::default(),
-            sheet_revision: Cell::default(), log_timer: Cell::default(),
+            sheet_revision: Cell::default(),
         });
         let weak = Rc::downgrade(&settings);
         settings.ui.bind_playback_loaded(move |who| {
@@ -208,7 +229,7 @@ impl Settings {
         self.owner.take();
         self.login.take();
         self.epoch.set(self.epoch.get() + 1);
-        self.log_timer.set(false);
+        self.ui.end_debug();
         self.state.replace(State::fresh());
         self.host.entry().retire_child_pin_edit();
     }
@@ -230,6 +251,8 @@ impl Settings {
         {
             let mut s = self.state.borrow_mut();
             s.adult = false;
+            s.theme_available = None;
+            if s.not_interested_available != Some(true) { s.not_interested_available = None; }
             #[cfg(feature = "player")]
             { s.primary = false; s.opening_homebrew = Weak::new(); }
             s.over = None;
@@ -237,6 +260,15 @@ impl Settings {
         }
         self.sheet_revision.set(self.sheet_revision.get() + 1);
         self.host.entry().retire_child_pin_edit();
+    }
+
+    pub(super) fn expire_debug(self: &Rc<Self>) {
+        let expired = self.ui.debug_expired();
+        let sheet = self.state.borrow().over.as_ref().is_some_and(|sheet| sheet.debug);
+        if expired || (sheet && !self.ui.debug_active()) {
+            if sheet { self.state.borrow_mut().over = None; }
+            if let Some(editor) = self.editor() { editor.draw(); }
+        }
     }
 
     fn editor(self: &Rc<Self>) -> Option<Editor> {
@@ -272,10 +304,15 @@ impl Settings {
     }
 
     pub(crate) fn action(self: &Rc<Self>, name: &str, args: &[Value]) -> bool {
-        if !matches!(name, "settingsOk" | "settingsPick" | "settingsClose" | "settingsSignOut" | "phoneAccessChanged") {
+        if !matches!(name, "settingsAppearance" | "settingsOk" | "settingsPick" | "settingsClose" | "settingsSignOut" | "phoneAccessChanged") {
             return false
         }
         let Some(editor) = self.editor() else { return true };
+        if name == "settingsAppearance" {
+            editor.discover_not_interested();
+            editor.discover_theme();
+            return true
+        }
         let action = {
             let s = self.state.borrow();
             match name {
@@ -318,6 +355,8 @@ impl Editor {
     fn run(&self, action: Action) {
         if !self.visible() { return }
         use Action::*;
+        if self.host.entry().family_limited() && matches!(action, Navigate(_) | Pin(_) | Devices(_) |
+            SignOut(_) | Remove(..) | PhoneCode | ConfigurePhone(_) | ForgetPhone(_)) { return self.draw(); }
         match action {
             BadgeOptions(key) => self.badge_options(key),
             BadgeField(field) => self.badge_field(field),
@@ -336,6 +375,7 @@ impl Editor {
                 self.draw();
                 self.load();
             }
+            RetrySkips => self.retry_video_skips(),
             Confirm(title, words, yes, run) => self.ask(title, words, yes, *run),
             Choose(key, title) => self.choose(key, &title),
             Save(key, value) => self.save(key, value),
@@ -345,11 +385,14 @@ impl Editor {
             TitleArt(show, all, was_all) => self.title_art(show, all, was_all),
             Spoiler(key) => self.spoiler(key),
             Local(key, value) => {
+                // Checked again here, after any confirmation.
+                if key == "watch-together" && !self.may_switch_rooms(&self.state.borrow()) { return self.draw() }
                 {
                     let mut store = self.ui.saved().store.borrow_mut();
                     match key {
                         "reduce-motion" => local::set_reduce_motion(&mut store, value == true),
                         "missing-episodes" => catalog::set_show_missing_episodes(&mut store, value == true),
+                        "watch-together" => crate::runtime::rooms::set_enabled(&mut store, value == true),
                         "force-audio-passthrough" => local::set_local_force_audio_passthrough(&mut store, text(&value)),
                         "dolby-vision-profile7" => local::set_profile7_always(&mut store, value == true),
                         "subtitles-after-skip-back" => local::set_local_subtitles_after_skip_back(&mut store, value == true),
@@ -367,6 +410,13 @@ impl Editor {
             TestSpeed => self.test_speed(),
             ResetLimit => self.reset_limit(),
             LaunchPicker => self.launch_picker(),
+            PosterSize(size) => self.set_poster_size(size),
+            ThemeMode(mode) => self.set_theme_mode(mode),
+            HeldMenu(key) => self.held_menu(key),
+            RetryHeld(key, revision) => self.retry_held(key,revision),
+            DiscardHeld(key, revision) => self.discard_held(key,revision),
+            AppLanguagePicker => self.app_language_picker(),
+            SetAppLanguage(choice) => self.set_app_language(choice),
             SetLaunch(launch) => {
                 launch.write(&mut self.ui.saved().store.borrow_mut());
                 self.draw();
@@ -390,8 +440,7 @@ impl Editor {
             Licenses => self.licenses(),
             Performance(command) => self.performance(command),
             Logging(on) => self.logging(on),
-            Logs => self.logs(false),
-            ClearLogs => self.logs(true),
+            Logs => self.logs(),
         }
     }
 }

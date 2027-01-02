@@ -455,9 +455,9 @@ impl Run {
 
 /// A playing item with two chapters, installed in the test thread's metadata store and removed
 /// again on drop: the tabs row has a second tab only while the item has chapters.
-struct Chaptered;
+pub(super) struct Chaptered;
 impl Chaptered {
-    fn install() -> Chaptered {
+    pub(super) fn install() -> Chaptered {
         Self::install_n(2)
     }
 

@@ -1,3 +1,4 @@
+use super::super::shuffle::Advance;
 use super::*;
 
 fn fetch(f: &mut Fixture, verb: &str, path: &str, expected: Value) -> u64 {
@@ -132,7 +133,7 @@ fn shuffle_starts_server_current_preserves_choices_and_advances_from_what_played
     let run = ready_pick(&pages, "e4", None);
     assert_eq!(title.borrow().film.choices, choices);
     assert_eq!(title.borrow().show.as_ref().unwrap().on.as_deref(), Some("e1"));
-    pages.advance_shuffle(&pages.ui.session().unwrap(), &run, 2);
+    pages.advance_shuffle(&pages.ui.session().unwrap(), &run, Advance::Automatic(2));
     let id = fetch(&mut f, "POST", "/test-1/advance", json!({"from_content_id":"e4"}));
     // The announced episode disappeared. Only Silo's replacement may play.
     f.answer(id, 200, response("e9", "e9"));
@@ -200,7 +201,7 @@ fn stale_capability_advance_and_queue_are_retired_without_closing_other_panels()
     watch_reply(&mut f, "e4");
     let run = ready_pick(&pages, "e4", None);
     let who = pages.ui.session().unwrap();
-    pages.advance_shuffle(&who, &run, 1);
+    pages.advance_shuffle(&who, &run, Advance::Automatic(1));
     let id = fetch(&mut f, "POST", "/test-1/advance", json!({"from_content_id":"e4"}));
     pages.ui.panel_back(pages.ui.current_panel());
     pages.action("seriesMore", &[json!("s")]);
@@ -212,7 +213,7 @@ fn stale_capability_advance_and_queue_are_retired_without_closing_other_panels()
     assert!(f.io.take().is_none());
     no_start(&pages);
     pages.ui.close();
-    pages.advance_shuffle(&who, &run, 1);
+    pages.advance_shuffle(&who, &run, Advance::Automatic(1));
     let id = fetch(&mut f, "POST", "/test-1/advance", json!({"from_content_id":"e4"}));
     f.answer(id, 200, response("e1", "e4"));
     watch_reply(&mut f, "e1");
@@ -260,7 +261,7 @@ fn mixed_collection_follows_server_order_across_skip_resume_advance_and_stop() {
     film_watch(&mut f);
     let resumed=ready_pick(&pages,"m",None);
     assert_eq!(resumed.next.as_ref().unwrap()["Id"],"e2");
-    pages.advance_shuffle(&who,&resumed,1);
+    pages.advance_shuffle(&who,&resumed,Advance::Automatic(1));
     let advance=fetch(&mut f,"POST","/mixed/advance",json!({"from_content_id":"m"}));
     f.answer(advance,200,data(card("e2"),movie));
     watch_reply(&mut f,"e2");
@@ -269,7 +270,7 @@ fn mixed_collection_follows_server_order_across_skip_resume_advance_and_stop() {
     pages.stop_shuffle(&who,&episode);
     let stop=fetch(&mut f,"DELETE","/mixed",Value::Null);
     f.answer(stop,204,Value::Null);
-    pages.advance_shuffle(&who,&episode,2);
+    pages.advance_shuffle(&who,&episode,Advance::Automatic(2));
     f.tasks.drain();
     assert!(f.io.take().is_none());
     no_start(&pages);
@@ -304,5 +305,51 @@ fn grid_queue_rejects_stale_ownership_wrong_scope_and_unplayable_cards() {
         }
         assert!(f.io.take().is_none(),"{case}");
         no_start(&pages);
+    }
+}
+
+#[test]
+fn confirmed_shuffle_checks_identity_before_watch_in_series_and_grid() {
+    for grid in [false, true] {
+        for result in ["same", "replacement", "stale", "missing"] {
+            let (mut f, pages) = setup(false);
+            let who = pages.ui.session().unwrap();
+            let scope = json!({"kind":"user_collection","id":"c"});
+            let data = |current: &str, next: &str| {
+                let mut data = response(current, next);
+                if grid { data["scope"] = scope.clone(); }
+                data
+            };
+            let id = if grid {
+                let route = "collection:user_collection::c:Weekend";
+                begin(&pages, "grid", route);
+                let cap = json!({"state":"available","scope_kinds":["user_collection"]});
+                let queue = super::super::shuffle::GridQueue::offered(&cap, "user_collection",
+                    "c".into(), route.into(), pages.ui.viewer(), None).unwrap();
+                queue.press(&pages.ui, &who);
+                fetch(&mut f, "POST", "", json!({"scope":scope}))
+            } else {
+                create(&mut f, &pages)
+            };
+            f.answer(id, 201, data("e4", "e1"));
+            watch_reply(&mut f, "e4");
+            let run = ready_pick(&pages, "e4", None);
+            // All fixture cards have the same title. A refresh replaced cached e1 with e2.
+            pages.advance_shuffle(&who, &run, Advance::Confirmed("e2".into()));
+            let id = fetch(&mut f, "POST", "/test-1/advance", json!({"from_content_id":"e4"}));
+            if result == "stale" { pages.ui.panel_back(pages.ui.current_panel()); }
+            let mut answer = data(if result == "replacement" { "e1" } else { "e2" }, "e4");
+            if result == "missing" { answer["current"]["content_id"] = Value::Null; }
+            f.answer(id, 200, answer);
+            if result == "same" {
+                watch_reply(&mut f, "e2");
+                ready_pick(&pages, "e2", Some(0));
+            } else {
+                f.tasks.drain();
+                assert!(f.io.take().is_none(), "{grid} {result}");
+                no_start(&pages);
+                assert!(run.at_origin(&pages.ui, &who));
+            }
+        }
     }
 }

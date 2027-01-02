@@ -2,12 +2,12 @@
 //! library carried by an individual card can differ on the same Home row.
 use super::{array, cards::{catalog_card, in_library, set_card_backdrop}, key, list, nonempty, ordered, project,
             segment, together, Library, Params};
-use crate::runtime::client::{Error, Request, Result};
+use crate::{runtime::client::{Error, Request, Result}, TITLE_LOGO_WIDTH};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-const HOME_HERO: &[(&str, u32)] = &[("poster", 188), ("backdrop", 1280), ("logo", 880)];
-const HERO: &[(&str, u32)] = &[("poster", 188), ("backdrop", 1920), ("logo", 880)];
+const HOME_HERO: &[(&str, u32)] = &[("poster", 188), ("backdrop", 1280), ("logo", TITLE_LOGO_WIDTH)];
+const HERO: &[(&str, u32)] = &[("poster", 188), ("backdrop", 1920), ("logo", TITLE_LOGO_WIDTH)];
 
 pub(crate) fn catalog_page(data: &Value, library: Option<&str>, cursor: Option<&str>) -> Result<Value> {
     let page = &data["page"];
@@ -107,7 +107,7 @@ fn collections(rows: &Value) -> Vec<Value> {
     }).collect()
 }
 
-fn rail_root(library: Option<i64>) -> String {
+pub(in crate::runtime) fn rail_root(library: Option<i64>) -> String {
     library.map_or_else(|| "/home".to_owned(), |id| format!("/library/{id}"))
 }
 
@@ -184,7 +184,7 @@ impl SectionRead {
 
 impl Library {
     pub(crate) async fn get_library_items_page(&self, library: Option<i64>, options: &Value) -> Result<Value> {
-        let art = self.artwork_width_params(&[("poster", 256)]).await?;
+        let art = self.artwork_width_params(&[("poster", 256), ("logo", TITLE_LOGO_WIDTH)]).await?;
         let request = library_request(library, options, &art);
         let data = self.client.request(&self.who, request).await?;
         catalog_page(&data, library.map(|n| n.to_string()).as_deref(), options["cursor"].as_str())
@@ -196,7 +196,7 @@ impl Library {
             params.add("skip_total", true);
         }
         params.optional("cursor", cursor);
-        params.append(&self.artwork_width_params(&[("poster", 272)]).await?);
+        params.append(&self.artwork_width_params(&[("poster", 272), ("logo", TITLE_LOGO_WIDTH)]).await?);
         let data = self.get(params.path(path)).await?;
         catalog_page(&data, library, cursor)
     }
@@ -282,9 +282,9 @@ impl Library {
         Ok(caps)
     }
 
-    pub(crate) async fn search_params(&self, query: &str, episodes: bool) -> Result<Params> {
-        let mut params = self.artwork_width_params(&[("poster", 282)]).await?;
-        params.add("type", if episodes { "video_with_episodes" } else { "video" });
+    pub(crate) async fn search_params(&self, query: &str, media_type: &str) -> Result<Params> {
+        let mut params = self.artwork_width_params(&[("poster", 282), ("logo", TITLE_LOGO_WIDTH)]).await?;
+        params.add("type", media_type);
         params.add("source", "query");
         params.add("q", query);
         params.add("limit", 100);
@@ -301,6 +301,7 @@ impl Library {
     pub(crate) async fn get_box_set(&self, id: &str, library: &str) -> Result<Value> {
         let mut params = Params::default();
         params.add("library_id", library);
+        self.add_known_logo_width(&mut params);
         let data = self.get(params.path(&format!("/catalog/box-sets/{}", segment(id)))).await?;
         let mut result = box_set(&data);
         result["items"] = catalog_page(&data, Some(library), None)?["items"].take();

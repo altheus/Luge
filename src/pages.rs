@@ -4,6 +4,7 @@ use crate::bar::{self, Bar};
 use crate::core::Core;
 use crate::draw::{self, white, Spot, Ui};
 use crate::panel::Panel;
+use crate::pictures::PageArt;
 use crate::view::{Card, Data, Message, Open};
 use crate::{arrange, calendar, film, grid, home, pick, say, settings, start, voice, Key};
 use plx_gfx::gfx;
@@ -22,8 +23,12 @@ pub enum Did {
     /// As the key does.
     Back,
     Open(Open),
+    /// A title card selects an exact library copy, including the global copy.
+    Title(Open, Option<String>, Option<Action>),
     /// A short press opens the card. A long press asks for its menu.
     Hold(Open, Action),
+    /// On release dispatch the original action, or enter the season's episodes.
+    HoldAction(Option<Action>, Action),
     Call(Action),
     /// Retry the last row's request without advancing to a new card.
     Retry(Action),
@@ -39,7 +44,7 @@ impl Did {
     fn focus_change(&self) -> FocusChange {
         match self {
             Self::Moved | Self::Up | Self::Down => FocusChange::Move,
-            Self::Call(action) if matches!(action.name.as_str(), "gridMore" | "seriesOn") => FocusChange::Move,
+            Self::Call(action) if matches!(action.name.as_str(), "gridMore" | "seriesOn" | "settingsAppearance") => FocusChange::Move,
             Self::Scrolled | Self::Nothing | Self::Retry(_) => FocusChange::Keep,
             _ => FocusChange::Replace,
         }
@@ -49,10 +54,32 @@ impl Did {
     pub(crate) fn moves_focus(&self) -> bool { self.focus_change() == FocusChange::Move }
 
     /// Keep both targets from this press even if the row is reordered.
+    pub fn play_card(card: &Card) -> Self {
+        if card.open.1 != card.id || !matches!(card.open.0.as_str(), "film" | "series") { return Self::Nothing }
+        Self::Call(Action::two("focusedPlay", card.id.as_str(), card.library.as_deref()))
+    }
+
+    pub fn tap_card(card: &Card) -> Self {
+        if card.episode { Self::Call(Action::two("openEpisode", card.id.as_str(), card.library.as_deref())) }
+        else if matches!(card.open.0.as_str(), "film" | "series") {
+            Self::Title(card.open.clone(), card.library.clone(), None)
+        } else { Self::Open(card.open.clone()) }
+    }
+
     pub fn card(card: &Card) -> Self {
-        match &card.hold {
-            Some(menu) => Self::Hold(card.open.clone(), menu.clone()),
-            None => Self::Open(card.open.clone()),
+        let tap = Self::tap_card(card);
+        let Some(mut menu) = card.hold.clone() else { return tap };
+        if menu.name == "titleMenu" {
+            menu = Action::two("titleMenu", card.id.as_str(), card.library.as_deref());
+        } else if menu.name == "cardMenu" {
+            // No third argument means the global copy, never any library.
+            if let Some(library) = &card.library { menu.args.push(library.clone().into()); }
+        }
+        match tap {
+            Self::Call(action) => Self::HoldAction(Some(action), menu),
+            Self::Title(open, library, _) => Self::Title(open, library, Some(menu)),
+            Self::Open(open) => Self::Hold(open, menu),
+            other => other,
         }
     }
 }
@@ -61,12 +88,18 @@ impl Did {
 pub trait Screen: Send {
     /// Back comes here too: `Did::Nothing` leaves the page.
     fn key(&mut self, key: Key, now: Instant) -> Did;
+    fn focused_play(&mut self) -> Did { Did::Nothing }
+    fn covered(&mut self) {}
     /// The pointer is on one of the spots of the last drawing. `press`: OK comes next.
     fn point(&mut self, at: Spot, press: bool, now: Instant) -> Did;
     fn moving(&self, now: Instant) -> bool;
+    /// Resolve cache residency before this frame drains any completed uploads.
+    fn prepare_art(&mut self, _art: &crate::pictures::Pictures) {}
     fn draw(&mut self, ui: &mut Ui);
     /// The same page with news.
     fn renew(&mut self, data: Data, now: Instant);
+    /// After an update, keep only the old pictures that still belong on this page.
+    fn keep_art(&self, saved: &mut PageArt, _now: Instant) { *saved = PageArt::default(); }
     /// A focused screen may need to report a selection changed by the update.
     fn renew_front(&mut self, data: Data, now: Instant) -> Did {
         self.renew(data, now);
@@ -102,8 +135,14 @@ struct Level {
     screen: Option<Box<dyn Screen>>,
     words: String,
     empty_series: bool,
+    art: PageArt,
+    returning: bool,
 }
-impl Level { fn new(open: Open) -> Level { Level { open, screen: None, words: String::new(), empty_series: false } } }
+impl Level {
+    fn new(open: Open) -> Level {
+        Level { open, screen: None, words: String::new(), empty_series: false, art: PageArt::default(), returning: false }
+    }
+}
 
 // A gap can have a title and artwork but cannot play. Any season with a
 // real episode is a usable fallback when a later read fails.
@@ -136,7 +175,7 @@ const WAKES: f32 = 120.0;
 /// So long OK is held for a card's menu, as in the web app.
 const HELD: Duration = Duration::from_millis(500);
 /// OK, or the pointer's button, is down on a card that has a menu.
-struct Hold { since: Instant, open: Open, menu: Action, /** The spot the pointer pressed. */ at: Option<Spot> }
+struct Hold { since: Instant, tap: Option<Did>, menu: Action, /** The spot the pointer pressed. */ at: Option<Spot> }
 const NOTICE: Duration = Duration::from_secs(6);
 fn first() -> Open { ("rails".into(), "home".into()) }
 
@@ -164,18 +203,20 @@ pub struct App {
     focus_change: FocusChange,
     /// Where the pointer was, how far it came since the last arrow, and what it was on.
     pointer: Option<(f32, f32)>,
+    consent_pointer: Option<(Instant, Option<(f32, f32)>, bool)>,
     came: f32,
     on: Option<Spot>,
     // Visual state only. The existing card hold owns short and long actions.
     depressed: bool,
     hold: Option<Hold>,
-    /// That hold is over and OK may still be down: its repeats press nothing.
+    /// Remote OK owns the current press until release or replacement by another input.
     spent: bool,
     drawing_rails: bool,
     retire_art: bool,
+    reset_viewer_art: bool,
 }
 impl App {
-    pub fn new(core: Core) -> App { crate::localize::set_viewer(None); App { core, group: None, #[cfg(feature = "player")] recovery: None, start: None, bar: Bar::new(), up: false, panel: None, overlay: crate::panel::Overlay::new(), section_reveal: SectionReveal::new(), stack: vec![], asked: None, notice: None, leave: false, focus_change: FocusChange::Keep, pointer: None, came: WAKES, on: None, depressed: false, hold: None, spent: false, drawing_rails: false, retire_art: false } }
+    pub fn new(core: Core) -> App { crate::localize::set_viewer(None); App { core, group: None, #[cfg(feature = "player")] recovery: None, start: None, bar: Bar::new(), up: false, panel: None, overlay: crate::panel::Overlay::new(), section_reveal: SectionReveal::new(), stack: vec![], asked: None, notice: None, leave: false, focus_change: FocusChange::Keep, pointer: None, consent_pointer: None, came: WAKES, on: None, depressed: false, hold: None, spent: false, drawing_rails: false, retire_art: false, reset_viewer_art: false } }
     fn top(&self) -> Option<&dyn Screen> { self.stack.last()?.screen.as_deref() }
     fn barred(&self) -> bool { self.top().map_or(self.stack.len() < 2, |s| s.barred()) }
     pub fn still(&self) -> Option<&str> { self.top()?.still() }
@@ -185,12 +226,10 @@ impl App {
             level.screen.as_ref().map_or_else(|| level.words.is_empty(), |screen| screen.awaiting_search())
         })
     }
-    #[cfg(any(feature = "player", test))]
     pub fn there(&self) -> bool { self.top().is_some() }
     /// Leave the launch screen once a page can take over, including sign-in,
     /// profile selection, an empty library or a recoverable connection error.
     /// The intermediate sign-in wait and an empty Home request are still loading.
-    #[cfg(any(feature = "player", test))]
     // Discard pending backdrops before draining uploads. A full account
     // change can begin and finish between two frames on the same screen.
     pub fn prepare_art(&mut self, ui: &mut Ui) {
@@ -199,6 +238,21 @@ impl App {
             ui.art.leave_home();
         }
         self.drawing_rails = rails;
+        if std::mem::take(&mut self.reset_viewer_art) {
+            ui.art.reset_viewer();
+            for level in &mut self.stack { level.art = PageArt::default(); }
+        }
+        let Some((front, behind)) = self.stack.split_last_mut().filter(|_| !self.leave) else {
+            ui.art.prepare_pages(None, []);
+            return
+        };
+        let (back, deeper) = behind.split_last().map_or((None, &[][..]), |(back, deeper)| (Some(back), deeper));
+        let home = deeper.first().filter(|level| level.open.0 == "rails" && level.open.1 == "home");
+        let others = &deeper[usize::from(home.is_some())..];
+        ui.art.prepare_pages(Some(&front.art), back.into_iter().chain(home).chain(others.iter().rev()).map(|level| &level.art));
+        if self.start.is_none() {
+            if let Some(screen) = &mut front.screen { screen.prepare_art(&ui.art); }
+        }
     }
 
     pub fn launch_ready(&self) -> bool {
@@ -232,6 +286,17 @@ impl App {
         moved
     }
     fn point_action(&mut self, x: f32, y: f32, press: bool, now: Instant) -> bool {
+        // A provider press must not click through to the returned account.
+        // Require independent motion, not coordinates from the second press.
+        if let Some((ready, origin, moved)) = &mut self.consent_pointer {
+            if self.panel.is_some() {
+                if !press && origin.is_none_or(|(a,b)| (x-a).abs() + (y-b).abs() >= 8.0) { *moved = true; }
+                if !*moved || now < *ready { return false; }
+                self.came = WAKES;
+                self.on = None;
+            }
+            self.consent_pointer = None;
+        }
         if let Some((a, b)) = self.pointer.replace((x, y)) { self.came += (x - a).abs() + (y - b).abs() }
         if press { self.fresh() } else if let Some(h) = &self.hold {
             // The hand that holds also shakes; off the card it is no press any more.
@@ -283,10 +348,18 @@ impl App {
         if moved { crate::perf::focus_replaced(false) }
         moved
     }
+    pub fn focused_play(&mut self) -> bool {
+        if self.up || self.asked.is_some() || self.start.is_some() || self.panel.is_some()
+            || self.hold.is_some() || self.leave || voice::busy() || voice::keyboard() { return false }
+        let Some(screen) = self.stack.last_mut().and_then(|l| l.screen.as_mut()) else { return false };
+        let did = screen.focused_play();
+        self.did(did, Instant::now())
+    }
+
     pub fn key(&mut self, key: Key, now: Instant) -> bool {
         if !matches!(key, Key::Ok | Key::Back) { (self.came, self.on) = (0.0, None) }
-        // A held arrow's repeats come here too, OK's are asked for with `spent`.
         self.fresh();
+        self.spent = key == Key::Ok;
         self.focus_change = FocusChange::Replace;
         let handled = self.press(key, now);
         if handled && self.focus_change == FocusChange::Move && matches!(key, Key::Left | Key::Right | Key::Up | Key::Down) {
@@ -301,26 +374,35 @@ impl App {
     /// A repeat can cancel a hold without covering the page.
     pub fn forget(&mut self) {
         self.depressed = false;
-        self.spent |= self.hold.take().is_some()
+        self.hold = None;
     }
     /// The player or an overlay can cover the page between draws.
+    pub fn conceal_start(&mut self) { if let Some(page) = &mut self.start { page.conceal(); } }
     pub fn covered(&mut self) {
+        if let Some(level) = self.stack.last_mut() { level.returning = true; }
+        self.cover_page();
+    }
+    fn cover_page(&mut self) {
+        self.conceal_start();
+        if let Some(screen) = self.stack.last_mut().and_then(|l| l.screen.as_mut()) { screen.covered(); }
         self.forget();
         self.notice.take_if(|(_, _, owner)| owner.is_some());
     }
-    /// This repeat belongs to a hold on a card.
-    pub fn spent(&self, key: Key) -> bool { key == Key::Ok && (self.spent || self.hold.is_some()) }
+    /// Only the owner can release a card, even when pointer and remote overlap.
+    pub fn spent(&self, key: Key) -> bool { key == Key::Ok && self.spent }
     /// OK or the pointer's button was let go: a short press on a card opens it.
     pub fn release(&mut self, now: Instant) -> bool {
         self.spent = false;
         let repaint = std::mem::take(&mut self.depressed);
         let Some(h) = self.hold.take().filter(|_| self.start.is_none() && self.panel.is_none()) else { return repaint };
-        self.did(Did::Open(h.open), now)
+        match h.tap {
+            Some(did) => self.did(did, now),
+            None => self.press(Key::Down, now),
+        }
     }
     /// Once a frame: held long enough, its menu comes.
     pub fn held(&mut self, now: Instant) -> bool {
         let Some(h) = self.hold.take_if(|h| now - h.since >= HELD) else { return false };
-        self.spent = true;
         self.depressed = false;
         self.start.is_none() && self.panel.is_none() && self.did(Did::Call(h.menu), now)
     }
@@ -348,9 +430,6 @@ impl App {
         if voice::no_keyboard() && matches!(key, Key::Ok | Key::Back) { return true }
         if voice::busy() { voice::stop(); return true }
         if let Some(page) = self.start.as_mut().filter(|_| self.panel.is_none()) {
-            // A wait can become a profile or PIN prompt while OK is held.
-            // Only a new press may act on the next step.
-            if key == Key::Ok { self.spent = true; }
             match page.key(key) {
                 start::Did::Nothing => return false,
                 start::Did::Moved => {}
@@ -360,9 +439,6 @@ impl App {
         }
         if let Some(panel) = &mut self.panel {
             let did = panel.key(key, now);
-            // A fast reply can replace this menu while OK is still
-            // held. Wait for a new press before acting on that reply.
-            if key == Key::Ok { self.spent = true; }
             return self.did(did, now);
         }
         // The outstanding push owns Back even when its source (such as
@@ -383,7 +459,7 @@ impl App {
             None => Did::Nothing,
         };
         if key == Key::Back && did == Did::Nothing { return self.back() }
-        self.depressed = key == Key::Ok && matches!(did, Did::Open(_) | Did::Call(_) | Did::Hold(..));
+        self.depressed = key == Key::Ok && matches!(did, Did::Open(_) | Did::Title(..) | Did::Call(_) | Did::Hold(..) | Did::HoldAction(..));
         self.did(did, now)
     }
     fn did(&mut self, did: Did, now: Instant) -> bool {
@@ -399,7 +475,15 @@ impl App {
             Did::Open((kind, id)) if kind == "request" => self.core.action(Action::one("request", id)),
             Did::Open(open) if self.up => self.section(open),
             Did::Open(open) => { self.core.show(&open, self.stack.len() + 1, false); self.asked = Some((open, now)) }
-            Did::Hold(open, menu) => self.hold = Some(Hold { since: now, open, menu, at: None }),
+            Did::Title(open, library, Some(menu)) => self.hold = Some(Hold {
+                since: now, tap: Some(Did::Title(open, library, None)), menu, at: None,
+            }),
+            Did::Title(open, library, None) => {
+                self.core.show_title(&open, self.stack.len() + 1, library);
+                self.asked = Some((open, now));
+            }
+            Did::Hold(open, menu) => self.hold = Some(Hold { since: now, tap: Some(Did::Open(open)), menu, at: None }),
+            Did::HoldAction(action, menu) => self.hold = Some(Hold { since: now, tap: action.map(Did::Call), menu, at: None }),
             Did::Call(action) | Did::Retry(action) => self.core.action(action),
             Did::Say(words) => self.notice = Some((words, now, None)),
         }
@@ -432,6 +516,7 @@ impl App {
                 return true;
             }
             self.stack.pop();
+            self.stack.last_mut().unwrap().returning = true;
         }
         self.core.show(&self.stack.last().unwrap().open, self.stack.len(), true);
         true
@@ -457,9 +542,10 @@ impl App {
             Message::Start(step) if step.kind == start::Kind::None => { self.start = None; if self.stack.is_empty() { self.stack.push(Level::new(first())) } }
             Message::Start(step) => {
                 self.retire_art = true;
+                self.reset_viewer_art |= !step.over;
                 crate::perf::reset();
                 // The overlay can arrive and leave between two frames.
-                self.covered();
+                self.cover_page();
                 say(&format!("start page: {:?}{}", step.kind, if step.error.is_empty() { String::new() } else { format!(", {}", step.error) }));
                 // Whoever comes next sees nothing of the one before.
                 self.overlay = crate::panel::Overlay::new();
@@ -477,11 +563,15 @@ impl App {
                 if !self.bar.renew(data) { crate::perf::target_replaced(crate::perf::Surface::Navigation) }
             }
             Message::Panel(None) => {
+                self.consent_pointer = None;
                 if self.panel.take().is_some() { crate::perf::focus_replaced(false) }
             }
             Message::Panel(Some(list)) => {
+                self.consent_pointer = (list.action_menu && list.reset &&
+                    self.start.as_ref().is_some_and(|p| p.data.kind == start::Kind::Wait))
+                    .then_some((now + Duration::from_millis(450), self.pointer, false));
                 crate::perf::focus_replaced(false);
-                self.covered();
+                self.cover_page();
                 match &mut self.panel { Some(p) => p.renew(list, now), None => self.panel = Some(Panel::new(list)) }
             }
             Message::Page(open, data) => {
@@ -492,7 +582,10 @@ impl App {
                     crate::perf::hide_artwork();
                     say(&format!("{} page there after {:.1} ms", open.0, (Instant::now() - at).as_secs_f64() * 1e3));
                     self.depressed = false;
-                    self.stack.push(Level { screen: Some(screen(&open, data, now)), open, words: String::new(), empty_series });
+                    let mut level = Level::new(open);
+                    level.screen = Some(screen(&level.open, data, now));
+                    level.empty_series = empty_series;
+                    self.stack.push(level);
                     return;
                 }
                 // Back may have been faster: then it is nowhere, and nobody needs it.
@@ -503,9 +596,13 @@ impl App {
                 match &mut level.screen {
                     Some(s) if front => {
                         let action = s.renew_front(data, now);
+                        s.keep_art(&mut level.art, now);
                         self.did(action, now);
                     }
-                    Some(s) => s.renew(data, now),
+                    Some(s) => {
+                        s.renew(data, now);
+                        s.keep_art(&mut level.art, now);
+                    }
                     None => level.screen = Some(screen(&open, data, now)),
                 }
             }
@@ -557,12 +654,6 @@ impl App {
         else { self.top().map_or(Surface::Browse, Screen::surface) }
     }
     pub fn draw(&mut self, ui: &mut Ui) {
-        // A detail page can draw other cards. Preserve the poster we came from
-        // until we leave details, then let the focused card take its place.
-        if self.start.is_some() || !self.stack.last().is_some_and(|level|
-            matches!(level.open.0.as_str(), "film" | "series")) {
-            ui.art.return_card = None;
-        }
         if crate::perf::ticket() != 0 && (self.start.is_some() ||
             !self.stack.last().and_then(|l| l.screen.as_ref()).is_some_and(|s| s.has_rails())) {
             crate::perf::hide_artwork();
@@ -582,7 +673,14 @@ impl App {
             let barred = self.barred();
             if let Some(level) = self.stack.last_mut() {
                 match &mut level.screen {
-                    Some(s) => s.draw(ui),
+                    Some(s) => {
+                        let returning = std::mem::take(&mut level.returning);
+                        ui.art.start_page(returning.then_some(&level.art));
+                        s.draw(ui);
+                        ui.art.warm_card_logo(ui.now);
+                        let art = ui.art.finish_page();
+                        if !ui.partial() { level.art = art; }
+                    }
                     None if !level.words.is_empty() => {
                         draw::centred(&level.words, 960.0, 490.0, draw::face(27, 400), draw::TEXT);
                         draw::centred("Press OK to try again", 960.0, 544.0, draw::face(24, 400), draw::GREY);
@@ -600,7 +698,7 @@ impl App {
             if barred && !self.stack.is_empty() && ui.admit() { self.bar.draw(ui, &self.stack[0].open, self.up && self.panel.is_none()) }
         }
         if self.panel.is_some() { draw::foreground() }
-        self.overlay.draw(ui, self.panel.as_ref());
+        self.overlay.draw(ui, self.panel.as_mut());
         if let Some((words, _, _)) = &self.notice {
             let words = draw::cut(words, 1600.0, draw::face(24, 500));
             let w = (draw::wide(&words, draw::face(24, 500)) / 2.0).ceil() * 2.0 + 56.0;
@@ -645,6 +743,25 @@ mod tests {
             assert!(!app.spent(Key::Back));
             app.release(now);
             assert!(!app.spent(Key::Ok));
+        }
+    }
+
+    #[test]
+    fn consent_pointer_needs_motion_and_time_but_remote_is_immediate() {
+        let now = Instant::now();
+        for motion in [false,true] {
+            let mut app = App::new(Core::fixture());
+            app.take(Message::Start(Step { kind: Kind::Wait, ..Default::default() }), now);
+            let line = json!({"label":"Cancel","heading":false,"value":"","more":false,"tick":0,
+                "round":false,"danger":false,"under":""});
+            let list = json!({"action_menu":true,"revision":7,"reset":true,"eyebrow":"","title":"Viewer",
+                "text":"","at":0,"lines":[line,line]});
+            app.pointer = Some((900.,600.));
+            app.take(Message::read("panel",String::new(),&list.to_string()).unwrap(),now);
+            if motion { app.point(920.,600.,false,now); }
+            assert!(!app.point(900.,600.,true,now));
+            app.point(900.,600.,true,now + Duration::from_secs(1));
+            assert_eq!(app.consent_pointer.is_none(),motion);
         }
     }
 
@@ -804,6 +921,22 @@ mod tests {
     }
 
     #[test]
+    fn back_and_the_player_mark_the_level_whose_artwork_will_return() {
+        let mut app = App::new(Core::fixture());
+        app.stack.push(Level::new(first()));
+        app.stack.push(Level::new(("grid".into(), "wall".into())));
+        app.stack.push(Level::new(("film".into(), "detail".into())));
+
+        app.covered();
+        assert!(app.stack[2].returning);
+        assert!(app.back());
+        assert!(app.stack[1].returning);
+        assert!(!app.stack[0].returning);
+        assert!(app.back());
+        assert!(app.stack[0].returning);
+    }
+
+    #[test]
     fn back_cancels_the_loading_destination_before_leaving_the_current_title() {
         let now = Instant::now();
         let mut app = App::new(Core::fixture());
@@ -859,6 +992,28 @@ mod tests {
         app.take(series_frame(ids), now);
         assert!(app.there() && !app.waiting());
         app
+    }
+
+    #[test]
+    fn short_season_press_enters_episodes_and_a_hold_never_starts_playback() {
+        let now = Instant::now();
+        let mut app = open_series(now, &["first", "second"]);
+        assert!(app.key(Key::Down, now));
+        assert!(app.key(Key::Ok, now));
+        assert!(!app.focused_play());
+        assert!(app.release(now));
+        assert!(app.key(Key::Ok, now));
+        let hold = app.hold.as_ref().unwrap();
+        assert_eq!(hold.menu, Action::two("episodeMenu", "s", "first"));
+        assert_eq!(hold.tap, Some(Did::Call(Action::two("playEpisode", "first", false))));
+        assert!(app.held(now + HELD));
+        assert!(!app.release(now + HELD));
+        assert!(app.asked.is_none());
+        assert!(app.key(Key::Up, now));
+        assert!(app.key(Key::Ok, now));
+        assert_eq!(app.hold.as_ref().unwrap().menu, Action::two("seasonMenu", "s", "first"));
+        assert!(app.held(now + HELD));
+        assert!(!app.release(now + HELD));
     }
 
     fn series_failure() -> Message {

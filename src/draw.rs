@@ -22,7 +22,41 @@ pub fn wide(s: &str, f: i32) -> f32 { text::text_width(c(s).as_ptr(), f, 0) }
 /// Faces under 32 px stand a pixel lower in their box here than in the web app (measured by `place.py`).
 fn top(y: f32, f: i32) -> f32 { y.round() - (text::fit::px(f) < 32) as i32 as f32 }
 /// `y`: the top of the line's box, as the web app measures it.
-pub fn put(s: &str, x: f32, y: f32, f: i32, ink: Ink) -> f32 { if s.is_empty() { 0.0 } else { text::draw_text(c(s).as_ptr(), x.round(), top(y, f), f, ink.as_ptr(), 0, 0, Zoom::NONE) } }
+pub fn put(s: &str, x: f32, y: f32, f: i32, ink: Ink) -> f32 {
+    if s.is_empty() { return 0.0 }
+    #[cfg(test)]
+    PAINTED_TEXT.with(|painted| {
+        if let Some(runs) = painted.borrow_mut().as_mut() {
+            runs.push(PaintedText { text: s.to_owned(), font: f, x, y });
+        }
+    });
+    text::draw_text(c(s).as_ptr(), x.round(), top(y, f), f, ink.as_ptr(), 0, 0, Zoom::NONE)
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct PaintedText {
+    pub text: String,
+    pub font: i32,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PAINTED_TEXT: RefCell<Option<Vec<PaintedText>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn paint_text(draw: impl FnOnce()) -> Vec<PaintedText> {
+    use std::rc::Rc;
+    let sources = Rc::new(RefCell::new(gfx::backdrop::Sources::default()));
+    sources.borrow_mut().begin(vec![]);
+    let _record = gfx::backdrop::discover(sources);
+    PAINTED_TEXT.with(|painted| *painted.borrow_mut() = Some(Vec::new()));
+    draw();
+    PAINTED_TEXT.with(|painted| painted.borrow_mut().take().unwrap())
+}
 pub fn spaced(s: &str, x: f32, y: f32, f: i32, ink: Ink, gap: f32) { text::draw_text_tracked(c(s).as_ptr(), x.round(), top(y, f), f, ink.as_ptr(), 0, 0, Zoom::NONE, gap); }
 pub fn spaced_wide(s: &str, f: i32, gap: f32) -> f32 { text::text_width_tracked(c(s).as_ptr(), f, 0, gap) }
 pub fn centred(s: &str, mid: f32, y: f32, f: i32, ink: Ink) { put(s, (mid - (wide(s, f) + 1.0) / 2.0).floor(), y, f, ink); }
@@ -508,7 +542,10 @@ pub struct Ui {
     icons: HashMap<(Icon, i32, i32), u32>,
 }
 impl Ui {
-    pub fn new() -> Ui { Ui { now: Instant::now(), away: false, notice: false, art: Pictures::start(), posters: Default::default(), preparation: Default::default(), lifts: Lifts::default(), icons: HashMap::new() } }
+    pub fn new() -> Ui { Self::with_art(Pictures::start()) }
+    fn with_art(art: Pictures) -> Ui { Ui { now: Instant::now(), away: false, notice: false, art, posters: Default::default(), preparation: Default::default(), lifts: Lifts::default(), icons: HashMap::new() } }
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Ui { Self::with_art(Pictures::fixture()) }
     pub(crate) fn launch_frame(&mut self, home: bool) {
         self.posters.begin(home);
         self.preparation.begin(self.now, home);
@@ -588,8 +625,16 @@ pub fn card(ui: &mut Ui, slot: Spot, card: &crate::view::Card, x: f32, top: f32,
     let (ax, ay, aw, ah) = (x - gx, top - gy, w + 2.0 * gx, h + if w > h { (1.8 * gy).round() } else { 2.0 * gy });
     if on { fill(ax - 3.0, ay - 3.0, aw + 6.0, ah + 6.0, 16.0, white(0.92)) }
     let art = ui.paint_art(card.image.as_deref().unwrap_or(""), (w as u32, h as u32), (ax, ay, aw, ah), 13.0, rgb(26, 29, 39));
-    if on && !ui.away && ui.art.return_card.is_none() {
-        ui.art.return_card = art.map(|p| p.tex);
+    if on && !ui.away {
+        if ui.art.return_card.is_none() { ui.art.return_card = art.map(|p| p.tex); }
+        if let Some(url) = card.logo.as_deref().filter(|url| !url.is_empty()) {
+            let height = match card.open.0.as_str() {
+                "film" if !card.episode => Some(156),
+                "series" => Some(120),
+                _ => None,
+            };
+            if height.is_some_and(|h| ui.art.offer_card_logo(url, h, ui.now)) { ui.wake() }
+        }
     }
     if portrait {
         let photo = card.image.as_deref().unwrap_or("");

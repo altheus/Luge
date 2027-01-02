@@ -7,12 +7,16 @@ use std::sync::OnceLock;
 mod table;
 mod settings;
 pub(crate) use table::Key;
-use table::{EPISODES, LANGUAGES, WORDS};
+use table::{EPISODES, LANGUAGES, MISSING_EPISODES, WORDS};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Language(u8);
 
 const ENGLISH: Language = Language(0);
+
+pub(crate) fn supported_languages() -> impl Iterator<Item = Language> {
+    (0..LANGUAGES.len()).map(|i| Language(i as u8))
+}
 
 pub(crate) const APP_LANGUAGE: &str = "ui.app_language";
 
@@ -25,7 +29,7 @@ fn fallback(local: &'static str, english: &'static str) -> &'static str {
 }
 
 impl Language {
-    fn lookup(tag: &str) -> Option<Self> {
+    pub(crate) fn lookup(tag: &str) -> Option<Self> {
         if tag.len() > 64 || !tag.is_ascii() || tag.bytes().any(|b| b.is_ascii_control()) {
             return None;
         }
@@ -122,8 +126,16 @@ impl Language {
     }
 
     pub(crate) fn episodes(self, n: u64) -> String {
-        let local = EPISODES[self.0 as usize][self.plural(n)];
-        let pattern = fallback(local, EPISODES[0][if n == 1 { 1 } else { 5 }]);
+        self.counted(n, &EPISODES)
+    }
+
+    pub(crate) fn missing_episodes(self, n: u64) -> String {
+        self.counted(n, &MISSING_EPISODES)
+    }
+
+    fn counted(self, n: u64, labels: &'static [[&'static str; 6]]) -> String {
+        let local = labels[self.0 as usize][self.plural(n)];
+        let pattern = fallback(local, labels[0][if n == 1 { 1 } else { 5 }]);
         pattern.replacen("{count_text}", &n.to_string(), 1)
     }
 }
@@ -166,7 +178,7 @@ pub(crate) fn label(key: Key, original: &'static str) -> &'static str {
 
 #[cfg(test)]
 pub(crate) fn available_for_test() -> impl Iterator<Item=Language> {
-    (0..LANGUAGES.len()).map(|i| Language(i as u8))
+    supported_languages()
 }
 
 #[cfg(test)]

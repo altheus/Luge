@@ -45,6 +45,19 @@ fn url(server: &str, path: &str) -> Result<String> {
     Ok(format!("{}/api/v2{path}", root(server)?))
 }
 
+fn collection_segment(path: &str) -> bool {
+    let Some(id) = path.strip_prefix("/collections/").filter(|s| !s.is_empty()) else { return false };
+    let mut bytes = id.bytes();
+    while let Some(b) = bytes.next() {
+        if b.is_ascii_alphanumeric() || matches!(b,b'-' | b'.' | b'_' | b'~') { continue }
+        if b != b'%' { return false }
+        let Some(hi) = bytes.next().and_then(|b| (b as char).to_digit(16)) else { return false };
+        let Some(lo) = bytes.next().and_then(|b| (b as char).to_digit(16)) else { return false };
+        if matches!(hi * 16 + lo, 0x2f | 0x5c) { return false }
+    }
+    true
+}
+
 pub(crate) struct Request {
     pub method: &'static str,
     pub path: String,
@@ -116,7 +129,11 @@ impl Request {
             // Only a single quoted, opaque ASCII tag. A wildcard would
             // discard the version check, and a list could match another read.
             let opaque = tag.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
-            if self.method != "PUT" || !opaque.is_some_and(|s| !s.is_empty()
+            let collection = self.method == "PATCH" && collection_segment(&self.path)
+                && !self.replay_after_refresh && !bearer.is_empty()
+                && session["temporary"] != true && session["profileIsChild"] == false
+                && session["profileId"].as_str().is_some_and(|id| !id.is_empty());
+            if (self.method != "PUT" && !collection) || !opaque.is_some_and(|s| !s.is_empty()
                 && s.bytes().all(|b| b.is_ascii_graphic() && b != b'"')) {
                 return Err(Error::Plain("Invalid version tag."));
             }
@@ -160,5 +177,40 @@ impl Request {
             return serde_json::from_slice(&answer.body).map_err(|_| Error::invalid());
         }
         Err(Error::invalid())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditional_collection_patch_requires_an_adult_profile_one_segment_and_no_replay() {
+        let session = json!({"serverUrl":"https://silo.test","profileId":"adult","profileIsChild":false});
+        let body = json!({"is_shared":true});
+        let request = |path| Request::write("PATCH",path,Some(&body)).if_match("\"version\"").without_replay();
+        let path = "/collections/fixture%3Aone";
+        assert!(matches!(request(path).work(&session,"token",""),Ok(Work::Fetch {method:"PATCH",heads,..})
+            if heads.lines().any(|line| line == "if-match: \"version\"")));
+        for path in ["/collections","/collections/","/collections/a/b","/collections/a%2Fb",
+            "/collections/a%2fb","/collections/a%5Cb","/collections/a?mode=1","/collections/a#hint",
+            "/collections/%2e%2e","/collections/.","/collections/a%XX","/profiles/x"] {
+            assert!(request(path).work(&session,"token","").is_err(),"{path}");
+        }
+        let mut replayed = request(path);
+        replayed.replay_after_refresh = true;
+        assert!(replayed.work(&session,"token","").is_err());
+        for (key,value) in [("profileIsChild", json!(true)),("profileIsChild",Value::Null),
+            ("temporary",json!(true)),("profileId",json!(""))] {
+            let mut denied = session.clone();
+            denied[key] = value;
+            assert!(request(path).work(&denied,"token","").is_err(),"{key}");
+        }
+        for tag in ["W/\"version\"", "*", "\"v1\", \"v2\"", "\"\"", "\"bad\nvalue\""] {
+            assert!(request(path).if_match(tag).work(&session,"token","").is_err(),"{tag:?}");
+        }
+        assert!(Request::write("PUT","/subtitles/stored/42/timing",None)
+            .if_match("\"version\"").work(&session,"token","").is_ok());
     }
 }

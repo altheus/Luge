@@ -13,7 +13,7 @@ fn editor_reads_known_keys_once_and_only_resets_scoped_playback_fields() {
         assert!(key.starts_with("playback.") && !key.contains("subtitle"), "{key}");
         assert!(s.field(key).is_some_and(permits_device), "{key}");
     }
-    for key in [AGE, "subtitle-match-device", "poster-size", "poster-device-only", "poster-profile"] {
+    for key in ["subtitle-match-device", "poster-size", "poster-device-only", "poster-profile"] {
         assert!(!rows(&doc).any(|r| r["key"] == key) && !s.runs.contains_key(key));
     }
     for key in ["subtitle-device-only", "subtitle-appearance-fontSize"] {

@@ -806,6 +806,12 @@ pub fn request_seek(
     // of the target before a worker can observe the seek flag and clears the pipeline's own end of
     // stream.
     ps.step_readout(readout::ReadoutEvent::SeekRequested { target_ns: ns, display_ns: ns });
+    crate::spool::feed_seek(ps);
+    if plx_base::diag::timing::TIMELINE.enabled() {
+        if let Some(attempt) = ps.attempt_view().attempt().map(|a| a.contract_id()) {
+            plx_base::diag::timing::TIMELINE.seek((attempt.owner(), attempt.generation()), ps.readout().seek_epoch());
+        }
+    }
     pa.nudge_timeline_after_seek();
     pa.feed_command(FeedCommand::Seek {
         epoch: ps.readout().seek_epoch(),
@@ -837,6 +843,7 @@ pub fn request_seek(
 pub fn abandon_seek(ps: &mut crate::route::PlaybackSession, pa: &mut adapter::PlayerAdapter) {
     crate::route::reject_user_seek();
     ps.step_readout(readout::ReadoutEvent::SeekAbandoned);
+    crate::spool::cancel_undo();
     pa.feed_command(FeedCommand::AbandonSeek);
     // A failed seek never got the one-frame preroll it was promised. Preserve the viewer's Paused
     // intent and close only the feed override; the existing user clock hold remains authoritative.
@@ -1811,6 +1818,7 @@ fn accept_server_stop(ps: &mut crate::route::PlaybackSession) -> bool {
     // (`route_start::release_server_stopped_engine`).
     crate::route::reject_user_seek();
     ps.step_readout(readout::ReadoutEvent::SeekAbandoned);
+    crate::spool::cancel_undo();
     ps.finished = false;
     crate::route::note_engine_failure(ps, RuntimeFailure::ServerStopped, position_ms.saturating_mul(1_000_000));
     crate::route::retire_server_stopped_resources(ps, &wire_session);

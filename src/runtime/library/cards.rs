@@ -35,7 +35,22 @@ pub(crate) fn media_logo_url(who: &Session, item: &Value, title_art: bool) -> St
     server_image_url(who, item["LogoUrl"].as_str().unwrap_or_default())
 }
 
+fn advertises_width(caps: &Value, slot: &str) -> bool {
+    caps["state"] == "available" && !caps["slot_width_params"][slot].is_null()
+}
+
 impl Library {
+    /// Opening a page can use the current viewer's completed discovery
+    /// immediately. An in-flight or absent result leaves the request unchanged.
+    pub(crate) fn knows_logo_width(&self) -> bool {
+        self.capabilities.borrow().as_ref().and_then(Shared::ready)
+            .is_some_and(|result| result.is_ok_and(|caps| advertises_width(&caps, "logo")))
+    }
+
+    pub(crate) fn add_known_logo_width(&self, params: &mut Params) {
+        if self.knows_logo_width() { params.add("logo_width", crate::TITLE_LOGO_WIDTH); }
+    }
+
     pub(crate) async fn artwork_width_params(&self, sizes: &[(&str, u32)]) -> Result<Params> {
         self.client.check(&self.who)?;
         let cached = self.capabilities.borrow().clone();
@@ -55,11 +70,9 @@ impl Library {
         self.client.check(&self.who)?;
         let mut params = Params::default();
         if let Ok(caps) = result {
-            if caps["state"] == "available" {
-                for &(slot, width) in sizes {
-                    if !caps["slot_width_params"][slot].is_null() {
-                        params.add(&format!("{slot}_width"), width);
-                    }
+            for &(slot, width) in sizes {
+                if advertises_width(&caps, slot) {
+                    params.add(&format!("{slot}_width"), width);
                 }
             }
         }
@@ -83,6 +96,39 @@ fn rounded(value: f64) -> Value {
 fn compact(mut object: Value) -> Value {
     if let Some(fields) = object.as_object_mut() { fields.retain(|_, v| !v.is_null()); }
     object
+}
+
+pub(crate) fn heading_text(value: &Value) -> Option<&str> {
+    // Whitespace, controls, default-ignorable characters and blank glyphs
+    // cannot supply a heading on their own. Keep them inside actual names.
+    value.as_str().filter(|s| s.chars().any(|c| {
+        !c.is_whitespace() && !c.is_control() && !matches!(c as u32,
+            0x00ad | 0x034f | 0x061c | 0x115f..=0x1160 | 0x17b4..=0x17b5
+            | 0x180b..=0x180f | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f
+            | 0x2800 | 0x3164 | 0xfe00..=0xfe0f | 0xfeff | 0xffa0 | 0xfff0..=0xfffb
+            | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0000..=0xe0fff)
+    }))
+}
+
+// Only borrow names from the same viewer's scoped copy. A real title
+// called "Untitled" has no NameMissing marker.
+pub(crate) fn preserve_names(item: &mut Value, prior: &Value) {
+    if item["Id"] != prior["Id"] || item["LibraryId"] != prior["LibraryId"]
+        || item["Type"] != prior["Type"] || !matches!(item["Type"].as_str(), Some("Movie" | "Series" | "Episode" | "Season")) { return }
+    if (item["NameMissing"] == true || heading_text(&item["Name"]).is_none())
+        && prior["NameMissing"] != true && heading_text(&prior["Name"]).is_some() {
+        item["Name"] = prior["Name"].clone();
+        item.as_object_mut().unwrap().remove("NameMissing");
+    }
+    if heading_text(&item["SeriesName"]).is_none() && heading_text(&prior["SeriesName"]).is_some()
+        && heading_text(&item["SeriesId"]).is_some() && item["SeriesId"] == prior["SeriesId"] {
+        item["SeriesName"] = prior["SeriesName"].clone();
+    }
+}
+
+pub(crate) fn item_heading(item: &Value) -> &str {
+    heading_text(&item["Name"])
+        .unwrap_or(if item["CollectionCard"].is_object() { "Collection" } else { "Untitled" })
 }
 
 pub(crate) fn catalog_card(row: &Value) -> Value {
@@ -109,8 +155,9 @@ pub(crate) fn catalog_card(row: &Value) -> Value {
         "PlayedPercentage":percent.map(number)
     }));
     let id = if row["content_id"].is_null() { key(&row["id"]) } else { key(&row["content_id"]) };
+    let title = heading_text(&row["title"]);
     let mut card = json!({
-        "Id":id, "Name":nonempty(&row["title"]).unwrap_or("Untitled"), "Type":name, "UserData":data,
+        "Id":id, "Name":title.unwrap_or("Untitled"), "Type":name, "UserData":data,
         "HistoryItemId":nonempty(&row["watch"]["media_item_id"]),
         "Genres":list(&row["genres"]).iter().filter_map(Value::as_str).collect::<Vec<_>>(),
         "NotInterested":state["not_interested"].as_bool(),
@@ -123,6 +170,9 @@ pub(crate) fn catalog_card(row: &Value) -> Value {
         "RuntimeMinutes":runtime.map(number).or_else(|| seconds.map(|s| rounded(s / 60.0))),
         "RunTimeTicks":seconds.map(|s| rounded(s * 1e7))
     });
+    // Other consumers (including playback) expect a displayable Name.
+    // Keep its provenance so a placeholder never becomes a title-page name.
+    if title.is_none() { card["NameMissing"] = true.into(); }
     for (from, to) in [
         ("series_title", "SeriesName"), ("episode_labels", "EpisodeLabels"),
         ("added_at", "DateAdded"), ("air_date", "AirDate"), ("air_time", "AirTime"),

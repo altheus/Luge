@@ -17,11 +17,12 @@ mod season_request;
 pub(crate) mod shuffle;
 mod stored;
 mod translation;
+mod theme;
 #[cfg(test)]
 mod tests;
 
 use crate::runtime::{
-    catalog::episodes, client::{Error, Result, Session}, tasks::Shared, titles, ui::Ui,
+    catalog::episodes, client::{Error, Result, Session}, library::cards::heading_text, tasks::Shared, titles, ui::Ui,
 };
 use serde_json::{json, Value};
 use std::{cell::{Cell, RefCell}, collections::BTreeMap, rc::Rc};
@@ -48,7 +49,27 @@ impl Film {
     }
 }
 
+// Both the initial card and the details reply can contain display fallbacks.
+// Omission preserves an existing name in both film and series merges.
+fn strip_missing_names(item: &mut Value) {
+    let Some(fields) = item.as_object_mut() else { return };
+    if fields.remove("NameMissing") == Some(Value::Bool(true)) { fields.remove("Name"); }
+    for key in ["Name", "SeriesName"] {
+        if fields.get(key).is_some_and(|v| heading_text(v).is_none()) { fields.remove(key); }
+    }
+}
+
+#[derive(Clone)]
+struct MorePanel {
+    revision: u64,
+    cap: Value,
+    parent_link: Value,
+}
+
 struct Title {
+    // Distinguish an unchanged shelf from a new name on a later visit.
+    card_name: Value,
+    confirmed_name: bool,
     owner: Session,
     visit: u64,
     marks: Vec<(Rc<episodes::WatchMark>, Shared<()>)>,
@@ -56,6 +77,10 @@ struct Title {
     confirmed: Vec<Rc<episodes::WatchMark>>,
     translation: Option<String>,
     rated: bool,
+    rating_pending: bool,
+    more_panel: Option<MorePanel>,
+    not_interested_available: bool,
+    not_interested_pending: bool,
     film: Film,
     franchise: Option<franchise::BoxSet>,
     box_pending: bool,
@@ -64,6 +89,7 @@ struct Title {
     options_revision: Option<u64>,
     show: Option<series::Show>,
     list_revision: u64,
+    liked: Option<bool>,
     like_revision: u64,
 }
 
@@ -245,6 +271,7 @@ impl Details {
     fn enter(&self, kind: &'static str, id: &str) -> Result<()> {
         let who = self.ui.session()?;
         let depth = self.ui.depth();
+        let link = self.ui.take_title_link(&who);
         let (restored, refresh) = {
             let cache = self.pages.borrow();
             let title = cache.levels.get(&depth).filter(|level| level.kind == kind && level.id == id)
@@ -256,14 +283,59 @@ impl Details {
             self.ui.client().check(&title.borrow().owner)?;
             title
         } else {
-            let known = self.ui.cards(&who)?.borrow().latest(id)?.cloned();
-            let library = known.as_ref().and_then(|item| item.get("LibraryId"));
+            let cards = self.ui.cards(&who)?;
+            let mut detail = {
+                let cards = cards.borrow();
+                let card = match &link {
+                    Some(link) => cards.item(id, link.library.as_deref())?,
+                    None => cards.latest(id)?,
+                };
+                card.cloned().unwrap_or_else(|| json!({"Id":id}))
+            };
+            strip_missing_names(&mut detail);
+            let mut card_name = detail["Name"].clone();
+            let mut confirmed_name = false;
+            if let Some(verified) = link.as_ref().and_then(|l| l.verified.as_ref()) {
+                // The card lookup above already matched the viewer and library.
+                let cached = std::mem::replace(&mut detail, verified.clone());
+                strip_missing_names(&mut detail);
+                if detail["SeriesName"].is_null() && detail["Id"] == cached["Id"]
+                    && titles::parent_show(&detail).is_some_and(|id| Some(id) == titles::parent_show(&cached)) {
+                    detail["SeriesName"] = cached["SeriesName"].clone();
+                }
+                confirmed_name = !detail["Name"].is_null();
+                if !confirmed_name { detail["Name"] = card_name.clone(); }
+            }
+            if kind == "series" { detail["Type"] = "Series".into(); }
+            if let Some(link) = &link {
+                if let Some(library) = &link.library { detail["LibraryId"] = library.clone().into(); }
+                if detail["Name"].is_null() { detail["Name"] = json!(link.name); }
+            }
+            let library = detail.get("LibraryId");
             let recent = self.pages.borrow_mut().recent.take().filter(|level| {
                 let prior = level.title.borrow();
                 level.kind == kind && level.id == id && prior.film.detail.get("LibraryId") == library
                     && self.ui.client().check(&prior.owner).is_ok()
             });
-            let title = if let Some(level) = recent {
+            // A confirmed name beats an unchanged or missing card, never a
+            // fresh catalog result. A one-press hint cannot enter this path.
+            if let Some(level) = &recent {
+                let prior = level.title.borrow();
+                if !confirmed_name && prior.confirmed_name && (card_name.is_null() || card_name == prior.card_name) {
+                    detail["Name"] = prior.film.detail["Name"].clone();
+                    card_name = prior.card_name.clone();
+                    confirmed_name = true;
+                }
+            }
+            let title = if let Some(level) = recent.filter(|_| link.as_ref().is_none_or(|l| l.ordinary)) {
+                let mut prior = level.title.borrow_mut();
+                prior.card_name = card_name;
+                prior.confirmed_name = confirmed_name;
+                prior.film.detail["Name"] = detail["Name"].clone();
+                if detail["SeriesId"] == prior.film.detail["SeriesId"] && !detail["SeriesName"].is_null() {
+                    prior.film.detail["SeriesName"] = detail["SeriesName"].clone();
+                }
+                drop(prior);
                 // A new renderer cannot restore a gap by ID. Withhold the
                 // old rail until the refreshed rows settle on a real target.
                 if let Some(show) = level.title.borrow_mut().show.as_mut().filter(|s| s.blank) {
@@ -274,18 +346,14 @@ impl Details {
                 }
                 level.title
             } else {
-                let detail = known.unwrap_or_else(|| {
-                    if kind == "series" { json!({"Id":id,"Name":"","Type":"Series"}) }
-                    else { json!({"Id":id,"Name":""}) }
-                });
                 Rc::new(RefCell::new(Title {
-                    owner: who.clone(), visit: self.ui.visit(), marks: Vec::new(),
+                    card_name, confirmed_name, owner: who.clone(), visit: self.ui.visit(), marks: Vec::new(),
                     franchise: None, box_pending: false,
-                    confirmed: Vec::new(), translation: None, rated: false, track_file: None,
+                    confirmed: Vec::new(), translation: None, rated: false, rating_pending: false, more_panel: None, not_interested_available:false, not_interested_pending:false, track_file: None,
                     stored: stored::Status::None, options_revision: None,
                     film: Film { detail, watch: None, extras: None, similar: vec![], listed: false, choices: json!({}) },
                     show: (kind == "series").then(series::Show::default),
-                    list_revision: 0, like_revision: 0,
+                    list_revision: 0, liked: None, like_revision: 0,
                 }))
             };
             self.pages.borrow_mut().levels.insert(depth, Level { kind, id: id.into(), title: title.clone() });
@@ -301,6 +369,13 @@ impl Details {
                 active.stored = if refresh { stored::Status::Started(self.ui.visit()) }
                     else { stored::Status::None };
             }
+            if let Some(show) = active.show.as_mut() {
+                show.focus_episode = false;
+                show.requested = link.and_then(|l| l.anchor).map(|(episode, season)| {
+                    show.season = season;
+                    episode
+                });
+            }
             active.visit = self.ui.visit();
             active.translation = None;
             active.marks.clear();
@@ -309,6 +384,10 @@ impl Details {
             active.franchise = None;
             active.box_pending = kind == "film" && self.ui.library(&who)?.viewer_libraries().is_some();
             active.rated = false;
+            active.rating_pending = false;
+            active.more_panel = None;
+            active.not_interested_available = false;
+            active.liked = None;
             if entering { active.film.watch = None; }
         }
         let page = Page { owner: self.clone(), kind, id: id.into(), who, visit: self.ui.visit(), title };
@@ -364,20 +443,23 @@ impl Page {
     fn read(&self, entering: bool) -> Result<()> {
         let ui = self.ui();
         let caps = ui.caps(&self.who)?;
+        let logo_width = ui.library(&self.who)?.knows_logo_width();
         let detail = self.title.borrow().film.detail.clone();
         let library = detail["LibraryId"].as_str().map(String::from);
         let loaded = Shared::default();
+        let theme_generation = ui.theme_generation();
         let (page, done, photos, scope) = (self.clone(), loaded.clone(), caps.clone(), library.clone());
         ui.spawn(async move {
             if page.current() {
                 let read = titles::get_title_details(page.ui().client(), &page.who, &photos,
-                    &page.id, scope.as_deref(), titles::Place::Page).await;
+                    &page.id, scope.as_deref(), titles::Place::Page { logo_width }).await;
                 if page.current() {
                     let movie = page.title.borrow().box_pending && read.as_ref().is_ok_and(|data|
                         data["item"]["Type"] == "Movie" && data["item"]["Id"] == page.id);
                     if !movie { page.title.borrow_mut().box_pending = false; }
-                    if let Ok(data) = read {
+                    if let Some(data) = read.ok().filter(|data| data["item"]["Id"] == page.id) {
                         page.offer_translation(&data);
+                        page.offer_theme(&data, theme_generation);
                         page.merge(data);
                         page.draw();
                     } else if page.kind == "film" {
@@ -405,7 +487,7 @@ impl Page {
             let page = self.clone();
             ui.spawn(async move {
                 if !page.current() { return }
-                if let Ok(items) = titles::get_similar_items(page.ui().client(), &page.who, &page.id).await {
+                if let Ok(items) = titles::get_similar_items(page.ui().client(), &page.who, &page.id, logo_width).await {
                     if page.current() {
                         let mut similar = list(&items).to_vec();
                         for change in &page.title.borrow().confirmed {
@@ -418,22 +500,22 @@ impl Page {
             });
         }
         self.membership(caps.clone(), false);
-        if self.kind == "series" {
+        if self.kind == "series" || matches!(text(&self.title.borrow().film.detail["Type"]), "Movie" | "Episode") {
             self.membership(caps, true);
-            let page = self.clone();
-            ui.spawn(async move {
-                if let Err(error) = page.read_seasons(library.as_deref(), loaded).await {
-                    if error != Error::Changed && page.current() {
-                        page.ui().failed("series", &page.id, &error.text("This page couldn't be loaded."));
-                    }
-                }
-            });
+        }
+        if self.kind == "series" {
+            self.load_seasons(library, loaded, false);
         }
         Ok(())
     }
 
     fn merge(&self, mut data: Value) {
         let mut title = self.title.borrow_mut();
+        strip_missing_names(&mut data["item"]);
+        if !data["item"]["Name"].is_null() { title.confirmed_name = true; }
+        if !data["item"]["SeriesId"].is_null() && data["item"]["SeriesId"] != title.film.detail["SeriesId"] {
+            title.film.detail["SeriesName"] = Value::Null;
+        }
         if title.rated {
             if let Some(fields) = data.get_mut("item").and_then(Value::as_object_mut) {
                 fields.remove("UserRating");
@@ -480,7 +562,14 @@ impl Page {
             let Ok(Value::Bool(on)) = result else { return };
             if !page.current() || page.title.borrow().revision(favorite) != revision { return }
             page.title.borrow_mut().set_member(favorite, on);
-            if !favorite { page.draw(); }
+            if !favorite { page.draw(); return }
+            let more = page.title.borrow().more_panel.clone();
+            if let Some(MorePanel { revision, cap, .. }) = more.filter(|m| m.revision == page.ui().current_panel()) {
+                page.more_with(&cap);
+                if cap.is_null() && revision != page.ui().current_panel() {
+                    page.discover_shuffle(page.ui().current_panel());
+                }
+            }
         });
     }
 }

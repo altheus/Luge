@@ -26,13 +26,15 @@ impl Native {
 
     pub fn clock(&self) -> u64 { self.began.elapsed().as_millis() as u64 }
 
-    pub(crate) fn film(&self, message: Value) -> Value {
+    pub(crate) fn film(&self, message: Value) -> Value { self.send_film(message, None) }
+
+    fn send_film(&self, message: Value, ticket: Option<plx_base::diag::timing::Ticket>) -> Value {
         let kept = {
             let store = self.store.borrow();
             Kept { settings: store.get(SETTINGS).and_then(|k| serde_json::from_str(&k).ok()).unwrap_or_default(),
                 left: store.get(silo::LEFT) }
         };
-        self.films.borrow_mut().tell(self.clock(), &message, kept)
+        self.films.borrow_mut().tell_timed(self.clock(), &message, kept, ticket)
     }
 }
 
@@ -61,7 +63,22 @@ impl settings::Host for Links {
 }
 
 impl play::Host for Links {
+    #[cfg(feature = "player")]
+    fn shelf_origin(&self, n: u64, order: &str, at_ms: u64) -> Option<(String, String, f64)> {
+        self.native.films.borrow().shelf_origin(n, order, at_ms)
+    }
+    #[cfg(feature = "player")]
+    fn autoplay_current(&self, n: u64, order: &str) -> bool {
+        self.native.films.borrow().autoplay_current(n, order)
+    }
+    #[cfg(feature = "player")]
+    fn shelf_current(&self, n: u64, order: &str) -> bool {
+        self.native.films.borrow().shelf_current(n, order)
+    }
     fn film(&self, message: Value) -> Value { self.native.film(message) }
+    fn open_film(&self, message: Value, ticket: Option<plx_base::diag::timing::Ticket>) {
+        self.native.send_film(message, ticket);
+    }
     fn account_headers(&self, who: &Session) -> client::Result<Value> { self.ui.client().account_headers(who) }
     fn details(&self) -> Details { self.details.clone() }
     fn opened(&self, n: u64, who: &Session, item_id: &str, snapshot: Value) {
@@ -81,10 +98,9 @@ impl play::Host for Links {
     fn outdate(&self, who: &Session) { self.browse.outdate_home_rails(who); }
     fn log(&self, words: &str) {
         // Only fixed outcomes leave the controller. Player and server
-        // details must stay out of both the console and saved history.
-        let (level, summary) = playback_log(words);
+        // details must stay out of the console.
+        let (_, summary) = playback_log(words);
         crate::say(&format!("core: {summary}"));
-        if let Some(c) = self.owners.upgrade() { c.settings.log(level, summary); }
     }
 }
 
@@ -104,6 +120,9 @@ fn playback_log(words: &str) -> (&'static str, &'static str) {
 
 impl phone::Host for Links {
     fn phones(&self, order: Value) {
+        if order["do"] == "retireHouseholds" {
+            return self.native.phones.borrow_mut().retire_households(&self.native.store.borrow());
+        }
         self.native.phones.borrow_mut().told(&order, Instant::now(), |list|
             self.native.store.borrow_mut().save_approvals(phones::KEY, list));
     }

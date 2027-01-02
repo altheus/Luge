@@ -291,6 +291,16 @@ pub(crate) fn note_current_profile(registry: &mut Registry, store: &mut Store) -
     note_profile(store, active.get("session").ok_or(Error::Changed)?)
 }
 
+// A first launch has neither a profile nor a held child account.
+pub(crate) fn limited(store: &Store, session: Option<&Value>) -> bool {
+    if pin_set(store) { return false; }
+    match session {
+        Some(s) if profile::childs_app(s) => true,
+        Some(s) if text(s,"profileId").is_some() => false,
+        _ => held_by(store).is_some(),
+    }
+}
+
 pub(crate) fn leaving_needs_pin(store: &Store, session: Option<&Value>) -> bool {
     if !pin_set(store) {
         return false;
@@ -363,7 +373,7 @@ impl Owner {
     }
 }
 
-fn validate_login(login: &Value) -> Result<()> {
+pub(super) fn validate_login(login: &Value) -> Result<()> {
     if temporary(login) {
         return Err(Error::Temporary);
     }

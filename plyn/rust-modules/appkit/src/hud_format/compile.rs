@@ -787,7 +787,7 @@ impl CompiledState {
         if self.key.open == 0 {
             return 0.0;
         }
-        self.bands.iter().map(|(_, r)| r.y).reduce(f32::min).map_or(0.0, |top| (SCR_H - top).max(0.0))
+        self.bands.iter().filter(|(id, _)| id != web_look::HEAD).map(|(_, r)| r.y).reduce(f32::min).map_or(0.0, |top| (SCR_H - top).max(0.0))
     }
 
     /// **The tab of `section`: the PILL of the `toggle_section` control that opens it.** A section a DISC opens (the
@@ -861,27 +861,27 @@ impl CompiledState {
     /// is all there is. `bar` is the package's own playbar, which a section's state may not have.
     fn wear(&mut self, look: &web_look::Look, bar: &DrawOp) {
         let up = |r: Rect| Rect { y: r.y - web_look::CHAPTERS_RISE, ..r };
+        let down = |r: Rect| Rect { y: r.y + look.drop(), ..r };
         let (info, chapters) = (self.key.open & OPEN_INFO != 0, self.key.open & OPEN_CHAPTERS != 0);
         (self.skip_alt, self.groups, self.vstacks) = (Vec::new(), Vec::new(), Vec::new());
-        self.title = Rect::new(web_look::BLOCK.x, web_look::BLOCK.y, 0.0, 0.0);
+        self.title = Rect::new(web_look::TITLE.x, web_look::TITLE.y, 0.0, 0.0);
         self.tab_row = Rect::new(web_look::ROW.x, web_look::ROW.y, 0.0, web_look::ROW.h);
-        self.segment_aligns = vec![("/spool/right".to_owned(), SegmentAlign::End)];
+        // a menu stands over the button that opened it, not over its segment's edge
+        self.segment_aligns = vec![("/spool/left".to_owned(), SegmentAlign::Center), ("/spool/right".to_owned(), SegmentAlign::End)];
         if info {
             return self.wear_info();
         }
-        let place = |r: Rect| if chapters { up(r) } else { r };
+        let place = |r: Rect| if chapters { up(r) } else { down(r) };
         let (at_track, at_grab, at_row) = (place(web_look::TRACK), place(web_look::GRAB), place(web_look::ROW));
         let mut bar = bar.clone();
         if let DrawOp::Playbar { track, grab, .. } = &mut bar {
             (*track, *grab) = (at_track, at_grab);
         }
-        let scrim = if chapters { web_look::SCRIM_RAISED } else { web_look::SCRIM };
+        let scrim = if chapters { web_look::SCRIM_RAISED } else { Rect { h: web_look::SCRIM.h - look.drop(), ..down(web_look::SCRIM) } };
         let mut ops = vec![DrawOp::Scrim { rect: scrim }];
         let mut origins = vec!["/spool/scrim".to_owned()];
-        if !chapters {
-            ops.push(web_text("title.main", web_look::TITLE, theme::spool::TITLE));
-            origins.push("/spool/title".to_owned());
-        }
+        ops.push(web_text("title.main", web_look::TITLE, theme::spool::HEADLINE));
+        origins.push("/spool/title".to_owned());
         let row = ops.len();
         (self.controls, self.row_ids, self.control_origins) = (Vec::new(), Vec::new(), Vec::new());
         for (i, button) in look.buttons().iter().enumerate() {
@@ -906,20 +906,25 @@ impl CompiledState {
         ops.push(bar);
         origins.push("/spool/bar".to_owned());
         // a band travels between two states by the tops given here (`render::moves_of`), so the row's and the bar's
-        // are their own and the title, which has no place over the pictures, is a band that only fades
+        // are their own; the title's is the same in both, and it stays
         let span = |band: &str, section, chrome, ops| Span { band: band.to_owned(), section, chrome, ops };
         self.spans = vec![span("", 0, Chrome::Steady, 0..1)];
         self.bands = Vec::new();
-        if !chapters {
-            self.spans.push(span("title", 0, Chrome::Fades, 1..row));
-            self.bands.push(("title".to_owned(), web_look::BLOCK));
-        }
+        self.spans.push(span(web_look::HEAD, 0, Chrome::Fades, 1..row));
+        self.bands.push((web_look::HEAD.to_owned(), web_look::TITLE));
         self.spans.extend([span("top", 0, Chrome::Fades, row..top), span("bar", 0, Chrome::Steady, top..top + 1)]);
-        self.bands.extend([("top".to_owned(), at_row), ("bar".to_owned(), at_track)]);
+        self.bands.extend([("top".to_owned(), at_row), ("bar".to_owned(), place(Rect { y: web_look::TOP, ..web_look::TRACK }))]);
+        if chapters || look.offer().chapters {
+            let heading = place(web_look::SHELF);
+            ops.push(web_text(web_look::SHELF_BIND, heading, theme::spool::NAME));
+            origins.push("/spool/shelf".to_owned());
+            self.spans.push(span("shelf", 0, Chrome::Steady, top + 1..top + 2));
+            self.bands.push(("shelf".to_owned(), heading));
+        }
         if chapters {
             ops.push(web_look::chapters_op());
             origins.push("/spool/chapters".to_owned());
-            self.spans.push(span("chapters", OPEN_CHAPTERS, Chrome::Steady, top + 1..top + 2));
+            self.spans.push(span("chapters", OPEN_CHAPTERS, Chrome::Steady, top + 2..top + 3));
             self.bands.push(("chapters".to_owned(), web_look::CHAPTERS));
         }
         (self.ops, self.origins) = (ops, origins);
@@ -930,12 +935,13 @@ impl CompiledState {
     }
 
     /// The skip pill has the focus: the row's one stop. What is drawn round it is the buttons' own state.
-    fn wear_pill(&mut self) {
+    fn wear_pill(&mut self, look: &web_look::Look) {
         let at = crate::player_hud::web_pill::STOP;
         (self.controls, self.control_origins, self.skip_alt) = (Vec::new(), Vec::new(), Vec::new());
         (self.standin.skip, self.standin.row) = (Some([at; 4]), at);
         self.standin.anchor = RowAnchor { right: at.x + at.w, top: at.y, h: at.h };
-        self.playbar = Some(PlaybarRects { track: web_look::TRACK, grab: web_look::GRAB });
+        let down = |r: Rect| Rect { y: r.y + look.drop(), ..r };
+        self.playbar = Some(PlaybarRects { track: down(web_look::TRACK), grab: down(web_look::GRAB) });
     }
 
     /// Info: the sheet along the foot, and one stop on it that does nothing, which is where focus waits for Back.
@@ -1105,7 +1111,7 @@ impl Compiled {
     /// as the web player's ([`web_look::Look`]). A stand-in's keeps the package's layout. Dressing a dressed value replaces its look, so the app re-dresses whenever the look changes.
     pub fn dressed(&self, look: web_look::Look) -> Compiled {
         let mut out = self.clone();
-        let band = HudBand::from_controls_top(web_look::TOP);
+        let band = HudBand::from_controls_top(look.top());
         let bar = out.states.iter().flat_map(|s| &s.ops).find(|op| matches!(op, DrawOp::Playbar { .. })).cloned();
         for state in &mut out.states {
             if let (Slot::Discs, Some(bar)) = (state.key.slot, &bar) {
@@ -1113,7 +1119,7 @@ impl Compiled {
             }
             if state.key.slot == Slot::Skip {
                 // the pill is the row's one stop, and what else there is to press is the bar
-                state.wear_pill();
+                state.wear_pill(&look);
             }
             state.set_band(band);
         }

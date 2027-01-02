@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod gate;
 
 // Do not retain grants in a panel. A fresh installation can reuse both
 // registry ids and every visible field, even on an inactive server.
@@ -32,6 +33,8 @@ enum Pick {
     Heading,
     Account(String, String, String, LoginMarker),
     Add(Server),
+    Protected(Server, Value),
+    Rename,
     Server,
     Remove,
 }
@@ -45,6 +48,9 @@ impl Entry {
         let departing = self.needs_pin();
         let row = self.ui.saved().selected().ok().flatten().unwrap_or_default();
         let mut s = self.state.borrow_mut();
+        if row["session"].is_object() {
+            s.restricted_origin = Some(row["session"]["profileIsChild"] != false || row["session"]["temporary"] == true);
+        }
         if s.front["kind"] == "none" && !text(&row["session"],"profileId").is_empty() {
             s.may_return = true;
         }
@@ -64,6 +70,8 @@ impl Entry {
     }
 
     pub(super) fn change_server(&self) {
+        if self.moving() { return; }
+        if self.family_limited() { return; }
         self.leave("change server", |app| {
             let Ok(all) = app.ui.saved().edit(|r,s| r.all(s)) else { return app.ui.notice(RETRY) };
             if all.len() == 1 && rows(&all[0]["accounts"]).is_empty() {
@@ -73,7 +81,26 @@ impl Entry {
     }
 
     pub(super) fn accounts(&self, root: bool) {
+        if self.family_limited() {
+            if self.expired_child() { return self.family_expiry(); }
+            return self.choose("");
+        }
         if self.locked() { return self.leave("change account", move |app| app.accounts(root)); }
+        self.account_menu(root,&[]);
+        // A server change from recovery must not start another household request.
+        if self.state.borrow().front["kind"] != "code" { self.find_adults(root); }
+    }
+
+    pub(super) fn account_menu(&self, root: bool, adults: &[Value]) {
+        self.account_menu_at(root,adults,false);
+    }
+
+    fn can_rename_server(&self) -> bool {
+        !self.family_limited() && !self.locked() && self.ui.session().is_ok_and(|who|
+            !who.temporary() && who.fields()["profileIsChild"] == false)
+    }
+
+    fn account_menu_at(&self, root: bool, adults: &[Value], renamed: bool) {
         let Ok(mut all) = self.ui.saved().edit(|r,s| r.all(s)) else { return self.ui.notice(RETRY) };
         if all.is_empty() { return self.ask_server("", "", None); }
         let active = self.destination();
@@ -103,15 +130,30 @@ impl Entry {
                 let Some(login) = self.saved_login(server, account) else { return self.ui.notice(RETRY) };
                 picks.push(Pick::Account(id.into(), text(account,"id").into(), text(account,"userId").into(), login));
             }
+            if self.family_limited() { continue; }
             lines.push(json!({"label":"Add an account","more":true}));
             let Some(target) = Server::capture(self, server) else { return self.ui.notice(RETRY) };
-            picks.push(Pick::Add(target));
+            picks.push(Pick::Add(target.clone()));
+            if url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+                for adult in adults {
+                    lines.push(json!({"label":format!("{} · PIN",self.ui.language().word(crate::localize::Key::CommonSignIn)),
+                        "under":adult["name"],"more":true}));
+                    picks.push(Pick::Protected(target.clone(),adult.clone()));
+                }
+            }
         }
+        if !self.family_limited() {
         lines.extend([json!({"label":"","heading":true}),json!({"label":"Add server","more":true}),
             json!({"label":"Remove a server","more":true})]);
         picks.extend([Pick::Heading, Pick::Server, Pick::Remove]);
+        if self.can_rename_server() {
+            if renamed { at = lines.len(); }
+            lines.push(json!({"label":self.ui.language().word(crate::localize::Key::LugeRenameSavedServer),"more":true}));
+            picks.push(Pick::Rename);
+        }
+        }
         let owner = self.departure();
-        self.panel(json!({"title":"Change account","text":"Choose an account, or add one.","at":at,"lines":lines}),
+        self.panel(json!({"title":"Change account","text":"Choose an account, or add one.","at":at,"resetFocus":renamed,"lines":lines}),
             move |app,n| {
                 if owner != app.departure() { return app.ui.close(); }
                 let Some(pick) = picks.get(n).cloned() else { return };
@@ -126,6 +168,7 @@ impl Entry {
     }
 
     fn choose_account(&self, pick: Pick, root: bool) {
+        if self.family_limited() && (!self.allow_escape() || !matches!(pick,Pick::Account(..))) { return; }
         match pick {
             Pick::Account(server, account, user, login) => {
                 let Ok(all) = self.ui.saved().edit(|r,s| r.all(s)) else { return self.ui.notice(RETRY) };
@@ -137,6 +180,7 @@ impl Entry {
                 if slot.get("session").is_some() && self.saved_login(row, slot).as_ref() != Some(&login) { return; }
                 self.use_account(&server, &account, &user, root);
             }
+            Pick::Protected(server,adult) => self.adult_question(adult,server,root,""),
             Pick::Add(server) => {
                 if !server.current(self) { return; }
                 let approved = self.from_here();
@@ -149,13 +193,62 @@ impl Entry {
                     Err(_) => self.ui.notice(RETRY),
                 }
             }
+            Pick::Rename => self.choose_server_name(root,None),
             Pick::Server => { self.from_here(); self.ask_server("", "", None); }
             Pick::Remove => self.remove_servers(root),
             Pick::Heading => {}
         }
     }
 
+    fn choose_server_name(&self, root: bool, focus: Option<&str>) {
+        use crate::localize::Key;
+        if !self.can_rename_server() { return self.accounts(root) }
+        let Ok(all) = self.ui.saved().edit(|registry, store| registry.all(store)) else { return self.ui.notice(RETRY) };
+        let lang = self.ui.language();
+        let title = lang.word(Key::LugeRenameSavedServer);
+        let mut targets = vec![];
+        let mut lines = vec![];
+        let mut at = 0;
+        for row in &all {
+            let Some(target) = Server::capture(self,row) else { continue };
+            if focus == Some(target.id.as_str()) { at = lines.len(); }
+            let name = text(row,"name");
+            lines.push(json!({"label":name,"value":target.url,"more":true}));
+            targets.push((target,name.to_owned()));
+        }
+        lines.push(json!({"label":lang.word(Key::CommonCancel)}));
+        let owner = self.departure();
+        self.panel(json!({"title":title,"at":at,"resetFocus":focus.is_some(),"lines":lines}), move |app,n| {
+            if owner != app.departure() || !app.can_rename_server() { return app.ui.close() }
+            app.ui.close();
+            if let Some((server,name)) = targets.get(n) { app.rename_saved_server(server.clone(),name.clone(),root); }
+            else { app.account_menu_at(root,&[],true); }
+        },move |app| app.account_menu_at(root,&[],true));
+    }
+
+    fn rename_saved_server(&self, server: Server, name: String, root: bool) {
+        use crate::localize::Key;
+        if !self.can_rename_server() || !server.current(self) { return self.accounts(root) }
+        let lang = self.ui.language();
+        let title = lang.word(Key::LugeRenameSavedServer);
+        let finish = lang.word(Key::CommonSave);
+        let owner = self.departure();
+        let front = self.state.borrow().front.clone();
+        self.type_line(json!({"title":title,"text":title,"value":name,"label":finish}), move |app, answer| {
+            if owner != app.departure() || !app.can_rename_server() || !server.current(app) { return }
+            if let Some(next) = answer {
+                let saved = app.ui.saved();
+                if saved.edit(|registry, store| registry.rename_server(store,&server.id,&server.url,&name,&next)).is_err() {
+                    app.ui.notice(lang.word(Key::CommonRetry));
+                }
+            }
+            app.draw(front);
+            app.choose_server_name(root,Some(&server.id));
+        });
+    }
+
     pub(super) fn use_account(&self, server: &str, account: &str, user: &str, root: bool) {
+        if self.family_limited() && !self.allow_escape() { return; }
         self.ui.close();
         if !root && self.destination().is_some_and(|d| d.live && d.server == server && d.user.as_ref().and_then(Value::as_str) == Some(user)) {
             if self.state.borrow().front["kind"] == "code" { self.current_code(true); }
@@ -196,7 +289,7 @@ impl Entry {
                 let label = if *here { "Sign out & remove" } else { "Remove" };
                 let (next, expected, target, here) = (app.clone(), owner.clone(), server.clone(), *here);
                 app.ui.ask(&format!("{label} {name}?"), &server.url, label, move || {
-                    if expected != next.departure() || !target.current(&next) { return; }
+                    if next.family_limited() || expected != next.departure() || !target.current(&next) { return; }
                     let target = target.clone();
                     next.authorize_removal(move |app| {
                         if !target.current(app) { return; }
@@ -215,6 +308,12 @@ impl Entry {
     }
 
     pub(super) fn back(&self) {
+        if self.moving() {
+            if self.state.borrow().front["kind"] == "code" && self.move_current() {
+                return self.ask_server(&self.replacement().unwrap_or_default(),"",None);
+            }
+            return self.choose("");
+        }
         if self.management_back() { return; }
         let returning = self.state.borrow().returning.clone();
         if returning.is_none() && self.ui.saved().active().is_none() && self.count() > 0 && self.locked() {
@@ -291,10 +390,11 @@ impl Entry {
     }
 
     pub(super) fn sign_out(&self) {
+        if self.family_limited() { return; }
         self.leave("sign out", |app| {
             let (next, owner) = (app.clone(), app.departure());
             app.ui.ask("Sign out?", "You will need to sign in again to watch on this TV.", "Sign Out", move || {
-                if owner == next.departure() { next.authorize_removal(Self::leave_account); }
+                if !next.family_limited() && owner == next.departure() { next.authorize_removal(Self::leave_account); }
             }, "Stay Signed In", true);
         });
     }

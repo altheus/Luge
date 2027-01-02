@@ -399,3 +399,26 @@ fn interrupted_seek_saves_the_part_clock_and_returns_the_title_clock() {
     assert_eq!(t.asked("/playback/second")["body"]["position"], 50.5);
     assert_eq!(t.over()["at"], 170.5);
 }
+
+#[test]
+fn a_new_part_keeps_the_original_sleep_deadline_and_selection() {
+    use spool_handoff::SleepChoice::{Minutes, Off};
+    let mut t = begin(json!({"start":0}), watch(), &[FEATURE]);
+    let first = t.asked("/start");
+    answer(&mut t, &first, "one", 11, 0.0);
+    t.picture();
+    let order_id = t.order().id.clone();
+    t.event(Event::SetSleep { order_id: order_id.clone(), revision: 0, choice: Minutes(15) });
+    let deadline = t.now + 900_000;
+    t.now += 30_000;
+    end(&mut t);
+    let stop = t.asked("/playback/one");
+    t.answer(&stop, 204, json!({}));
+    let second = t.asked("/start");
+    answer(&mut t, &second, "two", 22, 0.0);
+    t.picture();
+    assert_ne!(t.order().id, order_id);
+    assert_eq!(t.order().sleep.unwrap().choice, Minutes(15));
+    t.event(Event::SetSleep { order_id, revision: 0, choice: Off });
+    assert_eq!(t.films.desk.sleep.at, Some(deadline));
+}

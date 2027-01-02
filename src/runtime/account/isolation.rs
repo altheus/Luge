@@ -34,6 +34,12 @@ fn home_layout_of(key: &str, server: &str, user: &str) -> bool {
     address(&url) == server && owner == user
 }
 
+fn device_caption_of(key: &str, server: &str, user: &str) -> bool {
+    let Some(scope) = key.strip_prefix(crate::runtime::prefs::local::DEVICE_CAPTION_STYLE) else { return false };
+    let Ok([url, owner, _]) = serde_json::from_str::<[String; 3]>(scope) else { return false };
+    address(&url) == server && owner == user
+}
+
 // Existing account-scoped keys can protect an unselected profile after
 // restart. Never use them to infer a deletion, login or active selection.
 fn saved_profile(key: &str) -> Option<[String; 3]> {
@@ -90,7 +96,7 @@ fn other_browse_mount(scope: &str, server: &str, rows: &[Value]) -> bool {
 // Only the existing exact rollback key can be matched on a later run.
 // Store no URLs, profile IDs, layout contents or deletion targets. Bind each
 // fingerprint to its own mount even if a damaged list moves between mounts.
-fn fingerprint(fields: &[&str]) -> String {
+pub(super) fn fingerprint(fields: &[&str]) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     for field in fields {
@@ -241,7 +247,8 @@ impl Registry {
                     && !surviving.iter().any(|id| browse_of(rest, id))
                     && !other_browse_mount(scope, server, &rows)
             });
-            if home_layout_of(&key, server, user) || history_of(&key, server, user) || browse {
+            if home_layout_of(&key, server, user) || history_of(&key, server, user)
+                || device_caption_of(&key, server, user) || browse {
                 store.remove(&key);
             }
         }

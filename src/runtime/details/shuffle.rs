@@ -146,12 +146,19 @@ impl Handle {
     fn path(&self) -> String { format!("/shuffles/{}", self.id) }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Advance {
+    Confirmed(String),
+    Automatic(u64),
+    Management,
+}
+
 #[derive(Clone)]
 pub(super) enum Step {
     Create(Scope),
     Manage(Handle),
     Resume(Handle),
-    Advance(Handle, String, u64),
+    Advance(Handle, String, Advance),
     Skip(Handle, String),
     Stop(Handle),
 }
@@ -349,13 +356,17 @@ impl Queue {
                 return
             }
             let count = match &step {
-                Step::Advance(_, from, count) => {
-                    if pick.current["Id"] == *from {
+                Step::Advance(_, from, advance) => {
+                    if pick.current["Id"] == *from || matches!(advance,
+                        Advance::Confirmed(expected) if pick.current["Id"] != *expected) {
                         ui.close();
                         ui.notice("No other title is available.");
                         return
                     }
-                    Some(*count)
+                    Some(match advance {
+                        Advance::Automatic(count) => *count,
+                        Advance::Confirmed(_) | Advance::Management => 0,
+                    })
                 }
                 _ => None,
             };
@@ -389,7 +400,7 @@ impl Queue {
                 _ => text(&next["Name"]).to_owned(),
             };
             lines.push(json!({"label":"Play Next","value":code}));
-            steps.push(Step::Advance(handle.clone(), text(&pick.current["Id"]).into(), 0));
+            steps.push(Step::Advance(handle.clone(), text(&pick.current["Id"]).into(), Advance::Management));
             lines.push(json!({"label":"Pick Another"}));
             steps.push(Step::Skip(handle.clone(), text(&next["Id"]).into()));
         }
@@ -403,11 +414,11 @@ impl Queue {
 }
 
 impl Details {
-    pub(crate) fn advance_shuffle(&self, who: &Session, pick: &Shuffle, count: u64) {
+    pub(crate) fn advance_shuffle(&self, who: &Session, pick: &Shuffle, advance: Advance) {
         if let Some(grid) = &pick.grid {
             if self.ui.current_panel() == 0 && pick.at_origin(&self.ui,who) {
                 Queue { ui:self.ui.clone(), who:who.clone(), owner:Owner::Grid(grid.clone()) }
-                    .shuffle(Step::Advance(pick.handle.clone(), text(&pick.current["Id"]).into(), count));
+                    .shuffle(Step::Advance(pick.handle.clone(), text(&pick.current["Id"]).into(), advance));
             }
             return
         }
@@ -415,7 +426,7 @@ impl Details {
         let Some(title) = self.record("series", &id) else { return };
         if !title.borrow().owner.same_page_scope(who) || self.ui.current_panel() != 0 { return }
         let page = Page { owner: self.clone(), kind: "series", id, who: who.clone(), visit: self.ui.visit(), title };
-        page.shuffle(Step::Advance(pick.handle.clone(), text(&pick.current["Id"]).into(), count));
+        page.shuffle(Step::Advance(pick.handle.clone(), text(&pick.current["Id"]).into(), advance));
     }
 
     pub(crate) fn cancel_shuffle(&self) {
@@ -453,4 +464,70 @@ impl Details {
 #[cfg(test)]
 pub(crate) fn fixture_pick(data: &Value) -> Shuffle {
     Shuffle::parse(&Scope::Series("s".into()), None, data).unwrap()
+}
+
+#[cfg(feature = "player")]
+impl Details {
+    // The title address alone is insufficient: this visit may own a newer shuffle.
+    fn end_queue(&self, who: &Session, pick: &Shuffle) -> Option<Queue> {
+        if who.temporary() || !pick.at_origin(&self.ui, who)
+            || !self.ui.session().ok()?.same_page_scope(who) { return None }
+        let owner = if let Some(grid) = &pick.grid {
+            Owner::Grid(grid.clone())
+        } else {
+            let id = pick.handle.scope.series()?.to_owned();
+            let title = self.record("series", &id)?;
+            if !title.borrow().owner.same_page_scope(who) { return None }
+            Owner::Title(Page { owner:self.clone(), kind:"series", id, who:who.clone(),
+                visit:self.ui.visit(), title })
+        };
+        let queue = Queue { ui:self.ui.clone(), who:who.clone(), owner };
+        queue.valid_step(&Step::Manage(pick.handle.clone())).then_some(queue)
+    }
+
+    pub(crate) fn owns_end_shuffle(&self, who: &Session, pick: &Shuffle) -> bool {
+        self.end_queue(who, pick).is_some()
+    }
+
+    // Stop leaves immediately. A late DELETE result must not affect a newer
+    // panel or clear a replacement handle, even if it used the same page.
+    pub(crate) fn stop_end_shuffle(&self, who: &Session, pick: &Shuffle) {
+        let Some(queue) = self.end_queue(who, pick) else { return };
+        queue.retain_shuffle(None);
+        let request = Step::Stop(pick.handle.clone()).request();
+        let (ui, who) = (self.ui.clone(), who.clone());
+        self.ui.spawn(async move {
+            let _ = ui.client().request(&who, request).await;
+        });
+    }
+
+    // Only skip a next item from the last successful response shown on this panel.
+    // Never use upcoming's cached fallback or treat an unplayed current as next.
+    pub(crate) async fn end_shuffle_pick(&self, who: &Session, pick: &Shuffle, skip: bool,
+        current: &dyn Fn() -> bool) -> Result<Shuffle> {
+        let queue = self.end_queue(who, pick).ok_or(Error::Changed)?;
+        let step = if skip {
+            let next = pick.next.as_ref().ok_or(Error::Changed)?;
+            Step::Skip(pick.handle.clone(), text(&next["Id"]).into())
+        } else { Step::Manage(pick.handle.clone()) };
+        let live = || current() && queue.valid_step(&step);
+        let result = self.ui.client().request_when(who, step.request(), &live).await;
+        if !live() { return Err(Error::Changed) }
+        let data = result.inspect_err(|error| {
+            if error.answered(404) || error.answered(409) { queue.retain_shuffle(None); }
+        })?;
+        let mut fresh = Shuffle::parse(&pick.handle.scope, Some(&pick.handle), &data)?;
+        if fresh.current["Id"] != pick.current["Id"] { return Err(Error::Changed) }
+        fresh.grid = pick.grid.clone();
+        Ok(fresh)
+    }
+}
+
+#[cfg(all(test, feature = "player"))]
+pub(crate) fn fixture_grid_shuffle(ui: &Ui, data: &Value) -> (Shuffle, impl Fn()) {
+    let scope = Scope::Catalog { kind:"library", id:"4".into() };
+    let mut pick = Shuffle::parse(&scope, None, data).unwrap();
+    let slot = Rc::new(RefCell::new(Some(pick.handle.clone())));
+    pick.grid = Some(GridQueue { id:"films".into(), viewer:ui.viewer(), scope, slot:slot.clone() });
+    (pick, move || slot.borrow_mut().as_mut().unwrap().id = "replacement".into())
 }

@@ -1,0 +1,236 @@
+{
+  "en": {
+    "luge.unknownLimits": "Current limits are unknown.",
+    "luge.logoutUnconfirmed": "The server may still have this sign-in open.",
+    "luge.unnamedAccount": "Unnamed account",
+    "luge.switchAdult": "Switch to an adult profile to change accounts."
+  },
+  "es": {
+    "luge.unknownLimits": "Se desconocen los límites actuales.",
+    "luge.logoutUnconfirmed": "La sesión podría seguir abierta en el servidor.",
+    "luge.unnamedAccount": "Cuenta sin nombre",
+    "luge.switchAdult": "Cambia a un perfil de adulto para cambiar de cuenta."
+  },
+  "de": {
+    "luge.unknownLimits": "Die aktuellen Grenzen sind unbekannt.",
+    "luge.logoutUnconfirmed": "Die Sitzung ist auf dem Server möglicherweise noch aktiv.",
+    "luge.unnamedAccount": "Unbenanntes Konto",
+    "luge.switchAdult": "Wechsle zu einem Erwachsenenprofil, um das Konto zu wechseln."
+  },
+  "fr": {
+    "luge.unknownLimits": "Les limites actuelles sont inconnues.",
+    "luge.logoutUnconfirmed": "La session est peut-être encore ouverte sur le serveur.",
+    "luge.unnamedAccount": "Compte sans nom",
+    "luge.switchAdult": "Passez à un profil adulte pour changer de compte."
+  },
+  "pt-BR": {
+    "luge.unknownLimits": "Os limites atuais são desconhecidos.",
+    "luge.logoutUnconfirmed": "A sessão pode continuar aberta no servidor.",
+    "luge.unnamedAccount": "Conta sem nome",
+    "luge.switchAdult": "Mude para um perfil adulto para trocar de conta."
+  },
+  "nl": {
+    "luge.unknownLimits": "De huidige limieten zijn onbekend.",
+    "luge.logoutUnconfirmed": "De sessie staat mogelijk nog open op de server.",
+    "luge.unnamedAccount": "Naamloos account",
+    "luge.switchAdult": "Kies een profiel voor volwassenen om van account te wisselen."
+  },
+  "it": {
+    "luge.unknownLimits": "I limiti attuali sono sconosciuti.",
+    "luge.logoutUnconfirmed": "La sessione potrebbe essere ancora aperta sul server.",
+    "luge.unnamedAccount": "Account senza nome",
+    "luge.switchAdult": "Passa a un profilo adulto per cambiare account."
+  },
+  "pl": {
+    "luge.unknownLimits": "Obecne limity są nieznane.",
+    "luge.logoutUnconfirmed": "Sesja może być nadal aktywna na serwerze.",
+    "luge.unnamedAccount": "Konto bez nazwy",
+    "luge.switchAdult": "Aby zmienić konto, wybierz profil osoby dorosłej."
+  },
+  "tr": {
+    "luge.unknownLimits": "Geçerli sınırlar bilinmiyor.",
+    "luge.logoutUnconfirmed": "Oturum sunucuda hâlâ açık olabilir.",
+    "luge.unnamedAccount": "Adsız hesap",
+    "luge.switchAdult": "Hesap değiştirmek için yetişkin profiline geçin."
+  },
+  "sv": {
+    "luge.unknownLimits": "De aktuella gränserna är okända.",
+    "luge.logoutUnconfirmed": "Sessionen kan fortfarande vara öppen på servern.",
+    "luge.unnamedAccount": "Namnlöst konto",
+    "luge.switchAdult": "Byt till en vuxenprofil för att byta konto."
+  },
+  "da": {
+    "luge.unknownLimits": "De aktuelle grænser er ukendte.",
+    "luge.logoutUnconfirmed": "Sessionen kan stadig være åben på serveren.",
+    "luge.unnamedAccount": "Unavngivet konto",
+    "luge.switchAdult": "Skift til en voksenprofil for at skifte konto."
+  },
+  "nb": {
+    "luge.unknownLimits": "Gjeldende grenser er ukjente.",
+    "luge.logoutUnconfirmed": "Økten kan fortsatt være åpen på serveren.",
+    "luge.unnamedAccount": "Konto uten navn",
+    "luge.switchAdult": "Bytt til en voksenprofil for å bytte konto."
+  },
+  "fi": {
+    "luge.unknownLimits": "Nykyisiä rajoja ei tiedetä.",
+    "luge.logoutUnconfirmed": "Istunto voi olla edelleen avoinna palvelimella.",
+    "luge.unnamedAccount": "Nimetön tili",
+    "luge.switchAdult": "Vaihda aikuisten profiiliin vaihtaaksesi tiliä."
+  },
+  "cs": {
+    "luge.unknownLimits": "Aktuální limity nejsou známy.",
+    "luge.logoutUnconfirmed": "Relace může být na serveru stále aktivní.",
+    "luge.unnamedAccount": "Účet bez názvu",
+    "luge.switchAdult": "Chcete-li změnit účet, přepněte na profil dospělého."
+  },
+  "hr": {
+    "luge.unknownLimits": "Trenutačna ograničenja nisu poznata.",
+    "luge.logoutUnconfirmed": "Sesija je možda još otvorena na poslužitelju.",
+    "luge.unnamedAccount": "Račun bez naziva",
+    "luge.switchAdult": "Za promjenu računa prijeđite na profil odrasle osobe."
+  },
+  "ru": {
+    "luge.unknownLimits": "Текущие ограничения неизвестны.",
+    "luge.logoutUnconfirmed": "Сеанс на сервере может быть ещё открыт.",
+    "luge.unnamedAccount": "Учётная запись без имени",
+    "luge.switchAdult": "Чтобы сменить аккаунт, выберите профиль взрослого."
+  },
+  "uk": {
+    "luge.unknownLimits": "Поточні обмеження невідомі.",
+    "luge.logoutUnconfirmed": "Сеанс на сервері може досі бути відкритим.",
+    "luge.unnamedAccount": "Обліковий запис без імені",
+    "luge.switchAdult": "Щоб змінити обліковий запис, виберіть профіль дорослого."
+  },
+  "ja": {
+    "luge.unknownLimits": "現在の制限は不明です。",
+    "luge.logoutUnconfirmed": "サーバー上でログイン状態が続いている可能性があります。",
+    "luge.unnamedAccount": "名前のないアカウント",
+    "luge.switchAdult": "アカウントを変更するには大人用プロフィールに切り替えてください。"
+  },
+  "ko": {
+    "luge.unknownLimits": "현재 제한을 알 수 없습니다.",
+    "luge.logoutUnconfirmed": "서버에서 로그인 상태가 유지되고 있을 수 있습니다.",
+    "luge.unnamedAccount": "이름 없는 계정",
+    "luge.switchAdult": "계정을 변경하려면 성인 프로필로 전환하세요."
+  },
+  "zh-Hans": {
+    "luge.unknownLimits": "当前限制未知。",
+    "luge.logoutUnconfirmed": "服务器上可能仍处于登录状态。",
+    "luge.unnamedAccount": "未命名账户",
+    "luge.switchAdult": "请先切换到成人个人资料，再更换账户。"
+  },
+  "zh-Hant": {
+    "luge.unknownLimits": "目前的限制不明。",
+    "luge.logoutUnconfirmed": "伺服器上可能仍處於登入狀態。",
+    "luge.unnamedAccount": "未命名帳號",
+    "luge.switchAdult": "請先切換到成人個人檔案，再更換帳號。"
+  },
+  "ar": {
+    "luge.unknownLimits": "القيود الحالية غير معروفة.",
+    "luge.logoutUnconfirmed": "قد تظل جلسة تسجيل الدخول مفتوحة على الخادم.",
+    "luge.unnamedAccount": "حساب بلا اسم",
+    "luge.switchAdult": "انتقل إلى ملف شخصي للبالغين لتغيير الحساب."
+  },
+  "hu": {
+    "luge.unknownLimits": "A jelenlegi korlátok ismeretlenek.",
+    "luge.logoutUnconfirmed": "A munkamenet még aktív lehet a kiszolgálón.",
+    "luge.unnamedAccount": "Névtelen fiók",
+    "luge.switchAdult": "Fiókváltáshoz válts felnőttprofilra."
+  },
+  "ro": {
+    "luge.unknownLimits": "Limitele actuale nu sunt cunoscute.",
+    "luge.logoutUnconfirmed": "Sesiunea poate fi încă deschisă pe server.",
+    "luge.unnamedAccount": "Cont fără nume",
+    "luge.switchAdult": "Pentru a schimba contul, alege un profil de adult."
+  },
+  "sk": {
+    "luge.unknownLimits": "Aktuálne limity nie sú známe.",
+    "luge.logoutUnconfirmed": "Relácia môže byť na serveri stále aktívna.",
+    "luge.unnamedAccount": "Účet bez názvu",
+    "luge.switchAdult": "Ak chcete zmeniť účet, prepnite na profil dospelého."
+  },
+  "sl": {
+    "luge.unknownLimits": "Trenutne omejitve niso znane.",
+    "luge.logoutUnconfirmed": "Seja je na strežniku morda še vedno odprta.",
+    "luge.unnamedAccount": "Račun brez imena",
+    "luge.switchAdult": "Za zamenjavo računa preklopite na profil odrasle osebe."
+  },
+  "bg": {
+    "luge.unknownLimits": "Текущите ограничения са неизвестни.",
+    "luge.logoutUnconfirmed": "Сесията може все още да е отворена на сървъра.",
+    "luge.unnamedAccount": "Профил без име",
+    "luge.switchAdult": "За да смените акаунта, изберете профил за възрастни."
+  },
+  "el": {
+    "luge.unknownLimits": "Τα τρέχοντα όρια είναι άγνωστα.",
+    "luge.logoutUnconfirmed": "Η συνεδρία ίσως παραμένει ανοιχτή στον διακομιστή.",
+    "luge.unnamedAccount": "Λογαριασμός χωρίς όνομα",
+    "luge.switchAdult": "Για αλλαγή λογαριασμού, επιλέξτε προφίλ ενηλίκου."
+  },
+  "ca": {
+    "luge.unknownLimits": "Es desconeixen els límits actuals.",
+    "luge.logoutUnconfirmed": "És possible que la sessió continuï oberta al servidor.",
+    "luge.unnamedAccount": "Compte sense nom",
+    "luge.switchAdult": "Per canviar de compte, tria un perfil d’adult."
+  },
+  "lt": {
+    "luge.unknownLimits": "Dabartiniai apribojimai nežinomi.",
+    "luge.logoutUnconfirmed": "Seansas serveryje vis dar gali būti aktyvus.",
+    "luge.unnamedAccount": "Paskyra be pavadinimo",
+    "luge.switchAdult": "Norėdami pakeisti paskyrą, pasirinkite suaugusiojo profilį."
+  },
+  "lv": {
+    "luge.unknownLimits": "Pašreizējie ierobežojumi nav zināmi.",
+    "luge.logoutUnconfirmed": "Sesija serverī joprojām var būt atvērta.",
+    "luge.unnamedAccount": "Konts bez nosaukuma",
+    "luge.switchAdult": "Lai mainītu kontu, izvēlieties pieaugušā profilu."
+  },
+  "et": {
+    "luge.unknownLimits": "Praegused piirangud pole teada.",
+    "luge.logoutUnconfirmed": "Seanss võib serveris endiselt avatud olla.",
+    "luge.unnamedAccount": "Nimeta konto",
+    "luge.switchAdult": "Konto vahetamiseks vali täiskasvanu profiil."
+  },
+  "vi": {
+    "luge.unknownLimits": "Chưa rõ giới hạn hiện tại.",
+    "luge.logoutUnconfirmed": "Phiên đăng nhập có thể vẫn mở trên máy chủ.",
+    "luge.unnamedAccount": "Tài khoản chưa đặt tên",
+    "luge.switchAdult": "Chuyển sang hồ sơ người lớn để đổi tài khoản."
+  },
+  "pt-PT": {
+    "luge.unknownLimits": "Desconhecem-se os limites atuais.",
+    "luge.logoutUnconfirmed": "A sessão pode continuar aberta no servidor.",
+    "luge.unnamedAccount": "Conta sem nome",
+    "luge.switchAdult": "Mude para um perfil de adulto para trocar de conta."
+  },
+  "id": {
+    "luge.unknownLimits": "Batas saat ini tidak diketahui.",
+    "luge.logoutUnconfirmed": "Sesi masuk mungkin masih aktif di server.",
+    "luge.unnamedAccount": "Akun tanpa nama",
+    "luge.switchAdult": "Beralih ke profil dewasa untuk berganti akun."
+  },
+  "ms": {
+    "luge.unknownLimits": "Had semasa tidak diketahui.",
+    "luge.logoutUnconfirmed": "Sesi log masuk mungkin masih terbuka pada pelayan.",
+    "luge.unnamedAccount": "Akaun tanpa nama",
+    "luge.switchAdult": "Tukar kepada profil dewasa untuk menukar akaun."
+  },
+  "he": {
+    "luge.unknownLimits": "המגבלות הנוכחיות אינן ידועות.",
+    "luge.logoutUnconfirmed": "ייתכן שהחיבור עדיין פעיל בשרת.",
+    "luge.unnamedAccount": "חשבון ללא שם",
+    "luge.switchAdult": "כדי להחליף חשבון, יש לעבור לפרופיל של מבוגר."
+  },
+  "hi": {
+    "luge.unknownLimits": "मौजूदा सीमाएँ अज्ञात हैं।",
+    "luge.logoutUnconfirmed": "सर्वर पर यह साइन-इन अभी भी सक्रिय हो सकता है।",
+    "luge.unnamedAccount": "बिना नाम का खाता",
+    "luge.switchAdult": "खाता बदलने के लिए वयस्क की प्रोफ़ाइल चुनें।"
+  },
+  "th": {
+    "luge.unknownLimits": "ไม่ทราบขีดจำกัดปัจจุบัน",
+    "luge.logoutUnconfirmed": "เซิร์ฟเวอร์อาจยังคงเปิดเซสชันการเข้าสู่ระบบนี้ไว้",
+    "luge.unnamedAccount": "บัญชีที่ไม่มีชื่อ",
+    "luge.switchAdult": "เปลี่ยนเป็นโปรไฟล์ผู้ใหญ่เพื่อสลับบัญชี"
+  }
+}

@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 const POLICY: &str = "silo-webos-profile-launch";
 const SINCE: &str = "silo-webos-profile-away-since";
+const OFFER: &str = "silo-webos-profile-launch-offer";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Launch {
@@ -31,10 +32,32 @@ impl Launch {
             Self::AfterTwelveHours => "afterTwelveHours",
         };
         store.set(POLICY.into(), value.into());
+        store.remove(OFFER);
         if self == Self::Automatic {
             clear_backgrounded(store);
         }
     }
+}
+
+pub(crate) fn arm_launch_offer(store: &mut Store) {
+    if store.get(POLICY).is_none() && !child::pin_set(store) && child::held_by(store).is_none() {
+        store.set(OFFER.into(),"pending".into());
+        store.save();
+    }
+}
+
+pub(crate) fn launch_offer_pending(store: &Store) -> bool {
+    store.get(OFFER).as_deref() == Some("pending") && store.get(POLICY).is_none()
+        && !child::pin_set(store) && child::held_by(store).is_none()
+}
+
+pub(crate) fn answer_launch_offer(store: &mut Store, remember: bool) -> Result<()> {
+    if !launch_offer_pending(store) { return Err(Error::Changed) }
+    let policy = if remember { Launch::Automatic } else { Launch::EveryTime };
+    policy.write(store);
+    clear_backgrounded(store);
+    store.save();
+    Ok(())
 }
 
 pub(crate) fn clear_backgrounded(store: &mut Store) {
@@ -48,11 +71,44 @@ pub(crate) fn requires_selection(store: &Store, now: u64, cold: bool) -> bool {
     }
     let Some(start) = store.get(SINCE).and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|n| n.is_finite() && *n > 0.0) else { return false };
+    elapsed_requires_selection(policy, now as f64 - start)
+}
+
+fn elapsed_requires_selection(policy: Launch, elapsed: f64) -> bool {
     match policy {
         Launch::Automatic => false,
         Launch::EveryTime => true,
-        Launch::AfterHour => start + 3_600_000.0 <= now as f64,
-        Launch::AfterTwelveHours => start + 43_200_000.0 <= now as f64,
+        Launch::AfterHour => elapsed >= 3_600_000.0,
+        Launch::AfterTwelveHours => elapsed >= 43_200_000.0,
+    }
+}
+
+// Setup can consume several absences before the policy is known. Any
+// completed absence can require a choice. A player return is still pending
+// until pages regain control, just as in Visibility::update.
+#[cfg(any(test, feature = "tv"))]
+#[derive(Default)]
+pub(crate) struct SetupVisibility {
+    pub seen: bool,
+    pub away: Option<u64>,
+    pub longest: u64,
+}
+
+#[cfg(any(test, feature = "tv"))]
+impl SetupVisibility {
+    pub(crate) fn note(&mut self, state: crate::core::Availability, at: u64) {
+        use crate::core::Availability::*;
+        match state {
+            Hidden if self.seen => { self.away.get_or_insert(at); }
+            Hidden => {}
+            Player => self.seen = true,
+            Pages { .. } => {
+                self.seen = true;
+                if let Some(start) = self.away.take() {
+                    self.longest = self.longest.max(at.saturating_sub(start));
+                }
+            }
+        }
     }
 }
 
@@ -63,6 +119,12 @@ pub(crate) struct Visibility {
 }
 
 impl Visibility {
+    #[cfg(any(test, feature = "tv"))]
+    pub(crate) fn restore(&mut self, store: &mut Store, history: SetupVisibility) {
+        self.seen = history.seen;
+        if let Some(start) = history.away { self.update(store, false, false, start); }
+    }
+
     // True requests a warm chooser. The caller checks that a profile is
     // open and no question or start screen is in front before navigating.
     pub(crate) fn update(&mut self, store: &mut Store, visible: bool, free: bool, now: u64) -> bool {
@@ -154,8 +216,9 @@ pub(crate) fn child_facts(item: &Value, total: Option<u64>) -> Value {
     json!({"facts":fact.into_iter().collect::<Vec<_>>(), "ratings":[], "sources":[]})
 }
 
-// Compatibility with saved card preferences. The poster control is hidden.
-#[cfg(test)]
+// Old servers can return a string-encoded presentation.
+pub(crate) const CARD_PRESENTATION: &str = "ui.card_presentation";
+
 pub(crate) fn poster_size(value: &Value, source: Option<&str>, child: bool) -> &'static str {
     if child && !source.is_some_and(|s| s.starts_with("profile") || s.starts_with("device")) {
         return "large";
@@ -252,12 +315,18 @@ pub(crate) enum Destination {
 }
 
 impl Registry {
+    #[cfg(test)]
     pub(crate) fn at_launch(&mut self, store: &Store, now: u64, has_notice: bool) -> Result<Destination> {
+        self.at_launch_after(store, now, has_notice, 0)
+    }
+
+    pub(crate) fn at_launch_after(&mut self, store: &Store, now: u64, has_notice: bool, elapsed: u64) -> Result<Destination> {
         let count = self.saved_accounts(store)?;
         let Some(row) = self.active(store)? else {
             return Ok(if count == 0 { Destination::Server } else { Destination::Accounts });
         };
-        let choose = requires_selection(store, now, true);
+        let choose = requires_selection(store, now, true)
+            || (elapsed > 0 && elapsed_requires_selection(Launch::read(store), elapsed as f64));
         let session = row.get("session");
         if !has_notice && count > 1 && choose && !child::leaving_needs_pin(store, session) {
             return Ok(Destination::Accounts);

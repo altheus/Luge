@@ -26,6 +26,8 @@ pub(crate) struct Driver {
     owners: Rc<Controllers>,
     tasks: Tasks,
     ui: Ui,
+    #[cfg(feature = "player")]
+    _theme: Rc<dyn super::ui::theme::ThemeMusic>,
     pub io: Transport,
     out: Sender<Message>,
 }
@@ -54,9 +56,26 @@ impl Driver {
             }
         });
         ui.bind_room_player(&owners.play);
+        #[cfg(all(feature = "player", feature = "tv"))]
+        plxnative_modules::host::warm_caption_families();
+        ui.refresh_device_caption_style();
         let home = Rc::downgrade(&owners);
         ui.bind_recent(move |who| home.upgrade().map(|o| o.browse.recent_home_rails(who)).unwrap_or_default());
-        Self { owners, tasks, ui, io, out }
+        #[cfg(feature = "player")]
+        let theme = super::theme_music::Controller::bind(&ui);
+        Self { owners, tasks, ui, io, out, #[cfg(feature = "player")] _theme: theme }
+    }
+
+    #[cfg(any(test, feature = "tv"))]
+    pub(crate) fn after_setup(&self, history: super::SetupVisibility) {
+        self.owners.entry.after_setup(history);
+    }
+
+    pub fn show_title(&self, open: &Open, depth: usize, library: Option<String>) {
+        if let Ok(who) = self.ui.session() {
+            self.ui.select_copy(&who, open.clone(), library);
+        }
+        self.show(open, depth, false);
     }
 
     pub fn show(&self, (kind, id): &Open, depth: usize, returning: bool) {
@@ -67,6 +86,7 @@ impl Driver {
         c.browse.on_show(kind);
         c.layout.on_show(kind);
         self.ui.begin_level(kind, id, depth, returning);
+        if kind == "home" { self.ui.refresh_device_caption_style(); }
         // Title restoration reads the destination depth and Back flag.
         c.details.on_show(kind);
         if kind == "settings" {
@@ -104,10 +124,45 @@ impl Driver {
         }
     }
 
+    pub fn stop_page_audio_for_film(&self) { self.ui.stop_theme_before_film(); }
+    pub fn shutdown_theme(&self) { self.ui.shutdown_theme(); }
+
+    pub fn foreground(&self) {
+        self.ui.set_theme_foreground(true);
+        self.ui.refresh_device_caption_style();
+    }
+
     pub fn background(&self) {
+        self.ui.end_debug();
+        self.ui.set_theme_foreground(false);
         self.ui.cancel_room();
         #[cfg(feature = "player")]
         self.owners.settings.cancel_homebrew();
+    }
+
+    #[cfg(feature = "player")]
+    pub(crate) fn autoplay(&self, order: &str) -> Option<bool> {
+        self.owners.play.autoplay(order)
+    }
+
+    #[cfg(feature = "player")]
+    pub(crate) fn set_autoplay(&self, order: String, enabled: bool, reply: crate::core::AutoplaySave) {
+        self.owners.play.set_autoplay(order, enabled, reply)
+    }
+
+    #[cfg(feature = "player")]
+    pub(crate) fn shelf_available(&self, order: &str) -> Option<plxnative_modules::host::ShelfKind> {
+        self.owners.play.shelf_available(order)
+    }
+
+    #[cfg(feature = "player")]
+    pub(crate) fn return_offer(&self, order: &str) -> Option<(u64, std::sync::Arc<str>)> {
+        self.owners.play.return_offer(order)
+    }
+
+    #[cfg(feature = "player")]
+    pub(crate) fn shelf(&self, request: plxnative_modules::host::ShelfRequest) {
+        self.owners.play.shelf(request)
     }
 
     pub fn wire(&self, message: &Value) { self.owners.phone.wire(message); }
@@ -118,6 +173,9 @@ impl Driver {
     }
 
     fn account(&self, event: AccountEvent) {
+        if matches!(event, AccountEvent::Expired { .. } | AccountEvent::UnsavedExpiry) {
+            self.ui.end_debug();
+        }
         let c = &self.owners;
         match event {
             AccountEvent::UnsavedRenewal => self.ui.notice("Couldn't save this sign-in. You may need to sign in again after closing Luge."),
@@ -168,6 +226,7 @@ impl Driver {
                 crate::perf::reset();
                 c.entry.restrict_viewer();
             }
+            Effect::RetireHouseholds => c.phone.retire_households(),
             Effect::PhonesAway => c.phone.away(),
             Effect::PhonesFor => {
                 if c.entry.allows_phone_rebind() { c.phone.viewer_for(); }
@@ -185,7 +244,8 @@ impl Driver {
             self.tasks.drain();
             if let Some(event) = self.ui.saved().event() { self.account(event); }
             else if let Some(effect) = self.ui.take() { self.effect(effect); }
-            else { return }
+            else { break }
         }
+        self.owners.settings.expire_debug();
     }
 }

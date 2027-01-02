@@ -1,5 +1,6 @@
 //! The public sign-in endpoints. A device approval can be collected once. Keep the
 //! pending code separate from the user code and bind it on servers that offer it.
+mod network;
 use super::{Client, Failure, Request, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,8 @@ pub(super) struct Command {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub(super) enum Operation {
+    Providers,
+    NetworkLogin { selected: Value },
     CheckAddress,
     NeedsSetup,
     Invites,
@@ -181,7 +184,7 @@ impl Client<'_> {
     pub(super) fn identify(&self, command: Command, now: i64) -> Result<Value> {
         let Command { operation, client_device } = command;
         let Some(device) = client_device else { return self.sign_in(operation, now) };
-        if !matches!(operation, Operation::Password { .. } | Operation::Setup { .. } | Operation::Signup { .. } | Operation::Poll { .. })
+        if !matches!(operation, Operation::NetworkLogin { .. } | Operation::Password { .. } | Operation::Setup { .. } | Operation::Signup { .. } | Operation::Poll { .. })
             || device.is_empty() || device.len() > 128 || !device.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)) {
             return Err(Failure::invalid("/auth"))
         }
@@ -206,6 +209,8 @@ impl Client<'_> {
     pub(super) fn sign_in(&self, op: Operation, now: i64) -> Result<Value> {
         use Operation::*;
         let (path, body, name) = match op {
+            Providers => return self.providers(),
+            NetworkLogin { selected } => return self.network_login(selected),
             CheckAddress => {
                 let wrong = self.request("/system/info", Request::Get).is_err_and(|e|
                     e.status == 404 && e.code.as_deref() == Some("jellyfin_compat_endpoint"));

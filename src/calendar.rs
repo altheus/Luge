@@ -70,7 +70,7 @@ impl Page {
                 n => self.data.days.get(n - 1).map_or(Did::Nothing, |d| Did::Call(Action::one("calDay", d.what.as_str()))),
             },
             (Key::Ok, Zone::Cards) if !self.data.error.is_empty() => return Did::Call(Action::new("calRetry")),
-            (Key::Ok, Zone::Cards) => return self.data.cards.get(self.at).map_or(Did::Nothing, |c| Did::Open(c.card.open.clone())),
+            (Key::Ok, Zone::Cards) => return self.data.cards.get(self.at).map_or(Did::Nothing, |c| Did::tap_card(&c.card)),
             (Key::Up, Zone::Filters) => return Did::Up,
             (Key::Down, Zone::Filters) => { self.zone = Zone::Week; self.week = self.day() }
             (Key::Left, Zone::Filters) if self.filter > 0 => self.filter -= 1,
@@ -214,7 +214,7 @@ mod tests {
     fn data(cards: usize, today: bool) -> Calendar {
         let tab = |what: &str, on| Tab { what: what.into(), label: what.into(), on };
         let day = |n: usize| Day { what: format!("d{n}"), name: String::new(), number: n.to_string(), count: String::new(), on: n == 4 };
-        let release = |n: usize| Release { card: Card { id: n.to_string(), open: ("film".into(), n.to_string()), title: String::new(), meta: String::new(), image: None, media_badge: None, progress: 0.0, watched: false, hero: None, hold: None }, marks: vec![] };
+        let release = |n: usize| Release { card: Card { library: None, episode: false, id: n.to_string(), open: ("film".into(), n.to_string()), title: String::new(), meta: String::new(), image: None, media_badge: None, progress: 0.0, watched: false, logo: None, hero: None, hold: None }, marks: vec![] };
         Calendar { filters: vec![tab("following", false), tab("trending", false), tab("all", true)], days: (0..7).map(day).collect(), today, month: String::new(), heading: String::new(), cards: (0..cards).map(release).collect(), busy: false, error: String::new() }
     }
     fn keys(p: &mut Page, keys: &[Key]) -> Did { keys.iter().map(|k| p.key(*k, Instant::now())).last().unwrap() }
@@ -233,8 +233,8 @@ mod tests {
         let mut p = Page::new(data(9, false));
         assert_eq!(keys(&mut p, &[Key::Left, Key::Ok]), Did::Call(Action::one("calFilter", "trending")));
         assert_eq!(keys(&mut p, &[Key::Down, Key::Ok]), Did::Call(Action::one("calDay", "d4")));
-        assert_eq!(keys(&mut p, &[Key::Down, Key::Ok]), Did::Open(("film".into(), "3".into())), "the card under Friday");
-        assert_eq!(keys(&mut p, &[Key::Down, Key::Ok]), Did::Open(("film".into(), "8".into())), "a short last row");
+        assert_eq!(keys(&mut p, &[Key::Down, Key::Ok]), Did::Title(("film".into(), "3".into()), None, None), "the card under Friday");
+        assert_eq!(keys(&mut p, &[Key::Down, Key::Ok]), Did::Title(("film".into(), "8".into()), None, None), "a short last row");
         assert_eq!(keys(&mut p, &[Key::Up, Key::Up, Key::Up]), Did::Moved);
         assert_eq!((p.zone, p.filter), (Zone::Filters, 2));
         assert_eq!(keys(&mut p, &[Key::Up]), Did::Up);
@@ -260,6 +260,6 @@ mod tests {
         assert_eq!(p.zone, Zone::Week, "it doesn't take the focus twice");
         keys(&mut p, &[Key::Down]);
         p.renew(Data::Calendar(Box::new(data(2, false))), Instant::now());
-        assert!(matches!(keys(&mut p, &[Key::Ok]), Did::Open(_)));
+        assert!(matches!(keys(&mut p, &[Key::Ok]), Did::Title(_, None, None)));
     }
 }

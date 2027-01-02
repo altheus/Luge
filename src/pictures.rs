@@ -12,11 +12,18 @@ pub const GROUND: [u8; 3] = [7, 8, 9];
 const WORKERS: usize = 4;
 /// Pictures not drawn lately go once all of them together pass this.
 const KEEP: u64 = 72 << 20;
+// Two visible rails, up to three backdrop layers and a title logo on Home.
+// The grid covers three visible rows at the largest poster dimensions for
+// each setting, plus room for a portrait. Upper bounds in MiB:
+// compact 12.53 + 6.49, standard 12.89 + 7.52, large 13.92 + 8.95.
+// Leave space for a resolved hero the Home draw is about to show.
+const KEEP_FOR_BACK: u64 = 28 << 20;
 const PER_FRAME: usize = 2;
+const CARD_LOGO_REST: Duration = Duration::from_millis(150);
 pub const REVEAL: Duration = Duration::from_millis(120);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Reveal { Regular, Logo, Immediate }
+enum Reveal { Regular, Immediate }
 
 impl Reveal {
     fn sample(&mut self, requested: Self, elapsed: Duration, continuous: bool, reduced: bool) -> f32 {
@@ -29,14 +36,12 @@ impl Reveal {
     fn opacity(self, elapsed: Duration) -> f32 {
         let duration = match self {
             Self::Regular => REVEAL,
-            Self::Logo => Duration::from_millis(200),
             Self::Immediate => return 1.0,
         };
         if elapsed >= duration { return 1.0 }
         let t = elapsed.as_secs_f32() / duration.as_secs_f32();
         match self {
             Self::Regular => 1.0 - (1.0 - t).powi(3),
-            Self::Logo => t * t * (3.0 - 2.0 * t),
             Self::Immediate => 1.0,
         }
     }
@@ -62,7 +67,7 @@ enum Key {
     Settings,
 }
 enum State {
-    Asked { reveal: Reveal, origin: u64, optional: bool, cancel: Arc<AtomicBool> },
+    Asked { reveal: Reveal, origin: u64, optional: bool, focused: bool, cancel: Arc<AtomicBool> },
     Failed,
     Ready { tex: u32, w: u32, h: u32, since: Instant, reveal: Reveal, ambient: Option<[f32; 3]> },
 }
@@ -70,6 +75,27 @@ struct Entry {
     state: State,
     used: u64,
 }
+impl Entry {
+    fn bytes(&self) -> Option<u64> {
+        match self.state {
+            State::Ready { w, h, .. } => Some(w as u64 * h as u64 * 4),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct PageArt(Vec<Key>);
+
+impl PageArt {
+    pub(crate) fn retain(&mut self, mut visible: impl FnMut(&str, u32, u32, Fit) -> bool) {
+        self.0.retain(|key| match key {
+            Key::Remote(url, w, h, fit) => visible(url, *w, *h, *fit),
+            Key::Settings => false,
+        });
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Picture {
     pub tex: u32,
@@ -85,6 +111,7 @@ fn reused_ticket(origin: u64, current: u64) -> Option<u64> {
 
 impl Key {
     fn home(&self) -> bool { matches!(self, Self::Remote(_, _, _, Fit::Home)) }
+    fn logo(&self) -> bool { matches!(self, Self::Remote(_, _, _, Fit::Whole)) }
 
     fn bytes(&self) -> u64 {
         let (w, h) = match self {
@@ -95,11 +122,20 @@ impl Key {
     }
 }
 
+// A hero gets the first free worker so the logo cannot delay its start.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Priority { Background, Visible, Logo, Hero }
+
 struct Wish {
     key: Key,
     run: u64,
     queued: Option<Instant>,
     speculative: bool,
+    priority: Priority,
+    frame: u64,
+    launch_order: usize,
+    /// Started ahead of a picture that did not fit.
+    passed: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -122,26 +158,87 @@ const UPLOAD_BUDGET: Duration = Duration::from_millis(3);
 
 #[derive(Default)]
 struct Queue {
+    frame: u64,
+    focus_submitted: bool,
     pending: Vec<Wish>,
     done: Vec<Done>,
     reserved: u64,
     active: usize,
+    /// A logo that passed is still holding its reservation.
+    passing: bool,
     closed: bool,
 }
 
 impl Queue {
     fn take(&mut self) -> Option<Wish> {
         if self.active == MAX_RESULTS { return None }
-        let job = self.pending.last()?;
-        if job.key.bytes() > OUTPUT_BYTES - self.reserved { return None }
+        let free = OUTPUT_BYTES - self.reserved;
+        let mut next = self.best(|_| true)?;
+        if self.pending[next].key.bytes() > free {
+            // One logo at a time may pass. Recheck the head on every take,
+            // so the blocked picture starts as soon as its reservation fits.
+            if self.passing { return None }
+            next = self.best(|w| {
+                self.rank(w).1 >= Priority::Visible
+                    && w.key.logo() && !w.speculative && w.key.bytes() <= free
+            })?;
+            self.pending[next].passed = true;
+            self.passing = true;
+        }
+        let job = self.pending.remove(next);
         self.reserved += job.key.bytes();
         self.active += 1;
-        self.pending.pop()
+        Some(job)
+    }
+
+    fn best(&self, eligible: impl Fn(&Wish) -> bool) -> Option<usize> {
+        // max_by_key takes the last match on a tie, keeping newest first.
+        self.pending.iter().enumerate()
+            .filter(|(_, job)| !job.cancelled() && eligible(job))
+            .max_by_key(|(_, job)| self.rank(job))
+            .map(|(i, _)| i)
+    }
+
+    fn rank(&self, job: &Wish) -> (bool, Priority, bool, usize) {
+        if job.frame == self.frame {
+            return (job.priority >= Priority::Logo, job.priority, true, job.launch_order)
+        }
+        // Uploads can wake workers before the new draw submits its requests.
+        // Carry over the previous frame, but give newly submitted title art
+        // precedence over both carried-over title requests.
+        if job.frame == self.frame.saturating_sub(1)
+            && (!self.focus_submitted || job.priority < Priority::Logo)
+        {
+            return (false, job.priority, false, job.launch_order)
+        }
+        (false, Priority::Background, false, 0)
+    }
+
+    fn reprioritise(&mut self, key: &Key, priority: Priority) -> bool {
+        let Some(i) = self.pending.iter().position(|job| &job.key == key) else { return false };
+        let job = &mut self.pending[i];
+        // A visible use of a shared URL wins over a hidden use in the same frame.
+        // On the next frame a picture can move either up or down.
+        let current = job.frame == self.frame;
+        let promoted = priority > job.priority;
+        if !current || promoted {
+            if !current { job.launch_order = 0; }
+            job.priority = priority;
+            if priority > Priority::Background { job.speculative = false; }
+            job.frame = self.frame;
+            if promoted {
+                let job = self.pending.remove(i);
+                self.pending.push(job);
+            }
+            return true;
+        }
+        false
     }
 
     fn release(&mut self, job: &Wish) {
         self.reserved -= job.key.bytes();
         self.active -= 1;
+        if job.passed { self.passing = false }
     }
 
     fn finish(&mut self, job: Wish, made: Option<RgbaImage>, ambient: Option<[f32; 3]>) {
@@ -158,6 +255,16 @@ impl Queue {
             let done = self.done.remove(i);
             self.release(&done.job);
         }
+    }
+}
+
+/// Sleeps until there is a job to start. None once the pictures are gone.
+fn next_job(wishes: &(Mutex<Queue>, Condvar)) -> Option<Wish> {
+    let mut q = wishes.0.lock().unwrap();
+    loop {
+        if q.closed { return None }
+        if let Some(job) = q.take() { return Some(job) }
+        q = wishes.1.wait(q).unwrap();
     }
 }
 
@@ -206,23 +313,33 @@ impl LaunchPosters {
         self.ready()
     }
 
-    // Workers take the last entry. Move visible covers above cache warming,
-    // preserving the usual newest-first policy for everything else.
+    // Keep the first visible covers in row order during launch.
     pub fn prioritise(&self, art: &Pictures) {
         if self.waiting.is_empty() { return; }
         let mut queue = art.wishes.0.lock().unwrap();
-        queue.pending.sort_by_key(|wish| self.waiting.iter().position(|k| k == &wish.key)
-            .map_or(0, |i| self.waiting.len() - i));
+        let frame = queue.frame;
+        for wish in &mut queue.pending {
+            if wish.frame != frame || wish.priority != Priority::Visible { continue }
+            wish.launch_order = self.waiting.iter().position(|k| k == &wish.key)
+                .map_or(0, |i| self.waiting.len() - i);
+        }
     }
 }
 
 pub struct Pictures {
     all: HashMap<Key, Entry>,
-    /// One resident opener, still counted in KEEP and evictable as a last resort.
+    /// The focused cover offered by the shared card painter during the draw.
     pub(crate) return_card: Option<u32>,
-    /// Newest wish first: what is on the screen now goes before what was passed.
+    drawing: Option<PageArt>,
+    returning: bool,
+    card_logo: Option<(Key, Instant, bool)>,
+    card_logo_seen: bool,
+    clipped_cover: bool,
+    front: PageArt,
+    protected: HashMap<Key, usize>,
     wishes: Arc<(Mutex<Queue>, Condvar)>,
     frame: u64,
+    offscreen_cover: bool,
     animating: bool,
     /// Something is still coming or appearing.
     pub busy: bool,
@@ -245,14 +362,7 @@ impl Pictures {
         for n in 0..WORKERS {
             let wishes = wishes.clone();
             let work = move || loop {
-                let job = {
-                    let mut q = wishes.0.lock().unwrap();
-                    loop {
-                        if q.closed { return }
-                        if let Some(job) = q.take() { break job }
-                        q = wishes.1.wait(q).unwrap();
-                    }
-                };
+                let Some(job) = next_job(&wishes) else { return };
                 stage(job.run, perf::Phase::Queue, job.queued);
                 let mut ambient = None;
                 let made = make(&job, &mut ambient);
@@ -261,36 +371,126 @@ impl Pictures {
             };
             std::thread::Builder::new().name(format!("art{n}")).stack_size(1 << 20).spawn(work).expect("a picture thread");
         }
-        Pictures { all: HashMap::new(), return_card: None, wishes, frame: 0, animating: false, busy: false }
+        Self::new(wishes)
+    }
+
+    fn new(wishes: Arc<(Mutex<Queue>, Condvar)>) -> Self {
+        Self { all: HashMap::new(), return_card: None, drawing: None, returning: false, card_logo: None,
+            card_logo_seen: false, clipped_cover: false,
+            front: PageArt::default(), protected: HashMap::new(), wishes, frame: 0,
+            offscreen_cover: false, animating: false, busy: false }
+    }
+
+    pub(crate) fn prepare_pages<'a>(&mut self, front: Option<&PageArt>, behind: impl IntoIterator<Item = &'a PageArt>) {
+        self.front.0.clear();
+        if let Some(front) = front { self.front.0.extend_from_slice(&front.0); }
+        self.protected.clear();
+        // Pages arrive in return order. Shared textures are charged only once.
+        let mut left = KEEP_FOR_BACK;
+        for (rank, page) in behind.into_iter().enumerate() {
+            for key in &page.0 {
+                if self.front.0.contains(key) || self.protected.contains_key(key) { continue }
+                let Some(bytes) = self.all.get(key).and_then(Entry::bytes) else { continue };
+                if bytes <= left {
+                    self.protected.insert(key.clone(), rank);
+                    left -= bytes;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn start_page(&mut self, restored: Option<&PageArt>) {
+        self.returning = restored.is_some();
+        self.card_logo_seen = false;
+        if let Some(page) = restored {
+            for key in &page.0 {
+                if let Some(Entry { state: State::Ready { reveal, .. }, .. }) = self.all.get_mut(key) {
+                    *reveal = Reveal::Immediate;
+                }
+            }
+        }
+        self.return_card = None;
+        self.drawing = Some(PageArt::default());
+    }
+
+    pub(crate) fn returning(&self) -> bool { self.returning }
+
+    pub(crate) fn visible_logo(&mut self, url: &str, w: u32, h: u32, now: Instant) -> Option<Picture> {
+        self.there(url, w, h, Fit::Whole)?;
+        self.title_logo(url, w, h, now, true)
+    }
+
+    pub(crate) fn finish_page(&mut self) -> PageArt {
+        if !self.card_logo_seen { self.clear_card_logo(); }
+        let mut page = self.drawing.take().unwrap_or_default();
+        if let Some(tex) = self.return_card.take() {
+            // Give the opener first claim on any cover space that is left.
+            if let Some(i) = page.0.iter().position(|key| matches!(
+                self.all.get(key).map(|entry| &entry.state), Some(State::Ready { tex: id, .. }) if *id == tex
+            )) {
+                let key = page.0.remove(i);
+                let first_cover = page.0.iter().position(|key| matches!(key, Key::Remote(_, _, _, Fit::Cover))).unwrap_or(0);
+                page.0.insert(first_cover, key);
+            }
+        }
+        page
+    }
+
+    pub(crate) fn clip_cover(&mut self, clipped: bool) { self.clipped_cover = clipped; }
+
+    fn record_visible(&mut self, key: Key) {
+        if let Some(page) = &mut self.drawing {
+            if !page.0.contains(&key) { page.0.push(key); }
+        }
+    }
+
+    pub(crate) fn reset_viewer(&mut self) {
+        self.return_card = None;
+        self.card_logo = None;
+        self.front.0.clear();
+        self.protected.clear();
+        self.drawing = None;
+        let remote: Vec<_> = self.all.keys().filter(|key| matches!(key, Key::Remote(..))).cloned().collect();
+        for key in remote { self.retire(&key); }
     }
 
     // Retire the cache entry together with the job. A cancelled worker can
     // finish after the same URL is requested again, even on a different profile.
     fn retire(&mut self, key: &Key) {
-        if let Some(Entry { state: State::Asked { cancel, .. }, .. }) = self.all.remove(key) {
-            cancel.store(true, Relaxed);
-            self.wishes.0.lock().unwrap().cancel(key);
-            self.wishes.1.notify_all();
+        match self.all.remove(key).map(|entry| entry.state) {
+            Some(State::Asked { cancel, .. }) => {
+                cancel.store(true, Relaxed);
+                self.wishes.0.lock().unwrap().cancel(key);
+                self.wishes.1.notify_all();
+            }
+            Some(State::Ready { tex, .. }) => gfx::delete_tex(tex),
+            _ => {}
         }
     }
 
-    pub(crate) fn leave_home(&mut self) { self.select_home("", None); }
+    pub(crate) fn leave_home(&mut self) {
+        self.select_home("", &[]);
+        self.select_home_logos("", &[]);
+        self.clear_card_logo();
+        // This is also the profile transition hook, before uploads resume.
+        let focused: Vec<_> = self.all.iter().filter_map(|(key, entry)| {
+            matches!(entry.state, State::Asked { focused: true, .. }).then(|| key.clone())
+        }).collect();
+        for key in focused { self.retire(&key); }
+    }
 
-    pub(crate) fn select_home(&mut self, url: &str, neighbour: Option<&str>) {
+    pub(crate) fn select_home(&mut self, url: &str, neighbours: &[Option<&str>]) {
         let mut stale = Vec::new();
         for (key, e) in &mut self.all {
             let Key::Remote(name, _, _, Fit::Home) = key else { continue };
             if let State::Asked { optional, .. } = &mut e.state {
                 if name == url {
                     if *optional {
-                        let mut q = self.wishes.0.lock().unwrap();
-                        if let Some(i) = q.pending.iter().position(|job| &job.key == key) {
-                            let job = q.pending.remove(i);
-                            q.pending.push(job);
-                        }
+                        let promoted = self.wishes.0.lock().unwrap().reprioritise(key, Priority::Hero);
+                        if promoted { self.wishes.1.notify_one(); }
                     }
                     *optional = false;
-                } else if !*optional || Some(name.as_str()) != neighbour {
+                } else if !*optional || !neighbours.contains(&Some(name.as_str())) {
                     stale.push(key.clone());
                     continue;
                 }
@@ -305,7 +505,7 @@ impl Pictures {
         for key in stale {
             if let Key::Remote(_, w, h, Fit::Home) = &key {
                 let ready = |name: &str| self.there(name, *w, *h, Fit::Home).is_some();
-                if spare && ready(url) && neighbour.is_none_or(ready)
+                if spare && ready(url) && neighbours.iter().flatten().all(|name| ready(name))
                     && !self.wishes.0.lock().unwrap().pending.iter().any(|job| job.key == key)
                 {
                     if let Some(Entry { state: State::Asked { optional, .. }, used }) = self.all.get_mut(&key) {
@@ -323,21 +523,110 @@ impl Pictures {
     pub(crate) fn warm_home(&mut self, url: &str, w: u32, h: u32) -> bool {
         let key = Key::Remote(url.into(), w, h, Fit::Home);
         if url.is_empty() || self.all.contains_key(&key) { return true }
-        self.enqueue(key, Reveal::Immediate, true)
+        // A budget refusal is final for this focus. Only a busy queue retries.
+        if !self.can_warm_home(key.bytes()) { return true }
+        self.enqueue(key, Reveal::Immediate, true, Priority::Background)
     }
 
-    fn oldest_ready(&self) -> Option<Key> {
-        self.all.iter().filter_map(|(key, entry)| {
-            let State::Ready { tex, .. } = entry.state else { return None };
-            (entry.used + 1 < self.frame).then_some((key, tex, entry.used))
-        }).min_by_key(|(_, tex, used)| (Some(*tex) == self.return_card, *used))
-            .map(|(key, _, _)| key.clone())
+    pub(crate) fn select_home_logos(&mut self, current: &str, neighbours: &[Option<&str>]) {
+        let mut stale = Vec::new();
+        for (key, entry) in &mut self.all {
+            let Key::Remote(url, 880, 162, Fit::Whole) = key else { continue };
+            if let State::Asked { optional: true, .. } = entry.state {
+                if url == current || neighbours.contains(&Some(url.as_str())) {
+                    entry.used = self.frame;
+                } else {
+                    stale.push(key.clone());
+                }
+            }
+        }
+        for key in stale { self.retire(&key); }
+    }
+
+    pub(crate) fn warm_logo(&mut self, url: &str) -> bool {
+        self.warm_logo_key(Key::Remote(url.into(), 880, 162, Fit::Whole))
+    }
+
+    fn warm_logo_key(&mut self, key: Key) -> bool {
+        self.all.contains_key(&key) || self.enqueue(key, Reveal::Immediate, true, Priority::Background)
+    }
+
+    // Only the focused card offers a logo. Wait until it has stayed there,
+    // then submit after the page has offered all its visible artwork.
+    pub(crate) fn offer_card_logo(&mut self, url: &str, height: u32, now: Instant) -> bool {
+        self.card_logo_seen = true;
+        let same = self.card_logo.as_ref().is_some_and(|(key, _, _)| {
+            matches!(key, Key::Remote(name, 500, h, Fit::Whole) if name == url && *h == height)
+        });
+        if !same {
+            self.clear_card_logo();
+            self.card_logo = Some((Key::Remote(url.into(), 500, height, Fit::Whole), now, false));
+        }
+        self.card_logo.as_ref().is_some_and(|(_, since, sent)| {
+            !*sent && now.saturating_duration_since(*since) < CARD_LOGO_REST
+        })
+    }
+
+    pub(crate) fn warm_card_logo(&mut self, now: Instant) {
+        let Some((key, since, sent)) = self.card_logo.as_ref().filter(|_| self.card_logo_seen) else { return };
+        if let Some(Entry { state: State::Asked { optional: true, .. }, used }) = self.all.get_mut(key) {
+            *used = self.frame;
+        }
+        if *sent || now.saturating_duration_since(*since) < CARD_LOGO_REST { return }
+        let Key::Remote(url, _, _, _) = key else { return };
+        let resident_home = self.there(url, 880, 162, Fit::Whole).is_some();
+        let key = key.clone();
+        let sent = resident_home || self.warm_logo_key(key);
+        self.card_logo.as_mut().unwrap().2 = sent;
+    }
+
+    fn clear_card_logo(&mut self) {
+        if let Some((key, _, _)) = self.card_logo.take() {
+            if self.optional(&key) { self.retire(&key); }
+        }
+    }
+
+    fn ordinary(&self, key: &Key) -> bool {
+        !self.front.0.contains(key) && !self.protected.contains_key(key)
+    }
+
+    fn can_warm_home(&self, incoming: u64) -> bool {
+        let retained: u64 = self.all.iter().filter(|(key, _)| !self.ordinary(key))
+            .filter_map(|(_, entry)| entry.bytes()).sum();
+        retained + incoming <= KEEP
+    }
+
+    fn make_room(&mut self, incoming: u64, ordinary_only: bool) -> bool {
+        let mut bytes = self.held().1;
+        if bytes + incoming <= KEEP { return true }
+        if ordinary_only && !self.can_warm_home(incoming) { return false }
+        // Expend the oldest ordinary entries first. Visible work can also
+        // reclaim saved pictures in reverse return order if it needs to.
+        let mut candidates: Vec<_> = self.all.iter().filter_map(|(key, entry)| {
+            if ordinary_only && !self.ordinary(key) { return None }
+            let size = entry.bytes()?;
+            let protected = self.protected.get(key).map(|rank| std::cmp::Reverse(*rank));
+            let priority = (self.front.0.contains(key), protected, entry.used);
+            Some((priority, key.clone(), size))
+        }).collect();
+        candidates.sort_unstable_by_key(|(priority, _, _)| *priority);
+        for (_, key, size) in candidates {
+            self.retire(&key);
+            bytes -= size;
+            if bytes + incoming <= KEEP { return true }
+        }
+        false
     }
 
     pub fn begin(&mut self, now: Instant) { self.begin_limited(now, PER_FRAME); }
 
     pub(crate) fn begin_limited(&mut self, now: Instant, limit: usize) {
         self.frame += 1;
+        {
+            let mut queue = self.wishes.0.lock().unwrap();
+            queue.frame = self.frame;
+            queue.focus_submitted = false;
+        }
         // Standalone checks busy after begin, embedded checks it before begin.
         self.busy = std::mem::take(&mut self.animating);
         // Keep a failed URL only while its fallback is visible. A new visit can
@@ -365,17 +654,6 @@ impl Pictures {
             self.wishes.0.lock().unwrap().release(&job);
             self.wishes.1.notify_all();
         }
-        let size = |e: &Entry| if let State::Ready { w, h, .. } = e.state { w as u64 * h as u64 * 4 } else { 0 };
-        let mut total: u64 = self.all.values().map(size).sum();
-        while total > KEEP {
-            let Some(key) = self.oldest_ready() else { break };
-            let Some(e) = self.all.remove(&key) else { break };
-            total -= size(&e);
-            if let State::Ready { tex, .. } = e.state {
-                if self.return_card == Some(tex) { self.return_card = None; }
-                gfx::delete_tex(tex)
-            }
-        }
         self.busy |= self.all.values().any(|e| matches!(e.state, State::Asked { .. }));
     }
 
@@ -393,9 +671,20 @@ impl Pictures {
     }
 
     fn upload(&mut self, job: &Wish, made: Option<RgbaImage>, ambient: Option<[f32; 3]>, now: Instant) {
-        let Some(e) = self.all.get_mut(&job.key) else { return };
-        let State::Asked { reveal, .. } = e.state else { return };
+        let Some(Entry { state: State::Asked { reveal, .. }, .. }) = self.all.get(&job.key) else { return };
+        let reveal = *reveal;
+        if let Some(m) = &made {
+            let bytes = u64::from(m.width()) * u64::from(m.height()) * 4;
+            let ordinary_only = job.key.home() && self.optional(&job.key);
+            if !self.make_room(bytes, ordinary_only) {
+                // Retention can change while a background backdrop is in flight.
+                self.all.remove(&job.key);
+                return
+            }
+        }
+        let e = self.all.get_mut(&job.key).unwrap();
         let run = job.run;
+        let optional = matches!(e.state, State::Asked { optional: true, .. });
         e.state = made.map_or(State::Failed, |m| {
             let start = (run != 0).then(Instant::now);
             let tex = gfx::upload_rgba(0, m.width() as i32, m.height() as i32, m.as_raw().as_ptr());
@@ -404,25 +693,33 @@ impl Pictures {
             State::Ready { tex, w: m.width(), h: m.height(), since: now, reveal, ambient }
         });
         // A speculative failure must never suppress a later visible request.
-        if job.speculative && matches!(e.state, State::Failed) { self.all.remove(&job.key); }
+        if optional && matches!(e.state, State::Failed) { self.all.remove(&job.key); }
     }
 
-    fn enqueue(&mut self, key: Key, reveal: Reveal, speculative: bool) -> bool {
+    fn enqueue(&mut self, key: Key, reveal: Reveal, speculative: bool, priority: Priority) -> bool {
         if key.bytes() > OUTPUT_BYTES { return false }
         let mut q = self.wishes.0.lock().unwrap();
         if speculative && (q.active != 0 || !q.pending.is_empty()) { return false }
         self.busy = true;
-        // Keep a slot for a visible backdrop. Rejected keys have no Asked
-        // entry, so the next draw can try again after workers make room.
-        if q.pending.len() >= MAX_PENDING - usize::from(!key.home()) { return false }
+        let focused = priority >= Priority::Logo;
+        // Leave two slots for the focused pair. If old focused work still
+        // occupies those slots, a new focus can discard queued background work.
+        if !focused && q.pending.len() >= MAX_PENDING - 2 { return false }
+        if q.pending.len() == MAX_PENDING {
+            let Some((i, _)) = q.pending.iter().enumerate()
+                .filter(|(_, job)| job.frame != q.frame || job.priority < Priority::Logo)
+                .min_by_key(|(_, job)| q.rank(job)) else { return false };
+            let old = q.pending.remove(i);
+            old.cancel.store(true, Relaxed);
+            self.all.remove(&old.key);
+        }
         let run = if key.home() && !speculative { perf::artwork_ticket() } else { 0 };
         let cancel = Arc::new(AtomicBool::new(false));
-        let state = State::Asked { reveal, origin: run, optional: speculative, cancel: cancel.clone() };
+        let state = State::Asked { reveal, origin: run, optional: speculative, focused, cancel: cancel.clone() };
         self.all.insert(key.clone(), Entry { state, used: self.frame });
-        let job = Wish { key, run, queued: (run != 0).then(Instant::now), speculative, cancel };
-        let at = if job.key.home() { q.pending.len() }
-            else { q.pending.iter().rposition(|w| w.key.home() && !w.speculative).unwrap_or(q.pending.len()) };
-        q.pending.insert(at, job);
+        let job = Wish { key, run, queued: (run != 0).then(Instant::now), speculative,
+            priority, frame: q.frame, launch_order: 0, passed: false, cancel };
+        q.pending.push(job);
         self.wishes.1.notify_one();
         true
     }
@@ -430,27 +727,52 @@ impl Pictures {
     /// Only visual work requested during this draw, never pending I/O.
     pub fn animating(&self) -> bool { self.animating }
 
+    /// The page has offered its current title artwork, including cache hits
+    /// and missing URLs. A title left over from the previous draw can yield now.
+    pub(crate) fn finish_focus(&mut self) {
+        let mut queue = self.wishes.0.lock().unwrap();
+        queue.focus_submitted = true;
+        if queue.pending.iter().any(|job| job.frame < queue.frame && job.priority >= Priority::Logo) {
+            self.wishes.1.notify_all();
+        }
+    }
+
+    pub(crate) fn set_cover_visible(&mut self, visible: bool) { self.offscreen_cover = !visible; }
+
     pub fn get(&mut self, url: &str, w: u32, h: u32, fit: Fit, now: Instant) -> Option<Picture> {
         if url.is_empty() { return None }
         let reveal = if fit == Fit::Home { Reveal::Immediate } else { Reveal::Regular };
-        self.ask(Key::Remote(url.to_string(), w, h, fit), now, reveal)
+        let priority = match fit {
+            Fit::Home | Fit::Film | Fit::Series => Priority::Hero,
+            Fit::Cover if self.offscreen_cover => Priority::Background,
+            _ => Priority::Visible,
+        };
+        self.ask(Key::Remote(url.to_string(), w, h, fit), now, reveal, priority)
+    }
+
+    /// Detail owns the reveal clock, but shares its texture with other users
+    /// of the same size, including the still borrowed by the player.
+    pub(crate) fn detail_backdrop(&mut self, url: &str, w: u32, h: u32, fit: Fit, now: Instant) -> Option<Picture> {
+        if url.is_empty() { return None }
+        self.ask(Key::Remote(url.into(), w, h, fit), now, Reveal::Immediate, Priority::Hero)
     }
 
     /// Cache warming and callers that supply their own opacity.
     pub fn ready(&mut self, url: &str, w: u32, h: u32, fit: Fit, now: Instant) -> Option<Picture> {
         if url.is_empty() { return None }
         if fit == Fit::Whole {
-            return self.logo(url, w, h, now, Reveal::Immediate)
+            return self.logo(url, w, h, now, Reveal::Immediate, Priority::Background)
         }
-        self.ask(Key::Remote(url.to_string(), w, h, fit), now, Reveal::Immediate)
+        self.ask(Key::Remote(url.to_string(), w, h, fit), now, Reveal::Immediate, Priority::Background)
     }
 
-    pub fn detail_logo(&mut self, url: &str, w: u32, h: u32, now: Instant) -> Option<Picture> {
+    pub(crate) fn title_logo(&mut self, url: &str, w: u32, h: u32, now: Instant, immediate: bool) -> Option<Picture> {
         if url.is_empty() { return None }
-        self.logo(url, w, h, now, Reveal::Logo)
+        let reveal = if immediate { Reveal::Immediate } else { Reveal::Regular };
+        self.logo(url, w, h, now, reveal, Priority::Logo)
     }
 
-    fn logo(&mut self, url: &str, w: u32, h: u32, now: Instant, reveal: Reveal) -> Option<Picture> {
+    fn logo(&mut self, url: &str, w: u32, h: u32, now: Instant, reveal: Reveal, priority: Priority) -> Option<Picture> {
         let mut key = Key::Remote(url.to_string(), w, h, Fit::Whole);
         // Keep a resident detail texture stable. Otherwise borrow Home's texture
         // directly, with one owner for eviction and one entry in the byte budget.
@@ -458,26 +780,27 @@ impl Pictures {
             && !matches!(self.all.get(&key), Some(Entry { state: State::Ready { .. }, .. })) {
             // Reuse the lookup string on every frame.
             if let Key::Remote(_, x, y, _) = &mut key { (*x, *y) = (880, 162) }
-            let home = self.all.get_mut(&key);
-            if let Key::Remote(_, x, y, _) = &mut key { (*x, *y) = (w, h) }
-            if let Some(Entry { state: State::Ready { tex, w: tw, h: th, .. }, used }) = home {
+            if let Some(Entry { state: State::Ready { tex, w: tw, h: th, .. }, used }) = self.all.get_mut(&key) {
                 *used = self.frame;
                 let scale = (w as f64 / *tw as f64).min(h as f64 / *th as f64);
                 let fit = |v: u32| (v as f64 * scale).round().max(1.0) as f32;
                 let picture = Picture { tex: *tex, w: fit(*tw), h: fit(*th), shown: 1.0 };
                 // A previously queued detail decode must not fade over visible art.
+                if priority >= Priority::Logo && self.drawing.is_some() { self.record_visible(key.clone()); }
+                if let Key::Remote(_, x, y, _) = &mut key { (*x, *y) = (w, h) }
                 if let Some(Entry { state: State::Asked { reveal, .. }, .. }) = self.all.get_mut(&key) {
                     *reveal = Reveal::Immediate;
                 }
                 return Some(picture)
             }
+            if let Key::Remote(_, x, y, _) = &mut key { (*x, *y) = (w, h) }
         }
-        self.ask(key, now, reveal)
+        self.ask(key, now, reveal, priority)
     }
 
-    pub fn settings(&mut self, now: Instant) -> Option<Picture> { self.ask(Key::Settings, now, Reveal::Regular) }
+    pub fn settings(&mut self, now: Instant) -> Option<Picture> { self.ask(Key::Settings, now, Reveal::Regular, Priority::Visible) }
 
-    fn ask(&mut self, key: Key, now: Instant, requested: Reveal) -> Option<Picture> {
+    fn ask(&mut self, key: Key, now: Instant, requested: Reveal, priority: Priority) -> Option<Picture> {
         let frame = self.frame;
         if let Some(e) = self.all.get_mut(&key) {
             let previous = std::mem::replace(&mut e.used, frame);
@@ -489,9 +812,14 @@ impl Pictures {
                         self.animating = true;
                         self.busy = true;
                     }
-                    Some(Picture { tex: *tex, w: *w as f32, h: *h as f32, shown })
+                    let picture = Picture { tex: *tex, w: *w as f32, h: *h as f32, shown };
+                    if priority != Priority::Background && !self.clipped_cover { self.record_visible(key); }
+                    Some(picture)
                 }
-                State::Asked { reveal, origin, optional, .. } => {
+                State::Asked { reveal, origin, optional, focused, .. } => {
+                    let reprioritised = self.wishes.0.lock().unwrap().reprioritise(&key, priority);
+                    if reprioritised { self.wishes.1.notify_one(); }
+                    *focused |= priority >= Priority::Logo;
                     *reveal = requested;
                     *optional = false;
                     if matches!(key, Key::Remote(_, _, _, Fit::Home)) {
@@ -502,7 +830,7 @@ impl Pictures {
                 State::Failed => None,
             };
         }
-        self.enqueue(key, requested, false);
+        self.enqueue(key, requested, false, priority);
         None
     }
 
@@ -527,9 +855,30 @@ impl Pictures {
     }
     /// Pictures and their bytes on the graphics side.
     pub fn held(&self) -> (usize, u64) {
-        let sizes = self.all.values().filter_map(|e| if let State::Ready { w, h, .. } = e.state { Some(w as u64 * h as u64 * 4) } else { None });
+        let sizes = self.all.values().filter_map(Entry::bytes);
         sizes.fold((0, 0), |(n, b), s| (n + 1, b + s))
     }
+}
+
+#[cfg(test)]
+impl Pictures {
+    pub(crate) fn fixture() -> Self {
+        Self::new(Arc::default())
+    }
+
+    pub(crate) fn seed(&mut self, url: &str, w: u32, h: u32, fit: Fit, picture: Option<u32>, now: Instant) {
+        let key = Key::Remote(url.into(), w, h, fit);
+        self.retire(&key);
+        let state = picture.map_or(State::Failed, |tex| State::Ready {
+            tex, w, h, since: now, reveal: Reveal::Immediate, ambient: None,
+        });
+        self.all.insert(key, Entry { state, used: self.frame });
+    }
+
+    pub(crate) fn requested(&self, url: &str, w: u32, h: u32, fit: Fit) -> bool {
+        self.all.contains_key(&Key::Remote(url.into(), w, h, fit))
+    }
+
 }
 
 fn average(art: &RgbaImage) -> [f32; 3] {
@@ -672,28 +1021,301 @@ fn shaded(mut art: RgbaImage, strength: f32, shade: impl Fn(f32, f32) -> (f32, f
 mod tests {
     use super::*;
     pub(super) fn logo_cache(now: Instant, w: u32, h: u32) -> Pictures {
-        let mut art = Pictures { all: HashMap::new(), return_card: None, wishes: Arc::default(), frame: 7, animating: false, busy: false };
+        let mut art = Pictures::new(Arc::new((Mutex::new(Queue { frame: 7, ..Queue::default() }), Condvar::new())));
+        art.frame = 7;
         let state = State::Ready { tex: 9, w, h, since: now, reveal: Reveal::Immediate, ambient: None };
         art.all.insert(Key::Remote("logo".into(), 880, 162, Fit::Whole), Entry { state, used: 1 });
         art
     }
 
+    // Real cache entries, with texture zero so eviction needs no GL context.
+    fn resident(art: &mut Pictures, url: &str, w: u32, h: u32, fit: Fit, now: Instant) -> Key {
+        let key = Key::Remote(url.into(), w, h, fit);
+        let state = State::Ready { tex: 0, w, h, since: now, reveal: Reveal::Regular, ambient: None };
+        art.all.insert(key.clone(), Entry { state, used: art.frame });
+        key
+    }
+
+    fn detail_pressure(art: &mut Pictures, now: Instant) {
+        for n in 0..13 {
+            art.make_room(1920 * 1080 * 4, false);
+            resident(art, &format!("detail-{n}"), 1920, 1080, Fit::Film, now);
+            assert!(art.held().1 <= KEEP);
+            art.frame += 1;
+        }
+    }
+
     #[test]
-    fn return_card_has_last_priority_for_eviction_but_still_counts_against_the_limit() {
+    fn home_prefetch_reclaims_the_oldest_ordinary_art_for_both_backdrops() {
         let now = Instant::now();
-        let mut art = logo_cache(now, 300, 90);
-        let opener = art.oldest_ready().unwrap();
-        let other = Key::Remote("other".into(), 176, 264, Fit::Cover);
-        let state = State::Ready { tex: 10, w: 176, h: 264, since: now, reveal: Reveal::Immediate, ambient: None };
-        art.all.insert(other.clone(), Entry { state, used: 2 });
-        assert!(art.oldest_ready() == Some(opener.clone()));
-        art.return_card = Some(9);
-        assert_eq!(art.held(), (2, (300 * 90 + 176 * 264) * 4));
-        assert!(art.oldest_ready() == Some(other.clone()));
-        art.all.get_mut(&other).unwrap().used = art.frame - 1;
-        assert!(art.oldest_ready() == Some(opener.clone()));
-        art.all.get_mut(&opener).unwrap().used = art.frame;
-        assert!(art.oldest_ready().is_none());
+        let mut art = Pictures::fixture();
+        for n in 0..18 {
+            resident(&mut art, &format!("old-{n}"), 1024, 1024, Fit::Film, now);
+            art.frame += 1;
+        }
+        assert_eq!(art.held().1, KEEP);
+        for (n, url) in ["sideways", "down"].into_iter().enumerate() {
+            assert!(art.warm_home(url, 1228, 626));
+            assert!(art.requested(url, 1228, 626, Fit::Home), "{url} was refused despite an ordinary cache");
+            assert!(art.make_room(1228 * 626 * 4, true));
+            art.retire(&Key::Remote(url.into(), 1228, 626, Fit::Home));
+            resident(&mut art, url, 1228, 626, Fit::Home, now);
+            assert!(art.there(&format!("old-{n}"), 1024, 1024, Fit::Film).is_none());
+            assert!(art.there(&format!("old-{}", n + 1), 1024, 1024, Fit::Film).is_some());
+        }
+    }
+
+    #[test]
+    fn home_prefetch_cannot_evict_visible_or_saved_art_when_memory_fills() {
+        let now = Instant::now();
+        let mut art = Pictures::fixture();
+        let saved = resident(&mut art, "saved", 1024, 1024, Fit::Home, now);
+        assert!(art.warm_home("down", 1228, 626));
+        let job = art.wishes.0.lock().unwrap().take().unwrap();
+
+        // Other uploads can fill the cache while the optional backdrop fetches.
+        let front = PageArt((0..17).map(|n| {
+            resident(&mut art, &format!("visible-{n}"), 1024, 1024, Fit::Film, now)
+        }).collect());
+        art.prepare_pages(Some(&front), [&PageArt(vec![saved.clone()])]);
+        assert_eq!(art.held().1, KEEP);
+        let before = art.held();
+        art.upload(&job, Some(RgbaImage::new(1228, 626)), None, now);
+        art.wishes.0.lock().unwrap().release(&job);
+        assert_eq!(art.held(), before);
+        assert!(!art.requested("down", 1228, 626, Fit::Home));
+        assert!(art.all.contains_key(&saved));
+        assert!(front.0.iter().all(|key| art.all.contains_key(key)));
+
+        art.begin_limited(now, 0);
+        for _ in 0..2 {
+            assert!(art.warm_home("sideways", 1228, 626), "a budget refusal must finish the warm attempt");
+            assert!(!art.requested("sideways", 1228, 626, Fit::Home));
+            assert!(!art.busy && !art.animating());
+        }
+    }
+
+    #[test]
+    fn home_prefetch_needs_enough_ordinary_art_to_make_room() {
+        let now = Instant::now();
+        for (width, fits) in [(1024, true), (1025, false)] {
+            let mut art = Pictures::fixture();
+            let saved = resident(&mut art, "saved", 1024, 1024, Fit::Home, now);
+            let front = PageArt((0..16).map(|n| {
+                resident(&mut art, &format!("visible-{n}"), 1024, 1024, Fit::Film, now)
+            }).collect());
+            let ordinary = resident(&mut art, "ordinary", 1024, 1024, Fit::Cover, now);
+            art.prepare_pages(Some(&front), [&PageArt(vec![saved.clone()])]);
+            assert_eq!(art.held().1, KEEP);
+            assert!(art.warm_home("down", width, 1024));
+            assert_eq!(art.requested("down", width, 1024, Fit::Home), fits);
+            assert_eq!(art.make_room(u64::from(width) * 1024 * 4, true), fits);
+            assert_eq!(art.all.contains_key(&ordinary), !fits);
+            assert!(art.all.contains_key(&saved));
+            assert!(front.0.iter().all(|key| art.all.contains_key(key)));
+        }
+    }
+
+    #[test]
+    fn first_frame_back_to_home_or_grid_keeps_every_visible_picture_at_full_opacity() {
+        let now = Instant::now();
+        for is_home in [true, false] {
+            let mut art = Pictures::new(Arc::default());
+            let (w, h, count) = if is_home { (176, 264, 9) } else { (256, 384, 12) };
+            art.start_page(None);
+            if is_home {
+                resident(&mut art, "hero", 1228, 626, Fit::Home, now);
+                resident(&mut art, "title", 880, 162, Fit::Whole, now);
+                art.get("hero", 1228, 626, Fit::Home, now).unwrap();
+                art.title_logo("title", 880, 162, now, true).unwrap();
+            }
+            for n in 0..count {
+                let url = format!("poster-{n}");
+                resident(&mut art, &url, w, h, Fit::Cover, now);
+                art.get(&url, w, h, Fit::Cover, now).unwrap();
+            }
+            let hidden = resident(&mut art, "neighbour", w, h, Fit::Cover, now);
+            art.clip_cover(true);
+            art.get("neighbour", w, h, Fit::Cover, now).unwrap();
+            art.clip_cover(false);
+            let page = art.finish_page();
+            assert!(!page.0.contains(&hidden));
+            art.prepare_pages(None, [&page]);
+            detail_pressure(&mut art, now);
+            assert!(!art.all.contains_key(&hidden));
+
+            art.prepare_pages(Some(&page), []);
+            art.start_page(Some(&page));
+            if is_home {
+                assert_eq!(art.get("hero", 1228, 626, Fit::Home, now).unwrap().shown, 1.0);
+                assert_eq!(art.title_logo("title", 880, 162, now, true).unwrap().shown, 1.0);
+            }
+            for n in 0..count {
+                assert_eq!(art.get(&format!("poster-{n}"), w, h, Fit::Cover, now).unwrap().shown, 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_deep_stack_keeps_the_nearest_page_then_home_under_its_own_cap() {
+        let now = Instant::now();
+        let mut art = Pictures::new(Arc::default());
+        let mut page = |name| PageArt(vec![resident(&mut art, name, 2048, 1536, Fit::Film, now)]);
+        let (front, back, home, deep) = (page("front"), page("back"), page("home"), page("deep"));
+        art.prepare_pages(Some(&front), [&back, &home, &deep]);
+        assert_eq!(art.protected.values().copied().min(), Some(0));
+        assert!(art.protected.contains_key(&back.0[0]));
+        assert!(art.protected.contains_key(&home.0[0]));
+        assert!(!art.protected.contains_key(&deep.0[0]));
+        let protected: u64 = art.protected.keys().map(|key| art.all[key].bytes().unwrap()).sum();
+        assert_eq!(protected, 24 << 20);
+        assert!(protected <= KEEP_FOR_BACK);
+
+        art.make_room(24 << 20, false);
+        art.frame += 1;
+        resident(&mut art, "other", 2048, 3072, Fit::Film, now);
+        art.make_room(12 << 20, false);
+        resident(&mut art, "new", 2048, 1536, Fit::Film, now);
+        assert_eq!(art.held().1, KEEP);
+        assert!(art.all.contains_key(&front.0[0]));
+        assert!(art.all.contains_key(&back.0[0]));
+        assert!(art.all.contains_key(&home.0[0]));
+        assert!(!art.all.contains_key(&deep.0[0]));
+
+        // Removing the page releases the protection even if its key still exists.
+        art.prepare_pages(Some(&front), []);
+        assert!(art.protected.is_empty());
+    }
+
+    #[test]
+    fn current_art_wins_when_an_upload_needs_space_held_for_the_stack() {
+        let now = Instant::now();
+        let mut art = Pictures::new(Arc::default());
+        let front = PageArt((0..4).map(|n| resident(&mut art, &format!("front-{n}"), 2048, 1536, Fit::Film, now)).collect());
+        let back = PageArt(vec![resident(&mut art, "back", 2048, 1536, Fit::Film, now)]);
+        let home = PageArt(vec![resident(&mut art, "home", 2048, 1536, Fit::Film, now)]);
+        assert_eq!(art.held().1, KEEP);
+        art.prepare_pages(Some(&front), [&back, &home]);
+
+        art.make_room(12 << 20, false);
+        assert!(front.0.iter().all(|key| art.all.contains_key(key)));
+        assert!(art.all.contains_key(&back.0[0]));
+        assert!(!art.all.contains_key(&home.0[0]));
+        assert_eq!(art.held().1 + (12 << 20), KEEP);
+    }
+
+    #[test]
+    fn a_hidden_grid_refresh_releases_art_from_the_replaced_content() {
+        use crate::pages::Screen;
+        use crate::view::{Data, Message};
+
+        let now = Instant::now();
+        let grid = |image| {
+            let raw = serde_json::json!({"look":"browse","eyebrow":"","title":"","pills":[],
+                "letters":[],"letter":0,"query":"","words":[],"note":"","more":false,
+                "busy":false,"error":"","empty":["",""],"cards":[{"id":"a","open":["film","a"],
+                    "title":"","meta":"","progress":0,"watched":false,"image":image}]});
+            let Message::Page(_, Data::Grid(grid)) = Message::read("grid", "wall".into(), &raw.to_string()).unwrap()
+                else { panic!("expected grid") };
+            grid
+        };
+        let mut screen = crate::grid::Page::new(*grid("before"), true);
+        let mut art = Pictures::new(Arc::default());
+        let before = resident(&mut art, "before", 240, 360, Fit::Cover, now);
+        let mut saved = PageArt(vec![before.clone()]);
+        screen.keep_art(&mut saved, now);
+        assert!(saved.0.contains(&before));
+
+        screen.renew(Data::Grid(grid("after")), now);
+        screen.keep_art(&mut saved, now);
+        art.prepare_pages(None, [&saved]);
+        assert!(art.protected.is_empty());
+        detail_pressure(&mut art, now);
+        assert!(!art.all.contains_key(&before));
+    }
+
+    #[test]
+    fn a_viewer_change_retires_saved_and_in_flight_art_even_when_the_url_is_reused() {
+        let now = Instant::now();
+        let mut art = Pictures::new(Arc::default());
+        let cover = resident(&mut art, "cover", 240, 360, Fit::Cover, now);
+        let saved = PageArt(vec![cover.clone()]);
+        art.prepare_pages(None, [&saved]);
+        art.get("waiting", 240, 360, Fit::Cover, now);
+        let old = art.wishes.0.lock().unwrap().take().unwrap();
+        art.reset_viewer();
+        assert!(old.cancelled());
+        assert_eq!(art.held(), (0, 0));
+        assert!(art.protected.is_empty());
+        assert!(art.get("cover", 240, 360, Fit::Cover, now).is_none());
+        assert!(art.get("waiting", 240, 360, Fit::Cover, now).is_none());
+        let mut queue = art.wishes.0.lock().unwrap();
+        queue.finish(old, None, None);
+        assert!(queue.done.is_empty());
+        assert_eq!(queue.pending.len(), 2);
+    }
+
+    #[test]
+    fn viewer_transitions_clear_art_before_the_next_draw_even_when_they_finish_between_frames() {
+        use crate::{core::Core, draw::Ui, pages::App, start::{Kind, Step}, view::Message};
+
+        let now = Instant::now();
+        for kind in [Kind::Profiles, Kind::Wait, Kind::Server] {
+            let mut app = App::new(Core::fixture());
+            let mut ui = Ui::new();
+            ui.art = Pictures::new(Arc::default());
+            let step = |kind| Message::Start(Step { kind, ..Step::default() });
+            app.take(step(Kind::None), now);
+            let cover = resident(&mut ui.art, "cover", 240, 360, Fit::Cover, now);
+            let detail_logo = resident(&mut ui.art, "shared-logo", 500, 156, Fit::Whole, now);
+            let home_logo = resident(&mut ui.art, "shared-logo", crate::TITLE_LOGO_WIDTH, 162, Fit::Whole, now);
+            let saved = PageArt(vec![cover, detail_logo, home_logo]);
+            ui.art.prepare_pages(None, [&saved]);
+            ui.art.get("waiting", 240, 360, Fit::Cover, now);
+            let old = ui.art.wishes.0.lock().unwrap().take().unwrap();
+
+            app.take(step(kind), now);
+            app.take(step(Kind::None), now);
+            let film = serde_json::json!({
+                "id":"fixture", "title":"Fixture", "logo":"shared-logo", "chip":"", "parts":[],
+                "tagline":"", "overview":"", "rating":-1, "credit":"", "choices":[],
+                "resume":false, "listed":false, "options":false, "cast":[], "trailers":[], "facts":[]
+            });
+            app.take(Message::Go(("film".into(), "fixture".into())), now);
+            app.take(Message::read("film", "fixture".into(), &film.to_string()).unwrap(), now);
+            app.prepare_art(&mut ui);
+            assert!(ui.art.title_logo("shared-logo", 500, 156, now, true).is_none(),
+                "the first detail lookup reused a logo from the previous viewer");
+            assert!(old.cancelled());
+            assert_eq!(ui.art.held(), (0, 0));
+            assert!(ui.art.there("cover", 240, 360, Fit::Cover).is_none());
+            assert!(ui.art.get("cover", 240, 360, Fit::Cover, now).is_none());
+            assert!(ui.art.get("waiting", 240, 360, Fit::Cover, now).is_none());
+
+            {
+                let mut queue = ui.art.wishes.0.lock().unwrap();
+                queue.finish(old, Some(RgbaImage::new(240, 360)), None);
+                assert!(queue.done.is_empty(), "old artwork reached the upload queue");
+            }
+            ui.art.begin(now);
+            assert_eq!(ui.art.held(), (0, 0));
+            assert!(ui.art.there("waiting", 240, 360, Fit::Cover).is_none());
+            assert!(ui.art.get("waiting", 240, 360, Fit::Cover, now).is_none());
+        }
+    }
+
+    #[test]
+    fn returning_from_a_film_keeps_the_current_wall_and_finishes_its_fade() {
+        let now = Instant::now();
+        let mut art = Pictures::new(Arc::default());
+        let cover = resident(&mut art, "wall", 256, 384, Fit::Cover, now);
+        let saved = PageArt(vec![cover]);
+        art.prepare_pages(Some(&saved), []);
+        detail_pressure(&mut art, now);
+        // Even a picture that still counts as continuous should come back opaque.
+        art.all.get_mut(&saved.0[0]).unwrap().used = art.frame - 1;
+        art.start_page(Some(&saved));
+        assert_eq!(art.get("wall", 256, 384, Fit::Cover, now).unwrap().shown, 1.0);
     }
 
     #[test]
@@ -704,18 +1326,23 @@ mod tests {
         let rect = (88., 550., 176., 264.);
         let size = (176, 264);
         row.begin(true);
+        art.get("opening-hero", 1228, 626, Fit::Home, now);
+        art.title_logo("opening-logo", 880, 162, now, true);
         for (url, x) in [("card", 88.), ("outside", 1920.), ("empty", -176.), ("second", 304.)] {
+            art.set_cover_visible(x < 1920. && x + rect.2 > 0.);
             let got = art.get(url, size.0, size.1, Fit::Cover, now);
             row.observe(&art, url, size, (x, rect.1, rect.2, rect.3), got);
         }
+        art.set_cover_visible(true);
         art.ready("prefetch", 176, 264, Fit::Cover, now);
         assert_eq!(row.waiting.len(), 2);
         row.prioritise(&art);
-        let mut queue = art.wishes.0.lock().unwrap();
-        for url in ["card", "second", "prefetch"] {
-            assert!(queue.pending.pop().unwrap().key == Key::Remote(url.to_owned(), 176, 264, Fit::Cover));
+        let take = || art.wishes.0.lock().unwrap().take().unwrap();
+        assert!(take().key == Key::Remote("opening-hero".into(), 1228, 626, Fit::Home));
+        assert!(take().key == Key::Remote("opening-logo".into(), 880, 162, Fit::Whole));
+        for url in ["card", "second", "prefetch", "empty", "outside"] {
+            assert!(take().key == Key::Remote(url.to_owned(), 176, 264, Fit::Cover));
         }
-        drop(queue);
         assert!(!row.ready());
         assert!(!row.refresh(&art));
         for (i, url) in ["card", "second"].into_iter().enumerate() {
@@ -754,7 +1381,7 @@ mod tests {
         let now = Instant::now();
         let mut art = logo_cache(now, 405, 162);
         for (height, width) in [(120, 300.0), (156, 390.0)] {
-            let p = art.detail_logo("logo", 500, height, now).unwrap();
+            let p = art.title_logo("logo", 500, height, now, true).unwrap();
             assert_eq!((p.tex, p.w, p.h, p.shown), (9, width, height as f32, 1.0));
         }
         assert_eq!(art.all.values().next().unwrap().used, art.frame);
@@ -764,8 +1391,8 @@ mod tests {
         let mut wide = logo_cache(now, 880, 162);
         let p = wide.ready("logo", 500, 120, Fit::Whole, now).unwrap();
         assert_eq!((p.w, p.h, p.shown), (500.0, 92.0, 1.0));
-        assert!(wide.detail_logo("other", 500, 120, now).is_none());
-        assert!(wide.detail_logo("logo", 500, 121, now).is_none());
+        assert!(wide.title_logo("other", 500, 120, now, true).is_none());
+        assert!(wide.title_logo("logo", 500, 121, now, true).is_none());
         assert_eq!(wide.wishes.0.lock().unwrap().pending.len(), 2);
     }
 
@@ -774,13 +1401,13 @@ mod tests {
         let now = Instant::now();
         let mut art = logo_cache(now, 405, 162);
         let key = Key::Remote("logo".into(), 500, 120, Fit::Whole);
-        let state = State::Asked { reveal: Reveal::Logo, origin: 0, optional: false, cancel: Arc::default() };
+        let state = State::Asked { reveal: Reveal::Regular, origin: 0, optional: false, focused: true, cancel: Arc::default() };
         art.all.insert(key.clone(), Entry { state, used: 6 });
-        assert_eq!(art.detail_logo("logo", 500, 120, now).unwrap().tex, 9);
+        assert_eq!(art.title_logo("logo", 500, 120, now, true).unwrap().tex, 9);
         let State::Asked { reveal, .. } = art.all[&key].state else { panic!() };
         assert!(reveal == Reveal::Immediate);
         art.all.get_mut(&key).unwrap().state = State::Ready { tex: 4, w: 300, h: 120, since: now, reveal, ambient: None };
-        let p = art.detail_logo("logo", 500, 120, now).unwrap();
+        let p = art.title_logo("logo", 500, 120, now, true).unwrap();
         assert_eq!((p.tex, p.shown), (4, 1.0));
         assert!(art.wishes.0.lock().unwrap().pending.is_empty());
         assert!(!art.animating());
@@ -796,30 +1423,45 @@ mod tests {
     }
 
     #[test]
-    fn new_art_eases_out_and_detail_logos_ease_both_ways() {
+    fn new_art_eases_out() {
         let ms = Duration::from_millis;
-        for (kind, end, quarter, half) in [(Reveal::Regular, 120, 0.578125, 0.875), (Reveal::Logo, 200, 0.15625, 0.5)] {
-            assert_eq!(kind.opacity(ms(0)), 0.0);
-            assert_eq!(kind.opacity(ms(end / 4)), quarter);
-            assert_eq!(kind.opacity(ms(end / 2)), half);
-            assert!(kind.opacity(ms(end - 1)) < 1.0);
-            assert_eq!(kind.opacity(ms(end)), 1.0);
-            assert_eq!(kind.opacity(ms(end + 1)), 1.0);
-        }
+        let kind = Reveal::Regular;
+        assert_eq!(kind.opacity(ms(0)), 0.0);
+        assert_eq!(kind.opacity(ms(30)), 0.578125);
+        assert_eq!(kind.opacity(ms(60)), 0.875);
+        assert!(kind.opacity(ms(119)) < 1.0);
+        assert_eq!(kind.opacity(ms(120)), 1.0);
+        assert_eq!(kind.opacity(ms(121)), 1.0);
     }
 
     #[test]
     fn cache_hits_and_reduced_motion_settle_permanently() {
-        for kind in [Reveal::Regular, Reveal::Logo] {
-            for (continuous, reduced) in [(false, false), (true, true)] {
-                let mut reveal = kind;
-                assert_eq!(reveal.sample(kind, Duration::ZERO, true, false), 0.0);
-                assert_eq!(reveal.sample(kind, Duration::from_millis(10), continuous, reduced), 1.0);
-                assert_eq!(reveal.sample(kind, Duration::from_millis(20), true, false), 1.0);
-            }
+        let kind = Reveal::Regular;
+        for (continuous, reduced) in [(false, false), (true, true)] {
+            let mut reveal = kind;
+            assert_eq!(reveal.sample(kind, Duration::ZERO, true, false), 0.0);
+            assert_eq!(reveal.sample(kind, Duration::from_millis(10), continuous, reduced), 1.0);
+            assert_eq!(reveal.sample(kind, Duration::from_millis(20), true, false), 1.0);
         }
         let mut cached = Reveal::Regular;
-        assert_eq!(cached.sample(Reveal::Logo, Duration::ZERO, true, false), 1.0);
+        assert_eq!(cached.sample(Reveal::Immediate, Duration::ZERO, true, false), 1.0);
+    }
+
+    #[test]
+    fn pick_something_keeps_the_120_ms_backdrop_fade() {
+        let now = Instant::now();
+        let mut art = Pictures::fixture();
+        // This is the lookup used by the Pick Something result.
+        assert!(art.get("pick", 1920, 1080, Fit::Film, now).is_none());
+        let key = Key::Remote("pick".into(), 1920, 1080, Fit::Film);
+        let entry = art.all.get_mut(&key).unwrap();
+        let State::Asked { reveal, .. } = entry.state else { panic!("expected a request") };
+        entry.state = State::Ready { tex: 0, w: 1920, h: 1080, since: now, reveal, ambient: None };
+        for (elapsed, strength) in [(0, 0.0), (30, 0.578125), (60, 0.875), (120, 1.0)] {
+            let at = now + Duration::from_millis(elapsed);
+            assert_eq!(art.get("pick", 1920, 1080, Fit::Film, at).unwrap().shown, strength);
+        }
+        assert!(art.there("pick", 1920, 1080, Fit::Film).is_some());
     }
 
     #[test]
@@ -872,9 +1514,9 @@ mod tests {
 
     #[test]
     fn waiting_failure_and_hidden_art_do_not_count_as_motion() {
-        let mut art = Pictures { all: HashMap::new(), return_card: None, wishes: Arc::default(), frame: 0, animating: false, busy: false };
+        let mut art = Pictures::new(Arc::default());
         let now = Instant::now();
-        for _ in 0..2 { assert!(art.detail_logo("test", 4, 2, now).is_none()) }
+        for _ in 0..2 { assert!(art.title_logo("test", 4, 2, now, true).is_none()) }
         assert_eq!(art.wishes.0.lock().unwrap().pending.len(), 1);
         assert!(art.busy && !art.animating());
         let key = Key::Remote("test".into(), 4, 2, Fit::Whole);
@@ -887,12 +1529,12 @@ mod tests {
         assert!(art.failed("test", 4, 2, Fit::Whole) && art.busy && !art.animating());
         art.begin(now);
         assert!(!art.busy && !art.animating());
-        let state = State::Ready { tex: 1, w: 4, h: 2, since: now, reveal: Reveal::Logo, ambient: None };
+        let state = State::Ready { tex: 1, w: 4, h: 2, since: now, reveal: Reveal::Regular, ambient: None };
         art.all.insert(key, Entry { state, used: art.frame });
         art.begin(now);
         assert!(!art.busy && !art.animating());
         art.begin(now);
-        assert_eq!(art.detail_logo("test", 4, 2, now).unwrap().shown, 1.0);
+        assert_eq!(art.title_logo("test", 4, 2, now, true).unwrap().shown, 1.0);
         assert!(!art.busy && !art.animating());
     }
 
@@ -942,6 +1584,179 @@ mod home_work_tests {
     fn home(url: &str) -> Key { Key::Remote(url.into(), 1228, 626, Fit::Home) }
 
     #[test]
+    fn early_logo_waits_for_idle_and_yields_to_new_visible_work() {
+        let now = Instant::now();
+        let mut art = Pictures::fixture();
+        art.get("visible", 176, 264, Fit::Cover, now);
+        assert!(!art.warm_logo("ahead"));
+        let visible = take(&art).unwrap();
+        assert!(!art.warm_logo("ahead"));
+        art.retire(&visible.key);
+        art.wishes.0.lock().unwrap().finish(visible, None, None);
+        assert!(art.warm_logo("ahead"));
+        art.get("visible", 176, 264, Fit::Cover, now);
+        art.title_logo("title", 880, 162, now, true);
+        art.get("hero", 1228, 626, Fit::Home, now);
+        for key in [home("hero"), logo("title"),
+            Key::Remote("visible".into(), 176, 264, Fit::Cover), logo("ahead")]
+        {
+            assert!(take(&art).unwrap().key == key);
+        }
+    }
+
+    #[test]
+    fn rested_card_logo_is_promoted_on_open_and_a_viewer_reset_cancels_the_fetch() {
+        let now = Instant::now();
+        let mut art = Pictures::fixture();
+        art.start_page(None);
+        assert!(art.offer_card_logo("detail", 156, now));
+        art.warm_card_logo(now + Duration::from_millis(149));
+        assert!(take(&art).is_none());
+        let rested = now + CARD_LOGO_REST;
+        assert!(!art.offer_card_logo("detail", 156, rested));
+        art.warm_card_logo(rested);
+        art.finish_page();
+        art.start_page(None);
+        art.get("hero", 1920, 1080, Fit::Film, rested);
+        art.title_logo("detail", 500, 156, rested, true);
+        assert!(take(&art).unwrap().key == Key::Remote("hero".into(), 1920, 1080, Fit::Film));
+        let opened = take(&art).unwrap();
+        assert!(opened.key == Key::Remote("detail".into(), 500, 156, Fit::Whole));
+        assert!(opened.priority == Priority::Logo);
+        art.finish_page();
+        assert!(!opened.cancelled());
+        art.reset_viewer();
+        assert!(opened.cancelled());
+        assert!(!art.requested("detail", 500, 156, Fit::Whole));
+    }
+
+    #[test]
+    fn cold_home_starts_hero_and_logo_then_visible_posters() {
+        let now = Instant::now();
+        let mut art = super::tests::logo_cache(now, 300, 90);
+        art.select_home("hero", &[]);
+        art.get("hero", 1228, 626, Fit::Home, now);
+        art.title_logo("title", 880, 162, now, true);
+        for url in ["first", "second"] { art.get(url, 176, 264, Fit::Cover, now); }
+        art.set_cover_visible(false);
+        art.get("offscreen", 176, 264, Fit::Cover, now);
+        art.set_cover_visible(true);
+        art.ready("studio-badge", 129, 17, Fit::Whole, now);
+
+        for key in [home("hero"), logo("title"),
+            Key::Remote("second".into(), 176, 264, Fit::Cover),
+            Key::Remote("first".into(), 176, 264, Fit::Cover),
+            Key::Remote("studio-badge".into(), 129, 17, Fit::Whole),
+            Key::Remote("offscreen".into(), 176, 264, Fit::Cover)]
+        {
+            assert!(take(&art).unwrap().key == key);
+        }
+        assert!(take(&art).is_none());
+    }
+
+    #[test]
+    fn cold_film_and_series_start_hero_and_logo_before_cast() {
+        let now = Instant::now();
+        for (fit, hero_h, logo_h) in [(Fit::Film, 1080, 156), (Fit::Series, 608, 120)] {
+            let mut art = super::tests::logo_cache(now, 300, 90);
+            art.get("hero", 1920, hero_h, fit, now);
+            art.title_logo("title", 500, logo_h, now, true);
+            art.get("cast", 200, 300, Fit::Cover, now);
+            art.ready("hidden-title", 500, logo_h, Fit::Whole, now);
+            assert!(take(&art).unwrap().key == Key::Remote("hero".into(), 1920, hero_h, fit));
+            assert!(take(&art).unwrap().key == Key::Remote("title".into(), 500, logo_h, Fit::Whole));
+            assert!(take(&art).unwrap().key == Key::Remote("cast".into(), 200, 300, Fit::Cover));
+        }
+    }
+
+    #[test]
+    fn workers_keep_focused_order_after_uploads_and_before_the_next_draw() {
+        let now = Instant::now();
+        let mut art = super::tests::logo_cache(now, 300, 90);
+        art.get("upload", 176, 264, Fit::Cover, now);
+        finish(&art, take(&art).unwrap());
+        art.get("hero", 1228, 626, Fit::Home, now);
+        art.title_logo("title", 880, 162, now, true);
+        art.get("first", 176, 264, Fit::Cover, now);
+        art.get("second", 176, 264, Fit::Cover, now);
+        art.finish_focus();
+
+        art.begin(now);
+        assert_eq!(reserved(&art), 0);
+        assert!(take(&art).unwrap().key == home("hero"));
+        assert!(take(&art).unwrap().key == logo("title"));
+        assert!(take(&art).unwrap().key == Key::Remote("second".into(), 176, 264, Fit::Cover));
+    }
+
+    #[test]
+    fn current_focus_wins_during_the_draw_and_old_focus_drops_after_submission() {
+        let now = Instant::now();
+        let mut art = super::tests::logo_cache(now, 300, 90);
+        // Keep the reused logo earlier in the queue than the superseded one.
+        art.title_logo("current-title", 880, 162, now, true);
+        art.title_logo("old-title", 880, 162, now, true);
+        art.get("old-hero", 1920, 1080, Fit::Film, now);
+        art.get("poster", 176, 264, Fit::Cover, now);
+        art.finish_focus();
+
+        art.begin(now);
+        art.get("current-hero", 1920, 1080, Fit::Film, now);
+        let hero = take(&art).unwrap();
+        assert!(hero.key == Key::Remote("current-hero".into(), 1920, 1080, Fit::Film));
+        art.title_logo("current-title", 880, 162, now, true);
+        assert!(take(&art).is_some_and(|job| job.key == logo("current-title") && !job.passed));
+        art.finish_focus();
+        assert!(take(&art).unwrap().key == Key::Remote("poster".into(), 176, 264, Fit::Cover));
+        art.begin(now);
+        assert!(take(&art).is_none());
+    }
+
+    #[test]
+    fn a_new_focus_promotes_its_queued_logo_and_ages_the_previous_one() {
+        let now = Instant::now();
+        let mut art = super::tests::logo_cache(now, 300, 90);
+        art.select_home("old-hero", &[]);
+        art.get("old-hero", 1228, 626, Fit::Home, now);
+        art.title_logo("old-title", 880, 162, now, true);
+        art.ready("current-title", 880, 162, Fit::Whole, now);
+
+        art.begin(now);
+        art.select_home("current-hero", &[]);
+        art.get("current-hero", 1228, 626, Fit::Home, now);
+        art.title_logo("current-title", 880, 162, now, true);
+        art.finish_focus();
+        art.get("visible", 176, 264, Fit::Cover, now);
+        assert!(take(&art).unwrap().key == home("current-hero"));
+        assert!(take(&art).unwrap().key == logo("current-title"));
+        assert!(take(&art).unwrap().key == Key::Remote("visible".into(), 176, 264, Fit::Cover));
+        assert!(!art.all.contains_key(&home("old-hero")));
+        art.begin(now);
+        assert!(take(&art).is_none());
+    }
+
+    #[test]
+    fn a_profile_transition_retires_the_queued_logo_and_running_hero() {
+        let now = Instant::now();
+        let mut art = super::tests::logo_cache(now, 300, 90);
+        art.get("shared-hero", 1920, 1080, Fit::Film, now);
+        art.title_logo("shared-title", 500, 156, now, true);
+        let old_hero = take(&art).unwrap();
+        art.leave_home();
+        assert!(old_hero.cancelled());
+        assert!(take(&art).is_none());
+
+        art.get("shared-hero", 1920, 1080, Fit::Film, now);
+        art.title_logo("shared-title", 500, 156, now, true);
+        finish(&art, old_hero);
+        assert_eq!(reserved(&art), 0);
+        let hero = take(&art).unwrap();
+        let title = take(&art).unwrap();
+        assert!(hero.key == Key::Remote("shared-hero".into(), 1920, 1080, Fit::Film));
+        assert!(title.key == Key::Remote("shared-title".into(), 500, 156, Fit::Whole));
+        assert!(!hero.cancelled() && !title.cancelled());
+    }
+
+    #[test]
     fn warm_reversal_reuses_the_running_neighbour_but_exit_or_a_cold_target_cancels() {
         let now = Instant::now();
         for next in ["", "cold"] {
@@ -950,14 +1765,14 @@ mod home_work_tests {
             art.all.insert(home("warm"), entry);
             art.warm_home("next", 1228, 626);
             let job = art.wishes.0.lock().unwrap().take().unwrap();
-            art.select_home("warm", None);
+            art.select_home("warm", &[]);
             art.begin(now);
-            art.select_home("next", None);
+            art.select_home("next", &[]);
             art.get("next", 1228, 626, Fit::Home, now);
-            art.select_home("warm", None);
+            art.select_home("warm", &[]);
             assert!(!job.cancelled() && art.optional(&home("next")));
             assert!(art.wishes.0.lock().unwrap().pending.is_empty());
-            art.select_home(next, None);
+            art.select_home(next, &[]);
             assert!(job.cancelled());
             assert!(!art.all.contains_key(&home("next")));
             art.wishes.0.lock().unwrap().finish(job, None, None);
@@ -971,14 +1786,33 @@ mod home_work_tests {
         let (_, entry) = art.all.drain().next().unwrap();
         art.all.insert(home("warm"), entry);
         art.warm_home("next", 1228, 626);
-        art.select_home("warm", None);
+        art.select_home("warm", &[]);
         assert!(art.wishes.0.lock().unwrap().pending.is_empty());
         art.warm_home("next", 1228, 626);
         let job = art.wishes.0.lock().unwrap().take().unwrap();
-        art.select_home("warm", Some("new"));
+        art.select_home("warm", &[Some("new")]);
         assert!(job.cancelled());
         art.wishes.0.lock().unwrap().finish(job, None, None);
         assert!(art.warm_home("new", 1228, 626));
+    }
+
+    #[test]
+    fn a_full_queue_reserves_room_for_both_pictures_of_a_new_focus() {
+        let now = Instant::now();
+        let mut art = super::tests::logo_cache(now, 300, 90);
+        for n in 0..MAX_PENDING { art.get(&n.to_string(), 176, 264, Fit::Cover, now); }
+        art.get("old-hero", 1228, 626, Fit::Home, now);
+        art.title_logo("old-title", 500, 156, now, true);
+        let pending = art.wishes.0.lock().unwrap().pending.len();
+        assert_eq!(pending, MAX_PENDING);
+
+        art.begin(now);
+        art.get("new-hero", 1920, 1080, Fit::Film, now);
+        art.title_logo("new-title", 500, 156, now, true);
+        let pending = art.wishes.0.lock().unwrap().pending.len();
+        assert_eq!(pending, MAX_PENDING);
+        assert!(take(&art).unwrap().key == Key::Remote("new-hero".into(), 1920, 1080, Fit::Film));
+        assert!(take(&art).unwrap().key == Key::Remote("new-title".into(), 500, 156, Fit::Whole));
     }
 
     #[test]
@@ -1007,7 +1841,7 @@ mod home_work_tests {
         assert!(!art.all.contains_key(&home("other")));
         let job = art.wishes.0.lock().unwrap().take().unwrap();
         assert!(job.speculative);
-        art.select_home("next", None);
+        art.select_home("next", &[]);
         art.get("next", 1228, 626, Fit::Home, now);
         assert!(!job.cancelled());
         assert!(art.wishes.0.lock().unwrap().pending.is_empty());
@@ -1036,6 +1870,171 @@ mod home_work_tests {
         drop(q);
         art.begin(now);
         assert!(art.wishes.0.lock().unwrap().take().is_some());
+    }
+
+    fn logo(url: &str) -> Key { Key::Remote(url.into(), 880, 162, Fit::Whole) }
+
+    /// A hero that does not fit ahead of a logo that does: 832,672 bytes free.
+    fn blocked(art: &mut Pictures) -> Vec<Wish> {
+        let mut active = Vec::new();
+        for (url, w, h, fit) in [("film-a", 1920, 1080, Fit::Film), ("film-b", 1920, 1080, Fit::Film),
+                                 ("home-old", 1228, 626, Fit::Home), ("series", 1920, 608, Fit::Series)] {
+            assert!(art.enqueue(Key::Remote(url.into(), w, h, fit), Reveal::Regular, false, Priority::Visible));
+            active.push(art.wishes.0.lock().unwrap().take().unwrap());
+        }
+        art.wishes.0.lock().unwrap().finish(active.pop().unwrap(), None, None);
+        assert!(art.enqueue(home("hero"), Reveal::Immediate, false, Priority::Hero));
+        active
+    }
+
+    fn take(art: &Pictures) -> Option<Wish> { art.wishes.0.lock().unwrap().take() }
+    fn finish(art: &Pictures, job: Wish) { art.wishes.0.lock().unwrap().finish(job, None, None) }
+    fn ask(art: &mut Pictures, key: Key) { assert!(art.enqueue(key, Reveal::Immediate, false, Priority::Visible)) }
+    fn reserved(art: &Pictures) -> u64 { art.wishes.0.lock().unwrap().reserved }
+    /// Release one result as an upload does, leaving the series result parked.
+    fn consume(art: &Pictures, job: Wish) {
+        let key = job.key.clone();
+        finish(art, job);
+        art.wishes.0.lock().unwrap().cancel(&key);
+        art.wishes.1.notify_all();
+    }
+
+    #[test]
+    fn a_fitting_logo_uses_a_free_worker_behind_a_blocked_hero() {
+        let mut art = super::tests::logo_cache(Instant::now(), 300, 90);
+        let _active = blocked(&mut art);
+        ask(&mut art, logo("title"));
+        assert_eq!(OUTPUT_BYTES - reserved(&art), 832_672);
+        let job = take(&art);
+        assert!(job.is_some_and(|job| job.key == logo("title")));
+        assert_eq!(OUTPUT_BYTES - reserved(&art), 832_672 - 570_240);
+        assert!(art.wishes.0.lock().unwrap().pending.iter().any(|job| job.key == home("hero")));
+    }
+
+    #[test]
+    fn when_the_focused_hero_is_blocked_the_focused_logo_passes_first() {
+        let now = Instant::now();
+        let mut art = super::tests::logo_cache(now, 300, 90);
+        let mut active = blocked(&mut art);
+        art.title_logo("title", 880, 162, now, true);
+        art.get("visible-mark", 100, 100, Fit::Whole, now);
+        art.get("visible-poster", 176, 264, Fit::Cover, now);
+        let title = take(&art).unwrap();
+        assert!(title.key == logo("title") && title.passed);
+        assert!(take(&art).is_none());
+
+        consume(&art, active.pop().unwrap());
+        assert!(take(&art).is_some_and(|job| job.key == home("hero") && !job.passed));
+    }
+
+    #[test]
+    fn logos_pass_one_at_a_time_and_the_hero_starts_as_soon_as_it_fits() {
+        let mut art = super::tests::logo_cache(Instant::now(), 300, 90);
+        let mut active = blocked(&mut art);
+        let small = |n: u32| Key::Remote(format!("s{n}"), 100, 100, Fit::Whole);
+        ask(&mut art, small(0));
+        ask(&mut art, small(1));
+        let first = take(&art).unwrap();
+        // Newest first, as before. The second waits although it fits.
+        assert!(first.key == small(1));
+        assert!(take(&art).is_none());
+        // A steady stream: each release lets exactly one more through.
+        let mut passing = first;
+        for n in 2..40 {
+            ask(&mut art, small(n));
+            consume(&art, passing);
+            passing = take(&art).unwrap();
+            assert!(passing.key == small(n));
+            assert!(take(&art).is_none());
+        }
+        // Room for the hero: it goes before the logos still waiting.
+        consume(&art, active.pop().unwrap());
+        assert!(take(&art).unwrap().key == home("hero"));
+        assert!(take(&art).unwrap().key == small(0));
+    }
+
+    #[test]
+    fn only_a_visible_logo_that_fits_passes_and_the_head_keeps_its_place() {
+        let mut art = super::tests::logo_cache(Instant::now(), 300, 90);
+        let _active = blocked(&mut art);
+        let big = Key::Remote("big".into(), 880, 300, Fit::Whole);
+        ask(&mut art, logo("cancelled"));
+        ask(&mut art, logo("speculative"));
+        ask(&mut art, big);
+        ask(&mut art, Key::Remote("poster".into(), 176, 264, Fit::Cover));
+        {
+            let mut q = art.wishes.0.lock().unwrap();
+            for job in &mut q.pending {
+                if job.key == logo("cancelled") { job.cancel.store(true, Relaxed) }
+                if job.key == logo("speculative") { job.speculative = true }
+            }
+        }
+        let held = reserved(&art);
+        assert!(take(&art).is_none());
+        assert_eq!(reserved(&art), held);
+        // A head that fits is taken as before, ahead of any logo.
+        ask(&mut art, logo("visible"));
+        let mut q = art.wishes.0.lock().unwrap();
+        q.reserved = 0;
+        let head = q.take();
+        drop(q);
+        assert!(head.is_some_and(|job| job.key == home("hero") && !job.passed));
+    }
+
+    #[test]
+    fn a_full_result_list_still_stops_logos() {
+        let mut art = super::tests::logo_cache(Instant::now(), 300, 90);
+        let _active = blocked(&mut art);
+        ask(&mut art, logo("title"));
+        art.wishes.0.lock().unwrap().active = MAX_RESULTS;
+        assert!(take(&art).is_none());
+    }
+
+    #[test]
+    fn cancelling_a_logo_that_passed_frees_its_turn() {
+        let now = Instant::now();
+        // Still fetching, then finished and waiting for upload.
+        for finished in [false, true] {
+            let mut art = super::tests::logo_cache(now, 300, 90);
+            let _active = blocked(&mut art);
+            let held = reserved(&art);
+            ask(&mut art, logo("old"));
+            let job = take(&art).unwrap();
+            if finished {
+                finish(&art, job);
+                art.retire(&logo("old"));
+            } else {
+                art.retire(&logo("old"));
+                finish(&art, job);
+            }
+            assert_eq!(reserved(&art), held);
+            ask(&mut art, logo("new"));
+            assert!(take(&art).unwrap().key == logo("new"));
+        }
+    }
+
+    #[test]
+    fn a_sleeping_worker_wakes_for_a_passing_logo_and_after_each_release() {
+        let mut art = super::tests::logo_cache(Instant::now(), 300, 90);
+        let mut active = blocked(&mut art);
+        let wishes = art.wishes.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || while let Some(job) = next_job(&wishes) {
+            tx.send(job).unwrap();
+        });
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        ask(&mut art, logo("one"));
+        let one = next();
+        assert!(one.key == logo("one"));
+        ask(&mut art, logo("two"));
+        consume(&art, one);
+        let two = next();
+        assert!(two.key == logo("two"));
+        consume(&art, two);
+        consume(&art, active.pop().unwrap());
+        assert!(next().key == home("hero"));
+        drop(art);
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1078,7 +2077,7 @@ fn reversing_direction_discards_completed_speculation_and_failed_warm_can_retry_
         let job = q.take().unwrap();
         q.finish(job, None, None);
         drop(q);
-        if url == "abandoned" { art.select_home("different", None); }
+        if url == "abandoned" { art.select_home("different", &[]); }
         else { art.begin(now); }
         assert_eq!(art.wishes.0.lock().unwrap().reserved, 0);
         assert!(!art.failed(url, 1228, 626, Fit::Home));

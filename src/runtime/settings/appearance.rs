@@ -90,12 +90,49 @@ impl Editor {
                 &s.values[MODE], |v| Action::Save(MODE, v)));
         }
         tracks.extend(s.plain(FORCED, "Show Forced Subtitles"));
-        tracks.extend(s.inherit_row("use-profile-subtitle-tracks", &[MODE, LANGUAGE, FORCED], "Use Profile Track Settings"));
+        if !self.who.temporary() && !text(&self.who.fields()["profileId"]).is_empty()
+            && s.remote(FALLBACK) && s.values.get(FALLBACK).is_some()
+            && s.field(FALLBACK).is_some_and(|field| list(&field["allowed_scopes"]).iter().any(|scope| scope == "profile")) {
+            let lang = self.ui.language();
+            let title = lang.word(crate::localize::Key::LugeSubtitleFallbackTitle);
+            let current = if s.values[FALLBACK].is_null() {
+                lang.word(crate::localize::Key::LugeSubtitleFallbackNone).into()
+            } else { s.describe(FALLBACK, &s.values[FALLBACK]) };
+            tracks.push(Row::value(FALLBACK,title,&current,Action::Choose(FALLBACK,title.into())));
+        }
+        tracks.extend(s.inherit_row("use-profile-subtitle-tracks", &[MODE, LANGUAGE, FORCED, FALLBACK], "Use Profile Track Settings"));
         let after = local::local_subtitles_after_skip_back(&self.ui.saved().store.borrow());
         vec![Group::new("Tracks", tracks), Group::new("While Watching", vec![
             Row::toggle("subtitles-after-skip-back", "Show After Skipping Back", after,
                 Action::Local("subtitles-after-skip-back", json!(!after)))]),
-            Group::new("Appearance", s.style_rows())]
+            Group::new("Appearance", self.caption_style_rows(s))]
+    }
+
+    fn caption_style_rows(&self, state: &State) -> Vec<Row> {
+        let mut rows = state.style_rows();
+        if self.who.temporary() || rows.is_empty() || !self.ui.caption_font_family_available() { return rows }
+        let current = &state.look["fontFamily"];
+        let language = self.ui.language();
+        use crate::localize::Key;
+        let label = |tag: &Value| match text(tag) {
+            "serif" => language.word(Key::LugeCaptionSerif),
+            "monospace" => language.word(Key::LugeCaptionMono),
+            _ => language.word(Key::LugeCaptionSans),
+        };
+        let choices = style::appearance_choices("fontFamily",current).iter()
+            .filter(|option| self.caption_family_supported(&option["value"]))
+            .map(|option| Choice::new(label(&option["value"]),option["value"].clone())).collect();
+        rows.insert(2,Row::pills("subtitle-appearance-fontFamily",language.word(Key::LugeCaptionFamily),choices,
+            current,|value| Action::Style("fontFamily",value)));
+        rows
+    }
+
+    fn caption_family_supported(&self, value: &Value) -> bool {
+        use spool_handoff::SubtitleFamily::*;
+        let family = match text(value) {
+            "sans-serif" => SansSerif, "serif" => Serif, "monospace" => Monospace, _ => return false,
+        };
+        self.ui.supports_caption_font_family(family)
     }
 
     pub(super) fn choose_style(&self, key: &'static str, title: &str) {
@@ -128,6 +165,10 @@ impl Editor {
     }
 
     pub(super) fn change_style(&self, key: &str, value: Value) {
+        if key == "fontFamily" && (self.who.temporary() || !self.ui.caption_font_family_available()
+            || !self.caption_family_supported(&value)) {
+            return;
+        }
         let mut look = self.state.borrow().look.clone();
         look[key] = value;
         self.set_look(look, false);

@@ -127,9 +127,7 @@ impl PlayerScreen {
                 if down {
                     let step = player_hud::skip_step_ns(matches!(key, consts::Key::Right { .. }), interval);
                     let forward = matches!(key, consts::Key::Right { .. });
-                    if let Some(target) = self.jump_by(ps, if forward { step } else { -step }, true, now) {
-                        Self::ask(fx, PlayerReq::CommitSeek(target));
-                    }
+                    self.request_jump(ps, if forward { step } else { -step }, true, now, fx);
                 }
             }
             _ => return None,

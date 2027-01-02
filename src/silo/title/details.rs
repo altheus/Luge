@@ -63,11 +63,12 @@ pub(super) fn page(server: &str, mut item: Value) -> Value {
         "trailers":trailers(server, &item), "themes":null
     });
     let owner = text(&item["themes"]["owner_id"]);
-    let themes = list(&item["themes"]["items"]).iter().filter_map(|t| {
+    let ordered = list(&item["themes"]["items"]);
+    let themes = ordered.iter().filter_map(|t| {
         let target = text(&t["id"]);
         valid_id(target).then(|| json!({"id":target}))
     }).collect::<Vec<_>>();
-    if valid_id(owner) && !themes.is_empty() {
+    if valid_id(owner) && ordered.first().is_some_and(|t| valid_id(text(&t["id"]))) {
         extras["themes"] = json!({"ownerId":owner, "themes":themes});
     }
     let play = text(&item["play_content_id"]);

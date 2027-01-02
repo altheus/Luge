@@ -326,6 +326,9 @@ impl<'a, E> Cards<'a, E> {
     /// The name a chapter shows: its title, or "Chapter N" when the server sent none.
     fn name(&self, i: usize) -> String {
         let ch = &self.chapters[i];
+        if self.geo.web {
+            return super::web_words::now().chapter_name(&ch.title, i);
+        }
         if ch.title.trim().is_empty() {
             plx_os::i18n::msg::widgets_chapters_number(ch.index)
         } else {

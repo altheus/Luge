@@ -20,6 +20,7 @@ pub(super) const PASSOUT: &str = "player.passout_threshold";
 pub(super) const LOOK: &str = "playback.subtitle_appearance";
 pub(super) const LANGUAGE: &str = "playback.subtitle_language";
 pub(super) const MODE: &str = "playback.subtitle_mode";
+pub(super) use crate::runtime::prefs::subtitles::FALLBACK;
 pub(super) const FORCED: &str = "playback.show_forced_subtitles";
 pub(super) const EXCEPTIONS: &str = "catalog.metadata_language_overrides";
 pub(super) const META: &str = "catalog.metadata_language";
@@ -28,12 +29,17 @@ pub(super) const PLAYBACK: &[&str] = &[AUDIO, QUALITY, RATE, BUFFER, NEXT[0], NE
 pub(super) const RETIRED_INTRO: &str = "playback.auto_skip_intro";
 pub(super) const HDR: &str = "player.hdr_enabled";
 pub(super) const VISION: &str = "player.dolby_vision_enabled";
+pub(super) const THEME: [&str; 2] = ["ui.theme_music_enabled","ui.theme_music_loop"];
 pub(super) const HOME_ROWS: [&str;3] = ["ui.next_up_mode", "ui.next_up_new_releases_first", "home.hide_watched_items"];
-pub(super) const NEWER: &[&str] = &[NEXT[0], AGE, HOME_ROWS[0], HOME_ROWS[1], HOME_ROWS[2], EXCEPTIONS];
+pub(super) use crate::localize::APP_LANGUAGE;
+pub(super) use crate::runtime::account::profile::CARD_PRESENTATION;
+pub(super) const NEWER: &[&str] = &[NEXT[0], AGE, HOME_ROWS[0], HOME_ROWS[1], HOME_ROWS[2], EXCEPTIONS, APP_LANGUAGE, FALLBACK];
+// Checked and retried together.
+pub(super) const VIDEO_SKIPS: [&str; 2] = ["player.video_skip_back_seconds", "player.video_skip_forward_seconds"];
 pub(super) const ALL: &[&str] = &[
-    BOOKS, META, IMAGES, DESCRIPTIONS, "ui.card_presentation", ART, AUDIO, QUALITY, RATE, BUFFER,
+    BOOKS, META, IMAGES, DESCRIPTIONS, CARD_PRESENTATION, ART, AUDIO, QUALITY, RATE, BUFFER,
     NEXT[1], PROMPT, INTRO, RECAP, CREDITS, "ui.text_scale", "ui.text_weight", "ui.high_contrast",
-    "ui.theme_music_enabled", "ui.theme_music_loop", MODE, LANGUAGE, FORCED, LOOK,
+    MODE, LANGUAGE, FORCED, LOOK,
     HDR, VISION, REWIND,
     PASSOUT, "player.video_skip_back_seconds", "player.video_skip_forward_seconds",
     "player.audiobook_skip_back_seconds", "player.audiobook_skip_forward_seconds",
@@ -154,7 +160,7 @@ impl State {
         matches!(self.sources.get(key).map(String::as_str), Some("profile_device" | "device"))
     }
     pub(super) fn layered(&self, key: &str) -> bool {
-        (PLAYBACK.contains(&key) || (subtitles::is_preference_key(key) && self.overridden(key)))
+        (PLAYBACK.contains(&key) || ((subtitles::is_preference_key(key) || key == FALLBACK) && self.overridden(key)))
             && self.field(key).is_some_and(permits_device)
     }
     fn audio<'a>(&self, field: &'a Value, here: bool) -> language::AudioLanguage<'a> {
@@ -226,7 +232,10 @@ impl Editor {
         if here {
             rows.push((Choice::new("Use profile setting", Value::Null), inherit, Action::Inherit(vec![key])));
         }
-        for choice in choices {
+        for mut choice in choices {
+            if key == FALLBACK && choice.value.is_null() {
+                choice.label = self.ui.language().word(crate::localize::Key::LugeSubtitleFallbackNone).into();
+            }
             let selected = !inherit && choice.matches(&current);
             let save = Action::Save(key, choice.value.clone());
             rows.push((choice, selected, save));

@@ -600,7 +600,9 @@ pub fn header(style: &TextStyle) -> String {
 pub(super) fn aligned_header(style: &TextStyle, upper: bool) -> String {
     let scale = style.scale();
     let face = text_style::FontFace::of(style.font);
-    let fs = number(text_style::font_size_for(scale, style.font));
+    let family = style.family_face();
+    let (family, bold) = family.as_ref().map_or((face.family, face.bold), |face| (face.family, false));
+    let fs = number(style.font_size());
     let margin = text_style::side_margin(scale);
     let edges = style.edges();
     // a box is BorderStyle 4 in its own black (libass pads it by Shadow); else the shadow, if any, is
@@ -625,8 +627,7 @@ pub(super) fn aligned_header(style: &TextStyle, upper: bool) -> String {
             "Style: {name},{family},{fs},{primary},{primary},{outline_colour},{back},\
              {bold},0,0,0,100,100,0,0,{border_style},{outline},{shadow},{align},{margin},{margin},{margin_v},-1\n",
             name = style_name(align),
-            family = face.family,
-            bold = if face.bold { -1 } else { 0 },
+            bold = if bold { -1 } else { 0 },
             // the styles of plain lines keep their names, and stand at the top when they shall
             align = if upper { 8 } else if style.at_top() && align <= 3 { align + 6 } else { align },
             outline = number(edges.outline),

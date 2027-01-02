@@ -26,8 +26,9 @@ use super::Fault;
 use crate::player::text_style::{FaceFiles, FontFace};
 use plx_plex::plex::session::SubtitleFont;
 use serde::Deserialize;
+use spool_handoff::SubtitleFamily;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Inter Regular, then Inter Bold.
 const INTER: [&str; 2] = ["appfont.ttf", "appfont-bold.ttf"];
@@ -99,6 +100,128 @@ pub(crate) fn choice(asset_dir: &Path, font: SubtitleFont) -> Vec<(String, Arc<[
     }
     cache.push((font, faces.clone()));
     faces
+}
+
+/// A system face that has a usable TrueType font and the family name libass will request.
+pub(crate) struct FamilyFace {
+    pub family: &'static str,
+    pub size_ratio: f64,
+    pub coverage: plx_base::fontcov::Coverage,
+    pub bytes: Arc<[u8]>,
+}
+
+fn family_face(family: &'static str, bytes: Vec<u8>) -> Option<FamilyFace> {
+    use super::font_names::{be16, faces, fold, table};
+    if bytes.get(..4)? != [0, 1, 0, 0] {
+        return None;
+    }
+    let names = faces(&bytes)?;
+    let expected = fold(family.as_bytes())?;
+    if !names.first()?.families.contains(&expected) {
+        return None;
+    }
+    for tag in [b"glyf", b"loca", b"hhea", b"hmtx", b"maxp"] {
+        if table(&bytes, 0, tag)?.is_empty() {
+            return None;
+        }
+    }
+    let coverage = plx_base::fontcov::of_reader(&mut std::io::Cursor::new(&bytes)).ok()?;
+    if !coverage.contains(u32::from('H')) {
+        return None;
+    }
+    let head = table(&bytes, 0, b"head")?;
+    let os2 = table(&bytes, 0, b"OS/2")?;
+    let units = be16(head, 18)? as f64;
+    let win = (be16(os2, 74)? + be16(os2, 76)?) as f64;
+    if !(16.0..=16384.0).contains(&units) || win == 0.0 {
+        return None;
+    }
+    let cap = be16(os2, 88).filter(|&cap| cap > 0).map(|cap| cap as f64)
+        .unwrap_or(units * crate::player::text_style::INTER_CAP_EM);
+    let size_ratio = win / cap;
+    (0.5..=4.0).contains(&size_ratio).then(|| FamilyFace { family, size_ratio, coverage, bytes: bytes.into() })
+}
+
+fn read_family(path: &str, name: &'static str) -> Option<FamilyFace> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    family_face(name, bytes)
+}
+
+#[derive(Default)]
+struct SystemFamilies {
+    serif: Option<Arc<FamilyFace>>,
+    monospace: Option<Arc<FamilyFace>>,
+}
+
+static SYSTEM_FAMILIES: OnceLock<SystemFamilies> = OnceLock::new();
+static FAMILY_READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The settings and playback threads only consult the completed inventory.
+pub(crate) fn warm_families() {
+    use std::sync::atomic::Ordering;
+    if FAMILY_READING.swap(true, Ordering::AcqRel) { return }
+    if !plx_base::task::spawn_small("caption-fonts", || {
+        SYSTEM_FAMILIES.get_or_init(|| SystemFamilies {
+            serif: read_family("/usr/share/fonts/DroidSerif-Regular.ttf", "Droid Serif").map(Arc::new),
+            monospace: read_family("/usr/share/fonts/DroidSansMono.ttf", "Droid Sans Mono").map(Arc::new),
+        });
+    }) {
+        FAMILY_READING.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn family(family: SubtitleFamily) -> Option<Arc<FamilyFace>> {
+    #[cfg(test)]
+    if let Some(result) = FAMILY_FIXTURE.with(|slot| {
+        let slot = slot.borrow();
+        slot.as_ref().filter(|(pick, _)| *pick == family).map(|(_, face)| face.clone())
+    }) {
+        return result;
+    }
+
+    let faces = SYSTEM_FAMILIES.get()?;
+    match family {
+        SubtitleFamily::Serif => faces.serif.clone(),
+        SubtitleFamily::Monospace => faces.monospace.clone(),
+        SubtitleFamily::SansSerif => None,
+    }
+}
+
+pub(super) fn emoji(asset_dir: &Path) -> Option<&'static (Arc<[u8]>, plx_base::fontcov::Coverage)> {
+    static EMOJI: OnceLock<Option<(Arc<[u8]>, plx_base::fontcov::Coverage)>> = OnceLock::new();
+    EMOJI.get_or_init(|| {
+        let bytes = std::fs::read(asset_dir.join("appfont-emoji.ttf")).ok()?;
+        let coverage = plx_base::fontcov::of_reader(&mut std::io::Cursor::new(&bytes)).ok()?;
+        Some((bytes.into(), coverage))
+    }).as_ref()
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAMILY_FIXTURE: std::cell::RefCell<Option<(SubtitleFamily, Option<Arc<FamilyFace>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_family_fixture(pick: SubtitleFamily, face: Option<FamilyFace>, test: impl FnOnce()) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { FAMILY_FIXTURE.with(|slot| slot.replace(None)); }
+    }
+    FAMILY_FIXTURE.with(|slot| slot.replace(Some((pick, face.map(Arc::new)))));
+    let _reset = Reset;
+    test();
 }
 
 #[cfg(test)]

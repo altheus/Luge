@@ -12,6 +12,7 @@ struct Setup<'a> {
     out: &'a Sender<Message>,
     rx: &'a Receiver<In>,
     revision: u64,
+    history: Option<&'a mut crate::runtime::SetupVisibility>,
 }
 
 fn ask(title: &str, text: &str, next: Option<(&str, &str)>) -> Step {
@@ -21,14 +22,33 @@ fn ask(title: &str, text: &str, next: Option<(&str, &str)>) -> Step {
 }
 
 impl Setup<'_> {
-    fn show(&mut self, mut page: Step) -> io::Result<Zeroizing<String>> {
+    fn show(&mut self, page: Step) -> io::Result<Zeroizing<String>> {
+        self.show_returning(page, std::iter::empty())
+    }
+
+    fn show_returning(&mut self, mut page: Step, pending: impl Iterator<Item = In>) -> io::Result<Zeroizing<String>> {
         self.revision -= 1;
         page.revision = self.revision;
         let kind = page.kind;
         let next = page.actions.get(1).map(|a| a.1.clone());
-        self.out.send(Message::Start(page)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let sent = self.out.send(Message::Start(page));
+        // Retire every unprocessed initial event, even if the page queue
+        // closed. Only a queued recovery question can grant a return.
+        for event in pending {
+            if sent.is_ok() {
+                if let In::Foreground(_, Some(reply), _) = &event { let _ = reply.send(()); }
+            }
+            if event.counted() { OPEN.fetch_sub(1, SeqCst); }
+        }
+        sent.map_err(|_| io::ErrorKind::BrokenPipe)?;
         while let Ok(event) = self.rx.recv() {
-            if !matches!(event, In::Silo(_, _, true)) { OPEN.fetch_sub(1, SeqCst); }
+            if event.counted() { OPEN.fetch_sub(1, SeqCst); }
+            // The storage question already owns the screen. No ordinary
+            // profile driver runs until confirmation finishes.
+            if let In::Foreground(state, reply, at) = &event {
+                if let Some(history) = &mut self.history { history.note(*state, *at); }
+                if let Some(reply) = reply { let _ = reply.send(()); }
+            }
             let In::Action(mut action) = event else { continue };
             if action.name != "startAction" || action.args.first().and_then(|v| v.as_u64()) != Some(self.revision) {
                 continue;
@@ -52,11 +72,16 @@ impl Setup<'_> {
              mut load: impl FnMut(&std::path::Path) -> io::Result<Store>) -> io::Result<Store> {
         let media = loop {
             match opening {
+                #[cfg(test)]
+                Opening::Fixture(load) => return self.finish(load()),
                 Opening::Database(path) => break path,
-                Opening::Identify { media, seed } => {
+                Opening::Identify { media, seed, #[cfg(test)] probe } => {
                     self.show(ask("Couldn’t identify this TV",
                         "Luge needs the TV model to open your saved accounts safely. Wait a moment and try again.",
                         Some(("Try again", "retry"))))?;
+                    #[cfg(test)]
+                    let reply = probe.map_or_else(&mut identify, |mut probe| probe());
+                    #[cfg(not(test))]
                     let reply = identify();
                     let mut store = Store::for_tv(&media, "io.github.altheus.luge", reply.as_deref(), &seed);
                     let Some(again) = store.opening.take() else { return Ok(store) };
@@ -64,7 +89,7 @@ impl Setup<'_> {
                 }
             }
         };
-        let mut store = loop {
+        let store = loop {
             match load(&media) {
                 Ok(store) => break store,
                 Err(_) => {
@@ -74,6 +99,10 @@ impl Setup<'_> {
                 }
             }
         };
+        self.finish(store)
+    }
+
+    fn finish(&mut self, mut store: Store) -> io::Result<Store> {
         if store.provisional() {
             let text = if store.retained_pin() {
                 "Sign in to Silo, then enter your existing children’s PIN. Without encryption, webOS stores your sign-in in an access-controlled database."
@@ -106,7 +135,7 @@ impl Setup<'_> {
 }
 
 pub(super) fn confirm(store: &mut Store, out: &Sender<Message>, rx: &Receiver<In>) -> bool {
-    let mut setup = Setup { out, rx, revision: u64::MAX / 3 };
+    let mut setup = Setup { out, rx, revision: u64::MAX / 3, history: None };
     match setup.confirm(store) {
         Ok(()) => true,
         Err(_) if store.fenced() => false,
@@ -121,8 +150,9 @@ fn close() -> Option<Store> {
     None
 }
 
-pub(super) fn open(opening: Opening, out: &Sender<Message>, rx: &Receiver<In>) -> Option<Store> {
-    let mut setup = Setup { out, rx, revision: u64::MAX };
+pub(super) fn open(opening: Opening, out: &Sender<Message>, rx: &Receiver<In>,
+                   history: &mut crate::runtime::SetupVisibility) -> Option<Store> {
+    let mut setup = Setup { out, rx, revision: u64::MAX, history: Some(history) };
     #[cfg(feature = "tv")]
     let identify = plx_platform_webos::system_model_and_sdk;
     #[cfg(not(feature = "tv"))]
@@ -137,9 +167,18 @@ pub(super) fn open(opening: Opening, out: &Sender<Message>, rx: &Receiver<In>) -
     }
 }
 
-pub(super) fn failed(out: &Sender<Message>, rx: &Receiver<In>) {
-    let mut setup = Setup { out, rx, revision: u64::MAX / 2 };
-    let _ = setup.show(ask("Couldn’t confirm the save",
-        "Close Luge and check again. If you were signing out, revoke this TV’s session in Silo. It may still be active.", None));
+pub(crate) fn restart_page(lang: crate::localize::Language) -> Step {
+    use crate::localize::Key;
+    Step { kind:Kind::Ask, title:lang.word(Key::LugeRestart).into(),
+        actions:vec![(lang.word(Key::LugeExit).into(),"closeStorage".into())], ..Step::default() }
+}
+
+pub(super) fn recover(out: &Sender<Message>, rx: &Receiver<In>, restart: bool, pending: impl Iterator<Item = In>) {
+    let mut setup = Setup { out, rx, revision: u64::MAX / 2, history: None };
+    let page = if restart { restart_page(crate::localize::active()) } else {
+        ask("Couldn’t confirm the save",
+            "Close Luge and check again. If you were signing out, revoke this TV’s session in Silo. It may still be active.", None)
+    };
+    let _ = setup.show_returning(page, pending);
     close();
 }

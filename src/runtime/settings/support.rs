@@ -2,7 +2,6 @@
 //! label and optional anonymous summary lines, never the diagnostic store.
 use super::*;
 use std::fmt::Write;
-use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
 const PRIVACY: &str = "https://github.com/altheus/Luge#privacy-and-security";
 const LOGGING: &str = "silo-webos-debug-logging";
@@ -53,73 +52,38 @@ pub(super) fn report_url(release: &str, model: &str, lines: &[&str]) -> (String,
     (base, false)
 }
 
-fn summary(first: &str) -> &'static str {
-    if let Some(code) = crate::runtime::host::start_event(first) { return code }
-    match first {
-        "not played" => "not played",
-        "film page, one answer missing:" => "film page, one answer missing:",
-        "series page, one answer missing:" => "series page, one answer missing:",
-        "a phone's command" => "a phone's command",
-        "the server didn't take the sign-out" => "the server didn't take the sign-out",
-        "Playback event" => "Playback event",
-        "Settings updated" => "Settings updated",
-        s if s.starts_with("film: ") => "Playback event",
-        s if s.starts_with("settings rows: ") => "Settings updated",
-        _ => "Application event",
-    }
-}
-
-fn entry(instant: OffsetDateTime, level: &str, first: &str) -> Value {
-    let t = instant.to_offset(UtcOffset::UTC);
-    let at = format!("{}T{:02}:{:02}:{:02}.{:03}Z", t.date(), t.hour(), t.minute(), t.second(), t.millisecond());
-    let level = match level { "info" | "warn" | "error" => level, _ => "log" };
-    json!({"at":at,"level":level,"message":summary(first)})
-}
-
-fn entries(store: &crate::store::Store) -> Vec<Value> {
-    let Some(rows) = store.get(LOGS).and_then(|v| serde_json::from_str::<Vec<Value>>(&v).ok()) else { return vec![] };
-    rows.iter().skip(rows.len().saturating_sub(400)).map(|row| {
-        let date = OffsetDateTime::parse(text(&row["at"]), &Rfc3339).ok()?;
-        Some(entry(date, text(&row["level"]), text(&row["message"])))
-    }).collect::<Option<Vec<_>>>().unwrap_or_default()
-}
-
-impl Settings {
-    pub(crate) fn log(self: &Rc<Self>, level: &str, first: &str) {
-        {
-            let mut store = self.ui.saved().store.borrow_mut();
-            if store.get(LOGGING).as_deref() != Some("true") { return }
-            let mut rows = entries(&store);
-            if rows.len() == 400 { rows.remove(0); }
-            rows.push(entry(OffsetDateTime::now_utc(), level, first));
-            store.set(LOGS.into(), Value::Array(rows).to_string());
-        }
-        let Some(editor) = self.editor() else { return };
-        if self.state.borrow().over.is_some() || self.log_timer.replace(true) { return }
-        self.ui.spawn(async move {
-            editor.ui.delay(500).await;
-            if editor.epoch != editor.settings.epoch.get() { return }
-            editor.log_timer.set(false);
-            if editor.visible() && editor.state.borrow().over.is_none() { editor.draw(); }
-        });
-    }
+pub(super) fn retire_history(ui: &Ui) {
+    let mut store = ui.saved().store.borrow_mut();
+    store.remove(LOGGING);
+    store.remove(LOGS);
 }
 
 impl Editor {
+    pub(super) fn debug_allowed(&self, s: &State) -> bool {
+        #[cfg(feature = "player")]
+        { s.adult && s.primary && self.host.entry().unlocked() && self.ui.debug_owner(&self.who) }
+        #[cfg(not(feature = "player"))]
+        { let _ = s; false }
+    }
+
     pub(super) fn support(&self, s: &State) -> Vec<Group> {
         let mut groups = vec![];
         if s.adult {
-            let store = self.ui.saved().store.borrow();
-            let count = entries(&store).len();
-            let logging = store.get(LOGGING).as_deref() == Some("true");
-            let shown = if count == 0 { "No logs yet".into() } else { format!("{count} entries") };
             groups.push(Group::new("Report a Problem", vec![
                 Row::value("report-problem", "Report a Problem", "Show QR Code", Action::Report(true, 1))]));
-            groups.push(Group::new("Local Debug Logs", vec![
-                Row::toggle("diag-debug-logging", "Debug Logging", logging, Action::Logging(!logging)),
-                Row::value("diag-view-logs", "View Debug Logs", &shown, Action::Logs).with("dim", count == 0),
-            ]));
-            groups.push(Group::new("Privacy", vec![Row::note("Debug logs stay on this TV. Silo does not accept diagnostic reports from third-party apps.")]));
+            if self.debug_allowed(s) {
+                use crate::localize::Key as K;
+                let lang = self.ui.language();
+                let enabled = self.ui.debug_active();
+                let mut rows = vec![Row::toggle("diag-debug-logging", lang.caption(K::LugeDebugLabel, "Debug"), enabled, Action::Logging(!enabled))];
+                if enabled {
+                    rows.push(Row::value("diag-view-logs", lang.caption(K::LugeDebugTimings, "Playback timings"),
+                        lang.caption(K::LugeDebugView, "View steps"), Action::Logs));
+                    rows.push(Row::note(lang.caption(K::LugeDebugExpiry,
+                        "On this TV for up to 24 hours. Leaving or closing Luge clears the readings.")));
+                }
+                groups.push(Group::new(lang.caption(K::LugeDebugGroup, "Local Debug Logs"), rows));
+            }
         }
         groups.push(Group::new("About", vec![
             Row::fixed("App Version", version()),
@@ -134,20 +98,33 @@ impl Editor {
     }
 
     pub(super) fn logging(&self, enabled: bool) {
-        if !self.state.borrow().adult { return }
-        self.ui.saved().store.borrow_mut().set(LOGGING.into(), enabled.to_string());
+        if enabled {
+            if !self.visible() || !self.debug_allowed(&self.state.borrow()) {
+                self.ui.end_debug();
+                return;
+            }
+            self.ui.start_debug(&self.who);
+        } else {
+            self.ui.end_debug();
+        }
         self.draw();
     }
 
-    pub(super) fn logs(&self, clear: bool) {
-        if !self.state.borrow().adult { return }
-        if clear { self.ui.saved().store.borrow_mut().remove(LOGS); }
-        let lines = entries(&self.ui.saved().store.borrow()).iter().map(|row| {
-            format!("{} {} {}", text(&row["at"]), text(&row["level"]).to_uppercase(), text(&row["message"]))
-        }).collect::<Vec<_>>();
-        let words = if lines.is_empty() { "No logs recorded.".into() } else { lines.join("\n") };
-        self.over(Sheet::new(json!({"kind":"read","title":"Debug Logs","parts":[["",words,""]],
-            "buttons":[button("Close"),button("Clear Logs")]}), vec![Action::Close, Action::ClearLogs]));
+    pub(super) fn logs(&self) {
+        if !self.visible() || !self.debug_allowed(&self.state.borrow()) {
+            self.ui.end_debug();
+            return;
+        }
+        let Some(snapshot) = self.ui.debug_snapshot() else { return };
+        let mut words = String::new();
+        for (label, value) in snapshot.report() {
+            let _ = writeln!(words, "{label}  {value}");
+        }
+        let title = self.ui.language().caption(crate::localize::Key::LugeDebugTimings, "Playback timings");
+        let mut sheet = Sheet::new(json!({"kind":"read","title":title,"parts":[["",words,""]],
+            "buttons":[button("Close")]}), vec![Action::Close]);
+        sheet.debug = true;
+        self.over(sheet);
     }
 
     pub(super) fn privacy(&self) {

@@ -740,3 +740,17 @@ fn room_snapshot_can_refresh_once_but_room_writes_are_never_replayed() {
         assert!(f.io.take().is_none());
     }
 }
+
+#[test]
+fn refused_profile_limit_patch_is_never_replayed_after_renewal() {
+    for key in ["max_advisory_age","require_advisory_age","max_playback_quality"] {
+        let mut f = Fixture::new(viewer());
+        let who = f.client.session().unwrap();
+        let result = f.launch(|client| async move {
+            client.call(&who,"updateProfile",json!({"id":"two","manager":{"id":"primary"},"fields":{(key):null}})).await
+        });
+        let (patch,_) = f.operation("updateProfile");
+        f.reply(patch,unauthorized());
+        assert!(result.take().is_err() && f.io.take().is_none());
+    }
+}

@@ -170,23 +170,24 @@ pub enum Host {
     /// no frozen host under it, the picture IS the page). Its root wears the page's title with the back mark
     /// ([`Page::new`] for the root), because BACK and a click on that header leave the page ([`Out::Dismiss`]).
     Page,
-    /// **Spool's web player's card** over the video plane: always in the same corner over the buttons, growing
-    /// upward with its rows, there and gone at once, and nothing behind it dimmed. Its rows are the web's
+    /// **Spool's card** over the video plane: its foot at `foot`, over the timeline, at `left`, where its button stands,
+    /// or as far right as its width lets it, growing upward with its rows, there and gone at once, and nothing behind it dimmed. Its rows are the web's
     /// ([`TableView::wear_web`]), and so are its keys: LEFT and RIGHT do nothing, where every other menu enters and
     /// leaves pages with them.
-    Web,
+    Web { left: f32, foot: f32 },
 }
 
-/// The web card: its edges, how far up it may reach, and its width for a menu and for a page over one.
-const WEB_RIGHT: f32 = 1824.0;
-const WEB_BOTTOM: f32 = 776.0;
-const WEB_MAX_H: f32 = 728.0;
+/// The web card: the margins it stays in, how far up it may reach, and its width for a
+/// menu and for a page over one.
+const WEB_LEFT: f32 = 80.0;
+const WEB_RIGHT: f32 = 1840.0;
+const WEB_TOP: f32 = 40.0;
 const WEB_W: f32 = 640.0;
 const WEB_PAGE_W: f32 = 720.0;
 const WEB_RADIUS: f32 = 32.0;
 const WEB_LINE: f32 = 2.0;
-/// The web's shadow blurs by 96, a spread of 48; ours falls off along another curve, which spreads as far from here.
-const WEB_SHADOW: f32 = 107.0;
+/// Close to the card: the captions stand right under it, and a wider one would dim them.
+const WEB_SHADOW: f32 = 24.0;
 
 /// **How dark the video goes behind a [`Host::Video`] card**: a rung of `theme::underlay`, named so a host picks one
 /// and cannot invent a weight. Over the video plane the dim is the neutral ink that carries no artwork
@@ -447,12 +448,12 @@ enum Mount {
     Video { anchor: [u32; 4], placement: Placement, shade: Shade, tallest: Option<f32>, side: std::cell::Cell<popover::Side> },
     Page,
     /// `gone` from the frame it was dismissed: the container's own fade is not the web's.
-    Web { gone: bool },
+    Web { left: f32, foot: f32, gone: bool },
 }
 
 impl MenuCore {
     fn new(host: Host, class: Class) -> Self {
-        let motion = if host == Host::Web {
+        let motion = if matches!(host, Host::Web { .. }) {
             PanelMotion::new().still()
         } else if host.springs_all_edges() { PanelMotion::new().spring_all_edges() } else { PanelMotion::new() };
         let mount = match host {
@@ -470,7 +471,7 @@ impl MenuCore {
                 Mount::Video { anchor, placement, shade, tallest: need_h, side: std::cell::Cell::new(popover::Side::Above) }
             }
             Host::Page => Mount::Page,
-            Host::Web => Mount::Web { gone: false },
+            Host::Web { left, foot } => Mount::Web { left, foot, gone: false },
         };
         Self { mount, class, motion }
     }
@@ -564,10 +565,12 @@ impl MenuCore {
                 let w = table.menu_panel_width(measure);
                 (popover::corner_panel(w, height(w).max(120.0)).rect, None)
             }
-            Mount::Web { .. } => {
+            Mount::Web { left, foot, .. } => {
                 let w = if table.title().is_some() { WEB_PAGE_W } else { WEB_W };
-                let h = height(w).min(WEB_MAX_H);
-                (Rect::new(WEB_RIGHT - w, WEB_BOTTOM - h, w, h), None)
+                let h = height(w).min(foot - WEB_TOP);
+                // on the place its widest page has, so opening a page never moves the card
+                let x = left.min(WEB_RIGHT - WEB_PAGE_W).max(WEB_LEFT).round();
+                (Rect::new(x, foot - h, w, h), None)
             }
         }
     }
@@ -635,12 +638,12 @@ impl MenuCore {
                 }
                 glass.morph_rows(m, shown, RADIUS, |m| self.motion.draw_rows(m, natural, table, f.measure));
             }
-            Mount::Web { gone } => {
+            Mount::Web { gone, .. } => {
                 if *gone {
                     return;
                 }
                 let p = f.painter.alpha(f.nav_page_alpha);
-                p.shadow_outside(shown, WEB_RADIUS, WEB_SHADOW, 32.0, theme::scrim_black(0.6));
+                p.shadow_outside(shown, WEB_RADIUS, WEB_SHADOW, 4.0, theme::scrim_black(0.6));
                 p.rect(shown, WEB_RADIUS, theme::spool::MENU_GROUND, theme::spool::MENU_GROUND, 0.0);
                 p.rring(shown, WEB_RADIUS, WEB_LINE, theme::spool::MENU_EDGE);
                 let _inside = crate::screen::ClipScope::open_in(p, Rect::new(shown.x + WEB_LINE, shown.y + WEB_LINE, shown.w - 2.0 * WEB_LINE, shown.h - 2.0 * WEB_LINE));
@@ -742,7 +745,7 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
     pub fn new(host: Host, class: Class, band: u32) -> Self {
         let mut form = FormTable::with_class(band, class);
         form.table.min_panel_w = host.width_floor();
-        if host == Host::Web {
+        if matches!(host, Host::Web { .. }) {
             form.table.wear_web();
         }
         Self { core: MenuCore::new(host, class), form, stack: PageStack::new() }
@@ -1022,7 +1025,7 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
             Event::Closing => {
                 match &mut self.core.mount {
                     Mount::Grows { glass, .. } => glass.dismiss(),
-                    Mount::Web { gone } => *gone = true,
+                    Mount::Web { gone, .. } => *gone = true,
                     _ => {}
                 }
                 Out::Stay

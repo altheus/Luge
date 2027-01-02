@@ -125,6 +125,10 @@ impl Section {
     }
 }
 
+/// The embedded host decides which list the current order can open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShelfKind { Episodes, OnDeck }
+
 /// One thing the HUD can ask the app to do. Exactly the vocabulary of the design's "Commands"
 /// table; a new command is a format MINOR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +142,9 @@ pub enum HudCommand {
     Previous,
     /// The next episode.
     Next,
+    /// An embedded-only picker. No package can request it.
+    Shelf(ShelfKind),
+    ReturnTitle,
     /// The audio or subtitle picker, on its own tab.
     OpenTracks(TrackTab),
     /// The More menu, on a page.
@@ -180,6 +187,9 @@ impl HudCommand {
             HudCommand::ToggleSection(Section::Info) => "info",
             HudCommand::FromBeginning => "from_beginning",
             HudCommand::GoToDetail => "go_to_detail",
+            HudCommand::ReturnTitle => "return_title",
+            HudCommand::Shelf(ShelfKind::Episodes) => "episodes",
+            HudCommand::Shelf(ShelfKind::OnDeck) => "on_deck",
             HudCommand::ToggleStats => "stats",
             HudCommand::WebPlayer => "web_player",
             HudCommand::Close => "close",
@@ -206,6 +216,8 @@ impl HudCommand {
             | HudCommand::OpenMore(_)
             | HudCommand::ToggleSection(_)
             | HudCommand::GoToDetail
+            | HudCommand::ReturnTitle
+            | HudCommand::Shelf(_)
             | HudCommand::ToggleStats
             | HudCommand::WebPlayer
             | HudCommand::Close => return None,
@@ -229,6 +241,8 @@ impl HudCommand {
             | HudCommand::OpenMore(_)
             | HudCommand::ToggleSection(Section::Info)
             | HudCommand::FromBeginning
+            | HudCommand::ReturnTitle
+            | HudCommand::Shelf(_)
             | HudCommand::ToggleStats
             | HudCommand::WebPlayer
             | HudCommand::Close => true,
@@ -392,6 +406,9 @@ mod tests {
             HudCommand::GoToDetail,
             HudCommand::ToggleStats,
             HudCommand::WebPlayer,
+            HudCommand::Shelf(ShelfKind::Episodes),
+            HudCommand::Shelf(ShelfKind::OnDeck),
+            HudCommand::ReturnTitle,
             HudCommand::Close,
         ];
         for command in every {

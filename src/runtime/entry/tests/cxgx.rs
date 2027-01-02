@@ -250,3 +250,30 @@ fn a_retained_lock_blocks_even_a_second_begin_and_survives_restart() {
     let next = Store::from_service(&disk.0,peer).unwrap();
     assert!(!next.pin_required() && child::pin_set(&next));
 }
+
+#[test]
+fn recovery_needs_exact_readback_and_reopens_only_the_new_snapshot() {
+    for interrupt in [false,true] {
+        let mut old = viewer();
+        old["profileIsChild"]=true.into();
+        let (disk,peer,f,_) = account(Some(old));
+        {
+            let mut db=peer.0.lock().unwrap();
+            db.lose_reply = !interrupt;
+            db.interrupt = interrupt;
+        }
+        let result=f.saved.edit(|reg,s|reg.relocate(s,&grant(AWAY,"other"),88));
+        assert_eq!(result.is_err(),interrupt);
+        assert_eq!(f.saved.store.borrow().fenced(),interrupt);
+        if interrupt {
+            let mut db=peer.0.lock().unwrap();
+            db.interrupt=false;
+            db.unavailable=false;
+        }
+        let store=Store::from_service(&disk.0,peer.clone()).unwrap();
+        let mut reg=account::Registry::default();
+        assert!(account::network_disabled(&store));
+        assert!(reg.session_for(&store,HOME,"reader").unwrap().is_none());
+        assert!(reg.active(&store).unwrap().unwrap()["session"]["userId"]=="other");
+    }
+}

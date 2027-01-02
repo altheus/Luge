@@ -39,6 +39,7 @@ impl Go {
         let key = match (self.call.as_deref(), self.show.as_ref()) {
             (Some("openSettings"), _) => K::NavSettings,
             (Some("openInbox"), _) => K::NotificationsInboxTitle,
+            (Some("openWatchTogether"), _) => K::WatchPartyPickerWatchTogether,
             (Some("switchProfile"), _) => K::MenuSwitchProfile,
             (Some("changeAccount"), _) => K::MenuChangeAccount,
             (Some("signOut"), _) => K::MenuSignOut,

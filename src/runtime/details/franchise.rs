@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 
 pub(super) struct BoxSet {
     title: String,
+    library: String,
+    id: String,
     pub(super) movies: Vec<Value>,
 }
 
@@ -23,9 +25,10 @@ fn enabled(rows: &Value, scope: Option<&str>) -> BTreeSet<String> {
         .filter(|id| scope.is_none_or(|library| library == id)).collect()
 }
 
-fn path(id: &str, scope: Option<&str>) -> String {
+fn path(id: &str, scope: Option<&str>, logo_width: bool) -> String {
     let mut params = Params::default();
     if let Some(library) = scope { params.add("library_id", library); }
+    if logo_width { params.add("logo_width", crate::TITLE_LOGO_WIDTH); }
     params.path(&format!("/catalog/items/{}/box-set", segment(id)))
 }
 
@@ -48,7 +51,7 @@ impl BoxSet {
         if !ids.contains(id) { return None }
         let mut page = catalog_page(set, Some(library), None).ok()?;
         let movies = std::mem::take(page["items"].as_array_mut()?);
-        Some(Self { title: title.into(), movies })
+        Some(Self { title: title.into(), library: library.into(), id: text(&set["id"]).into(), movies })
     }
 
     pub(super) fn row(&self, cards: &mut Cards, current: &str) -> Result<Value> {
@@ -60,7 +63,8 @@ impl BoxSet {
             if movie["Id"] == current { card["meta"] = "This film".into(); }
             posters.push(card);
         }
-        Ok(json!({"title":self.title, "wide":false, "cards":posters}))
+        let route = format!("boxset:{}:{}:{}", self.library, self.id, self.title);
+        Ok(json!({"title":self.title, "wide":false, "cards":posters, "explore":["grid",route]}))
     }
 }
 
@@ -91,7 +95,7 @@ impl Page {
         let allowed = enabled(&read.wait().await.ok()?, scope);
         let current = || self.current() && api.viewer_libraries().is_some_and(|now| now.same(&read));
         if allowed.is_empty() || !current() { return None }
-        let reply = self.ui().client().get(&self.who, path(&self.id, scope)).await.ok()?;
+        let reply = self.ui().client().get(&self.who, path(&self.id, scope, api.knows_logo_width())).await.ok()?;
         if !current() { return None }
         BoxSet::parse(&reply, &self.id, &allowed)
     }
@@ -106,8 +110,8 @@ mod tests {
         let rows = json!([{"id":7,"boxSetsEnabled":true},{"id":8},{"id":9,"boxSetsEnabled":false}]);
         assert_eq!(enabled(&rows, None), BTreeSet::from(["7".to_owned()]));
         assert!(enabled(&rows, Some("8")).is_empty());
-        assert_eq!(path("a/b +", Some("7")), "/catalog/items/a%2Fb%20%2B/box-set?library_id=7");
-        assert_eq!(path("m", None), "/catalog/items/m/box-set");
+        assert_eq!(path("a/b +", Some("7"), false), "/catalog/items/a%2Fb%20%2B/box-set?library_id=7");
+        assert_eq!(path("m", None, false), "/catalog/items/m/box-set");
     }
 
     #[test]

@@ -185,6 +185,21 @@ impl LandingFacts {
 pub fn stuck_seek_due(feed: &mut FeedResources, now: u32, feed_allowed: bool,
     route_flight: bool, budget_ms: u32) -> bool {
     let Some(eng) = feed.engine() else { return false; };
+    if let Some(waiting) = &eng.seek_picture.waiting {
+        if waiting.epoch != FEED_SHARED.seek_epoch.load(Relaxed) {
+            eng.seek_picture.waiting = None;
+        } else if waiting.play.as_ref().is_some_and(|play|
+            LandingFacts::read(play, eng.seek_base_pts..=eng.max_fed_video_pts).landed()) {
+            eng.seek_picture.confirmed = Some((waiting.epoch, std::time::Instant::now()));
+            eng.seek_picture.waiting = None;
+        }
+    }
+    if let (Some(ticket), Some(play)) = (eng.timing, &eng.timing_play) {
+        if LandingFacts::read(play, eng.seek_base_pts..=eng.max_fed_video_pts).landed() {
+            ticket.mark(plx_base::diag::timing::Step::Picture);
+            eng.timing_play = None;
+        }
+    }
     if let Some(landing) = eng.segment_landing.as_mut() {
         if let Some(play) = landing.play.as_mut() {
             if landing.epoch != FEED_SHARED.seek_epoch.load(Relaxed) {
@@ -229,6 +244,9 @@ pub fn retry_stuck_seek(feed: &mut FeedResources, now: u32, target_ns: i64,
         if let Some(landing) = eng.segment_landing.as_mut() {
             landing.epoch = FEED_SHARED.seek_epoch.load(Relaxed);
         }
+        // The retry may carry a newer coalesced request. Only its post-Play
+        // samples can confirm that request, never the abandoned reopen's.
+        eng.seek_picture.arm(FEED_SHARED.seek_epoch.load(Relaxed));
         eng.seek_retries += 1;
         FEED_SHARED.seek_to_ns.store(target_ns, Release);
         FEED_SHARED.seek_target_ns.store(target_ns, Relaxed);
@@ -678,7 +696,17 @@ pub fn note_missing_era_callback(_feed: &mut FeedResources) {}
 pub fn apply_inplace_seek_pre(feed: &mut FeedResources, mt: &MainThread,
     t: i64, coalesced: u32) {
     let eng = feed.engine().expect("in-place seek belongs to live feed");
-    eng.segment_landing = (eng.packet_sink.prepare_seek(mt) == SeekPrepare::SegmentConfirm)
+    eng.timing = plx_base::diag::timing::TIMELINE.dispatch(
+        (eng.attempt.owner(), eng.attempt.generation()), FEED_SHARED.seek_epoch.load(Relaxed), false);
+    eng.timing_play = None;
+    eng.seek_picture.arm(FEED_SHARED.seek_epoch.load(Relaxed));
+    let prepare = eng.packet_sink.prepare_seek(mt);
+    // A paused sink can report the rebased clock before the muted Play.
+    // Counting that poll as a frame would re-pause before priming, so the
+    // seek would never settle. Reuse the Segment fence: snapshot at Play
+    // and require a subsequent position inside the newly fed video.
+    eng.segment_landing = (prepare == SeekPrepare::SegmentConfirm
+        || (prepare == SeekPrepare::Immediate && FEED_TX.paused.load(Acquire)))
         .then(|| crate::feed_state::SegmentLanding {
             epoch: FEED_SHARED.seek_epoch.load(Relaxed),
             play: None,
@@ -772,6 +800,10 @@ pub fn tick_load(feed: &mut FeedResources, mt: &MainThread, now: u32,
     {
         FEED_SHARED.load_completed.store(true, Relaxed);
         FEED_SHARED.dg_load_at.store(now, Relaxed);
+        if let Some(ticket) = eng.timing {
+            use plx_base::diag::timing::Step;
+            ticket.mark(if ticket.op == 0 { Step::Open } else { Step::Source });
+        }
         log("SMP loadCompleted");
         eng.packet_sink.on_begin_playback(
             mt,
@@ -1567,6 +1599,7 @@ fn native_feed_raw(failure: FailureSample) -> FeedRaw {
         pts_shift: FEED_SHARED.pts_shift.load(Relaxed),
         pipeline_eos: FEED_SHARED.pipeline_eos.load(Relaxed),
         seek_landed_epoch: FEED_SHARED.seek_landed_epoch.load(Acquire),
+        seek_picture: None, // added by the owner of the current engine
         seek_target_ns: Some(FEED_SHARED.seek_target_ns.load(Relaxed)).filter(|&t| t >= 0),
         // The epoch is the publication point of the requeue: its target is stored first.
         seek_requeue: {

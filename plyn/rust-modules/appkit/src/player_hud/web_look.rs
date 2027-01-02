@@ -1,9 +1,11 @@
-//! **Spool's look: the web player's controls, drawn here.** Where each thing stands, in the 1920 x 1080 pixels
-//! the web player's own style sheet gives, and how it is drawn. It is worn by a compiled package's states
-//! (`Compiled::dressed`), Chapters and Info included, so focus, the pointer, the menus and the scrub preview read it as they read any layout;
-//! only the paint is this module's. Every edge stands on a whole pixel, a chapter's too, as the browser puts them.
+//! **Spool's look: the controls of Silo's Apple TV player, drawn here.** What plays at the top left, the clock at the
+//! top right, and at the foot the timeline over a row of named buttons, with the chapters looking in from under it.
+//! Where each thing stands is in the pixels of a 1920 x 1080 screen, which are that player's own points. It is worn by
+//! a compiled package's states (`Compiled::dressed`), Chapters and Info included, so focus, the pointer, the menus and
+//! the scrub preview read it as they read any layout; only the paint is this module's. Every edge stands on a whole
+//! pixel.
 //!
-//! The words are English, as Spool's are.
+//! The controls are named in the viewer's language ([`super::web_words`]). Info's words are English.
 
 use std::ffi::CString;
 use std::num::NonZeroI32;
@@ -12,8 +14,10 @@ use std::sync::Arc;
 
 use plx_data::metadata::{MarkerKind, MetadataView, NowPlaying};
 use plx_machine::machine::Measure;
+use plx_media::player::text_style::{position_lift, size_scale, HudBand, TextStyle, CAPTION_INK_CLEARANCE, CAPTION_LINE_PITCH};
 use plx_media::route::PlaybackSession;
 use plx_media::spool::{About, Person};
+use plx_plex::plex::session::SubtitlePosition;
 use plx_ui::icons::{self, Svg};
 use plx_ui::screen::ClipScope;
 use plx_ui::text_view::TextView;
@@ -22,32 +26,66 @@ use plx_ui::widgets::resolve_tex_wh_on;
 use plx_ui::{Crop, Painter, Rect};
 
 use super::classic::{fmt_time, Knob, Playbar};
-use super::command::{HudCommand, MorePage, SeekBy, TrackTab};
+use super::command::{HudCommand, MorePage, SeekBy, ShelfKind, TrackTab};
 use super::model::HudModel;
+use super::web_words::Words;
 use crate::hud_format::compile::DrawOp;
 
 /// The web player slides its rows in 110 ms.
 pub(super) const WEB_K_SCROLL: f32 = 1200.0;
-const LEFT: f32 = 96.0;
-const RIGHT: f32 = 1824.0;
-/// The top of the block the controls stand in, which captions keep clear of.
-pub const TOP: f32 = 704.0;
-pub const SCRIM: Rect = Rect { x: 0.0, y: 560.0, w: 1920.0, h: 520.0 };
-pub const BLOCK: Rect = Rect { x: LEFT, y: TOP, w: RIGHT - LEFT, h: 324.0 };
-/// What a menu and Stats take of the title's row, from its right end.
-const MENU_ROOM: f32 = 672.0;
-const STATS_ROOM: f32 = 1072.0;
-pub const TITLE: Rect = Rect { x: LEFT, y: 740.0, w: RIGHT - LEFT, h: 66.0 };
-pub const TRACK: Rect = Rect { x: LEFT, y: 848.0, w: RIGHT - LEFT, h: 8.0 };
-pub const GRAB: Rect = Rect { x: LEFT, y: 828.0, w: RIGHT - LEFT, h: 48.0 };
-pub const ROW: Rect = Rect { x: LEFT, y: 940.0, w: RIGHT - LEFT, h: 88.0 };
+const LEFT: f32 = 80.0;
+const RIGHT: f32 = 1840.0;
+/// The top of the block the controls stand in, which captions keep clear of. All of these are where things stand over
+/// the chapters that look in; a film without any has its controls [`NO_SHELF`] lower.
+pub const TOP: f32 = 752.0;
+/// The band the title and the clock stand in. It is no part of what a section opens, so captions do not rise over it.
+pub const HEAD: &str = "head";
+/// The air between a menu and the captions under it.
+const MENU_AIR: f32 = 16.0;
 
-/// How much higher the bar and the row stand over the chapters' pictures.
-pub const CHAPTERS_RISE: f32 = 288.0;
-/// The scrim then: the same gradient, `CHAPTERS_RISE` less the 104 px the title no longer takes, and dark below it.
-pub const SCRIM_RAISED: Rect = Rect { x: 0.0, y: 376.0, w: 1920.0, h: 704.0 };
-pub const CHAPTERS: Rect = Rect { x: 0.0, y: 784.0, w: 1920.0, h: 296.0 };
-const CARD: Rect = Rect { x: LEFT, y: 804.0, w: 320.0, h: 180.0 };
+/// Where a menu of the row's stands: over the button at `anchor`, its foot over the timeline, or over two lines of
+/// captions as the viewer has them when there are any, which are what the subtitle timing is set by.
+pub fn menu_host(anchor: Rect, captions: bool) -> plx_ui::menu::Host {
+    let lines = captions.then(|| {
+        let style = TextStyle::current();
+        (size_scale(style.size), style.edges().boxed.map_or(0.0, |b| b.pad as f32))
+    });
+    plx_ui::menu::Host::Web { left: anchor.x, foot: menu_foot(anchor.y - ROW.y, lines) }
+}
+
+/// The foot of a menu whose row stands `lower` than it does with chapters, over `captions` of this scale and box.
+fn menu_foot(lower: f32, captions: Option<(f32, f32)>) -> f32 {
+    match captions {
+        Some((scale, pad)) => {
+            let lines = 2.0 * CAPTION_LINE_PITCH * scale + 2.0 * pad;
+            (TOP + lower - CAPTION_INK_CLEARANCE - lines - MENU_AIR).round().max(MENU_LEAST)
+        }
+        None => TRACK.y - 39.0 + lower,
+    }
+}
+
+/// While one of the row's menus is open the captions stand on the timeline, whatever height the viewer gave them:
+/// higher up is where the menu is.
+pub fn under_menu(band: HudBand) -> HudBand {
+    band.with_rise(SubtitlePosition::LADDER.map(|p| -position_lift(p).max(0.0)))
+}
+pub const SCRIM: Rect = Rect { x: 0.0, y: 486.0, w: 1920.0, h: 594.0 };
+/// What plays and the clock.
+pub const TITLE: Rect = Rect { x: LEFT, y: 60.0, w: RIGHT - LEFT, h: 150.0 };
+pub const TRACK: Rect = Rect { x: LEFT, y: 793.0, w: RIGHT - LEFT, h: 8.0 };
+pub const GRAB: Rect = Rect { x: LEFT, y: 773.0, w: RIGHT - LEFT, h: 48.0 };
+pub const ROW: Rect = Rect { x: LEFT, y: 877.0, w: RIGHT - LEFT, h: 66.0 };
+pub const NO_SHELF: f32 = 76.0;
+
+/// How much higher the bar and the row stand while the chapters have the focus.
+pub const CHAPTERS_RISE: f32 = 258.0;
+pub const SCRIM_RAISED: Rect = Rect { x: 0.0, y: 260.0, w: 1920.0, h: 820.0 };
+pub const CHAPTERS: Rect = Rect { x: 0.0, y: 741.0, w: 1920.0, h: 339.0 };
+/// The heading over the chapters, while they only look in.
+pub const SHELF: Rect = Rect { x: LEFT, y: 963.0, w: RIGHT - LEFT, h: 36.0 };
+/// What the heading op's `bind` says.
+pub const SHELF_BIND: &str = "shelf.title";
+const CARD: Rect = Rect { x: LEFT, y: 761.0, w: 320.0, h: 180.0 };
 const CARD_PITCH: f32 = 348.0;
 const CARD_RADIUS: f32 = 16.0;
 const CARD_RING: f32 = 4.0;
@@ -57,8 +95,10 @@ const PLAYING_MARK: (f32, f32) = (24.0, 10.0);
 
 /// What the Info op's `bind` says: the sheet, whole.
 pub const INFO_BIND: &str = "info.sheet";
+/// Info has the margins its cast has.
+const INFO_LEFT: f32 = 96.0;
 /// Where Info's one stop stands. The sheet's own top follows its words ([`draw_info`]).
-pub const INFO: Rect = Rect { x: LEFT, y: 562.0, w: RIGHT - LEFT, h: 478.0 };
+pub const INFO: Rect = Rect { x: INFO_LEFT, y: 562.0, w: 1920.0 - 2.0 * INFO_LEFT, h: 478.0 };
 /// The foot of Info's words: what stands under them is the cast's place, which is kept.
 const INFO_FOOT: f32 = 748.0;
 const INFO_FADE: f32 = 220.0;
@@ -67,21 +107,36 @@ const INFO_OVERVIEW_W: f32 = 960.0;
 const INFO_PLAYING_X: f32 = 1184.0;
 const INFO_VALUE: (f32, f32) = (1344.0, 480.0);
 
-const EYEBROW_LINE: (f32, f32) = (704.0, 28.0);
-/// the clocks' line, from the track's top
-const CLOCK_LINE: (f32, f32) = (24.0, 36.0);
+/// what plays: its room, a line of its name, and the line under it
+/// The highest a menu's foot goes: under that its rows have no room.
+const MENU_LEAST: f32 = 480.0;
+const NAME_W: f32 = 1080.0;
+const NAME_LINE: f32 = 54.0;
+const UNDER_NAME: (f32, f32) = (8.0, 32.0);
+/// the clock, when the film ends, and what the file is
+const NOW_LINE: (f32, f32) = (58.0, 44.0);
+const ENDS_LINE: (f32, f32) = (109.0, 32.0);
+const DELIVERED_LINE: (f32, f32) = (147.0, 32.0);
+/// the line under the track, from its top
+const CLOCK_LINE: (f32, f32) = (31.0, 36.0);
+/// between the clock there and the chapter's name
+const CLOCK_GAP: f32 = 22.0;
 pub(super) const EYEBROW_TRACKING: f32 = 3.0;
 pub(super) const TITLE_TRACKING: f32 = -1.0;
-const CODE_GAP: f32 = 18.0;
-/// between the title and what the file is, at the right end of its line
-const DELIVERED_GAP: f32 = 48.0;
-const BUTTON_GAP: f32 = 20.0;
-const ICON: f32 = 40.0;
-const PLAY_ICON: f32 = 44.0;
-/// a gap between two chapters on the bar, and the narrowest chapter that is still drawn as one
-const CHAPTER_GAP: f32 = 4.0;
-const CHAPTER_MIN: f32 = 16.0;
-const PUCK: f32 = 42.0;
+const BUTTON_GAP: f32 = 14.0;
+/// the least between the buttons and the two at the right end
+const SIDES_GAP: f32 = 40.0;
+const BUTTON_PAD: f32 = 24.0;
+/// a named button's icon, the width it has, and what is between it and the name
+const NAMED_ICON: (f32, f32, f32) = (30.0, 32.0, 12.0);
+/// an icon alone
+const ICON: f32 = 34.0;
+/// the skip icons hold a number
+const SKIP_ICON: f32 = 44.0;
+/// a chapter's tick, wider while scrubbing, and how far it reaches over and under the bar
+const TICK: (f32, f32, f32) = (3.0, 4.0, 7.0);
+/// the playhead, without the focus and with it
+const PUCK: (f32, f32) = (22.0, 42.0);
 
 /// **What the film and the player offer now**: everything the row's layout depends on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +146,8 @@ pub struct Offer {
     pub subtitles: bool,
     pub back: NonZeroI32,
     pub forward: NonZeroI32,
+    /// There are chapters, which look in under the row.
+    pub chapters: bool,
 }
 
 impl Offer {
@@ -99,12 +156,30 @@ impl Offer {
     pub fn of(meta: MetadataView<'_>, next: bool, back_ns: Option<i64>, forward_ns: Option<i64>) -> Offer {
         let secs = |ns: Option<i64>, or| ns.and_then(|ns| i32::try_from(ns / 1_000_000_000).ok()).filter(|s| *s > 0).and_then(NonZeroI32::new).unwrap_or(or);
         let (audio, subs) = meta.playing().map_or((0, 0), |p| (p.audio.len(), p.subs.len()));
-        Offer { next, audio: audio > 1, subtitles: subs > 0, back: secs(back_ns, SECS_10), forward: secs(forward_ns, SECS_30) }
+        Offer { next, audio: audio > 1, subtitles: subs > 0, back: secs(back_ns, SECS_10), forward: secs(forward_ns, SECS_30), chapters: !meta.playing_chapters().is_empty() }
     }
 }
 
 const SECS_10: NonZeroI32 = NonZeroI32::new(10).unwrap();
 const SECS_30: NonZeroI32 = NonZeroI32::new(30).unwrap();
+
+/// The buttons by their place in the row. Close and Stats stand at its right end.
+const ACTS: [fn(&Offer) -> Option<HudCommand>; 11] = [
+    |o| Some(HudCommand::Seek(SeekBy::Secs(o.back.checked_neg().unwrap_or(o.back)))),
+    |_| Some(HudCommand::TogglePlay),
+    |o| Some(HudCommand::Seek(SeekBy::Secs(o.forward))),
+    |o| o.subtitles.then_some(HudCommand::OpenTracks(TrackTab::Subtitles)),
+    |o| o.audio.then_some(HudCommand::OpenTracks(TrackTab::Audio)),
+    |_| Some(HudCommand::OpenMore(MorePage::Root)),
+    |o| o.next.then_some(HudCommand::Next),
+    |_| None, // Replaced by the embedded offer in place().
+    |_| Some(HudCommand::ToggleStats),
+    |_| Some(HudCommand::Close),
+    |_| None, // Scoped title return, independent of the queue.
+];
+const LEFT_ACTS: usize = 8;
+/// Where the names are too long for one row, these go first, one after the other: what its icon says best.
+const NAMES_GO: [usize; 7] = [8, 1, 6, 4, 3, 5, 7];
 
 /// One button, placed.
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +188,8 @@ pub struct Button {
     pub rect: Rect,
     /// stands at the left end of the row
     pub left: bool,
+    /// has its name beside its icon
+    pub named: bool,
 }
 
 /// What the order says about the film, its cast once that is there, and the track that plays, by the player's id of it.
@@ -158,43 +235,44 @@ impl Said {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
     offer: Offer,
+    pub shelf: Option<(plx_media::route::RouteStartAttempt, ShelfKind)>,
+    pub return_offer: Option<(plx_media::route::RouteStartAttempt, u64, Arc<str>)>,
+    pub return_label: Option<Arc<str>>,
     said: Said,
+    words: Arc<Words>,
     buttons: Vec<Option<Button>>,
     back: String,
     forward: String,
 }
 
 impl Look {
+    /// Laid out by icons alone, until it is given [names](Self::naming).
     pub fn new(offer: Offer) -> Look {
-        let back = offer.back.checked_neg().unwrap_or(offer.back);
-        let left = [HudCommand::Seek(SeekBy::Secs(back)), HudCommand::TogglePlay, HudCommand::Seek(SeekBy::Secs(offer.forward))];
-        // icons alone, as in the web player
-        let right = [
-            (offer.next, HudCommand::Next),
-            (offer.audio, HudCommand::OpenTracks(TrackTab::Audio)),
-            (offer.subtitles, HudCommand::OpenTracks(TrackTab::Subtitles)),
-            (true, HudCommand::OpenMore(MorePage::Root)),
-            (true, HudCommand::ToggleStats),
-            (true, HudCommand::Close),
-        ];
-        let mut buttons = Vec::new();
-        let mut x = LEFT;
-        for act in left {
-            buttons.push(Some(Button { act, rect: Rect::new(x, ROW.y, ROW.h, ROW.h), left: true }));
-            x += ROW.h + BUTTON_GAP;
+        Look {
+            offer, shelf: None, return_offer: None, return_label: None, said: Said::default(), words: Arc::default(), buttons: place(&offer, None, false, |_| None),
+            back: skip_icon(false, offer.back.get()), forward: skip_icon(true, offer.forward.get()),
         }
-        let mut end = RIGHT;
-        let mut placed: Vec<Option<Button>> = right.iter().rev().map(|&(there, act)| {
-            if !there {
-                return None;
-            }
-            let rect = Rect::new(end - ROW.h, ROW.y, ROW.h, ROW.h);
-            end -= ROW.h + BUTTON_GAP;
-            Some(Button { act, rect, left: false })
-        }).collect();
-        placed.reverse();
-        buttons.append(&mut placed);
-        Look { offer, said: Said::default(), buttons, back: skip_icon(false, offer.back.get()), forward: skip_icon(true, offer.forward.get()) }
+    }
+
+    /// The buttons with their names, as many as the row has room for.
+    pub fn naming(self, words: Arc<Words>, measure: &dyn Measure) -> Look {
+        let wide = |s: &str| measure.width_str(s, spool::BUTTON, false).ceil();
+        // Fit just the title so languages with a trailing verb keep it. Isolate
+        // the title after fitting so truncation never loses the closing mark.
+        let return_label: Option<Arc<str>> = self.return_offer.as_ref().map(|(_, _, title)| {
+            let prefix = words.return_title.replace("{title}", "");
+            let budget = (600.0 - wide(&prefix)).max(80.0);
+            let short = measure.fit_line(title, budget, spool::BUTTON, false);
+            words.return_title.replacen("{title}", &format!("\u{2068}{}\u{2069}", short.to_string_lossy()), 1).into()
+        });
+        let name_w = |act: HudCommand| match act {
+            // it says the other one after a press, and keeps its place
+            HudCommand::TogglePlay => Some(wide(&words.play).max(wide(&words.pause))),
+            HudCommand::ReturnTitle => return_label.as_deref().map(wide),
+            _ => name(&words, act, false).map(wide),
+        };
+        let buttons = place(&self.offer, self.shelf.map(|(_, kind)| kind), return_label.is_some(), name_w);
+        Look { words, buttons, return_label, ..self }
     }
 
     pub fn saying(self, said: Said) -> Look {
@@ -209,6 +287,20 @@ impl Look {
         &self.said
     }
 
+    pub fn words(&self) -> &Arc<Words> {
+        &self.words
+    }
+
+    /// How much lower everything at the foot stands.
+    pub fn drop(&self) -> f32 {
+        if self.offer.chapters { 0.0 } else { NO_SHELF }
+    }
+
+    /// What captions stay above.
+    pub fn top(&self) -> f32 {
+        TOP + self.drop()
+    }
+
     pub fn buttons(&self) -> &[Option<Button>] {
         &self.buttons
     }
@@ -219,6 +311,8 @@ impl Look {
             HudCommand::Seek(_) => &self.forward,
             HudCommand::TogglePlay if paused => PLAY,
             HudCommand::TogglePlay => PAUSE,
+            HudCommand::ReturnTitle => RETURN,
+            HudCommand::Shelf(_) => EPISODES,
             HudCommand::Next => UP_NEXT,
             HudCommand::OpenTracks(TrackTab::Audio) => AUDIO,
             HudCommand::OpenTracks(TrackTab::Subtitles) => SUBTITLES,
@@ -229,11 +323,59 @@ impl Look {
     }
 }
 
+/// What a button is called. Skipping and Close are icons alone: the number says the one, and every screen has the other.
+fn name(words: &Words, act: HudCommand, paused: bool) -> Option<&str> {
+    Some(match act {
+        HudCommand::TogglePlay if paused => &words.play,
+        HudCommand::TogglePlay => &words.pause,
+        HudCommand::OpenTracks(TrackTab::Audio) => &words.audio,
+        HudCommand::OpenTracks(TrackTab::Subtitles) => &words.subtitles,
+        HudCommand::OpenMore(_) => &words.playback,
+        HudCommand::Shelf(kind) => words.shelf(kind),
+        HudCommand::Next => &words.next,
+        HudCommand::ToggleStats => &words.stats,
+        _ => return None,
+    })
+}
+
+/// The row: the buttons from the left margin on, and the last two up to the right one. Names go until it fits.
+fn place(offer: &Offer, shelf: Option<ShelfKind>, returning: bool, name_w: impl Fn(HudCommand) -> Option<f32>) -> Vec<Option<Button>> {
+    let mut acts = ACTS.map(|act| act(offer));
+    // Append only while offered. No existing ordinal changes as the offer expires.
+    acts[10] = returning.then_some(HudCommand::ReturnTitle);
+    acts[7] = shelf.map(HudCommand::Shelf);
+    let mut names = acts.map(|act| act.and_then(&name_w));
+    let wide = |name: Option<f32>| name.map_or(ROW.h, |w| 2.0 * BUTTON_PAD + NAMED_ICON.1 + NAMED_ICON.2 + w);
+    let needs = |names: &[Option<f32>]| {
+        let buttons = acts.iter().zip(names).filter(|(act, _)| act.is_some());
+        buttons.clone().map(|(_, name)| wide(*name)).sum::<f32>() + buttons.count().saturating_sub(2) as f32 * BUTTON_GAP + SIDES_GAP
+    };
+    for i in NAMES_GO {
+        if needs(&names) <= ROW.w {
+            break;
+        }
+        names[i] = None;
+    }
+    let mut x = LEFT;
+    let right = (LEFT_ACTS..acts.len()).filter(|&i| acts[i].is_some()).map(|i| wide(names[i]) + BUTTON_GAP).sum::<f32>() - BUTTON_GAP;
+    acts.iter().take(if returning { 11 } else { 10 }).enumerate().map(|(i, act)| {
+        if i == LEFT_ACTS {
+            x = RIGHT - right;
+        }
+        let (act, w) = ((*act)?, wide(names[i]));
+        let rect = Rect::new(x, ROW.y, w, ROW.h);
+        x += w + BUTTON_GAP;
+        Some(Button { act, rect, left: i < LEFT_ACTS, named: names[i].is_some() })
+    }).collect()
+}
+
 macro_rules! svg {
     ($($part:literal),+) => { concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="none">"#, $($part),+, "</svg>") };
 }
 
 // The web player's own glyphs (`TransportGlyph`), in white: the draw tints them.
+const RETURN: &str = svg!(r##"<path d="M9 5 3 11l6 6M4 11h10a6 6 0 0 1 6 6v2" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"##);
+const EPISODES: &str = svg!(r##"<path d="M3 5h3m3 0h12M3 12h3m3 0h12M3 19h3m3 0h12" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/>"##);
 const PLAY: &str = svg!(r##"<path d="M8.2 5.6v12.8c0 .9 1 1.4 1.7.9l9-6.4c.6-.4.6-1.4 0-1.8l-9-6.4c-.7-.5-1.7 0-1.7.9z" fill="#fff"/>"##);
 const PAUSE: &str = svg!(r##"<rect x="6.4" y="5" width="3.9" height="14" rx="1.3" fill="#fff"/><rect x="13.7" y="5" width="3.9" height="14" rx="1.3" fill="#fff"/>"##);
 const AUDIO: &str = svg!(r##"<path d="M4.5 9.5h3.2L12 5.8v12.4l-4.3-3.7H4.5z" fill="#fff" stroke="#fff" stroke-width="1.4" stroke-linejoin="round"/><path d="M15.4 9.2a4 4 0 0 1 0 5.6M17.9 6.8a7.4 7.4 0 0 1 0 10.4" stroke="#fff" stroke-width="2" stroke-linecap="round"/>"##);
@@ -316,9 +458,15 @@ fn shade(p: Painter, r: Rect, stops: impl Iterator<Item = (f32, f32)>) {
     }
 }
 
+/// The shade under what plays and the clock, and `r`, the one under the controls: as tall as it darkens and no taller.
 pub(super) fn draw_scrim(p: Painter, r: Rect) {
-    const STOPS: [(f32, f32); 5] = [(0.0, 0.0), (0.10, 0.12), (0.22, 0.42), (0.35, 0.72), (1.0, 0.76)];
-    shade(p, r, STOPS.into_iter().map(|(at, alpha)| (at * SCRIM.h, alpha)));
+    // whole behind the clock and the title, so a bright sky leaves them readable, and gone under them
+    const UP: [(f32, f32); 3] = [(0.0, 0.66), (170.0, 0.60), (350.0, 0.0)];
+    shade(p, Rect::new(0.0, 0.0, 1920.0, UP[2].0), UP.into_iter());
+    // darker and steeper with the chapters open
+    let open = ((r.h - SCRIM.h) / (SCRIM_RAISED.h - SCRIM.h)).clamp(0.0, 1.0);
+    let (ramp, dark) = (463.0 - 53.0 * open, 0.78 + 0.08 * open);
+    shade(p, r, [(0.0, 0.0), (ramp.min(r.h), dark)].into_iter());
 }
 
 /// `S1 E2 · The Middle One` as `(S1:E2, The Middle One)`; `None` for a film's line, which is its year.
@@ -343,117 +491,121 @@ pub(super) fn names<'a>(now: &'a NowPlaying, said: &'a Said) -> (Option<&'a str>
     if title.is_empty() { (None, main, code) } else { (Some(main), title, code) }
 }
 
-/// The show's name over the episode's and its code; a film's name alone. At the right end what the file is.
-/// The title ends before an open menu, and what is being delivered waits for it to close.
-pub(super) fn draw_title(p: Painter, meta: MetadataView<'_>, said: &Said, model: &HudModel, measure: &dyn Measure) {
-    let Some(now) = meta.now_playing() else { return };
-    let (eyebrow, title, code) = names(now, said);
-    // one baseline: a smaller line's own box is moved to the title's
-    let beside = |sz| TITLE.y + plx_gfx::text::css_cap_drop(spool::TITLE, TITLE.h, 0.0) - plx_gfx::text::css_cap_drop(sz, TITLE.h, 0.0);
-    let (delivered, taken) = match (model.stats, model.menu) {
-        (true, _) => (String::new(), STATS_ROOM),
-        (_, Some(_)) => (String::new(), MENU_ROOM),
-        _ => (said.line(), 0.0),
-    };
-    let mut room = TITLE.w - taken;
+/// `S1 · E2 · The Middle One · 52m`, or a film's year and its length.
+fn under_name(now: &NowPlaying, said: &Said) -> String {
+    let (show, title, code) = names(now, said);
+    let code = code.map(|code| if code.starts_with('S') { code.replacen(":E", " \u{b7} E", 1) } else { code });
+    let first = code.or_else(|| Some(now.ep_title.trim().to_owned()).filter(|year| show.is_none() && !year.is_empty()));
+    // the title is one thing in its own direction, so an Arabic one leaves the numbers round it where they are
+    let rtl = |s: &str| s.chars().any(|c| matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}'));
+    let title = show.map(|_| if rtl(title) { format!("\u{2068}{title}\u{2069}") } else { title.to_owned() });
+    first.into_iter().chain(title).chain(runtime(now.dur_ms)).collect::<Vec<_>>().join(" \u{b7} ")
+}
+
+/// At the left the show or the film and a line about it, which make way for an open menu and for Stats. At the right
+/// the clock, when the film ends and what the file is.
+pub(super) fn draw_title(p: Painter, meta: MetadataView<'_>, look: &Look, model: &HudModel, measure: &dyn Measure) {
+    let (said, words) = (look.said(), look.words());
+    let right = |s: &str, line, sz, ink| text(p, s, RIGHT - measure.width_str(s, sz, false).round(), line, sz, ink, 0.0);
+    // the locale's clock joins its day period with a space of its own kind, which the clock's face has not
+    let face = |hm: Option<[i32; 2]>| hm.and_then(|hm| plx_os::i18n::current().time_of_day(hm)).map(|s| s.replace(['\u{202f}', '\u{a0}'], " "));
+    if let Some(now) = face(model.wall.and_then(|w| plx_ui::fmt::clock_hm(w.unix_s(), i64::from(w.utc_offset_s)))) {
+        right(&now, NOW_LINE, spool::NOW, spool::INK);
+    }
+    if let Some(ends) = face(model.end_time) {
+        right(&words.ends_at(&ends), ENDS_LINE, spool::CARD, at(spool::INK, 0.8));
+    }
+    let delivered = said.line();
     if !delivered.is_empty() {
-        let w = measure.width_str(&delivered, spool::CARD, false).round();
-        text(p, &delivered, RIGHT - w, (beside(spool::CARD), TITLE.h), spool::CARD, at(spool::INK, 0.75), 0.0);
-        room -= w + DELIVERED_GAP;
+        right(&delivered, DELIVERED_LINE, spool::ROW_VALUE, at(spool::INK, 0.7));
     }
-    if let Some(show) = eyebrow {
-        text(p, &show.to_uppercase(), LEFT, EYEBROW_LINE, spool::EYEBROW, at(spool::INK, 0.86), EYEBROW_TRACKING);
-    }
-    let code_w = code.as_ref().map_or(0.0, |code| CODE_GAP + measure.width_str(code, spool::CODE, false));
-    let title = measure.fit_line(title, room - code_w, spool::TITLE, false);
-    let title = title.to_string_lossy();
-    let line = (TITLE.y, TITLE.h);
-    text(p, &title, LEFT, line, spool::TITLE, spool::INK, TITLE_TRACKING);
-    if let Some(code) = code {
-        let x = LEFT + tracked_w(&title, spool::TITLE, TITLE_TRACKING, measure) + CODE_GAP;
-        text(p, &code, x, (beside(spool::CODE), TITLE.h), spool::CODE, at(spool::INK, 0.72), 0.0);
-    }
+    let Some(now) = meta.now_playing().filter(|_| model.menu.is_none() && !model.stats) else { return };
+    let (show, title, _) = names(now, said);
+    let view = TextView::new(show.unwrap_or(title), spool::HEADLINE, spool::INK).with_measure(measure).leading(NAME_LINE).max_lines(2).tracking(TITLE_TRACKING);
+    // the title stands at the left in every language: an Arabic one is set from its right edge, so its block hugs it
+    let frame = Rect::new(LEFT, text_top((TITLE.y, NAME_LINE), spool::HEADLINE), NAME_W, 0.0);
+    let inset = if view.is_rtl() { (view.ink_span(frame).0 - LEFT).max(0.0).round() } else { 0.0 };
+    view.draw(p, Rect { x: frame.x - inset, ..frame });
+    let y = TITLE.y + view.line_count(NAME_W) as f32 * NAME_LINE;
+    let line = measure.fit_line(&under_name(now, said), NAME_W, spool::CARD, false);
+    text(p, &line.to_string_lossy(), LEFT, (y + UNDER_NAME.0, UNDER_NAME.1), spool::CARD, at(spool::INK, 0.82), 0.0);
 }
 
-/// The bar's chapters as fractions of the film: one whole bar when any would be too narrow to read as one.
-fn chapters(starts_ms: impl Iterator<Item = i64>, dur_ns: i64) -> Vec<(f32, f32)> {
-    let mut cuts = vec![0.0f32];
-    cuts.extend(starts_ms.map(|ms| (ms as f64 * 1e6 / dur_ns.max(1) as f64) as f32).filter(|f| *f > 0.001 && *f < 0.999));
-    cuts.push(1.0);
-    cuts.sort_by(f32::total_cmp);
-    cuts.dedup();
-    if cuts.windows(2).any(|w| (w[1] - w[0]) * TRACK.w < CHAPTER_MIN) {
-        return vec![(0.0, 1.0)];
-    }
-    cuts.windows(2).map(|w| (w[0], w[1])).collect()
+/// Where the chapters start on the bar, as fractions of the film. The first one's start is the bar's own.
+fn ticks(starts_ms: impl Iterator<Item = i64>, dur_ns: i64) -> impl Iterator<Item = f32> {
+    starts_ms.map(move |ms| (ms as f64 * 1e6 / dur_ns.max(1) as f64) as f32).filter(|f| *f > 0.001 && *f < 0.999)
 }
 
-pub(super) fn draw_bar(p: Painter, track: Rect, bar: &Playbar, focus: f32, buffered_ns: i64, meta: MetadataView<'_>, measure: &dyn Measure) {
+/// Only the timeline and its clocks. No title, buttons, focus or offer receipt.
+pub fn draw_timeline(p: Painter, look: &Look, meta: MetadataView<'_>, model: &HudModel,
+    (position, duration): (i64, i64), measure: &dyn Measure) {
+    let sample = HudModel { playpos_ns: position, duration_ns: duration, intended_ns: None,
+        seek_display_ns: -1, scrub_ns: -1, ..*model };
+    let bar = Playbar::live(&sample, super::Busy::None, super::geometry::GROUP_ROW, None, 0);
+    let track = Rect { y: TRACK.y + look.drop(), ..TRACK };
+    shade(p, SCRIM, [(0.0, 0.0), (track.y - SCRIM.y, 0.68)].into_iter());
+    draw_bar(p, track, &bar, 0.0, &sample, meta, None, measure);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_bar(p: Painter, track: Rect, bar: &Playbar, focus: f32, model: &HudModel, meta: MetadataView<'_>, chapter_words: Option<&Words>, measure: &dyn Measure) {
     // Held is the scrub event. Only the ordinary focus change eases.
     let held = bar.knob == Knob::Held;
     let active = held || focus > 0.0;
-    let (h, rest, radius): (f32, f32, f32) = if held {
-        (14.0, 0.45, 7.0)
-    } else {
-        ((track.h + (10.0 - track.h) * focus).round(), 0.22 + 0.10 * focus, 4.0 + focus)
-    };
+    let (h, rest): (f32, f32) = if held { (14.0, 0.45) } else { ((track.h + (10.0 - track.h) * focus).round(), 0.22 + 0.10 * focus) };
     let y = track.y + track.h - h;
     let clocks = (track.y + CLOCK_LINE.0, CLOCK_LINE.1);
     let known = bar.dur_ns > 0;
     let frac = |ns: i64| if known { (ns as f64 / bar.dur_ns as f64).clamp(0.0, 1.0) as f32 } else { 0.0 };
-    let (played, buffered) = (frac(bar.pos_ns), frac(buffered_ns));
-    let segments = if known { chapters(meta.playing_chapters().iter().map(|c| c.start_ms), bar.dur_ns) } else { vec![(0.0, 1.0)] };
-    let last = segments.len() - 1;
-    for (i, &(start, end)) in segments.iter().enumerate() {
-        let x0 = (track.x + start * track.w + if i == 0 { 0.0 } else { CHAPTER_GAP * 0.5 }).round();
-        let x1 = (track.x + end * track.w - if i == last { 0.0 } else { CHAPTER_GAP * 0.5 }).round();
-        let span = |from: f32, to: f32| {
-            let local = |f: f32| ((f - start) / (end - start)).clamp(0.0, 1.0);
-            let (a, b) = ((x0 + local(from) * (x1 - x0)).round(), (x0 + local(to) * (x1 - x0)).round());
-            Rect::new(a, y, b - a, h)
-        };
-        let fill = |r: Rect, ink: [f32; 4]| {
-            if r.w > 0.0 {
-                p.rect(r, radius.min(r.w * 0.5), ink, ink, 0.0);
-            }
-        };
-        fill(Rect::new(x0, y, x1 - x0, h), at(spool::LIFT, rest));
-        for m in meta.playing_markers().iter().filter(|_| known) {
-            let ink = match m.kind {
-                MarkerKind::Intro => spool::BAND_INTRO,
-                MarkerKind::Recap => spool::BAND_RECAP,
-                MarkerKind::Credits => spool::BAND_CREDITS,
-            };
-            fill(span(frac(m.start_ms * 1_000_000), frac(m.end_ms * 1_000_000)), at(ink, if active { 0.45 } else { 0.34 }));
+    let (played, buffered) = (frac(bar.pos_ns), frac(model.buffered_ns));
+    let x = |f: f32| (track.x + f * track.w).round();
+    let fill = |from: f32, to: f32, ink: [f32; 4]| {
+        let r = Rect::new(x(from), y, x(to) - x(from), h);
+        if r.w > 0.0 {
+            p.rect(r, (h * 0.5).min(r.w * 0.5), ink, ink, 0.0);
         }
-        fill(span(start, buffered.max(start)), at(spool::LIFT, 0.20));
-        fill(span(start, played.max(start)), spool::INK);
+    };
+    fill(0.0, 1.0, at(spool::LIFT, rest));
+    fill(0.0, played, spool::INK);
+    fill(played, buffered, at(spool::LIFT, 0.28));
+    // over the played part too, so a marked part stays one after it has passed
+    for m in meta.playing_markers().iter().filter(|_| known) {
+        let ink = match m.kind {
+            MarkerKind::Intro => spool::BAND_INTRO,
+            MarkerKind::Recap => spool::BAND_RECAP,
+            MarkerKind::Credits => spool::BAND_CREDITS,
+        };
+        fill(frac(m.start_ms * 1_000_000), frac(m.end_ms * 1_000_000), at(ink, if active { 0.45 } else { 0.34 }));
     }
-    if active {
-        let p = if held { p } else { p.alpha(focus) };
-        let r = Rect::new(track.x + played * track.w - PUCK * 0.5, y + (h - PUCK) * 0.5, PUCK, PUCK);
-        p.shadow(r, PUCK * 0.5, 16.0, 4.0, theme::scrim_black(0.6));
-        p.rect(r, PUCK * 0.5, spool::INK, spool::INK, 0.0);
+    if known {
+        let w = if held { TICK.1 } else { TICK.0 };
+        for f in ticks(meta.playing_chapters().iter().map(|c| c.start_ms), bar.dur_ns) {
+            let ink = at(spool::LIFT, 0.85);
+            p.rect(Rect::new(x(f) - 1.0, y - TICK.2, w, h + 2.0 * TICK.2), 0.0, ink, ink, 0.0);
+        }
+        let side = if held { PUCK.1 } else { (PUCK.0 + (PUCK.1 - PUCK.0) * focus).round() };
+        let r = Rect::new(x(played) - side * 0.5, y + (h - side) * 0.5, side, side);
+        if active {
+            p.shadow(r, side * 0.5, 16.0, 4.0, theme::scrim_black(0.6));
+        }
+        p.rect(r, side * 0.5, spool::INK, spool::INK, 0.0);
     }
-    text(p, &fmt_time(bar.pos_ns, false), LEFT, clocks, spool::CLOCK, spool::INK, 0.0);
+    let elapsed = fmt_time(bar.pos_ns, false);
+    text(p, &elapsed, LEFT, clocks, spool::CLOCK, spool::INK, 0.0);
+    let mut end = RIGHT;
     let left_ns = bar.dur_ns - bar.pos_ns;
     if known && left_ns > 0 {
-        let ends = bar.end_time.and_then(|t| plx_os::i18n::current().time_of_day(t));
-        let line = remaining(left_ns, ends.as_deref());
-        text(p, &line, RIGHT - measure.width_str(&line, spool::CLOCK, false).round(), clocks, spool::CLOCK, at(spool::INK, 0.86), 0.0);
+        let left = format!("\u{2212}{}", fmt_time(left_ns, false));
+        end -= measure.width_str(&left, spool::CLOCK, false).round();
+        text(p, &left, end, clocks, spool::CLOCK, spool::INK, 0.0);
+    }
+    if let Some(name) = chapter_words.and_then(|words| chapter_named(model, meta, words)) {
+        let x = LEFT + measure.width_str(&elapsed, spool::CLOCK, false).round() + CLOCK_GAP;
+        text(p, &measure.fit_line(&name, end - CLOCK_GAP - x, spool::CARD, false).to_string_lossy(), x, clocks, spool::CARD, at(spool::INK, 0.76), 0.0);
     }
 }
 
-fn remaining(left_ns: i64, ends: Option<&str>) -> String {
-    let left = fmt_time(left_ns, false);
-    match ends {
-        // the locale's clock joins its day period with a space of its own kind, which the clock's face has not
-        Some(at) => format!("\u{2212}{left} · Ends {}", at.replace(['\u{202f}', '\u{a0}'], " ")),
-        None => format!("\u{2212}{left}"),
-    }
-}
-
-pub(super) fn draw_button(p: Painter, look: &Look, i: usize, r: Rect, (focus, picker): (f32, f32), model: &HudModel) {
+pub(super) fn draw_button(p: Painter, look: &Look, i: usize, r: Rect, (focus, picker): (f32, f32), model: &HudModel, measure: &dyn Measure) {
     let Some(Some(b)) = look.buttons.get(i) else { return };
     let enabled = b.act.enabled(&HudModel { controls: super::state::Controls { previous: false, next: look.offer.next }, ..*model });
     let p = if enabled { p } else { p.alpha(0.4) };
@@ -464,17 +616,59 @@ pub(super) fn draw_button(p: Painter, look: &Look, i: usize, r: Rect, (focus, pi
     let mix = |a: [f32; 4], b: [f32; 4], t: f32| {
         if t == 1.0 { b } else { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t) }
     };
-    let rest = mix(theme::scrim_black(0.38), at(spool::LIFT, 0.22), lit);
+    let rest = mix(theme::scrim_black(0.42), at(spool::LIFT, 0.26), lit);
     let ground = mix(rest, spool::INK, focus);
     if focus > 0.0 {
         p.shadow(r, radius, 20.0, 10.0, theme::scrim_black(0.38 * focus));
     }
     p.rect(r, radius, ground, ground, 0.0);
     if focus < 1.0 {
-        p.rring(r, radius, 2.0, at(spool::LIFT, 0.24 * (1.0 - focus)));
+        p.rring(r, radius, 2.0, at(spool::LIFT, 0.20 * (1.0 - focus)));
     }
-    let side = if b.act == HudCommand::TogglePlay { PLAY_ICON } else { ICON };
-    icons::draw_svg(p, Svg::new(look.icon(b.act, model.paused)), Rect::new(r.x + (r.w - side) * 0.5, r.y + (r.h - side) * 0.5, side, side), ink);
+    let icon = |side: f32, middle: f32| {
+        let at = Rect::new((middle - side * 0.5).round(), (r.y + (r.h - side) * 0.5).round(), side, side);
+        icons::draw_svg(p, Svg::new(look.icon(b.act, model.paused)), at, ink);
+    };
+    let label = match b.act {
+        HudCommand::ReturnTitle => look.return_label.as_deref(),
+        _ => name(&look.words, b.act, model.paused),
+    };
+    match label.filter(|_| b.named) {
+        Some(name) => {
+            let (side, room, gap) = NAMED_ICON;
+            let w = room + gap + measure.width_str(name, spool::BUTTON, false).ceil();
+            let x = r.x + ((r.w - w) * 0.5).round();
+            icon(side, x + room * 0.5);
+            text(p, name, x + room + gap, (r.y, r.h), spool::BUTTON, ink, 0.0);
+        }
+        None => icon(if matches!(b.act, HudCommand::Seek(_)) { SKIP_ICON } else { ICON }, r.x + r.w * 0.5),
+    }
+}
+
+/// The heading over the chapters and, while the row has the focus, the top of their pictures: the same ones at the same
+/// places the open strip has them, so that opening it only raises them.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_shelf(p: Painter, heading: Rect, open: bool, meta: MetadataView<'_>, ps: &PlaybackSession, model: &HudModel, words: &Words, measure: &dyn Measure) {
+    // a menu and a scrub have the foot of the screen to themselves
+    if model.menu.is_some() || model.scrub_ns >= 0 {
+        return;
+    }
+    text(p, &words.chapters, LEFT, (heading.y, heading.h), spool::NAME, spool::INK, 0.0);
+    if open {
+        return;
+    }
+    let chapters = meta.playing_chapters();
+    let sid = plx_media::route::item_sid(plx_media::route::cur_sid(ps)).raw();
+    let current = super::strip::chapter_at_shown(chapters, model);
+    let row = chapters.len() as f32 * CARD_PITCH - (CARD_PITCH - CARD.w);
+    let scrolled = (current as f32 * CARD_PITCH + CARD.x + CARD.w * 0.5 - 960.0).min(row - (RIGHT - LEFT)).max(0.0).round();
+    for (i, chapter) in chapters.iter().enumerate() {
+        let card = Rect { x: CARD.x + i as f32 * CARD_PITCH - scrolled, y: CARD.y + CHAPTERS_RISE, ..CARD };
+        if card.x + card.w > 0.0 && card.x < 1920.0 {
+            let name = words.chapter_name(&chapter.title, i);
+            draw_chapter(p, card, &ChapterCard { number: i + 1, name: &name, start_ms: chapter.start_ms, picture: (sid, &chapter.thumb) }, false, i == current, measure);
+        }
+    }
 }
 
 /// The chapters' row, as an op of the compiled state: the strip's own Shelf moves it, [`draw_chapter`] draws it.
@@ -593,26 +787,19 @@ fn playing_rows(meta: MetadataView<'_>, said: &Said, ps: &PlaybackSession, model
     }
     // the player is only ever handed the file as it is
     rows.push(("Playback", "Direct play".to_owned()));
-    let chapters = meta.playing_chapters();
-    if !chapters.is_empty() {
-        let i = super::strip::chapter_at_shown(chapters, model);
-        rows.push(("Chapter", chapter_name(&chapters[i].title, i)));
-    }
+    rows.extend(chapter_now(model, meta).map(|name| ("Chapter", name)));
     rows
 }
 
 /// The name of the chapter that plays, when the title has chapters.
 pub fn chapter_now(model: &HudModel, meta: MetadataView<'_>) -> Option<String> {
-    let chapters = crate::chapters_panel::chapters(meta);
-    let i = super::strip::chapter_at_shown(chapters, model);
-    chapters.get(i).map(|c| chapter_name(&c.title, i))
+    chapter_named(model, meta, &super::web_words::now())
 }
 
-fn chapter_name(title: &str, i: usize) -> String {
-    match title.trim() {
-        "" => format!("Chapter {}", i + 1),
-        title => title.to_owned(),
-    }
+fn chapter_named(model: &HudModel, meta: MetadataView<'_>, words: &Words) -> Option<String> {
+    let chapters = crate::chapters_panel::chapters(meta);
+    let i = super::strip::chapter_at_shown(chapters, model);
+    chapters.get(i).map(|c| words.chapter_name(&c.title, i))
 }
 
 /// **Info**: a sheet along the foot over a fade: the title's own words, and beside them what plays.
@@ -628,20 +815,20 @@ pub(super) fn draw_info(p: Painter, meta: MetadataView<'_>, said: &Said, ps: &Pl
         let mut y = top;
         if let Some(show) = eyebrow {
             if let Some(p) = p {
-                text(p, &show.to_uppercase(), LEFT, (y, 28.0), spool::EYEBROW, at(spool::INK, 0.86), EYEBROW_TRACKING);
+                text(p, &show.to_uppercase(), INFO_LEFT, (y, 28.0), spool::EYEBROW, at(spool::INK, 0.86), EYEBROW_TRACKING);
             }
             y += 28.0 + 8.0;
         }
-        y += paragraph(p, title, (LEFT, y, INFO_TITLE_W), 57.0, 2, spool::HEADLINE, spool::INK, TITLE_TRACKING, measure);
+        y += paragraph(p, title, (INFO_LEFT, y, INFO_TITLE_W), 57.0, 2, spool::HEADLINE, spool::INK, TITLE_TRACKING, measure);
         if !facts.is_empty() {
             if let Some(p) = p {
-                text(p, &facts, LEFT, (y + 8.0, 32.0), spool::FACTS, at(spool::INK, 0.72), 0.0);
+                text(p, &facts, INFO_LEFT, (y + 8.0, 32.0), spool::FACTS, at(spool::INK, 0.72), 0.0);
             }
             y += 8.0 + 32.0;
         }
         if !now.summary.trim().is_empty() {
             y += 14.0;
-            y += paragraph(p, now.summary.trim(), (LEFT, y, INFO_OVERVIEW_W), 37.0, 4, spool::BODY, at(spool::INK, 0.75), 0.0, measure);
+            y += paragraph(p, now.summary.trim(), (INFO_LEFT, y, INFO_OVERVIEW_W), 37.0, 4, spool::BODY, at(spool::INK, 0.75), 0.0, measure);
         }
         y - top
     };
@@ -674,8 +861,11 @@ mod tests {
     use crate::player_hud::state::{ControlSlot, Controls};
 
     fn dressed(next: bool, audio: bool, subtitles: bool) -> Compiled {
-        let offer = Offer { next, audio, subtitles, back: SECS_10, forward: SECS_30 };
-        crate::player_hud::loaded::classic_for_test().dressed(Look::new(offer))
+        crate::player_hud::loaded::classic_for_test().dressed(Look::new(offer(next, audio, subtitles)))
+    }
+
+    fn offer(next: bool, audio: bool, subtitles: bool) -> Offer {
+        Offer { next, audio, subtitles, back: SECS_10, forward: SECS_30, chapters: true }
     }
 
     #[test]
@@ -696,9 +886,10 @@ mod tests {
         for (audio, subtitles) in [(true, true), (false, true), (true, false), (false, false)] {
             let hud = dressed(false, audio, subtitles);
             let items = geometry(&hud, 0, slot, true, false).items;
-            assert_eq!(items[8].map(|r| r.x + r.w), Some(RIGHT));
-            assert_eq!((items[3].is_some(), items[4].is_some(), items[5].is_some()), (false, audio, subtitles));
-            assert_eq!(row_command(&hud, 0, slot, &model, 8), Some(HudCommand::Close));
+            assert_eq!(items[9].map(|r| r.x + r.w), Some(RIGHT));
+            // Silo's order: Subtitles, Audio, Playback, Next episode
+            assert_eq!((items[3].is_some(), items[4].is_some(), items[6].is_some()), (subtitles, audio, false));
+            assert_eq!(row_command(&hud, 0, slot, &model, 9), Some(HudCommand::Close));
             assert_eq!(row_command(&hud, 0, slot, &model, 4).is_some(), audio);
         }
     }
@@ -722,7 +913,11 @@ mod tests {
             assert_eq!(top(chapters, band), top(compact, band).map(|y| y - CHAPTERS_RISE), "{band}");
             assert_eq!(top(info, band), None);
         }
-        assert_eq!(top(chapters, "title"), None);
+        // it has the top of the screen to itself, where the pictures never come
+        assert_eq!(top(chapters, HEAD), top(compact, HEAD));
+        assert_eq!(top(info, HEAD), None);
+        // captions stay as far above the raised bar as above the one at rest, not above the title
+        assert_eq!(plx_ui::consts::SCR_H - chapters.open_height(), TOP - CHAPTERS_RISE);
         assert_eq!(strip_of(chapters).map(|geo| geo.web), Some(true));
         assert!(strip_of(compact).is_none() && strip_of(info).is_none());
         assert_eq!(crate::player_hud::geometry::section_buttons(info).count(), 1, "focus has a place to wait in Info");
@@ -744,7 +939,7 @@ mod tests {
 
     #[test]
     fn dressing_again_replaces_the_look() {
-        assert_eq!(dressed(false, true, true).dressed(Look::new(Offer { next: true, audio: true, subtitles: true, back: SECS_10, forward: SECS_30 })), dressed(true, true, true));
+        assert_eq!(dressed(false, true, true).dressed(Look::new(offer(true, true, true))), dressed(true, true, true));
     }
 
     #[test]
@@ -769,18 +964,121 @@ mod tests {
     fn stats_stands_between_playback_and_close() {
         let (hud, model) = (dressed(false, true, true), HudModel::default());
         let at = |i| row_command(&hud, 0, ControlSlot::Discs(Controls::NONE), &model, i);
-        assert_eq!([at(6), at(7), at(8)], [Some(HudCommand::OpenMore(MorePage::Root)), Some(HudCommand::ToggleStats), Some(HudCommand::Close)]);
+        assert_eq!([at(5), at(8), at(9)], [Some(HudCommand::OpenMore(MorePage::Root)), Some(HudCommand::ToggleStats), Some(HudCommand::Close)]);
+    }
+
+    /// The bar is one, however close two chapters stand: each has its tick, but for the start of the film.
+    /// Two lines of captions, as large as they come, have room between the menu and the bar, and the menu above them.
+    #[test]
+    fn a_menu_leaves_the_captions_under_it_their_room() {
+        for lower in [0.0, NO_SHELF] {
+            // the smallest and the largest size there are, and a box round them
+            for (px, pad) in [(28.0, 0.0), (36.0, 20.0), (65.0, 0.0), (65.0, 20.0)] {
+                let (scale, foot) = (px / 36.0, menu_foot(lower, Some((px / 36.0, pad))));
+                let lines = TOP + lower - 12.0 - 2.0 * 48.0 * scale - 2.0 * pad;
+                assert!(foot + MENU_AIR - 1.0 <= lines && foot >= MENU_LEAST, "{px} {pad} {foot}");
+            }
+            assert_eq!(menu_foot(lower, None), 754.0 + lower, "without captions it stands on the timeline");
+        }
+        // whatever height the viewer gave them, under a menu they end where the lowest do
+        let band = HudBand::from_controls_top(TOP);
+        for p in SubtitlePosition::LADDER {
+            assert_eq!(band.rest_limit(p) - under_menu(band).rise_for(p), band.ceil_y, "{p:?}");
+        }
     }
 
     #[test]
-    fn narrow_chapters_make_one_bar() {
+    fn every_chapter_but_the_first_has_a_tick() {
         let min = 60_000;
-        assert_eq!(chapters([0, min, 2 * min].into_iter(), 3 * min * 1_000_000).len(), 3);
-        assert_eq!(chapters([0, min, min + 100].into_iter(), 3 * min * 1_000_000), [(0.0, 1.0)]);
+        assert_eq!(ticks([0, min, 2 * min].into_iter(), 4 * min * 1_000_000).collect::<Vec<_>>(), [0.25, 0.5]);
+        assert_eq!(ticks([0, min, min + 100].into_iter(), 3 * min * 1_000_000).count(), 2);
+        assert_eq!(ticks([0].into_iter(), 0).count(), 0);
     }
 
     #[test]
-    fn the_remaining_clock_uses_only_characters_its_face_has() {
-        assert_eq!(remaining(450_000_000_000, Some("11:48\u{202f}PM")), "−7:30 · Ends 11:48 PM");
+    fn the_line_under_the_name_says_what_plays_and_how_long() {
+        let now = |ep_title: &str, dur_ms| NowPlaying { title: "The Show".into(), ep_title: ep_title.into(), dur_ms, ..NowPlaying::default() };
+        let said = Said::default();
+        assert_eq!(under_name(&now("S1 E2 \u{b7} The Middle One", 3_120_000), &said), "S1 \u{b7} E2 \u{b7} The Middle One \u{b7} 52m");
+        assert_eq!(under_name(&now("1999", 7_260_000), &said), "1999 \u{b7} 2h 1m");
+        assert_eq!(under_name(&now("", 0), &said), "");
+        assert_eq!(under_name(&now("S1 E2 \u{b7} الرحلة", 120_000), &said), "S1 \u{b7} E2 \u{b7} \u{2068}الرحلة\u{2069} \u{b7} 2m");
+    }
+
+    /// Without chapters nothing looks in under the row, and everything at the foot stands lower, the captions too.
+    #[test]
+    fn a_film_without_chapters_has_its_controls_lower() {
+        let with = dressed(true, true, true);
+        let without = crate::player_hud::loaded::classic_for_test().dressed(Look::new(Offer { chapters: false, ..offer(true, true, true) }));
+        let bar = |hud: &Compiled| hud.states().iter().find(|s| s.key.open == 0 && s.key.slot == crate::hud_format::compile::Slot::Discs).unwrap().playbar.unwrap().track.y;
+        assert_eq!(bar(&without), bar(&with) + NO_SHELF);
+        assert_eq!(without.band().controls_top_y, with.band().controls_top_y + NO_SHELF);
+    }
+
+    /// Whatever the language calls them, all ten stand in the row, apart, inside the margins. What goes is a name.
+    #[test]
+    fn the_row_fits_however_long_the_names_are() {
+        for letters in 0..60usize {
+            let w = (letters * 15) as f32;
+            let buttons = place(&offer(true, true, true), Some(ShelfKind::Episodes), false, |act| name(&Words::default(), act, false).map(|_| w));
+            let placed: Vec<&Button> = buttons.iter().flatten().collect();
+            assert_eq!(placed.len(), 10);
+            assert!(placed[0].rect.x == LEFT && placed[9].rect.x + placed[9].rect.w == RIGHT, "{letters}");
+            assert!(placed.windows(2).all(|p| p[0].rect.x + p[0].rect.w + BUTTON_GAP <= p[1].rect.x), "{letters}");
+        }
+    }
+
+    #[test]
+    fn the_shelf_button_names_the_offered_kind_and_keeps_its_slot() {
+        let words = Words::default();
+        for (kind, label, action) in [(ShelfKind::Episodes, "Episodes", "episodes"), (ShelfKind::OnDeck, "On Deck", "on_deck")] {
+            let buttons = place(&offer(false, true, true), Some(kind), false, |_| None);
+            let button = buttons[7].as_ref().unwrap();
+            assert_eq!(button.act.a11y_word(), action);
+            assert_eq!(name(&words, button.act, false), Some(label));
+            assert!(buttons[6].is_none());
+        }
+        assert!(place(&offer(true, true, true), None, false, |_| None)[7].is_none());
+    }
+
+    #[test]
+    fn title_return_keeps_existing_controls_and_fits_a_full_row() {
+        let offer = offer(true, true, true);
+        let words = Words::default();
+        let row = place(&offer, Some(ShelfKind::OnDeck), true, |act| {
+            (act == HudCommand::ReturnTitle || name(&words, act, false).is_some()).then_some(600.0)
+        });
+        assert_eq!(row[7].as_ref().unwrap().act, HudCommand::Shelf(ShelfKind::OnDeck));
+        assert_eq!(row[9].as_ref().unwrap().act, HudCommand::Close);
+        let button = row[10].as_ref().unwrap();
+        assert_eq!(button.act.a11y_word(), "return_title");
+        assert!(button.named);
+        assert_eq!(button.rect.x + button.rect.w, RIGHT);
+        let buttons: Vec<_> = row.iter().flatten().collect();
+        assert_eq!(buttons.len(), 11);
+        assert!(buttons.windows(2).all(|p| p[0].rect.x + p[0].rect.w < p[1].rect.x));
+    }
+
+    /// English keeps all its names, and a press of Play does not move the others.
+    #[test]
+    fn every_name_is_there_in_english() {
+        use plx_base::fontcov::advances::ShippedMeasure;
+        /// The shipped face at a code's pixels, and bold, which is no narrower than its weight.
+        struct AtPixels;
+        impl Measure for AtPixels {
+            fn width(&self, s: &std::ffi::CStr, sz: i32, _: bool) -> f32 {
+                ShippedMeasure.width(s, plx_gfx::text::fit::px(sz), true)
+            }
+            fn cap_h(&self, sz: i32) -> f32 {
+                ShippedMeasure.cap_h(plx_gfx::text::fit::px(sz))
+            }
+            fn line_h(&self, sz: i32) -> f32 {
+                ShippedMeasure.line_h(plx_gfx::text::fit::px(sz))
+            }
+        }
+        let look = Look::new(offer(true, true, true)).naming(Arc::default(), &AtPixels);
+        let named: Vec<bool> = look.buttons().iter().flatten().map(|b| b.named).collect();
+        assert_eq!(named, [false, true, false, true, true, true, true, true, false]);
+        assert!(name(look.words(), HudCommand::TogglePlay, true) != name(look.words(), HudCommand::TogglePlay, false));
     }
 }

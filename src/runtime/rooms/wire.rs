@@ -39,9 +39,23 @@ impl Room {
     }
     pub async fn change(&mut self, o: &Owner, method: &'static str, suffix: &str, data: Option<Value>) -> Result<()> {
         let raw = o.http(method, &format!("{}{suffix}", self.path), data, Some(&self.proof), 200).await?;
+        self.adopt(raw)
+    }
+    /// Takes a reply's room and proof.
+    pub fn adopt(&mut self, raw: Value) -> Result<()> {
         let next = Self::read(raw, self.view["room_id"].as_str())?;
         self.update(&next.view)?;
         self.proof = next.proof; Ok(())
+    }
+    /// Asks how the room stands now, without borrowing it.
+    pub fn read_again<'a>(&self, o: &'a Owner) -> super::picker::Job<'a> {
+        let (path, proof) = (self.path.clone(), self.proof.clone());
+        Box::pin(async move { o.http("GET", &path, None, Some(&proof), 200).await })
+    }
+    /// Stages a title without borrowing the room, so the socket can go on being read.
+    pub fn stage<'a>(&self, o: &'a Owner, selection: Value) -> super::picker::Job<'a> {
+        let (path, proof) = (format!("{}/staged-selection", self.path), self.proof.clone());
+        Box::pin(async move { o.http("PUT", &path, Some(selection), Some(&proof), 200).await })
     }
     pub async fn close(&self, o: &Owner) -> Result<()> {
         if !host(&self.view) { return Err(DENIED) }
@@ -49,7 +63,17 @@ impl Room {
     }
 }
 pub(super) struct Link {
-    socket: Socket, rx: mpsc::Receiver<Event>, tx: mpsc::Sender<Event>
+    socket: Socket, rx: mpsc::Receiver<Event>, tx: mpsc::Sender<Event>,
+    #[cfg(test)]
+    pub(super) fake: Fake
+}
+
+/// What a test's room says, and what it was told.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct Fake {
+    pub says: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<News>>>,
+    pub heard: std::rc::Rc<std::cell::RefCell<Vec<Value>>>
 }
 
 impl Link {
@@ -61,7 +85,7 @@ impl Link {
         let tail = root.strip_prefix("http").ok_or(DENIED)?;
         let address = Secret(format!("ws{tail}/api/v2/watch-together{}/ws", r.path));
         let (tx, rx) = mpsc::channel();
-        let mut link = Self { socket: Socket::default(), tx, rx };
+        let mut link = Self { socket: Socket::default(), tx, rx, #[cfg(test)] fake: Fake::default() };
         link.order(Order::Open { key: 1, address, protocol: protocol(), ticket: Secret(proof.into()) }); Ok(link)
     }
 
@@ -70,9 +94,17 @@ impl Link {
         self.socket.order(order, Arc::new(move |e| { let _ = tx.send(e); }));
     }
 
-    pub fn send(&mut self, msg: Value) { self.order(Order::Send(1, msg)) }
+    pub fn send(&mut self, msg: Value) {
+        #[cfg(test)]
+        self.fake.heard.borrow_mut().push(msg.clone());
+        self.order(Order::Send(1, msg))
+    }
 
-    pub fn next(&self) -> Option<Event> { self.rx.try_recv().ok() }
+    pub fn next(&self) -> Option<News> {
+        #[cfg(test)]
+        if let Some(news) = self.fake.says.borrow_mut().pop_front() { return Some(news) }
+        self.rx.try_recv().ok().map(|mut event|std::mem::replace(&mut event.news, News::Closed))
+    }
 }
 
 #[cfg(test)]
@@ -112,5 +144,5 @@ mod tests {
 #[cfg(test)]
 pub(super) fn offline() -> Link {
     let (tx, rx) = mpsc::channel();
-    Link { socket: Socket::default(), tx, rx }
+    Link { socket: Socket::default(), tx, rx, fake: Fake::default() }
 }

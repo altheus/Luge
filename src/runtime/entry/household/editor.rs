@@ -1,8 +1,9 @@
 use super::*;
+use crate::localize::{Language, Key};
 
 #[derive(Clone, Copy)]
-enum Field {
-    Name, Avatar, Pin, Child, Rating, Libraries, Exclusions, Requests, Save, Delete, Allowances,
+pub(super) enum Field {
+    Name, Avatar, Pin, Child, Rating, Age, Require, Quality, Libraries, Exclusions, Requests, Save, Delete, Allowances,
 }
 
 impl Form {
@@ -33,7 +34,7 @@ impl Form {
         if names.is_empty() { "None chosen".into() } else { names }
     }
 
-    fn panel(&self, primary: &str) -> (Value, Vec<Field>) {
+    pub(super) fn panel(&self, primary: &str, language: Language) -> (Value, Vec<Field>) {
         use Field::*;
         let mut lines = Vec::new();
         let mut fields = Vec::new();
@@ -47,6 +48,18 @@ impl Form {
         }
         add(Rating, json!({"label":"Maximum rating","value":self.access.rating.as_deref().unwrap_or("Any"),"more":true}));
         if self.id.as_deref() != Some(primary) {
+            if let Some(edit) = &self.caps {
+                let caps = if self.busy { edit.confirmed() } else { edit.draft };
+                if let Some(age) = caps.age {
+                    add(Age, json!({"limit":true,"label":language.word(Key::LugeLimitAge),"under":limits::label(language,age.into()),"more":!self.busy}));
+                    if let Some(required) = caps.require.filter(|_| age > 0) {
+                        add(Require, json!({"limit":true,"label":language.word(Key::LugeLimitRequireAge),"on":required}));
+                    }
+                }
+                if let Some(q) = caps.quality {
+                    add(Quality, json!({"limit":true,"label":language.word(Key::LugeLimitQuality),"under":limits::label(language,q),"more":!self.busy}));
+                }
+            }
             add(Libraries, json!({"label":"Libraries","value":self.libraries_label(),"more":true}));
         }
         if self.requests { add(Requests, json!({"label":"Allow requests","on":self.access.requests})); }
@@ -80,7 +93,7 @@ impl Entry {
 
     pub(super) fn show_editor(&self, redraw: bool) {
         let Some((who, proof)) = self.manager() else { return };
-        let Some((panel, fields)) = self.form(|f| f.panel(text(&proof,"id"))) else { return };
+        let Some((panel, fields)) = self.form(|f| f.panel(text(&proof,"id"), self.ui.language())) else { return };
         if redraw {
             self.advance();
             self.state.borrow_mut().managing.mode = Mode::Preview;
@@ -93,6 +106,11 @@ impl Entry {
                 Some(Field::Avatar) => app.avatar_picker(None),
                 Some(Field::Pin) => app.edit_pin(),
                 Some(Field::Child) => app.change(|f| f.access.set_child(!f.access.is_child), false),
+                Some(Field::Age) => app.limit_picker(true),
+                Some(Field::Quality) => app.limit_picker(false),
+                Some(Field::Require) => app.change(|f| {
+                    if let Some(edit) = &mut f.caps { edit.draft.require = edit.draft.require.map(|r| !r); }
+                }, false),
                 Some(Field::Rating) => app.ratings(),
                 Some(Field::Libraries) => app.libraries(),
                 Some(Field::Exclusions) => app.exclusions(""),

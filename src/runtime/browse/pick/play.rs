@@ -55,6 +55,10 @@ impl Browse {
             state.pick.run += 1;
             state.pick.busy = false;
         }
+        self.play_card(p, item);
+    }
+
+    pub(in crate::runtime::browse) fn play_card(&self, p: &Page, item: Value) {
         let cancelled = self.ui.begin_pick_start();
         let (this,p) = (self.clone(),p.clone());
         self.ui.spawn(async move {

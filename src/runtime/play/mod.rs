@@ -3,8 +3,13 @@
 #[path = "../rooms/play.rs"]
 mod room_play;
 mod events;
+#[cfg(feature = "player")]
+mod end;
+pub(crate) mod device_captions;
 mod extras;
 mod shuffle;
+#[cfg(feature = "player")]
+mod shelf;
 mod loading;
 mod phone;
 mod title;
@@ -18,10 +23,18 @@ use super::{
     details::{playback, Details}, library::cards::backdrop_url, prefs::local, tasks::Shared, ui::Ui,
 };
 use serde_json::{json, Value};
+use plx_base::diag::timing::{Step, Ticket, TIMELINE};
 use std::{cell::{Cell, RefCell}, collections::BTreeMap, future::{poll_fn, Future}, pin::pin, rc::Rc, task::Poll};
 
 pub(crate) trait Host {
+    #[cfg(feature = "player")]
+    fn shelf_current(&self, _n: u64, _order: &str) -> bool { false }
+    #[cfg(feature = "player")]
+    fn autoplay_current(&self, _n: u64, _order: &str) -> bool { false }
+    #[cfg(feature = "player")]
+    fn shelf_origin(&self, _n: u64, _order: &str, _at_ms: u64) -> Option<(String, String, f64)> { None }
     fn film(&self, message: Value) -> Value;
+    fn open_film(&self, message: Value, _ticket: Option<Ticket>) { self.film(message); }
     fn account_headers(&self, who: &Session) -> client::Result<Value>;
     fn details(&self) -> Details;
     fn opened(&self, n: u64, who: &Session, item_id: &str, snapshot: Value);
@@ -41,17 +54,24 @@ fn list(v: &Value) -> &[Value] { v.as_array().map(Vec::as_slice).unwrap_or_defau
 type Reading = Shared<Option<Rc<Value>>>;
 
 struct Run {
+    #[cfg(feature = "player")]
+    return_origin: Option<shelf::Origin>,
+    ticket: Option<Ticket>,
     shuffle: Option<super::details::shuffle::Shuffle>,
     room: Option<u64>,
     press: RefCell<std::collections::VecDeque<Value>>,
     n: u64,
     viewer: u64,
+    #[cfg(feature = "player")]
+    origin: end::Origin,
     who: Session,
     item: Value,
     choices: Value,
     cap: u32,
     watch: Reading,
     closed: Shared<()>,
+    #[cfg(feature = "player")]
+    autoplay: Cell<Option<bool>>,
     facts: RefCell<String>,
     cast: RefCell<Option<Reading>>,
     next: RefCell<Option<Value>>,
@@ -69,6 +89,11 @@ impl Run {
 
 #[derive(Default)]
 struct Launch {
+    #[cfg(feature = "player")]
+    returning: bool,
+    #[cfg(feature = "player")]
+    return_origin: Option<shelf::Origin>,
+    retry_of: Option<Ticket>,
     bound_retry: bool,
     copy_from: Option<u64>,
     recovery_used: bool,
@@ -89,6 +114,10 @@ struct Launch {
 }
 
 pub(crate) struct Play {
+    #[cfg(feature = "player")]
+    end: end::State,
+    #[cfg(feature = "player")]
+    shelf: RefCell<Option<shelf::Visit>>,
     room_end: RefCell<Option<(u64, String)>>,
     ui: Ui,
     host: Rc<dyn Host>,
@@ -99,7 +128,12 @@ pub(crate) struct Play {
 
 impl Play {
     pub(crate) fn new(ui: Ui, host: Rc<dyn Host>) -> Rc<Self> {
-        Rc::new(Self { room_end: RefCell::default(), ui, host, count: Cell::new(0), active: Cell::new(None), runs: RefCell::default() })
+        Rc::new(Self {
+            #[cfg(feature = "player")]
+            end: end::State::default(),
+            #[cfg(feature = "player")]
+            shelf: RefCell::default(),
+            room_end: RefCell::default(), ui, host, count: Cell::new(0), active: Cell::new(None), runs: RefCell::default() })
     }
 
     fn on(&self) -> Option<Rc<Run>> { self.runs.borrow().get(&self.active.get()?).cloned() }
@@ -187,10 +221,27 @@ impl Play {
                 choices.as_object_mut().unwrap().remove("storedSubtitle");
             }
         }
+        #[cfg(feature = "player")]
+        self.dismiss_end();
         let n = self.count.get() + 1;
         self.count.set(n);
         let info = phone::Info::new(&who, &item, self.ui.now());
+        let ticket = if launch.remote.is_some() || !self.ui.debug_active() || !self.ui.debug_owner(&who) {
+            None
+        } else {
+            match launch.retry_of {
+                Some(old) => TIMELINE.retry(old),
+                None => self.ui.debug_play(),
+            }
+        };
         let run = Rc::new(Run {
+            #[cfg(feature = "player")]
+            return_origin: launch.return_origin,
+            ticket,
+            #[cfg(feature = "player")]
+            autoplay: Cell::new(None),
+            #[cfg(feature = "player")]
+            origin: end::Origin::new(&self.ui),
             room: launch.room, press: RefCell::default(),
             n, cap: self.ui.resolution_for(&who), who, item, choices, viewer: self.ui.viewer(),
             shuffle: launch.shuffle, captions: RefCell::default(),
@@ -200,6 +251,7 @@ impl Play {
         });
         if let Some(old) = self.on() { self.close(&old); }
         if self.count.get() != n || !self.owns(&run) { return }
+        self.ui.set_theme_music(None);
         // A phone or device can start while the local title is still open.
         self.cancel_pending();
         self.runs.borrow_mut().insert(n, run.clone());
@@ -242,6 +294,8 @@ impl Play {
             message["convert"] = true.into();
             if let Some(mix) = launch.conversion_mix { message["conversionMix"] = mix; }
         }
+        #[cfg(feature = "player")]
+        if launch.returning { message["returnToTitle"] = true.into(); }
         if !start.is_null() { message["start"] = if explicit { start["seek"].clone() } else { start }; }
         let local_audio = !launch.bound_retry && (launch.remote.is_none() || run.room.is_some()) && !launch.convert;
         if let Some(remote) = launch.remote { message["remote"] = remote; }
@@ -256,17 +310,20 @@ impl Play {
             if let Some(value) = message.get(key) { selection[key] = value.clone(); }
         }
         if message["remote"].is_object() { selection["remote"] = json!({}); }
-        self.host.film(message);
+        let device_style = self.ui.device_caption_style_at_open(&run.who);
+        self.host.open_film(message, ticket);
         if !self.current(&run) { return }
         let snapshot = self.native_snapshot(&run);
         if !self.current(&run) { return }
         self.host.opened(n, &run.who, run.id(), snapshot);
         let (play, mine) = (self.clone(), run.clone());
         self.during(&run, async move {
+            if let Some(ticket) = mine.ticket { ticket.mark(Step::Request); }
             let watch = if !play.current(&mine) { None }
                 else if let Some(ready) = launch.watch { Some(ready) }
                 else if launch.bound_retry { playback::retry_watch(&play.ui, &mine.who, &mine.item).await.ok() }
                 else { playback::get_watch_detail(&play.ui, &mine.who, &mine.item, false).await.ok() };
+            if let Some(ticket) = mine.ticket { ticket.mark(Step::Answer); }
             let watch = watch.filter(|_| play.current(&mine)).map(Rc::new);
             mine.watch.finish(watch.clone());
             if !play.current(&mine) { return }
@@ -291,11 +348,13 @@ impl Play {
             }
             play.host.film(message);
         });
-        self.extras(&run);
+        self.extras(&run, device_style);
     }
 
     fn close(&self, run: &Run) {
         if self.active.get() != Some(run.n) { return }
+        #[cfg(feature = "player")]
+        self.shelf.take();
         self.active.set(None);
         run.closed.finish(());
         // Unblock a pending choice and retire signed artwork on close.
@@ -313,7 +372,11 @@ impl Play {
     }
 
     pub(crate) fn drop_play(&self, borrowed: bool) {
-        if !borrowed { self.cancel_pending(); }
+        if !borrowed {
+            #[cfg(feature = "player")]
+            self.dismiss_end();
+            self.cancel_pending();
+        }
         let Some(run) = self.on() else { return };
         if borrowed && !run.who.temporary() { return }
         self.drop_run(&run);

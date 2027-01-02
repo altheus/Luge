@@ -86,6 +86,23 @@ fn headshots_use_the_drawn_width_only_on_servers_with_photo_sizing() {
 }
 
 #[test]
+fn detail_requests_the_home_logo_width_alongside_library_and_photo() {
+    let operation = json!({"op":"titleDetails","id":"fixture","photo":"page","library":"scope","logoWidth":true});
+    let url = "/catalog/items/fixture?library_id=scope&photo_width=200&logo_width=880";
+    let result = exchange(operation, ("GET",url,Value::Null),200,
+        json!({"id":"fixture","logo_url":"/fixture/logo/880"})).ok().unwrap();
+    assert_eq!(result["item"]["logo_url"], "/fixture/logo/880");
+}
+
+#[test]
+fn similar_titles_request_the_same_logo_width() {
+    let result = exchange(json!({"op":"similar","id":"fixture","logoWidth":true}),
+        ("GET","/recommendations/similar/fixture?limit=12&logo_width=880",Value::Null),
+        200,json!([{"content_id":"related","logo_url":"/fixture/logo/880"}])).ok().unwrap();
+    assert_eq!(result[0]["logo_url"], "/fixture/logo/880");
+}
+
+#[test]
 fn watch_keeps_the_device_and_library_and_every_playback_field_when_normalizing_durations() {
     let read = |reply| exchange(json!({"op":"watch","id":"x/y","device":"my-tv","library":"r/+&"}),
         ("GET","/watch/x%2Fy?library_id=r%2F%2B%26", Value::Null), 200, reply);

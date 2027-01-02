@@ -38,6 +38,7 @@ struct State {
 pub(crate) struct Browse {
     ui: Ui,
     state: Rc<RefCell<State>>,
+    pub(super) layout_writes: Rc<RefCell<HashMap<String, Shared<()>>>>,
 }
 
 /// Season offers use a separate catalog mapping. A status refusal still
@@ -110,7 +111,7 @@ impl Browse {
             for grid in state.grids.values() { grid.borrow_mut().mark(change); }
             state.rails.mark(who, change);
         });
-        let browse = Self { ui, state };
+        let browse = Self { ui, state, layout_writes:Rc::default() };
         browse.bind_home_mark();
         browse
     }
@@ -182,10 +183,34 @@ impl Browse {
         let arg = args.first().unwrap_or(&Value::Null);
         match name {
             "devicesChanged" => if let Ok(p) = self.page() { self.draw_bar(&p); },
-            "titleMenu" => self.title_menu(text(arg)),
-            "cardMenu" => self.card_menu(text(arg), args.get(1).map(text).unwrap_or_default()),
+            "focusedPlay" => {
+                let Ok(p) = self.page() else { return true };
+                let Ok(cards) = self.ui.cards(&p.who) else { return true };
+                let library = args.get(1).and_then(Value::as_str);
+                let item = cards.borrow().item(text(arg), library).ok().flatten().cloned();
+                if let Some(item) = item.filter(|i| matches!(text(&i["Type"]), "Movie" | "Series" | "Episode")
+                    && !i["Id"].as_str().is_none_or(|id| id.is_empty() || id.starts_with("request:"))
+                    && !i["BoxSet"].is_object() && !i["CollectionCard"].is_object()) {
+                    self.play_card(&p, item);
+                }
+            }
+            "titleMenu" => self.title_menu(text(arg), args.get(1)),
+            "cardMenu" => self.card_menu(text(arg), args.get(1).map(text).unwrap_or_default(), args.get(2).and_then(Value::as_str)),
             "request" => self.request(text(arg)),
+            "requestHold" => if let [key, record] = args { self.request_hold(text(key),text(record)); },
             "openInbox" if args.is_empty() => super::inbox::open(&self.ui),
+            "openWatchTogether" if args.is_empty() => super::rooms::hub(&self.ui),
+            "panelText" => {
+                if let [revision, value] = args {
+                    if let (Some(revision), Some(value)) = (revision.as_u64(), value.as_str()) {
+                        self.ui.submit_panel_text(revision, value);
+                    }
+                }
+            }
+            "railsRetry" if args.is_empty() => {
+                let (kind, id) = self.ui.open();
+                if kind == "rails" && matches!(id.as_str(), "home" | "foryou") { self.retry_rails(id); }
+            }
             "pickBack" | "pickDo" => self.pick_action(name, index(arg)),
             "gridType" | "gridRetry" | "gridMore" | "gridLetter" | "gridClearWords" |
             "gridTab" | "gridPill" => self.grid_action(name, arg),

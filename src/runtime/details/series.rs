@@ -1,19 +1,25 @@
 use super::{episodes::*, list, text, titles, Error, Page, Result, Shared, Ui, Value};
+use crate::runtime::library::cards::heading_text;
 use serde_json::json;
-use std::{collections::HashMap, future::{poll_fn, Future}, task::Poll};
+use std::{collections::{HashMap, HashSet}, future::{poll_fn, Future}, task::Poll};
 
 #[derive(Default)]
 pub(super) struct Show {
     pub seasons: Vec<Value>,
+    pub seasons_failed: bool,
+    reading_seasons: Option<u64>,
     pub episodes: Vec<(i64, Vec<Value>)>,
     pub away: HashMap<i64, Vec<Value>>,
+    pub expanded_gaps: HashSet<String>,
     pub season: Option<i64>,
     pub last: Option<String>,
     pub on: Option<String>,
+    // Consumed by the first complete, authorized episode list for this visit.
+    pub requested: Option<String>,
+    pub focus_episode: bool,
     // A gap or empty season was explicitly selected. A background refresh
     // must not turn it back into the first playable episode.
     pub blank: bool,
-    pub liked: bool,
     pub shuffle: Option<super::shuffle::Handle>,
     watch_visit: Option<u64>,
 }
@@ -64,9 +70,9 @@ impl Show {
 pub(super) fn season_name(season: &Value) -> String {
     let n = season_number(season);
     if n == 0 { return "Specials".into() }
-    match text(&season["Name"]) {
-        "" | "Untitled" => format!("Season {n}"),
-        name => name.into(),
+    match heading_text(&season["Name"]) {
+        None | Some("Untitled") => format!("Season {n}"),
+        Some(name) => name.into(),
     }
 }
 
@@ -99,6 +105,43 @@ pub(super) async fn until(ui: &Ui, signal: Shared<()>, ms: u64) {
 }
 
 impl Page {
+    pub(super) fn load_seasons(&self, library: Option<String>, detail: Shared<()>, retry: bool) {
+        {
+            let mut title = self.title.borrow_mut();
+            let Some(show) = &mut title.show else { return };
+            if show.reading_seasons == Some(self.visit) || (retry && !show.seasons_failed) { return }
+            show.reading_seasons = Some(self.visit);
+        }
+        let page = self.clone();
+        self.ui().spawn(async move {
+            let result = page.read_seasons(library.as_deref(), detail).await;
+            let current = page.current();
+            let changed = {
+                let mut title = page.title.borrow_mut();
+                let show = title.show.as_mut().unwrap();
+                if show.reading_seasons != Some(page.visit) { return }
+                show.reading_seasons = None;
+                let failed = result.as_ref().is_err_and(|e| *e != Error::Changed);
+                current && std::mem::replace(&mut show.seasons_failed, failed) != failed
+            };
+            if current {
+                if changed { page.draw(); }
+                if let Err(error) = result {
+                    if error != Error::Changed {
+                        page.ui().failed("series", &page.id, &error.text("This page couldn't be loaded."));
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn retry_seasons(&self) {
+        let library = self.title.borrow().film.detail["LibraryId"].as_str().map(String::from);
+        let detail = Shared::default();
+        detail.finish(());
+        self.load_seasons(library, detail, true);
+    }
+
     pub(super) async fn read_seasons(&self, library: Option<&str>, detail: Shared<()>) -> Result<()> {
         if !self.current() { return Ok(()) }
         let client = self.ui().client();
@@ -130,8 +173,15 @@ impl Page {
             }
             let target = title.film.detail["PlayTarget"].clone();
             let show = title.show.as_mut().unwrap();
+            show.seasons_failed = false;
             show.seasons = seasons.to_vec();
             show.episodes = rows;
+            if let Some(id) = show.requested.take() {
+                let found = show.episode(&id).or_else(||
+                    show.episodes.iter().find_map(|(_, rows)| anchor_of(rows, &id)));
+                show.on = found.and_then(|row| row["Id"].as_str()).map(str::to_owned);
+                show.focus_episode = show.on.is_some();
+            }
             let focused = show.on.as_deref().and_then(|id| show.episodes.iter()
                 .find(|(_, rows)| rows.iter().any(|row| row["Id"] == id)).map(|(n, _)| *n));
             show.season = focused.or_else(|| show.season.filter(|n| seasons.iter().any(|s| season_number(s) == *n)));

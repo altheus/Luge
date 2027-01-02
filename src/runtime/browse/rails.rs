@@ -1,16 +1,17 @@
 use super::*;
+use crate::localize::Key as K;
 use crate::runtime::{
     catalog::home::{self, Dismissals, HomeCache},
     client::Request,
     prefs::settings,
+    titles::cards::{EPISODE_SPOILERS, spoiler_values},
 };
 
 const ART: &str = "ui.title_art";
-const IMAGES: &str = "catalog.hide_unwatched_episode_images";
-const DESCRIPTIONS: &str = "catalog.hide_unwatched_episode_overviews";
 
 #[derive(Default)]
 pub(super) struct Rails {
+    retry_visit: Option<u64>,
     known: HashMap<String, Vec<Value>>,
     cache: HomeCache,
     actions: Dismissals,
@@ -21,7 +22,6 @@ pub(super) struct Rails {
     sequence: u64,
     art_read: bool,
     art_revision: u64,
-    spoiler_revision: u64,
 }
 
 impl Rails {
@@ -47,13 +47,14 @@ impl Browse {
     // The full watched listener would also edit unrelated, newer visits.
     pub(super) fn bind_home_mark(&self) {
         let weak = Rc::downgrade(&self.state);
+        let layout_writes = self.layout_writes.clone();
         self.ui.bind_home_mark(move |who, change, popped| {
             let state = weak.upgrade()?;
             let mut state = state.borrow_mut();
             if !state.owner.as_ref()?.same_page_scope(who) { return None }
             let ticket = state.rails.cache.prepare_mark(who.fields(), change)?;
             let generation = state.generation;
-            let (weak, who) = (weak.clone(), who.clone());
+            let (weak, who, layout_writes) = (weak.clone(), who.clone(), layout_writes.clone());
             Some(Box::new(move |ui: &Ui, change: &WatchMark| {
                 if ticket.upgrade().is_none() || ui.viewer() != generation || ui.client().check(&who).is_err() {
                     return
@@ -65,7 +66,7 @@ impl Browse {
                 }
                 if let Some(apply) = popped { apply(ui, change); }
                 if !ui.at("rails", "home") { return }
-                let browse = Browse { ui: ui.clone(), state };
+                let browse = Browse { ui: ui.clone(), state, layout_writes };
                 if let Ok(p) = browse.page() { browse.repaint_home(&p); }
             }))
         });
@@ -128,7 +129,6 @@ impl Browse {
     pub(crate) fn choose_spoilers(&self, images: bool, descriptions: bool) {
         let Ok(p) = self.page() else { return };
         let Ok(cards) = self.ui.cards(&p.who) else { return };
-        self.state.borrow_mut().rails.spoiler_revision += 1;
         let changed = cards.borrow_mut().protect_episodes(images, descriptions);
         if changed { self.repaint_home(&p); }
     }
@@ -141,27 +141,38 @@ impl Browse {
     }
 
     fn restore_appearance(&self, p: &Page) -> Result<()> {
-        let (art, spoilers) = {
+        let art = {
             let mut state = self.state.borrow_mut();
             let rails = &mut state.rails;
             if rails.art_read { return Ok(()) }
             rails.art_read = true;
-            (rails.art_revision, rails.spoiler_revision)
+            rails.art_revision
         };
         // Do not request logos while waiting for the viewer's preference.
-        self.ui.cards(&p.who)?.borrow_mut().display.title_art = false;
+        let cards = self.ui.cards(&p.who)?;
+        let spoilers = cards.borrow().spoiler_revision();
+        cards.borrow_mut().display.title_art = false;
         let (this, p) = (self.clone(), p.clone());
         self.ui.spawn(async move {
             if !this.live(&p) { return }
-            let (mut show, mut images, mut descriptions, mut retry) = (true, true, true, false);
-            match this.effective(&p.who, &[ART,IMAGES,DESCRIPTIONS]).await {
+            let (mut show, mut protection, mut retry) = (true, None, false);
+            let [images, descriptions] = EPISODE_SPOILERS;
+            match this.effective(&p.who, &[ART, images, descriptions]).await {
                 Ok(values) => {
                     show = values[ART]["value"] != false;
-                    images = values[IMAGES]["value"] == true;
-                    descriptions = values[DESCRIPTIONS]["value"] == true;
+                    protection = spoiler_values(&values);
                 }
                 Err(error) if error.answered(422) && this.live(&p) &&
                     this.state.borrow().rails.art_revision == art => {
+                    protection = match this.effective(&p.who, &EPISODE_SPOILERS).await {
+                        Ok(values) => spoiler_values(&values),
+                        Err(error) if error.answered(422) => Some((false, false)),
+                        Err(_) => {
+                            retry = true;
+                            None
+                        }
+                    };
+                    if !this.live(&p) { return }
                     if let Ok(values) = this.effective(&p.who, &[ART]).await {
                         show = values[ART]["value"] != false;
                     }
@@ -169,8 +180,10 @@ impl Browse {
                 Err(_) => retry = true,
             }
             if !this.live(&p) { return }
-            if this.state.borrow().rails.spoiler_revision == spoilers {
-                this.choose_spoilers(images, descriptions);
+            if cards.borrow().spoiler_revision() == spoilers {
+                if let Some((images, descriptions)) = protection {
+                    this.choose_spoilers(images, descriptions);
+                }
             }
             if this.state.borrow().rails.art_revision == art {
                 this.choose_title_art(show);
@@ -189,14 +202,19 @@ impl Browse {
             if list(&row["cards"]).is_empty() { continue }
             if id == "home" && !childs_app(p.who.fields()) && home::is_progress_row(rail) {
                 for card in row["cards"].as_array_mut().unwrap() {
-                    if list(&rail["items"]).iter().any(|i| i["Id"] == card["id"] && home::home_dismissal(i).is_some()) {
+                    if list(&rail["items"]).iter().any(|i| i["Id"] == card["id"] && i["LibraryId"] == card["library"] && home::home_dismissal(i).is_some()) {
                         card["hold"] = json!({"name":"cardMenu","args":[rail["id"],card["id"]]});
                     }
                 }
             }
             rows.push(row);
         }
-        self.ui.page("rails", id, json!({"rows":rows}));
+        let empty = (rows.is_empty() && matches!(id, "home" | "foryou")).then(|| json!({
+            "title": self.ui.language().caption(K::LugeBrowseEmptyHome, "Nothing to watch yet"),
+            "settings": id == "home"
+        }));
+        let poster_size = cards.borrow().poster_size;
+        self.ui.page("rails", id, json!({"rows":rows, "empty":empty, "poster_size":poster_size}));
         if self.current(p) && self.ui.at("rails", id) {
             let (this, page, id) = (self.clone(), p.clone(), id.to_owned());
             self.ui.read_card_badges(&p.who, false, move |enabled| {
@@ -213,6 +231,30 @@ impl Browse {
         if !self.live(p) || !(self.ui.at("rails", "home") || self.ui.open().0 == "settings") { return }
         let rows = self.state.borrow().rails.home(p.who.fields());
         if let Some(rows) = rows { let _ = self.paint_rails(p, "home", &rows); }
+    }
+
+    pub(super) fn retry_rails(&self, id: String) {
+        let Ok(page) = self.page() else { return };
+        {
+            let mut state = self.state.borrow_mut();
+            if state.rails.retry_visit == Some(page.visit) { return }
+            state.rails.retry_visit = Some(page.visit);
+        }
+        let app = self.clone();
+        self.ui.spawn(async move {
+            if !app.current(&page) { return }
+            let result = app.load_rails(&page, &id).await;
+            if !app.live(&page) { return }
+            {
+                let mut state = app.state.borrow_mut();
+                if state.rails.retry_visit == Some(page.visit) { state.rails.retry_visit = None; }
+            }
+            if let Err(error) = result {
+                if error != Error::Changed && app.current(&page) {
+                    app.ui.failed("rails", &id, &error.text("This page couldn't be loaded."));
+                }
+            }
+        });
     }
 
     pub(super) async fn load_rails(&self, p: &Page, id: &str) -> Result<()> {
@@ -293,6 +335,14 @@ impl Browse {
                 if before.is_some() { self.paint_rails(p, id, &[])?; }
                 Err(error)
             }
+            Err(error) if matches!(id, "home" | "foryou") && !matches!(error.status(), Some(401 | 403)) => {
+                if before.as_ref().is_none_or(Vec::is_empty) {
+                    self.ui.page("rails", id, json!({"rows":[], "empty":{
+                        "title":self.ui.language().caption(K::LugeBrowseRailsFailed,"Something went wrong"), "settings":id == "home"
+                    }}));
+                } else if home { self.ui.notice("Home couldn’t update. Open Home again to retry."); }
+                Ok(())
+            }
             Err(_) if before.is_some() => {
                 if home { self.ui.notice("Home couldn’t update. Open Home again to retry."); }
                 Ok(())
@@ -301,14 +351,20 @@ impl Browse {
         }
     }
 
-    pub(super) fn card_menu(&self, rail: &str, id: &str) {
+    pub(super) fn card_menu(&self, rail: &str, id: &str, library: Option<&str>) {
         if !self.ui.at("rails", "home") { return }
         let Ok(p) = self.page() else { return };
         if childs_app(p.who.fields()) { return }
         let Some(rows) = self.state.borrow().rails.home(p.who.fields()) else { return };
         let Some(row) = rows.iter().find(|r| r["id"] == rail && home::is_progress_row(r)) else { return };
-        let Some(item) = list(&row["items"]).iter().find(|i| i["Id"] == id && home::home_dismissal(i).is_some()) else { return };
-        self.menu(&p, item, Some(text(&row["title"])));
+        let Some(mut item) = list(&row["items"]).iter().find(|i| i["Id"] == id
+            && i["LibraryId"].as_str() == library && home::home_dismissal(i).is_some()).cloned() else { return };
+        if let Ok(cards) = self.ui.cards(&p.who) {
+            if let Ok(Some(prior)) = cards.borrow().item(id, library) {
+                crate::runtime::library::cards::preserve_names(&mut item, prior);
+            }
+        }
+        self.menu(&p, &item, Some(text(&row["title"])));
     }
 
     pub(super) fn remove(&self, p: &Page, item: &Value, title: &str) {

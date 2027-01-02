@@ -1,6 +1,6 @@
 //! Settings: the sections at the left, the rows of one at the right, and what lies over them: a list, a
 //! question, a code to scan, a text. The look is Silo's on the Apple TV (`TVSettingsView.swift`), measured on the same
-//! 1920x1080 grid, with its small print at 22 px, the least that stays sharp here. Every section is here at once, so going from one to the next asks for nothing.
+//! 1920x1080 grid, with its small print at 22 px, the least that stays sharp here. The rows are projected together, and optional features can be discovered on entry.
 use crate::action::Action;
 use crate::localize::{self, Key as Text, Language};
 use crate::draw::*;
@@ -60,6 +60,7 @@ fn control_text(lang: Language, row: &Setting) -> &str {
         "nav.show_audiobooks" => Text::SettingsGeneralAudiobooksTitle,
         "home-sections" => Text::SettingsHomeSectionsTitle,
         "ui.next_up_new_releases_first" => Text::SettingsManifestUiNextUpNewReleasesFirstLabel,
+        "catalog.show_advisory_age" => Text::LugeBrowseShowAdvisoryAge,
         "ui.title_art" => Text::SettingsManifestUiTitleArtLabel,
         "ui.title_art.all" => Text::SettingsTitleArtApplyToAll,
         "catalog.hide_unwatched_episode_overviews" => Text::SettingsControlHideOverviews,
@@ -239,7 +240,13 @@ impl Page {
     }
     fn rail(&mut self, to: usize, now: Instant) -> Did {
         self.focus(At::Rail(to), now);
-        if (1..OUT).contains(&to) { self.show(to - 1, now) }
+        let entering = (1..OUT).contains(&to) && self.section != to - 1;
+        if entering {
+            self.show(to - 1, now);
+            if self.data.sections[self.section].id == "appearance" {
+                return Did::Call(Action::new("settingsAppearance"))
+            }
+        }
         Did::Moved
     }
     fn stop(&self) -> usize { if self.section >= ICONS.len() { PLAYBACK + 1 } else { self.section + 1 } }
@@ -262,9 +269,9 @@ impl Screen for Page {
             (_, Key::Back) if self.section >= ICONS.len() => self.lead("playback", now),
             (_, Key::Back) => Did::Nothing,
             (At::Rail(n), Key::Up) if n > 0 => self.rail(n - 1, now),
-            (At::Rail(n), Key::Down) if n < OUT => self.rail(n + 1, now),
+            (At::Rail(n), Key::Down) if n < OUT - usize::from(self.data.limited) => self.rail(n + 1, now),
             (At::Rail(0), Key::Ok) => Did::Call(Action::new("switchProfile")),
-            (At::Rail(OUT), Key::Ok) => Did::Call(Action::new("settingsSignOut")),
+            (At::Rail(OUT), Key::Ok) if !self.data.limited => Did::Call(Action::new("settingsSignOut")),
             (At::Rail(_), Key::Right | Key::Ok) => match self.next(0) { Some(n) => self.go(n, now), None => Did::Nothing },
             (At::Pane(_), Key::Left) => { self.focus(At::Rail(self.stop()), now); Did::Moved }
             (At::Pane(n), Key::Up) => self.before(n).map_or(Did::Nothing, |n| self.go(n, now)),
@@ -282,6 +289,7 @@ impl Screen for Page {
     fn point(&mut self, (part, n): Spot, press: bool, now: Instant) -> Did {
         if let Some(top) = &mut self.top { if part == OVER { top.on = n; return Did::Moved } return Did::Nothing }
         match part {
+            RAIL if self.data.limited && n == OUT => return Did::Nothing,
             RAIL if press || n == 0 || n == OUT => { self.pointed = true; self.rail(n, now) }
             ROW if self.rows().nth(n).is_some_and(stops) => { self.pointed = true; self.go(n, now) }
             _ => Did::Nothing,
@@ -328,6 +336,7 @@ impl Screen for Page {
             self.switches = active;
         }
         self.data = *data;
+        if self.data.limited && self.at == At::Rail(OUT) { self.rail(OUT - 1,now); }
         self.show(section, now);
         if let (At::Pane(n), Some(key)) = (self.at, was) {
             // Its row, or where that one went, the one above.
@@ -394,10 +403,12 @@ impl Page {
             put(&cut(label, 385.0, face(24, 500)), 155.0, y + 13.0, face(24, 500), ink);
             put(&cut(blurb, 385.0, face(22, 400)), 155.0, y + 45.0, face(22, 400), faint(ink, 0.62));
         }
+        if !self.data.limited {
         ground(OUT, 916.0, 62.0);
         let ink = if on(OUT) { white(1.0) } else { RED };
         ui.icon(Icon::Leave, 110.0, 933.0, 28, 28, ink);
         put(&cut(lang.caption(Text::SettingsAccountsSignOut, "Sign Out"), 385.0, face(24, 500)), 155.0, 932.0, face(24, 500), ink);
+        }
         put(&cut(&self.data.version, 432.0, face(22, 400)), 108.0, 996.0, face(22, 400), faint(INK, 0.5));
     }
     fn draw_pane(&self, ui: &mut Ui, away: bool) {
@@ -890,7 +901,7 @@ mod tests {
     fn data() -> Settings {
         let part = |id: &str, rows: Vec<Setting>| Section { id: id.into(), label: id.into(), blurb: String::new(), groups: vec![Group { title: String::new(), rows }] };
         Settings {
-            who: Account { name: "a".into(), under: String::new(), image: None, initial: "A".into() }, version: String::new(), preview: None, over: None,
+            limited:false, who: Account { name: "a".into(), under: String::new(), image: None, initial: "A".into() }, version: String::new(), preview: None, over: None,
             sections: vec![
                 part("general", vec![row("g0", Kind::Static), row("g1", Kind::Value), Setting { dim: true, ..row("g2", Kind::Value) }, row("g3", Kind::Toggle)]), part("appearance", vec![row("a", Kind::Pills)]),
                 part("playback", vec![row("p", Kind::Toggle), lead("more", "advanced")]), part("subtitles", vec![]), part("account", vec![]), part("support", vec![]),
@@ -902,7 +913,7 @@ mod tests {
     fn focus_reverses_without_resetting_and_section_input_is_live() {
         let (mut p, t) = (Page::new(data()), Instant::now());
         let at = |ms| t + std::time::Duration::from_millis(ms);
-        assert_eq!(p.key(Key::Down, t), Did::Moved);
+        assert_eq!(p.key(Key::Down, t), Did::Call(Action::new("settingsAppearance")));
         assert_eq!(p.section, 1);
         assert!(p.focus.iter().any(|(_, m)| m.moving(at(119))));
         assert!(!p.focus.iter().any(|(_, m)| m.moving(at(120))));
@@ -1033,6 +1044,22 @@ mod tests {
             assert!(y >= 0.0 && y + 64.0 <= MOST && y.fract() == 0.0, "choice {at} at {y}");
         }
     }
+    #[test]
+    fn restricted_rail_removes_stale_sign_out_focus_and_pointer_target() {
+        let (mut p, now) = (Page::new(data()), Instant::now());
+        p.rail(OUT, now);
+        let mut restricted = data();
+        restricted.limited = true;
+        p.renew(Data::Settings(Box::new(restricted)), now);
+        assert_eq!(p.at, At::Rail(OUT - 1));
+        assert_eq!(p.key(Key::Down, now), Did::Nothing);
+        for press in [false,true] {
+            assert_eq!(p.point((RAIL,OUT),press,now), Did::Nothing);
+        }
+        p.rail(0,now);
+        assert_eq!(p.key(Key::Ok,now),Did::Call(Action::new("switchProfile")));
+    }
+
     #[test]
     fn account_buttons_send_no_row_key() {
         let (mut p, now) = (Page::new(data()), Instant::now());

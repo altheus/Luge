@@ -1,11 +1,14 @@
 //! Account navigation. The registry owns all sign-ins. A step invalidates
 //! pending work, while a revision identifies the exact question drawn.
 mod accounts;
+mod family;
+mod relocate;
 mod household;
 mod pin;
 mod profiles;
 pub(crate) use profiles::observe_profiles;
 mod signin;
+mod server_options;
 mod signup;
 #[cfg(test)]
 mod tests;
@@ -44,6 +47,14 @@ struct State {
     corrected: Option<String>,
     recovery: Option<Rc<child::Owner>>,
     invites: BTreeSet<String>,
+    providers: Vec<Value>,
+    restricted_origin: Option<bool>,
+    escape: Option<Departure>,
+    relocate: relocate::Move,
+    refresh_family: bool,
+    network_epoch: u64,
+    network_question: Option<accounts::gate::Question>,
+    network_permit: Option<accounts::gate::Permit>,
     people: Vec<Value>,
     chooser_owner: Option<Departure>,
     chooser: Option<Session>,
@@ -121,6 +132,9 @@ impl Entry {
             let mut s = self.state.borrow_mut();
             s.approval = None;
             s.restriction += 1;
+            s.restricted_origin = Some(true);
+            s.network_permit = None;
+            s.network_question = None;
             s.chooser_owner.take().filter(|_| !s.pad.active())
         };
         self.retire_child_pin_edit();
@@ -147,6 +161,10 @@ impl Entry {
         }
         #[cfg(not(any(test, feature = "tv")))]
         false
+    }
+
+    pub(crate) fn unlocked(&self) -> bool {
+        self.allows_phone_rebind() && !self.state.borrow().pad.active() && !self.locked()
     }
 
     pub(crate) fn allows_phone_rebind(&self) -> bool {
@@ -219,6 +237,11 @@ impl Entry {
     fn advance(&self) -> Step {
         let mut s = self.state.borrow_mut();
         s.step += 1;
+        s.escape = None;
+        s.refresh_family = false;
+        s.providers.clear();
+        s.network_question = None;
+        s.network_permit = None;
         s.chooser_owner = None;
         s.code_destination = None;
         s.typing = None;
@@ -275,6 +298,7 @@ impl Entry {
     }
 
     fn reset(&self) {
+        self.retire_move();
         self.advance();
         {
             let mut s = self.state.borrow_mut();
@@ -303,7 +327,10 @@ impl Entry {
     }
 
     pub(crate) fn action(&self, name: &str, args: &[Value]) -> bool {
-        if self.awaiting_storage() { return true }
+        if self.awaiting_storage() || self.ui.saved().store.borrow().fenced() { return true }
+        if self.moving() && !matches!(name,"startAction"|"profileVisibility") { return true; }
+        if matches!(name, "changeAccount" | "whichAccount" | "changeServer" | "signOut" |
+            "leaveAccount" | "addProfile" | "manageProfiles") && self.family_limited() { return true; }
         let arg = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default();
         match name {
             "startAction" => {
@@ -352,15 +379,21 @@ impl Entry {
                 if let Some(done) = done { done(self, (name == "typed").then(|| value.into())); }
             }
             ("server", "server") => self.server(value),
+            ("server", "serverOptions") => self.server_options(value),
             ("code", "password") => self.password(),
             ("code", "newCode") => self.leave("change account", |app| app.current_code(true)),
             ("code", "changeServer") => self.change_server(),
             ("profiles", "profile") => self.pick(value),
+            ("pin", "pin" | "pinBack") if self.state.borrow().network_question.is_some() =>
+                self.adult_answer((name == "pin").then_some(value)),
             ("pin", "pin") => self.verify(value),
             ("pin", "pinBack") => self.choose(""),
             ("profiles", "act") if rows(&page["actions"]).iter().any(|a| a[1] == value) => {
                 let (what, arg) = value.split_once(':').unwrap_or((value, ""));
                 match what {
+                    "profiles" => self.retry_profiles(),
+                    "newAddress" => self.move_question(),
+                    "sameAccount" | "escapeAccount" | "escapeOut" => self.family_action(what),
                     "avatarsOf" => self.avatar_picker(Some(arg)),
                     "noAvatar" => self.set_avatar(None),
                     "avatarBack" => self.editor(true),

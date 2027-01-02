@@ -2,7 +2,7 @@ use super::{episodes::*, list, playback, series::{season_name, Show}, text, Page
 use crate::runtime::{
     account::profile::{child_facts, child_trailers, childs_app},
     catalog::{browse::show_missing_episodes, dates::*, metadata::*},
-    library::cards::{backdrop_url, image_url, media_logo_url},
+    library::cards::{backdrop_url, image_url, item_heading, media_logo_url},
     prefs::labels::join,
     titles::cards::{left, minutes, rated, two, Cards},
 };
@@ -30,6 +30,20 @@ fn directed(extras: &Value) -> String {
 }
 
 impl Page {
+    pub(super) fn toggle_gap(&self, key: &str) {
+        if !self.current() || !self.payload().is_ok_and(|data| {
+            list(&data["series"]["seasons"]).iter().any(|season| {
+                list(&season["episodes"]).iter().any(|episode| episode["gap_run"] == key)
+            })
+        }) { return }
+        {
+            let mut title = self.title.borrow_mut();
+            let Some(show) = &mut title.show else { return };
+            if !show.expanded_gaps.remove(key) { show.expanded_gaps.insert(key.into()); }
+        }
+        self.draw();
+    }
+
     pub(super) fn draw(&self) {
         if !self.current() { return }
         let fractions = self.title.borrow().show.as_ref().is_some_and(|show|
@@ -93,7 +107,7 @@ impl Page {
             .map(|f| json!([text(&f["label"]).to_uppercase(), f["value"]])).collect();
         let rating = if movie || series { item["UserRating"].as_f64().unwrap_or_default() } else { -1.0 };
         let mut data = json!({
-            "id":self.id, "title":text(&item["Name"]), "chip":text(&item["ContentRating"]).trim(),
+            "id":self.id, "title":item_heading(&item), "chip":text(&item["ContentRating"]).trim(),
             "logo":media_logo_url(&self.who, &item, cards.borrow().display.title_art),
             "backdrop":backdrop_url(&self.who, &item), "overview":text(&item["Overview"]),
             "rating":rating, "choices":choices, "listed":film.listed, "options":film.watch.is_some(),
@@ -119,7 +133,7 @@ impl Page {
             data["parts"] = lines.parts(&item, true);
             data["credit"] = join(&[&lines.next(&all), &series_credit(child, cast)]).into();
             data["series"] = json!({
-                "started":series_started(&all),
+                "started":series_started(&all), "focus_episode":show.focus_episode, "seasons_failed":show.seasons_failed,
                 "season":show.seasons.iter().position(|s| Some(season_number(s)) == show.season).unwrap_or_default(),
                 "seasons":show.seasons.iter().map(|s| lines.season(s)).collect::<Vec<_>>()
             });
@@ -159,7 +173,7 @@ fn caption(item: &Value, play: bool) -> String {
     let tag = if play { format!("S{season}:E{number}{}", range_suffix(item, 0)) }
         else { format!("S{}E{}{}", two(season), two(number), range_suffix(item, 2)) };
     if !play {
-        let name = text(&item["Name"]);
+        let name = item_heading(item);
         if item["EpisodeLabels"] != "air_date" { return format!("{tag} · {name}") }
         let name = name.trim();
         if !name.is_empty() && name != "Untitled" { return name.into() }
@@ -209,7 +223,7 @@ impl Seasons<'_> {
         let offered = self.show.offered_in(season);
         let away: Vec<_> = self.show.away.get(&number).into_iter().flatten()
             .map(|row| on_viewers_day(row, self.detail, &|z, t| self.ui.zone_offset(z, t))).collect();
-        let rail = season_rail(rows, &away, self.today, &Default::default(), self.missing);
+        let rail = season_rail(rows, &away, self.today, &self.show.expanded_gaps, self.missing);
         let at = rail.iter().position(|entry| entry["type"] == "episode"
             && offered.is_some_and(|item| item["Id"] == entry["episode"]["Id"])).unwrap_or_default();
         let episodes: Vec<_> = rail.iter().map(|entry| {
@@ -232,20 +246,32 @@ impl Seasons<'_> {
         let run = list(&entry["run"]);
         let first = run.first().unwrap_or(&entry["gap"]);
         let item = self.cards.for_display(&first["episode"]);
+        let lang = self.ui.language();
+        let missing = lang.word(crate::localize::Key::LugeBrowseMissingTag);
         let (title, meta, badge) = if let Some(last) = run.last() {
             let start = item["IndexNumber"].as_i64().unwrap_or_default();
             let end = last["episode"]["IndexNumber"].as_i64().unwrap_or_default();
-            (format!("{} missing episodes", run.len()), format!("E{start}–E{end}"), "Missing")
+            let label = if entry["type"] == "fold" {
+                lang.caption(crate::localize::Key::LugeBrowseCollapseGap, "Collapse")
+            } else {
+                lang.caption(crate::localize::Key::LugeBrowseExpandGap, "Expand")
+            };
+            (lang.missing_episodes(run.len() as u64), format!("E{start}–E{end} · {label}"), missing)
         } else if first["kind"] == "upcoming" {
             let day = aired(self.ui, &item);
-            let line = if day.is_empty() { "Upcoming".into() } else { format!("Airs {day}") };
-            (caption(&item, false), line, "Upcoming")
+            use crate::localize::Key;
+            let upcoming = lang.word(Key::DetailUpcomingTag);
+            let line = if day.is_empty() { upcoming.into() }
+                else { lang.word(Key::LugeBrowseAirsDate).replacen("{date}", &day, 1) };
+            (caption(&item, false), line, upcoming)
         } else {
-            (caption(&item, false), "Missing".into(), "Missing")
+            (caption(&item, false), missing.into(), missing)
         };
-        let request = (badge == "Missing" && !self.child && season_number(season) > 0)
+        let request = ((!run.is_empty() || first["kind"] != "upcoming") && !self.child && season_number(season) > 0)
             .then(|| season["Id"].as_str()).flatten();
-        json!({"id":"", "request_season":request, "title":title, "meta":meta, "image":self.image(season, &item), "progress":0,
+        let gap_run = (!run.is_empty()).then(|| format!("gap-run:{}", text(&first["episode"]["Id"])));
+        json!({"id":"", "request_season":request, "gap_run":gap_run, "gap_tail":entry["atEnd"] == true,
+            "title":title, "meta":meta, "image":self.image(season, &item), "progress":0,
             "watched":false, "badge":badge, "parts":[], "overview":"", "left":null, "play":"", "resume":false})
     }
 
@@ -259,12 +285,28 @@ impl Seasons<'_> {
             _ => (resume_position(&episode), episode["RunTimeTicks"].as_f64().unwrap_or_default() / 1e7),
         };
         let play = if at > 0.0 { "Resume" } else { "Play" };
+        let mut spans = Vec::new();
+        if let (Some(first), Some(end)) = (episode["IndexNumber"].as_u64(),episode["IndexNumberEnd"].as_u64()) {
+            if end > first && !text(&episode["Id"]).is_empty() {
+                spans.push(json!({"id":episode["Id"],"number":first,
+                    "overview":join(&[text(&episode["Name"]),text(&episode["Overview"])])}));
+                for part in list(&episode["SpannedEpisodes"]) {
+                    let Some(number) = part["IndexNumber"].as_u64().filter(|n| first < *n && *n <= end) else { continue };
+                    let id = text(&part["Id"]);
+                    if id.trim().is_empty() || spans.iter().any(|entry| entry["id"] == id || entry["number"] == number) { continue }
+                    spans.push(json!({"id":id,"number":number,"overview":join(&[text(&part["Name"]),text(&part["Overview"])])}));
+                    if spans.len() == 8 { break }
+                }
+            }
+        }
+        if spans.len() < 2 { spans.clear(); }
+        spans.sort_by_key(|part| part["number"].as_u64().unwrap_or_default());
         json!({
             "id":episode["Id"], "title":caption(&episode, false),
             "meta":join(&[&aired(self.ui, &episode), &length(&episode["RuntimeMinutes"])]),
             "image":self.image(season, &episode),
             "progress":episode["UserData"]["PlayedPercentage"].as_f64().unwrap_or_default() / 100.0,
-            "watched":is_watched(&episode), "badge":"", "parts":self.parts(&episode, false),
+            "watched":is_watched(&episode), "badge":"", "parts":self.parts(&episode, false), "spans":spans,
             "overview":join(&[text(&episode["Name"]), text(&episode["Overview"])]),
             "left":left(self.ui.language(), at, duration, false),
             "play":format!("{play} {}", caption(&episode, true)), "resume":at > 0.0

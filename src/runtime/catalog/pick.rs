@@ -18,7 +18,7 @@ pub(crate) const LENGTHS: [(&str, &str); 3] = [
 ];
 pub(crate) const CARDS: &str = "/recommendations/watch-tonight/cards";
 pub(crate) const PROBE: &str = "/recommendations/watch-tonight/cards?mode=discover&limit=1";
-pub(crate) const WIDTHS: [(&str, u32); 2] = [("backdrop", 1920), ("logo", 880)];
+pub(crate) const WIDTHS: [(&str, u32); 2] = [("backdrop", 1920), ("logo", crate::TITLE_LOGO_WIDTH)];
 
 pub(crate) fn fits_length(item: &Value, length: &str) -> bool {
     let limit = match length {

@@ -49,6 +49,16 @@ fn next(serial: &mut u64) -> u64 {
 }
 
 impl Arrange {
+    pub(super) fn editable_scope(&self) -> Option<Option<i64>> {
+        self.current.as_ref().filter(|page| page.can_reset()).map(|page| page.library)
+    }
+
+    pub(super) fn custom_to_delete(&self, id: &str) -> Option<(Option<i64>, String)> {
+        let page = self.current.as_ref().filter(|page| page.can_reset())?;
+        let row = page.rows.iter().find(|row| row["id"] == id && row["custom"] == true)?;
+        Some((page.library,row["title"].as_str()?.into()))
+    }
+
     pub(super) fn handle(&mut self, e: &Value) -> Vec<Value> {
         match e["op"].as_str() {
             Some("show") => self.open(None, e),
@@ -86,7 +96,31 @@ impl Arrange {
                 }
                 self.open(library, e)
             }
-            Some("arrangeShow" | "arrangeMove") => {
+            Some("arrangeAdd") => {
+                let Some(page) = self.current.as_mut().filter(|page| page.can_reset()) else {
+                    return vec![];
+                };
+                page.pending = Some(json!({"add_collection":e["pick"],"hidden":{}}));
+                let save = page.start(Request::Save, &mut self.serial);
+                vec![page.draw(&self.libraries,&e["local"],&e["cached"]), save]
+            }
+            Some("arrangeDelete") => {
+                let Some(id) = e["arg"].as_str() else { return vec![] };
+                if self.custom_to_delete(id).is_none() { return vec![] }
+                let page = self.current.as_mut().unwrap();
+                page.pending = Some(json!({"delete":id,"hidden":{}}));
+                let save = page.start(Request::Save, &mut self.serial);
+                vec![page.draw(&self.libraries,&e["local"],&e["cached"]), save]
+            }
+            Some("arrangeReset") => {
+                let Some(page) = self.current.as_mut().filter(|page| page.can_reset()) else {
+                    return vec![];
+                };
+                page.pending = Some(json!({"reset":true}));
+                let save = page.start(Request::Save, &mut self.serial);
+                vec![page.draw(&self.libraries,&e["local"],&e["cached"]), save]
+            }
+            Some("arrangeShow" | "arrangeMove" | "arrangePlace") => {
                 let Some(page) = &mut self.current else {
                     return vec![];
                 };
@@ -182,6 +216,10 @@ impl Arrange {
 }
 
 impl Page {
+    fn can_reset(&self) -> bool {
+        !self.failed && self.request.is_none() && self.confirmed["rows"].is_array()
+    }
+
     fn waiting(&self, ticket: u64) -> bool {
         self.request.is_some_and(|(id, _)| id == ticket)
     }
@@ -258,7 +296,7 @@ impl Page {
         if matches!(self.request, Some((_, Request::Recover))) {
             return vec![self.draw(libraries, &e["local"], &e["cached"])];
         }
-        let moving = e["op"] == "arrangeMove";
+        let moving = matches!(e["op"].as_str(),Some("arrangeMove" | "arrangePlace"));
         if let Some(rails) = &self.rails {
             let mut local = e["local"].clone();
             if moving {
@@ -266,10 +304,11 @@ impl Page {
                 let Some(at) = ids.iter().position(|v| v == id) else {
                     return vec![];
                 };
-                let Some(to) = destination(at, ids.len(), e) else {
+                let Some(to) = destination(at, ids.iter(), e) else {
                     return vec![];
                 };
-                ids.swap(at, to);
+                let moved = ids.remove(at);
+                ids.insert(to, moved);
                 // Empty rows may return. Keep their remembered IDs after the active ones.
                 for old in list(&local["order"]) {
                     if !ids.contains(old) {
@@ -299,10 +338,11 @@ impl Page {
             return vec![];
         };
         if moving {
-            let Some(to) = destination(at, self.rows.len(), e) else {
+            let Some(to) = destination(at, self.rows.iter().map(|row| &row["id"]), e) else {
                 return vec![];
             };
-            self.rows.swap(at, to);
+            let moved = self.rows.remove(at);
+            self.rows.insert(to, moved);
             let order: Vec<_> = self.rows.iter().map(|r| &r["id"]).collect();
             self.pending.get_or_insert_with(empty_edit)["order"] = json!(order);
         } else {
@@ -358,9 +398,9 @@ impl Page {
                         "Shown when it has something in it".to_owned()
                     }
                 };
-                rows.push(
-                    json!({"id":row["id"], "title":row["title"], "shown":shown, "detail":detail}),
-                );
+                let mut shown = json!({"id":row["id"],"title":row["title"],"shown":shown,"detail":detail});
+                if row["custom"] == true && self.can_reset() { shown["custom"] = true.into(); }
+                rows.push(shown);
             }
             "No rows are available yet."
         } else if self.failed {
@@ -388,9 +428,15 @@ fn empty_edit() -> Value {
     json!({"hidden":{}})
 }
 
-fn destination(at: usize, len: usize, e: &Value) -> Option<usize> {
+fn destination<'a>(at: usize, order: impl ExactSizeIterator<Item = &'a Value>, e: &Value) -> Option<usize> {
+    if e["op"] == "arrangePlace" {
+        let draft = &e["by"];
+        let rows = draft["order"].as_array()?;
+        if order.len() != rows.len() || !order.eq(rows.iter()) { return None }
+        return rows.iter().position(|row| row == &draft["through"]).filter(|to| *to != at);
+    }
     let by = isize::try_from(e["by"].as_i64()?).ok()?;
-    at.checked_add_signed(by).filter(|to| *to < len)
+    at.checked_add_signed(by).filter(|to| *to < order.len() && *to != at)
 }
 
 fn list(value: &Value) -> &[Value] {

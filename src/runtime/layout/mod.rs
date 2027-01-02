@@ -1,6 +1,7 @@
 //! Calendar and Arrange run on the core thread. The pages own request
 //! tickets and navigation. Only a viewer change retires outstanding saves.
 mod sections;
+mod add_row;
 #[cfg(test)]
 mod tests;
 
@@ -16,7 +17,7 @@ use super::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 use time::OffsetDateTime;
 
 #[derive(Clone)]
@@ -31,7 +32,6 @@ struct State {
     calendar: Calendar,
     arrange: Arrange,
     owner: Option<Rc<Viewer>>,
-    tails: HashMap<String, Shared<()>>,
 }
 
 struct Viewer {
@@ -96,8 +96,7 @@ impl Layout {
         let event = json!({"op":"forget"});
         state.calendar.handle(&event);
         state.arrange.handle(&event);
-        // Keep the queue until each in-flight replacement has settled, even
-        // if the same profile signs straight back in.
+        // The Browse-owned queue outlives each page binding and viewer switch.
     }
 
     pub(crate) fn on_show(&self, next: &str) {
@@ -136,9 +135,23 @@ impl Layout {
     }
 
     pub(crate) fn action(&self, name: &str, args: &[Value]) -> bool {
+        if name == "arrangeAdd" {
+            if args.is_empty() { self.add_row_menu(); }
+            return true
+        }
+        if name == "arrangeDelete" {
+            if let [id] = args {
+                if let Some(id) = id.as_str() { self.ask_delete(id); }
+            }
+            return true
+        }
+        if name == "arrangeReset" {
+            if args.is_empty() { self.ask_reset(); }
+            return true
+        }
         let page = match name {
             "calFilter" | "calDay" | "calWeek" | "calToday" | "calRetry" => Page::Calendar,
-            "arrangePage" | "arrangeMove" | "arrangeShow" => Page::Arrange,
+            "arrangePage" | "arrangeMove" | "arrangePlace" | "arrangeShow" => Page::Arrange,
             _ => return false,
         };
         if self.ui.open().0 != page.name() { return true }
@@ -150,6 +163,43 @@ impl Layout {
             self.dispatch(page, &owner, event);
         }
         true
+    }
+
+    fn ask_delete(&self, id: &str) {
+        use crate::localize::Key as K;
+        if self.ui.open().0 != "arrange" { return }
+        let state = self.state.borrow();
+        let Some((scope,title)) = state.arrange.custom_to_delete(id) else { return };
+        let Some(owner) = state.owner.clone().filter(|v| !v.who.temporary()) else { return };
+        drop(state);
+        if self.check(&owner).is_err() { return }
+        let visit = self.ui.visit();
+        let lang = self.ui.language();
+        let (this,id) = (self.clone(),id.to_owned());
+        let label = lang.word(K::LugeBrowseDeleteRow);
+        self.ui.ask(label,&title,label,move || {
+            if this.ui.visit() != visit
+                || this.state.borrow().arrange.custom_to_delete(&id).map(|row| row.0) != Some(scope) { return }
+            this.dispatch(Page::Arrange,&owner,json!({"op":"arrangeDelete","arg":id}));
+        },lang.caption(K::CommonCancel,"Cancel"),true);
+    }
+
+    fn ask_reset(&self) {
+        use crate::localize::Key as K;
+        if self.ui.open().0 != "arrange" { return }
+        let state = self.state.borrow();
+        let Some(scope) = state.arrange.editable_scope() else { return };
+        let Some(owner) = state.owner.clone().filter(|v| !v.who.temporary()) else { return };
+        drop(state);
+        if self.check(&owner).is_err() { return }
+        let visit = self.ui.visit();
+        let lang = self.ui.language();
+        let this = self.clone();
+        self.ui.ask(lang.word(K::LugeBrowseResetConfirmTitle),lang.word(K::LugeBrowseResetConfirmBody),
+            lang.word(K::LugeBrowseResetConfirmAction),move || {
+                if this.ui.visit() != visit || this.state.borrow().arrange.editable_scope() != Some(scope) { return }
+                this.dispatch(Page::Arrange,&owner,json!({"op":"arrangeReset"}));
+            },lang.caption(K::CommonCancel,"Cancel"),true);
     }
 
     // A selected account can change before the global forget notification.
@@ -197,6 +247,15 @@ impl Layout {
                     if self.ui.open().0 != page.name() { continue }
                     let mut data = effect["data"].take();
                     busy = data["busy"] == true;
+                    if matches!(page,Page::Arrange) {
+                        if !who.temporary() {
+                            let editable = self.state.borrow().arrange.editable_scope().is_some();
+                            data["resettable"] = editable.into();
+                            data["addable"] = (editable && !super::account::profile::childs_app(who.fields())).into();
+                        } else if let Some(rows) = data["rows"].as_array_mut() {
+                            for row in rows { row["custom"] = false.into(); }
+                        }
+                    }
                     if let Some(releases) = data.get_mut("cards").and_then(Value::as_array_mut) {
                         let Ok(cards) = self.ui.cards(who) else { return };
                         cards.borrow_mut().begin_badge_page(self.ui.visit());

@@ -116,6 +116,9 @@ fn more_about_a_global_pick_supersedes_the_library_copy_for_details_and_watch() 
         click(&mut tv,2);
         assert_eq!(tv.last("go"),json!([page,"same"]));
 
+        // Another projection can intervene before the renderer pushes the page.
+        let other = cards.borrow().item("same",Some("4")).unwrap().unwrap().clone();
+        cards.borrow_mut().card(&other,false,false).unwrap();
         let details = Details::with_browse(tv.app.ui.clone(),tv.app.clone());
         tv.app.on_show(page);
         details.on_show(page);
@@ -129,7 +132,8 @@ fn more_about_a_global_pick_supersedes_the_library_copy_for_details_and_watch() 
             assert!(command.get("library").is_none(),"{op} inherited the old library");
         }
         let cache = cards.borrow();
-        assert_eq!(cache.latest("same").unwrap().unwrap()["Name"],"Global");
+        assert_eq!(tv.last(page)["title"], "Global");
+        assert_eq!(cache.item("same",None).unwrap().unwrap()["Name"],"Global");
         assert_eq!(cache.item("same",Some("4")).unwrap().unwrap()["Name"],"Library");
         drop(cache);
 

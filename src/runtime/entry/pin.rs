@@ -154,6 +154,7 @@ impl Entry {
     }
 
     fn start_pad(&self, title: &'static str, text: String, phase: Phase, answer: Answer, allowed: Option<Rc<dyn Fn() -> bool>>) {
+        self.ui.end_debug();
         let question = Question { step: self.step(), destination: self.destination(),
             pin: self.pin_state(), restriction: self.state.borrow().restriction, visit: self.ui.visit(),
             title, text, phase, answer, allowed };

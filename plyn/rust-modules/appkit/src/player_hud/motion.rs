@@ -459,6 +459,11 @@ impl HudMotion {
             .fold(0, |bits, s| bits | s.open_bit())
     }
 
+    /// Is the scrub's picture on screen, or still fading? It stands where the captions do, and over them.
+    pub fn preview_visible(&self, now: u32) -> bool {
+        self.preview.motion.card_visible(now)
+    }
+
     /// **Does any section draw something this frame?** True while a section's appear is above 0: not on the frame
     /// it is held at appear 0 (presented, drawn invisibly) and not once its spring has landed on 0 after a close,
     /// where [`presented`](Self::presented) still counts it for the frames it is fading out. What the caption

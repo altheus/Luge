@@ -1142,7 +1142,14 @@ impl PlayerAdapter {
         if result.playback.iter().any(|fx| matches!(fx,
             plx_playback_contract::Fx::Rejected { .. }
                 | plx_playback_contract::Fx::CommandRefused { .. })) {
+            crate::spool::cancel_undo();
             return Some(false);
+        }
+        if let Some(sent) = result.controls.iter().find(|sent| sent.attempt == attempt
+            && sent.backend == BackendKind::Uri && matches!(sent.operation, Operation::Seek(_))) {
+            crate::spool::uri_seek(attempt, sent.command);
+        } else {
+            crate::spool::cancel_undo();
         }
         self.uri_seek_awaiting_position = None;
         let mut facts = *ps.attempt_view().facts();
@@ -1660,7 +1667,7 @@ impl PlayerAdapter {
                     }
                 }
                 plx_playback_contract::Fx::AcceptedSeekLanded {
-                    backend: BackendKind::Uri, attempt, position, ..
+                    backend: BackendKind::Uri, attempt, command, position,
                 } => {
                     if let Some(route_attempt) = self.uri_route_attempt.filter(|route|
                         route.contract_id() == attempt) {
@@ -1675,6 +1682,7 @@ impl PlayerAdapter {
                         } else {
                             self.uri_seek_awaiting_position = Some(attempt);
                         }
+                        crate::spool::uri_landing(attempt, Some(command), position.is_some() && facts.position_ns.is_some());
                         facts.status = Some(match self.backend.snapshot().playback.map(|p| p.value) {
                             Some(Playback::Playing) => plx_playback_contract::readout::PlaybackState::Playing,
                             Some(Playback::Paused) => plx_playback_contract::readout::PlaybackState::Paused,
@@ -1691,6 +1699,7 @@ impl PlayerAdapter {
                     if let Some(route_attempt) = self.uri_route_attempt.filter(|route|
                         route.contract_id() == attempt) {
                         self.uri_seek_awaiting_position = None;
+                        crate::spool::cancel_undo();
                         let mut facts = *ps.attempt_view().facts();
                         facts.seek_pending_ns = None;
                         facts.seek_display_ns = None;
@@ -1932,6 +1941,7 @@ impl PlayerAdapter {
                             && facts.playing_observed == Some(true))
                     {
                         if self.uri_seek_awaiting_position == Some(attempt) {
+                            crate::spool::uri_landing(attempt, None, true);
                             self.uri_seek_awaiting_position = None;
                         }
                         facts.seek_display_ns = None;
@@ -2927,9 +2937,14 @@ mod uri_stop_refusal_tests {
         let at = adapter.backend_tick();
         let _ = adapter.backend_poll_session_at(&mut ps, at);
 
+        let _on = crate::spool::OnForTest::new();
+        crate::spool::open(&crate::spool::announced("one".into(), Default::default(), vec![]));
+        crate::spool::solo_playback(true);
         // Playing SeekLanded without position: retains seek_display_ns and prior position_ns,
         // clears timeline mailbox until Observation::Position, and reports target in readouts.
         assert_eq!(adapter.seek_uri(&mut ps, 300_000_000_000), Some(true));
+        crate::spool::note_jump(&ps, Some(60_000_000_000), false);
+        assert!(crate::spool::undo_receipt(&ps).is_none());
         let seek_cmd = handle.dispatched().into_iter().rev()
             .find_map(|(_, cid, op)| matches!(op, Operation::Seek(_)).then_some(cid))
             .expect("dispatched Seek command");
@@ -2943,6 +2958,7 @@ mod uri_stop_refusal_tests {
         assert_eq!(adapter.uri_seek_awaiting_position, Some(attempt));
         assert_eq!(ps.attempt_view().facts().position_ns, Some(60_000_000_000));
         assert_eq!(ps.attempt_view().facts().seek_display_ns, Some(300_000_000_000));
+        assert!(crate::spool::undo_receipt(&ps).is_none());
         assert!(
             adapter.uri_timeline_snapshot(&ps, route).is_none(),
             "Playing SeekLanded without position must clear timeline mailbox until Observation::Position"
@@ -2964,6 +2980,7 @@ mod uri_stop_refusal_tests {
         assert_eq!(adapter.uri_seek_awaiting_position, None);
         assert_eq!(ps.attempt_view().facts().seek_display_ns, None);
         assert_eq!(ps.attempt_view().facts().position_ns, Some(300_500_000_000));
+        assert_eq!(crate::spool::undo_receipt(&ps).unwrap().from_ns, 60_000_000_000);
         let live_snap = adapter.uri_timeline_snapshot(&ps, route).expect("live clock timeline");
         assert!(live_snap.state == plx_plex::plex::TimelineState::Playing);
         assert_eq!((live_snap.time_ms, live_snap.duration_ms), (300_500, 600_000));

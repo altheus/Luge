@@ -1,0 +1,236 @@
+{
+  "en": {
+    "luge.limitAge": "Maximum advisory age",
+    "luge.limitQuality": "Maximum playback quality",
+    "luge.limitRequireAge": "Hide titles without an advisory age",
+    "luge.limitNoLimit": "No limit"
+  },
+  "es": {
+    "luge.limitAge": "Edad máxima recomendada",
+    "luge.limitQuality": "Calidad máxima de reproducción",
+    "luge.limitRequireAge": "Ocultar títulos sin edad recomendada",
+    "luge.limitNoLimit": "Sin límite"
+  },
+  "de": {
+    "luge.limitAge": "Maximales Altersempfehlung",
+    "luge.limitQuality": "Maximale Wiedergabequalität",
+    "luge.limitRequireAge": "Titel ohne Altersempfehlung ausblenden",
+    "luge.limitNoLimit": "Keine Begrenzung"
+  },
+  "fr": {
+    "luge.limitAge": "Âge maximal recommandé",
+    "luge.limitQuality": "Qualité de lecture maximale",
+    "luge.limitRequireAge": "Masquer les titres sans âge recommandé",
+    "luge.limitNoLimit": "Aucune limite"
+  },
+  "pt-BR": {
+    "luge.limitAge": "Idade indicativa máxima",
+    "luge.limitQuality": "Qualidade máxima de reprodução",
+    "luge.limitRequireAge": "Ocultar títulos sem idade indicativa",
+    "luge.limitNoLimit": "Sem limite"
+  },
+  "nl": {
+    "luge.limitAge": "Maximale adviesleeftijd",
+    "luge.limitQuality": "Maximale afspeelkwaliteit",
+    "luge.limitRequireAge": "Titels zonder adviesleeftijd verbergen",
+    "luge.limitNoLimit": "Geen limiet"
+  },
+  "it": {
+    "luge.limitAge": "Età massima consigliata",
+    "luge.limitQuality": "Qualità di riproduzione massima",
+    "luge.limitRequireAge": "Nascondi i titoli senza età consigliata",
+    "luge.limitNoLimit": "Nessun limite"
+  },
+  "pl": {
+    "luge.limitAge": "Maksymalny zalecany wiek",
+    "luge.limitQuality": "Maksymalna jakość odtwarzania",
+    "luge.limitRequireAge": "Ukryj tytuły bez zalecanego wieku",
+    "luge.limitNoLimit": "Bez limitu"
+  },
+  "tr": {
+    "luge.limitAge": "En yüksek önerilen yaş",
+    "luge.limitQuality": "En yüksek oynatma kalitesi",
+    "luge.limitRequireAge": "Önerilen yaşı olmayan içerikleri gizle",
+    "luge.limitNoLimit": "Sınır yok"
+  },
+  "sv": {
+    "luge.limitAge": "Högsta rekommenderade ålder",
+    "luge.limitQuality": "Högsta uppspelningskvalitet",
+    "luge.limitRequireAge": "Dölj titlar utan åldersrekommendation",
+    "luge.limitNoLimit": "Ingen gräns"
+  },
+  "da": {
+    "luge.limitAge": "Maksimal vejledende alder",
+    "luge.limitQuality": "Maksimal afspilningskvalitet",
+    "luge.limitRequireAge": "Skjul titler uden vejledende alder",
+    "luge.limitNoLimit": "Ingen grænse"
+  },
+  "nb": {
+    "luge.limitAge": "Maksimal anbefalt alder",
+    "luge.limitQuality": "Maksimal avspillingskvalitet",
+    "luge.limitRequireAge": "Skjul titler uten anbefalt alder",
+    "luge.limitNoLimit": "Ingen grense"
+  },
+  "fi": {
+    "luge.limitAge": "Suositeltu enimmäisikäraja",
+    "luge.limitQuality": "Toiston enimmäislaatu",
+    "luge.limitRequireAge": "Piilota nimikkeet, joilla ei ole ikärajasuositusta",
+    "luge.limitNoLimit": "Ei rajoitusta"
+  },
+  "cs": {
+    "luge.limitAge": "Nejvyšší doporučený věk",
+    "luge.limitQuality": "Nejvyšší kvalita přehrávání",
+    "luge.limitRequireAge": "Skrýt tituly bez doporučeného věku",
+    "luge.limitNoLimit": "Bez omezení"
+  },
+  "hr": {
+    "luge.limitAge": "Najviša preporučena dob",
+    "luge.limitQuality": "Najviša kvaliteta reprodukcije",
+    "luge.limitRequireAge": "Sakrij naslove bez preporučene dobi",
+    "luge.limitNoLimit": "Bez ograničenja"
+  },
+  "ru": {
+    "luge.limitAge": "Максимальный возрастной рейтинг",
+    "luge.limitQuality": "Максимальное качество воспроизведения",
+    "luge.limitRequireAge": "Скрывать контент без возрастного рейтинга",
+    "luge.limitNoLimit": "Без ограничений"
+  },
+  "uk": {
+    "luge.limitAge": "Максимальний рекомендований вік",
+    "luge.limitQuality": "Максимальна якість відтворення",
+    "luge.limitRequireAge": "Приховувати вміст без рекомендованого віку",
+    "luge.limitNoLimit": "Без обмежень"
+  },
+  "ja": {
+    "luge.limitAge": "推奨年齢の上限",
+    "luge.limitQuality": "最大再生画質",
+    "luge.limitRequireAge": "推奨年齢のない作品を非表示",
+    "luge.limitNoLimit": "制限なし"
+  },
+  "ko": {
+    "luge.limitAge": "최대 권장 연령",
+    "luge.limitQuality": "최대 재생 화질",
+    "luge.limitRequireAge": "권장 연령이 없는 콘텐츠 숨기기",
+    "luge.limitNoLimit": "제한 없음"
+  },
+  "zh-Hans": {
+    "luge.limitAge": "最高建议年龄",
+    "luge.limitQuality": "最高播放质量",
+    "luge.limitRequireAge": "隐藏没有建议年龄的内容",
+    "luge.limitNoLimit": "不限"
+  },
+  "zh-Hant": {
+    "luge.limitAge": "建議年齡上限",
+    "luge.limitQuality": "最高播放畫質",
+    "luge.limitRequireAge": "隱藏沒有建議年齡的作品",
+    "luge.limitNoLimit": "不限制"
+  },
+  "ar": {
+    "luge.limitAge": "الحد الأقصى للعمر الموصى به",
+    "luge.limitQuality": "الحد الأقصى لجودة التشغيل",
+    "luge.limitRequireAge": "إخفاء العناوين التي ليس لها عمر موصى به",
+    "luge.limitNoLimit": "بلا حد"
+  },
+  "hu": {
+    "luge.limitAge": "Maximális ajánlott korhatár",
+    "luge.limitQuality": "Maximális lejátszási minőség",
+    "luge.limitRequireAge": "Ajánlott korhatár nélküli címek elrejtése",
+    "luge.limitNoLimit": "Nincs korlát"
+  },
+  "ro": {
+    "luge.limitAge": "Vârsta maximă recomandată",
+    "luge.limitQuality": "Calitate maximă de redare",
+    "luge.limitRequireAge": "Ascundeți titlurile fără vârstă recomandată",
+    "luge.limitNoLimit": "Fără limită"
+  },
+  "sk": {
+    "luge.limitAge": "Maximálny odporúčaný vek",
+    "luge.limitQuality": "Maximálna kvalita prehrávania",
+    "luge.limitRequireAge": "Skryť tituly bez odporúčaného veku",
+    "luge.limitNoLimit": "Bez obmedzenia"
+  },
+  "sl": {
+    "luge.limitAge": "Najvišja priporočena starost",
+    "luge.limitQuality": "Najvišja kakovost predvajanja",
+    "luge.limitRequireAge": "Skrij naslove brez priporočene starosti",
+    "luge.limitNoLimit": "Brez omejitve"
+  },
+  "bg": {
+    "luge.limitAge": "Максимална препоръчителна възраст",
+    "luge.limitQuality": "Максимално качество на възпроизвеждане",
+    "luge.limitRequireAge": "Скриване на заглавията без препоръчителна възраст",
+    "luge.limitNoLimit": "Без ограничение"
+  },
+  "el": {
+    "luge.limitAge": "Μέγιστη ηλικία καταλληλότητας",
+    "luge.limitQuality": "Μέγιστη ποιότητα αναπαραγωγής",
+    "luge.limitRequireAge": "Απόκρυψη τίτλων χωρίς ηλικία καταλληλότητας",
+    "luge.limitNoLimit": "Χωρίς όριο"
+  },
+  "ca": {
+    "luge.limitAge": "Edat recomanada màxima",
+    "luge.limitQuality": "Qualitat de reproducció màxima",
+    "luge.limitRequireAge": "Amaga els títols sense edat recomanada",
+    "luge.limitNoLimit": "Sense límit"
+  },
+  "lt": {
+    "luge.limitAge": "Didžiausias rekomenduojamas amžius",
+    "luge.limitQuality": "Didžiausia atkūrimo kokybė",
+    "luge.limitRequireAge": "Slėpti kūrinius be rekomenduojamo amžiaus",
+    "luge.limitNoLimit": "Be apribojimo"
+  },
+  "lv": {
+    "luge.limitAge": "Maksimālais ieteicamais vecums",
+    "luge.limitQuality": "Maksimālā atskaņošanas kvalitāte",
+    "luge.limitRequireAge": "Slēpt saturu bez ieteicamā vecuma",
+    "luge.limitNoLimit": "Bez ierobežojuma"
+  },
+  "et": {
+    "luge.limitAge": "Kõrgeim soovituslik vanus",
+    "luge.limitQuality": "Kõrgeim esituskvaliteet",
+    "luge.limitRequireAge": "Peida soovitusliku vanuseta pealkirjad",
+    "luge.limitNoLimit": "Piiranguta"
+  },
+  "vi": {
+    "luge.limitAge": "Độ tuổi khuyến nghị tối đa",
+    "luge.limitQuality": "Chất lượng phát tối đa",
+    "luge.limitRequireAge": "Ẩn nội dung không có độ tuổi khuyến nghị",
+    "luge.limitNoLimit": "Không giới hạn"
+  },
+  "pt-PT": {
+    "luge.limitAge": "Idade máxima recomendada",
+    "luge.limitQuality": "Qualidade máxima de reprodução",
+    "luge.limitRequireAge": "Ocultar títulos sem idade recomendada",
+    "luge.limitNoLimit": "Sem limite"
+  },
+  "id": {
+    "luge.limitAge": "Usia anjuran maksimum",
+    "luge.limitQuality": "Kualitas pemutaran maksimum",
+    "luge.limitRequireAge": "Sembunyikan judul tanpa usia anjuran",
+    "luge.limitNoLimit": "Tanpa batas"
+  },
+  "ms": {
+    "luge.limitAge": "Umur nasihat maksimum",
+    "luge.limitQuality": "Kualiti main balik maksimum",
+    "luge.limitRequireAge": "Sembunyikan tajuk tanpa umur nasihat",
+    "luge.limitNoLimit": "Tiada had"
+  },
+  "he": {
+    "luge.limitAge": "גיל מומלץ מרבי",
+    "luge.limitQuality": "איכות הפעלה מרבית",
+    "luge.limitRequireAge": "הסתרת תכנים ללא גיל מומלץ",
+    "luge.limitNoLimit": "ללא הגבלה"
+  },
+  "hi": {
+    "luge.limitAge": "अधिकतम सुझाई गई आयु",
+    "luge.limitQuality": "अधिकतम प्लेबैक क्वालिटी",
+    "luge.limitRequireAge": "बिना सुझाई गई आयु वाले टाइटल छिपाएँ",
+    "luge.limitNoLimit": "कोई सीमा नहीं"
+  },
+  "th": {
+    "luge.limitAge": "อายุที่แนะนำสูงสุด",
+    "luge.limitQuality": "คุณภาพการเล่นสูงสุด",
+    "luge.limitRequireAge": "ซ่อนเรื่องที่ไม่มีอายุที่แนะนำ",
+    "luge.limitNoLimit": "ไม่จำกัด"
+  }
+}

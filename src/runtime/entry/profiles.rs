@@ -110,6 +110,7 @@ impl Entry {
 
     pub(super) fn choose(&self, error: &str) {
         if self.awaiting_storage() { return }
+        self.retire_move();
         self.state.borrow_mut().managing = Default::default();
         self.load_profiles(error, None);
     }
@@ -154,6 +155,7 @@ impl Entry {
             let people = match reply {
                 Ok(Value::Array(list)) => list,
                 Ok(_) => return app.profile_failure("Couldn't load the profiles."),
+                Err(Error::Network) if app.ui.language().tag()!="en" => return app.profile_failure(app.ui.language().word(crate::localize::Key::TvSignInErrorNetwork)),
                 Err(e) if e.code() == Some("password_change_required") => return app.profile_failure(
                     "This account has a temporary password. Choose a new one in Silo on the web, then try again."),
                 Err(e) => return app.profile_failure(&e.text("Couldn't load the profiles.")),
@@ -170,7 +172,8 @@ impl Entry {
                 }
             }
             let Some(live) = observe(&app.ui, &who, &account, &people, !protected) else { return };
-            if people.is_empty() {
+            app.retire_move();
+            if people.is_empty() && !app.family_limited() {
                 return app.profile_failure("If you have no profiles, add one in Silo on the web, then try again.");
             }
             let restricted = live.fields()["profileIsChild"] != who.fields()["profileIsChild"];
@@ -182,11 +185,21 @@ impl Entry {
     pub(super) fn present_profiles(&self, who: Session, account: Weak<()>, people: Vec<Value>,
                                     restricted: bool, message: &str) {
         let mut actions = Vec::new();
-        if profile::household_primary(&people).is_some() {
+        let limited = self.family_limited();
+        if !limited && profile::household_primary(&people).is_some() {
             actions.push(["Add profile", "addProfile"]);
             actions.push(["Manage", "manageProfiles"]);
         }
-        actions.extend([["Change account", "changeAccount"], ["Sign out", "signOut"]]);
+        if !limited {
+            actions.extend([["Change account", "changeAccount"], ["Sign out", "signOut"]]);
+        } else if self.no_adults(&people) {
+            let owner = self.departure();
+            self.state.borrow_mut().escape = Some(owner);
+            use crate::localize::Key;
+            let lang = self.ui.language();
+            if people.is_empty() { actions.push([lang.word(Key::CommonTryAgain),"profiles"]); }
+            actions.extend([[lang.word(Key::MenuChangeAccount),"escapeAccount"],[lang.word(Key::CommonSignOut),"escapeOut"]]);
+        }
         let page = json!({"kind":"profiles","title":"Who's watching?","prompt":"viewer",
             "text":format!("Signed in as {}",text(who.fields(),"username")),"error":message,
             "people":tiles(who.server(), &people),"actions":actions});
@@ -216,6 +229,7 @@ impl Entry {
             s.chooser_owner = None;
             s.managing = Default::default();
         }
+        if self.failed_read(words) { return; }
         self.draw(json!({"kind":"profiles","title":"Who's watching?","prompt":"viewer","text":"","error":words,
             "people":[],"actions":[["Try again","profiles"],["Change account","changeAccount"],["Sign out","signOut"]]}));
     }
@@ -290,7 +304,37 @@ impl Entry {
         let result = self.ui.saved().edit(|r, s| r.select_profile(s, &expected, profile, proof, self.ui.now()));
         if result.is_err() { return self.choose(RETRY); }
         self.forget_people();
+        if profile["isChild"] == false && profile["hasPin"] == false && proof.is_none()
+            && self.offer_launch(text(profile,"name")) {
+            return;
+        }
         self.enter_selected(false);
+    }
+
+    fn offer_launch(&self, name: &str) -> bool {
+        use crate::localize::Key;
+        if name.trim().is_empty() || self.locked()
+            || !profile::launch_offer_pending(&self.ui.saved().store.borrow()) {
+            return false;
+        }
+        let Ok(who) = self.ui.session() else { return false };
+        if who.temporary() || who.fields()["profileIsChild"] != false { return false }
+        let lang = self.ui.language();
+        let title = lang.word(Key::LugeLaunchOfferTitle).replacen("{name}",name,1);
+        let owner = self.departure();
+        let finish = move |app: &Entry, remember| {
+            app.ui.close();
+            if owner != app.departure() || app.locked() || app.ui.client().check(&who).is_err() { return }
+            if app.ui.saved().edit(|_,store| profile::answer_launch_offer(store,remember)).is_err() {
+                return app.choose(RETRY);
+            }
+            app.enter_selected(false);
+        };
+        let choose = finish.clone();
+        self.panel(json!({"title":title,"text":lang.word(Key::LugeLaunchOfferBody),
+            "at":0,"lines":[{"label":lang.word(Key::LugeLaunchOfferAsk)},{"label":lang.word(Key::LugeLaunchOfferRemember)}]}),
+            move |app,n| choose(app,n == 1),move |app| finish(app,false));
+        true
     }
 
     pub(super) fn enter(&self, launch: bool) {
@@ -370,6 +414,23 @@ impl Entry {
     }
 
     pub(super) fn visibility(&self, visible: bool, now: u64, free: bool) {
+        if !visible {
+            if self.moving() || self.move_pending() {
+                self.reset();
+                self.wait("Loading profiles");
+                self.state.borrow_mut().refresh_family = true;
+            }
+            let mut s = self.state.borrow_mut();
+            s.network_epoch += 1;
+            if s.escape.take().is_some() {
+                s.refresh_family = true;
+            }
+            if s.network_question.is_some() || s.network_permit.is_some() {
+                s.network_question = None;
+                s.network_permit = None;
+                s.providers.clear();
+            }
+        }
         let flow = {
             let s = self.state.borrow();
             s.front["kind"] != "none" || s.pad.active() || self.approved() || s.recovery.is_some()
@@ -378,21 +439,53 @@ impl Entry {
             let force = flow && profile::requires_selection(store, now, false);
             self.state.borrow_mut().visibility.update(store, visible, free || force, now)
         });
-        if !due { return; }
-        let active = self.ui.saved().active();
-        if flow {
-            self.reset();
-            self.wait("Loading profiles");
-        }
-        if active.is_some_and(|v| flow || !text(&v,"profileId").is_empty()) {
-            self.choose("");
-        } else if flow { self.begin(""); }
+        let refresh = visible && std::mem::take(&mut self.state.borrow_mut().refresh_family);
+        if !due && !refresh { return; }
+        let choose = self.ui.saved().active().is_some_and(|v| flow || !text(&v,"profileId").is_empty());
+        if !flow && !choose { return }
+        // A required chooser replaces the browsing visit too. Retire its
+        // panel and pending callbacks before loading the next viewer.
+        self.reset();
+        if flow { self.wait("Loading profiles"); }
+        if choose { self.choose(""); } else { self.begin(""); }
     }
 
     pub(crate) fn expired(&self, server: &str, user: &str) {
         if self.ui.saved().edit(|r,s| r.visible_expiry(s, server, user)) != Ok(true) { return; }
         self.ui.drop_play();
         self.reset();
+        if self.expired_child() { return self.family_expiry(); }
         self.sign_in(server, false, "You were signed out. Sign in again to continue.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::client::fixture::{as_loan, viewer, Fixture};
+    use std::rc::Rc;
+
+    // A guest is refused twice over: as the saved viewer, and as a loan picking a profile.
+    #[test]
+    fn a_guest_never_gets_the_launch_offer() {
+        for guest in [false, true] {
+            let f = Fixture::writable(if guest { as_loan(viewer()) } else { viewer() });
+            profile::arm_launch_offer(&mut f.saved.store.borrow_mut());
+            let app = Entry::new(crate::runtime::ui::Ui::fixture(&f));
+            assert_eq!(app.offer_launch("Viewer"), !guest);
+            assert!(profile::launch_offer_pending(&f.saved.store.borrow()));
+        }
+        for guest in [false, true] {
+            let f = Fixture::writable(viewer());
+            profile::arm_launch_offer(&mut f.saved.store.borrow_mut());
+            let app = Entry::new(crate::runtime::ui::Ui::fixture(&f));
+            let who = if guest {
+                app.ui.client().loan(as_loan(viewer()), Rc::new(|| {})).unwrap()
+            } else { app.ui.session().unwrap() };
+            let picked = json!({"id":"one","name":"Viewer","isChild":false,"hasPin":false});
+            app.open_profile(&who, &picked, None);
+            assert_eq!(app.ui.panel_is("Open Viewer automatically?"), !guest);
+            assert!(profile::launch_offer_pending(&f.saved.store.borrow()));
+        }
     }
 }

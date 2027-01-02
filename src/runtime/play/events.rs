@@ -150,6 +150,7 @@ impl Play {
         let local = message["offerP81"].as_str();
         let audio = message["offerLocalAudio"].as_str();
         if let Some(file) = local.or(audio).or_else(|| message["offerConversion"].as_str()).filter(|s| !s.is_empty()) {
+            let retry_of = run.ticket;
             let shuffle = run.shuffle.clone();
             let play = Rc::downgrade(self);
             let (n, viewer, who, item) = (run.n, run.viewer.clone(), run.who.clone(), run.item.clone());
@@ -200,7 +201,7 @@ impl Play {
             if local.or(audio).is_some() {
                 if viewer != self.ui.viewer() || self.ui.client().check(&who).is_err() { return }
                 self.open(who, item, start, choices, Launch {
-                    bound_retry, copy_from: audio.map(|_| n), recovery_used: message["recoveryUsed"] == true, stereo_only: message["stereoOnly"] == true,
+                    retry_of, bound_retry, copy_from: audio.map(|_| n), recovery_used: message["recoveryUsed"] == true, stereo_only: message["stereoOnly"] == true,
                     retry_bookmark, retry_paused, local_p81, local_audio, retry_caption: caption, shuffle, ..Launch::default()
                 });
                 return
@@ -208,7 +209,7 @@ impl Play {
             if message["autoConvert"] == true {
                 if self.count.get() != n || self.active.get().is_some() || viewer != self.ui.viewer()
                     || self.ui.client().check(&who).is_err() { return }
-                self.open(who, item, start, choices, Launch { bound_retry, recovery_used: true, retry_bookmark, retry_paused, convert: true, conversion_mix, retry_caption: caption, shuffle, ..Launch::default() });
+                self.open(who, item, start, choices, Launch { retry_of, bound_retry, recovery_used: true, retry_bookmark, retry_paused, convert: true, conversion_mix, retry_caption: caption, shuffle, ..Launch::default() });
                 return
             }
             let (title, body, accept) = (
@@ -218,7 +219,7 @@ impl Play {
                     if play.count.get() != n || play.active.get().is_some() || viewer != play.ui.viewer()
                         || play.ui.client().check(&who).is_err() { return }
                     play.open(who.clone(), item.clone(), start.clone(), choices.clone(),
-                        Launch { retry_bookmark, convert: true, conversion_mix: conversion_mix.clone(),
+                        Launch { retry_of, retry_bookmark, convert: true, conversion_mix: conversion_mix.clone(),
                             shuffle: shuffle.clone(), ..Launch::default() });
                 }, "Cancel", false);
             return
@@ -247,6 +248,8 @@ impl Play {
         let words = text(&message["notice"]);
         if !words.is_empty() { self.ui.notice(words); }
         if !run.who.temporary() {
+            #[cfg(feature = "player")]
+            if watched { self.remember_end(run, text(&message["endCause"])); }
             run.settle.set(true);
             self.host.outdate(&run.who);
             self.ui.again();
@@ -262,7 +265,7 @@ impl Play {
         }
     }
 
-    fn stopped(&self, run: &Run) {
+    fn stopped(self: &Rc<Self>, run: &Run) {
         self.close(run);
         self.runs.borrow_mut().remove(&run.n);
         self.host.stopped(run.n, &run.who);
@@ -277,6 +280,9 @@ impl Play {
             self.host.settled(&ids);
         }
         self.ui.again();
+        // Cleanup has settled. This does not attest a successful server write.
+        #[cfg(feature = "player")]
+        self.release_end(run);
     }
 }
 

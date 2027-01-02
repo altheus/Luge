@@ -203,7 +203,7 @@ fn video_start_reads_quality_and_both_switches_together_without_device_mirrors()
     f.tasks.drain();
     let (id, work) = f.fetch();
     assert!(matches!(work, Work::Fetch { method:"GET", url, heads, .. }
-        if url.ends_with("/settings/values/effective?keys=playback.preferred_quality&keys=player.hdr_enabled&keys=player.dolby_vision_enabled&keys=ui.app_language")
+        if url.ends_with("/settings/values/effective?keys=playback.preferred_quality&keys=player.hdr_enabled&keys=player.dolby_vision_enabled&keys=ui.card_presentation&keys=ui.app_language")
         && heads.contains("x-profile-id: one") && heads.contains("x-silo-client-family: tv")));
     f.answer(id, 200, json!({"items":[
         {"key":"playback.preferred_quality","value":"1080p"},
@@ -560,7 +560,60 @@ fn language_on_an_older_contract_still_loads_all_three_video_choices() {
     ]}));
     assert_eq!(video(&ui,&who), (false,false));
     assert_eq!(ui.resolution(), 1080);
+    for _ in 0..2 {
+        let id = f.fetch().0;
+        f.answer(id, 422, json!({}));
+    }
     assert!(f.io.take().is_none());
+}
+
+#[test]
+fn a_rejected_optional_key_keeps_the_other_optional_setting() {
+    for rejected in ["ui.card_presentation","ui.app_language"] {
+        for code in [400, 422] {
+            let mut f = Fixture::new(viewer());
+            let ui = Ui::fixture(&f);
+            let who = ui.session().unwrap();
+            let id = load_video(&ui, &who, &mut f);
+            f.answer(id, code, json!({}));
+            let id = f.fetch().0;
+            f.answer(id, 200, json!({"items":[{"key":"player.hdr_enabled","value":false}]}));
+            assert!(!video(&ui,&who).0, "video choices apply before the optional reads");
+            let mut read = vec![];
+            while let Some((id, Work::Fetch {method:"GET", url, ..})) = f.io.take() {
+                let key = url.split_once("effective?keys=").unwrap().1.to_owned();
+                if key == rejected { f.answer(id, code, json!({})); }
+                else {
+                    let value = if key == "ui.app_language" { json!("de") } else { json!({"poster_size":"large"}) };
+                    f.answer(id, 200, json!({"items":[{"key":key,"value":value,"source":"profile_family"}]}));
+                }
+                read.push(key);
+            }
+            assert_eq!(read, ["ui.card_presentation","ui.app_language"]);
+            assert_eq!(ui.0.language.get().map(|l| l.tag()),
+                (rejected != "ui.app_language").then_some("de"), "{rejected} {code}");
+            let size = if rejected == "ui.card_presentation" { crate::view::PosterSize::Standard }
+                else { crate::view::PosterSize::Large };
+            assert!(ui.cards(&who).unwrap().borrow().poster_size == size, "{rejected} {code}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_language_read_on_its_own_keeps_the_current_language() {
+    let mut f = Fixture::new(viewer());
+    let ui = Ui::fixture(&f);
+    let who = ui.session().unwrap();
+    let id = load_video(&ui, &who, &mut f);
+    f.answer(id, 200, json!({"items":[{"key":"ui.app_language","value":"de"}]}));
+    let id = load_video(&ui, &who, &mut f);
+    f.answer(id, 422, json!({}));
+    for code in [200, 422, 503] {
+        let id = f.fetch().0;
+        f.answer(id, code, json!({"items":[]}));
+    }
+    assert!(f.io.take().is_none());
+    assert_eq!(ui.0.language.get().map(|l| l.tag()), Some("de"));
 }
 
 #[test]

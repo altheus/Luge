@@ -16,6 +16,24 @@ const MAX: usize = 8 * 1024 * 1024;
 const PACK: &CStr = c"programs";
 const LOADING: &CStr = c"loading";
 
+/// Where a test can make this thread's next save run out of space.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Step {
+    Write,
+    Sync,
+    Rename,
+}
+#[cfg(test)]
+thread_local!(static FULL_AT: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) });
+#[cfg(test)]
+fn space(step: Step) -> io::Result<()> {
+    match FULL_AT.get() {
+        Some(full) if full == step => Err(io::Error::from_raw_os_error(libc::ENOSPC)),
+        _ => Ok(()),
+    }
+}
+
 pub struct Disk {
     dir: File,
     key: Key,
@@ -254,11 +272,28 @@ impl Disk {
             }
             libc::unlinkat(fd, temp.as_ptr(), 0);
         }
-        let mut file = open(&self.dir, temp, true)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-        if unsafe { libc::renameat(fd, temp.as_ptr(), fd, PACK.as_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
+        let publish = || -> io::Result<()> {
+            let mut file = open(&self.dir, temp, true)?;
+            // A full disk leaves part of the pack behind.
+            #[cfg(test)]
+            space(Step::Write).inspect_err(|_| {
+                let _ = file.write_all(&data[..data.len() / 2]);
+            })?;
+            file.write_all(&data)?;
+            #[cfg(test)]
+            space(Step::Sync)?;
+            file.sync_all()?;
+            #[cfg(test)]
+            space(Step::Rename)?;
+            if unsafe { libc::renameat(fd, temp.as_ptr(), fd, PACK.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        if let Err(e) = publish() {
+            // Still under the lock: give the space back now.
+            unsafe { libc::unlinkat(fd, temp.as_ptr(), 0) };
+            return Err(e);
         }
         if self.recovery {
             unsafe {
@@ -403,6 +438,61 @@ mod tests {
         assert_eq!(warm.read(&id), Some((7, vec![2])));
         warm.finish_loading();
         assert!(!marker.exists());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn a_save_that_runs_out_of_space_leaves_no_staging_and_keeps_the_last_pack() {
+        let id = [1; 32];
+        for step in [Step::Write, Step::Sync, Step::Rename] {
+            let path = std::env::temp_dir().join(format!("program-full-{step:?}-{}", std::process::id()));
+            let (pack, temp, marker) = (path.join("programs"), path.join("pending"), path.join("loading"));
+            let open = || Disk::private(&path).unwrap();
+            let fail = |disk: Disk| {
+                FULL_AT.set(Some(step));
+                let saved = disk.save(vec![(id, 8, vec![2; 4096])]);
+                FULL_AT.set(None);
+                assert_eq!(saved.unwrap_err().raw_os_error(), Some(libc::ENOSPC), "{step:?}");
+                assert!(!temp.exists(), "{step:?} left its staging file");
+            };
+            open().save(vec![(id, 7, vec![1])]).unwrap();
+            let good = std::fs::read(&pack).unwrap();
+
+            // A save with no launch guard, then a warm launch after its loading.
+            fail(open());
+            let mut warm = open().guard().unwrap();
+            warm.finish_loading();
+            fail(warm);
+            assert!(!marker.exists());
+            assert_eq!(std::fs::read(&pack).unwrap(), good);
+            let mut warm = open().guard().unwrap();
+            assert_eq!(warm.read(&id), Some((7, vec![1])));
+            warm.finish_loading();
+
+            // Recovery stays pending until a save succeeds.
+            std::fs::write(&marker, []).unwrap();
+            fail(open().guard().unwrap());
+            assert!(marker.exists());
+            assert_eq!(std::fs::read(&pack).unwrap(), good);
+            let recovery = open().guard().unwrap();
+            assert!(recovery.read(&id).is_none());
+            recovery.save(vec![(id, 9, vec![3])]).unwrap();
+            assert!(!marker.exists() && !temp.exists());
+            assert_eq!(open().guard().unwrap().read(&id), Some((9, vec![3])));
+            std::fs::remove_dir_all(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_writer_without_the_lock_leaves_another_writers_staging_alone() {
+        let path = std::env::temp_dir().join(format!("program-busy-{}", std::process::id()));
+        let temp = path.join("pending");
+        let late = Disk::private(&path).unwrap();
+        let holder = Disk::private(&path).unwrap().guard().unwrap();
+        std::fs::write(&temp, [5; 7]).unwrap();
+        assert!(late.save(vec![([1; 32], 7, vec![1])]).is_err());
+        assert_eq!(std::fs::read(&temp).unwrap(), [5; 7]);
+        drop(holder);
         std::fs::remove_dir_all(path).unwrap();
     }
 }

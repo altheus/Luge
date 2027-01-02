@@ -85,7 +85,7 @@ impl Fixture {
 fn one_detail_read_supplies_the_scoped_series_play_target_and_credits() {
     let f = Fixture::new();
     let mut discovery = 0;
-    for (place, photo) in [(Place::Page, "page"), (Place::Player, "player")] {
+    for (place, photo) in [(Place::Page { logo_width: false }, "page"), (Place::Player, "player")] {
         let mut reads = 0;
         let details = f.run(get_title_details(&f.client, &f.who, &f.caps, "s/2", Some("room/+"), place), |args| {
             if args["op"] == "photoWidths" {
@@ -114,7 +114,7 @@ fn optional_photo_discovery_retries_errors_caches_false_and_stops_on_forget() {
     let f = Fixture::new();
     let mut discovery = 0;
     for _ in 0..3 {
-        let details = f.run(get_title_details(&f.client, &f.who, &f.caps, "m", None, Place::Page), |args| {
+        let details = f.run(get_title_details(&f.client, &f.who, &f.caps, "m", None, Place::Page { logo_width: false }), |args| {
             if args["op"] == "photoWidths" {
                 discovery += 1;
                 if discovery == 1 { return json!({"error":{"network":true}}) }
@@ -128,7 +128,7 @@ fn optional_photo_discovery_retries_errors_caches_false_and_stops_on_forget() {
     assert_eq!(discovery, 2);
 
     let f = Fixture::new();
-    let result = f.run(get_title_details(&f.client, &f.who, &f.caps, "s", None, Place::Page), |args| {
+    let result = f.run(get_title_details(&f.client, &f.who, &f.caps, "s", None, Place::Page { logo_width: false }), |args| {
         assert_eq!(args["op"], "photoWidths");
         f.client.forget();
         json!({"ok":true})
@@ -173,7 +173,7 @@ fn watch_and_audio_keep_original_fields_zero_and_device_context() {
             json!({"op":"rateTitle","id":"m","rating":rating}), Value::Null);
     }
     assert_eq!(f.one(get_markers(client, who, "m"), json!({"op":"markers","id":"m"}), Value::Null), Value::Null);
-    let similar = f.one(get_similar_items(client, who, "m"),
+    let similar = f.one(get_similar_items(client, who, "m", false),
         json!({"op":"similar","id":"m"}), json!([{},{"content_id":"another"}]));
     assert_eq!(similar.as_array().unwrap().len(), 1);
     assert_eq!(similar[0]["Id"], "another");
@@ -400,6 +400,39 @@ fn first_frame_hides_episode_spoilers_without_changing_the_source() {
 }
 
 #[test]
+fn card_headings_have_visible_fallbacks() {
+    let f = Fixture::new();
+    let mut cards = cards::Cards::new(&f.client, &f.who);
+    for (kind, fallback) in [("Movie", "Untitled"), ("Series", "Untitled"), ("Season", "Untitled"),
+        ("Episode", "Untitled"), ("Collection", "Collection"), ("Calendar", "Untitled"),
+        ("Party", "Untitled")] {
+        let blanks = [None, Some(Value::Null), Some(json!("")), Some(json!(" \t\u{a0}")),
+            Some(json!("\u{200b}\u{200d}\u{2060}\u{feff}\u{ad}\u{2800}\u{fe0f}"))];
+        for blank in blanks {
+            let mut item = json!({"Id":"fixture", "Type":kind});
+            if kind == "Collection" { item["CollectionCard"] = json!({}); }
+            if let Some(value) = blank {
+                item["Name"] = value.clone();
+                item["SeriesName"] = value;
+            }
+            let card = cards.card(&item, false, true).unwrap();
+            assert_eq!(card["title"], fallback, "{kind} {item}");
+            assert_eq!(card["hero"]["title"], fallback, "{kind} {item}");
+            assert!(card["hero"]["parts"].as_array().unwrap().iter().all(|part| part["text"] != fallback));
+        }
+    }
+
+    let mut item = json!({"Type":"Episode", "Id":"fixture", "Name":"Episode name", "SeriesName":"Series name"});
+    let hero = cards.hero(&item).unwrap();
+    assert_eq!(hero["title"], "Series name");
+    assert_eq!(hero["parts"], json!([{"text":"Episode name"}]));
+    item["SeriesName"] = json!("\u{200b}");
+    let hero = cards.hero(&item).unwrap();
+    assert_eq!(hero["title"], "Episode name");
+    assert_eq!(hero["parts"], json!([]));
+}
+
+#[test]
 fn wide_episode_still_cannot_inherit_the_series_backdrops_clearance() {
     let f = Fixture::new();
     let mut cards = cards::Cards::new(&f.client, &f.who);
@@ -563,8 +596,11 @@ fn movie_facts_title_art_and_resume_use_the_home_rules() {
     assert_eq!(shown["hero"]["chip"], "PG");
     assert_eq!(shown["hero"]["left"]["text"], "44m left");
     assert_eq!(shown["hero"]["logo"], "https://example.test/sub/logo");
+    let grid = cards.card(&movie, false, false).unwrap();
+    assert_eq!(grid["logo"], shown["hero"]["logo"]);
     cards.display.title_art = false;
     assert_eq!(cards.hero(&movie).unwrap()["logo"], "");
+    assert!(cards.card(&movie, false, false).unwrap().get("logo").is_none());
     assert_eq!(cards::left(crate::localize::Language::resolve_for_test("en"), 30.0, 100.0, false), Value::Null);
     assert_eq!(cards::left(crate::localize::Language::resolve_for_test("en"), 95.0, 100.0, false), Value::Null);
     assert_eq!(cards::left(crate::localize::Language::resolve_for_test("en"), 60.0, 100.0, true), Value::Null);
@@ -758,5 +794,46 @@ fn unrestricted_types_and_explicit_preview_clearance_keep_each_image_independent
         assert_eq!(original["CardBackdropUrl"], "/frame");
         assert_eq!(visible["BackdropUrl"], "/series");
         assert_eq!(visible.get("CardBackdropUrl").and_then(Value::as_str), (flag == Some(false)).then_some("/frame"));
+    }
+}
+
+#[cfg(feature = "player")]
+#[test]
+fn shelf_episodes_check_ownership_and_readability_before_projection() {
+    let f = Fixture::new();
+    let row = json!({"content_id":"a","season_number":0,"episode_number":3,"title":"Title"});
+    let mut rows = vec![row.clone()];
+    for patch in [
+        json!({"series_id":"wrong"}), json!({"series_id":{}}), json!({"library_id":8}),
+        json!({"library_id":false}), json!({"season_number":1}), json!({"season_number":null}),
+        json!({"episode_number":-1}), json!({"episode_number_end":2}), json!({"content_id":" "}),
+        json!({"type":"movie"}), json!({"files":[]}), json!({"files":[{"unreadable":true}]}),
+        json!({"files":[{"library_id":"8"}]}), json!({"files":[{"unreadable":"no"}]}),
+    ] {
+        let mut bad = row.clone();
+        bad.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+        rows.push(bad);
+    }
+    rows.push(json!({"content_id":"b","season_number":0,"episode_number":4,"series_id":2,
+        "library_id":7,"files":[{"unreadable":true},{"unreadable":false,"library_id":"7"}]}));
+    let choices = f.one(shelf_episodes(&f.client, &f.who, "2", 0, Some("7")),
+        json!({"op":"episodes","id":"2","season":0,"library":"7"}), Value::Array(rows));
+    assert_eq!(choices.as_array().unwrap().len(),2);
+    assert_eq!(choices[0]["Id"],"a");
+    assert_eq!(choices[1]["Id"],"b");
+    assert_eq!(choices[1]["HasEpisodeFile"],true);
+    for row in choices.as_array().unwrap() {
+        assert_eq!(row["SeriesId"],"2");
+        assert_eq!(row["LibraryId"],"7");
+    }
+}
+
+#[test]
+fn episode_caption_ignores_blank_series() {
+    let f = Fixture::new();
+    let mut cards = cards::Cards::new(&f.client, &f.who);
+    let item = json!({"Id":"e","Type":"Episode","Name":"Extra","SeriesName":"  ","IndexNumber":2});
+    for wide in [false, true] {
+        assert_eq!(cards.card(&item, wide, false).unwrap()["meta"], "E02");
     }
 }

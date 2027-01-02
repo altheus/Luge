@@ -115,8 +115,23 @@ fn single_receipt_precedes_scoped_catalog_navigation() {
     let (id, command) = f.operation("catalogItem");
     assert_eq!(command["id"], "show-1");
     assert_eq!(command["profile"]["id"], "one");
-    f.reply(id, json!({"ok":{"content_id":"show-1","type":"series"}}));
+    let cards = ui.cards(&ui.session().unwrap()).unwrap();
+    cards.borrow_mut().card(&json!({"Id":"show-1","Type":"Series","Name":"Old"}), false, false).unwrap();
+    f.reply(id, json!({"ok":{"content_id":"show-1","type":"series","title":"Verified","library_id":"7"}}));
     assert_eq!(last(&ui, "go"), json!(["series","show-1"]));
+    let details = crate::runtime::details::Details::new(ui.clone());
+    ui.begin_level("series", "show-1", 2, false);
+    details.on_show("series");
+    details.show("series", "show-1");
+    assert_eq!(last(&ui, "series")["title"], "Verified");
+    f.tasks.drain();
+    let mut scoped = false;
+    while let Some((_, work)) = f.io.take() {
+        if let Work::Silo { command, .. } = work {
+            if command["op"] == "seasons" { scoped = command["library"] == "7"; }
+        }
+    }
+    assert!(scoped);
     assert_eq!(ui.current_panel(), 0);
 }
 
@@ -213,3 +228,111 @@ fn back_during_catalog_check_cannot_launch_a_title() {
     assert!(last(&ui, "go").is_null());
     assert_eq!(ui.current_panel(), 0);
 }
+
+fn check_episode_link(season: bool, case: &str) {
+    let (mut f, ui, id) = start();
+    let mut row = item("delivery");
+    row["episode_id"] = "e".into();
+    f.answer(id, 200, list(vec![row]));
+    choose(&mut f, &ui, 1);
+    let (receipt, _) = f.fetch();
+    f.answer(receipt, 204, Value::Null);
+    let (verify, command) = f.operation("catalogItem");
+    assert_eq!(command["id"], "e");
+    let cards = ui.cards(&ui.session().unwrap()).unwrap();
+    cards.borrow_mut().card(&json!({"Id":"e","Type":"Episode","Name":"Extra",
+        "LibraryId":if matches!(case, "library" | "first") {"other"} else {"here"},
+        "SeriesId":if case == "parent" {"other"} else {"s"},"SeriesName":"Cached"}), false, false).unwrap();
+    let mut verified = json!({"content_id":"e","type":"episode","title":"Extra","series_id":"s",
+        "library_id":"here","season_number":1});
+    if matches!(case, "verified" | "late" | "favorite") { verified["series_title"] = "Verified".into(); }
+    if case == "blank" { verified["series_title"] = " ".into(); }
+    f.reply(verify, json!({"ok":verified}));
+    assert_eq!(last(&ui, "go"), json!(["film","e"]));
+    let details = crate::runtime::details::Details::new(ui.clone());
+    ui.begin_level("film", "e", 2, false);
+    details.on_show("film");
+    details.show("film", "e");
+    f.tasks.drain();
+    let mut favorite = None;
+    let mut read = None;
+    while let Some((id, work)) = f.io.take() {
+        let Work::Silo { command, .. } = work else { continue };
+        match command["op"].as_str() {
+            Some("photoWidths") => f.reply(id, json!({"ok":false})),
+            Some("personalLists") if case == "favorite" => f.reply(id, json!({"ok":true})),
+            Some("membership") if command["list"] == "favorites" => favorite = Some(id),
+            Some("titleDetails") => read = Some(id),
+            _ => {}
+        }
+    }
+    let read = read.unwrap();
+    if case == "blank" {
+        f.reply(read, json!({"ok":{"item":{"content_id":"e","type":"episode",
+            "series_id":"s","series_title":" "}}}));
+    }
+    details.action("more", &[json!("e")]);
+    let panel = last(&ui, "panel");
+    let label = if season { ui.language().season(1) } else { "Go to Series".into() };
+    let index = panel["lines"].as_array().unwrap().iter().position(|line| line["label"] == label).unwrap();
+    if matches!(case, "first" | "rename") {
+        f.reply(read, json!({"ok":{"item":{"content_id":"e","type":"episode",
+            "series_id":"s","series_title":"Changed","season_number":2}}}));
+    }
+    if matches!(case, "late" | "favorite") {
+        f.reply(read, json!({"ok":{"item":{"content_id":"e","type":"episode",
+            "series_id":"new","series_title":"Changed","season_number":2}}}));
+        assert_eq!(details.film("e").unwrap().detail["SeriesId"], "new");
+    }
+    if case == "favorite" {
+        f.reply(favorite.unwrap(), json!({"ok":true}));
+        assert_eq!(last(&ui, "panel")["lines"][index]["label"], label);
+    }
+    choose(&mut f, &ui, index);
+    assert_eq!(last(&ui, "go"), json!(["series","s"]));
+    ui.begin_level("series", "s", 3, false);
+    details.on_show("series");
+    details.show("series", "s");
+    let expected = match case {
+        "parent" | "library" => "Untitled",
+        "verified" | "late" | "favorite" => "Verified",
+        "first" | "rename" => "Changed",
+        _ => "Cached",
+    };
+    let Some(Effect::Page(kind, id, first)) = ui.take() else { panic!("missing first page") };
+    assert_eq!((kind.as_str(), id.as_str()), ("series", "s"));
+    assert_eq!(first["title"], expected, "{case}");
+    f.tasks.drain();
+    let mut scoped = false;
+    while let Some((_, work)) = f.io.take() {
+        if let Work::Silo { command, .. } = work {
+            if command["op"] == "seasons" { scoped = command["library"] == "here"; }
+        }
+    }
+    assert!(scoped);
+}
+
+#[test]
+fn inbox_parent_series_link() {
+    for case in ["withheld","blank","verified","library","parent"] { check_episode_link(false, case); }
+}
+
+#[test]
+fn inbox_parent_season_link() {
+    for case in ["withheld","blank","verified","library","parent"] { check_episode_link(true, case); }
+}
+
+#[test]
+fn inbox_parent_series_link_survives_reparent() { check_episode_link(false, "late"); }
+
+#[test]
+fn inbox_parent_season_link_survives_reparent() { check_episode_link(true, "late"); }
+
+#[test]
+fn whole_class_late_first_name() { check_episode_link(false, "first"); }
+
+#[test]
+fn whole_class_late_rename() { check_episode_link(true, "rename"); }
+
+#[test]
+fn whole_class_favorites_preserve_parent() { check_episode_link(true, "favorite"); }

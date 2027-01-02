@@ -367,39 +367,10 @@ fn unavailable_bridge_preserves_saved_match_and_app_dimming() {
     assert!(!subtitle_matches_device(&store, Some("q"), true));
     assert_eq!(store.get("silo.subtitleMatchesDevice.p").as_deref(), Some("1"));
     let levels = json!({"sdr":90,"hdr":70,"dolbyVision":60});
-    let extras = caption_extras(&json!({"fontSize":"small"}),&levels,None);
-    assert_eq!(extras["bright"], levels);
-    assert_eq!(extras["look"]["fontSize"], "small");
+    assert_eq!(parse_brightness(&levels), levels);
+    assert_eq!(parse_appearance(&json!({"fontSize":"small"}))["fontSize"], "small");
     set_subtitle_matches_device(&mut store, None, false);
     assert_eq!(store.get("silo.subtitleMatchesDevice.").as_deref(), Some("0"));
-}
-
-#[test]
-fn matching_device_handles_partial_and_denied_replies_without_app_dimming() {
-    let mut store = Store::default();
-    set_subtitle_matches_device(&mut store, Some("p"), true);
-    assert!(subtitle_matches_device(&store, Some("p"), true));
-    let base = default_appearance();
-    assert_eq!(device_caption_request()["params"]["keys"].as_array().unwrap().len(), 6);
-    let partial = json!({"settings":{"captionTextColor":"yellow","captionBgOpacity":"transparent"}});
-    let merged = device_appearance(&base, &partial);
-    assert_eq!(merged["fontSize"], base["fontSize"]);
-    assert_eq!(merged["fontColor"], "#facc15");
-    assert_eq!(merged["backgroundStyle"], "none");
-    let denied = json!({"returnValue":false,"settings":{"captionTextColor":"yellow"}});
-    assert_eq!(device_appearance(&base,&denied), base);
-    let missing = caption_extras(&base,&Value::Null,Some(&Value::Null));
-    assert_eq!(missing["look"],base);
-    assert!(missing.get("bright").is_none());
-    let reply = json!({"settings":{"captionSize":"large","captionTextColor":"yellow","captionBgOpacity":"transparent",
-        "captionTextOpacity":"translucent","captionEdgeType":"raised"}});
-    let extras = caption_extras(&base,&Value::Null,Some(&reply));
-    assert_eq!(extras["look"]["fontSize"],"xlarge");
-    assert_eq!(extras["look"]["fontColor"],"#facc15");
-    assert_eq!(extras["look"]["textOpacity"],60);
-    assert_eq!(extras["look"]["backgroundStyle"],"none");
-    assert_eq!(extras["look"]["textOutline"],true);
-    assert!(extras.get("bright").is_none());
 }
 
 // options.test.cjs
@@ -628,6 +599,18 @@ fn auto_clears_the_entire_stale_series_context_and_failure_still_releases_queue(
 }
 
 #[test]
+fn fallback_language_comes_from_the_effective_title() {
+    let mut state = Viewers::default();
+    let viewer = state.viewer(&session()).unwrap();
+    let mut detail = watch();
+    assert!(state.context(viewer,&detail).unwrap().get("fallbackLanguage").is_none());
+    detail["effective_subtitle_fallback_language"] = json!("pt-BR");
+    assert_eq!(state.context(viewer,&detail).unwrap()["fallbackLanguage"],"pt-BR");
+    detail["effective_subtitle_fallback_language"] = json!("  ");
+    assert!(state.context(viewer,&detail).unwrap().get("fallbackLanguage").is_none());
+}
+
+#[test]
 fn settings_read_order_failure_forget_and_blank_watch_language() {
     let mut state = Viewers::default();
     let viewer = state.viewer(&session()).unwrap();
@@ -735,23 +718,6 @@ fn the_packaged_manifest_keeps_local_defaults_and_remote_mirrors_distinct() {
     let mut offline = json!({});
     add_device_values(&mut offline, &[], &local, &[hdr]);
     assert_eq!(offline[hdr], false);
-}
-
-#[test]
-fn only_the_matching_profile_on_a_capable_bridge_uses_device_appearance() {
-    let mut store = Store::default();
-    set_subtitle_matches_device(&mut store, Some("p"), true);
-    let look = json!({"fontSize":"small"});
-    let levels = json!({"sdr":90, "hdr":70, "dolbyVision":60});
-    let reply = json!({"settings":{"captionSize":"large"}});
-    for (profile, available, use_device) in [("p", false, false), ("q", true, false), ("p", true, true)] {
-        let matches = subtitle_matches_device(&store, Some(profile), available);
-        assert_eq!(matches, use_device);
-        let extras = caption_extras(&look, &levels, matches.then_some(&reply));
-        assert_eq!(extras["look"]["fontSize"], if use_device { "xlarge" } else { "small" });
-        assert_eq!(extras.get("bright"), (!use_device).then_some(&levels));
-    }
-    assert_eq!(store.get("silo.subtitleMatchesDevice.p").as_deref(), Some("1"));
 }
 
 #[test]

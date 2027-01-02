@@ -37,8 +37,16 @@ pub(crate) fn settings(reply: &Value) -> Result<Vec<Value>, &'static str> {
         };
         let title = row["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Silo");
         let position = row["position"].as_i64().unwrap_or(0);
-        Ok(json!({"id":id, "title":title, "position":position, "hidden":row["hidden"] == true,
-                  "custom":row["is_custom"] == true, "customized":row["customized"] == true}))
+        let mut item = json!({"id":id, "title":title, "position":position, "hidden":row["hidden"] == true,
+                  "custom":row["is_custom"] == true, "customized":row["customized"] == true});
+        if matches!(text(&row["section_type"]),"collection" | "user_collection" | "library_collection") {
+            for field in ["user_collection_id","library_collection_id"] {
+                if let Some(id) = row["config"][field].as_str().filter(|id| !id.is_empty()) {
+                    item[field] = id.into();
+                }
+            }
+        }
+        Ok(item)
     }).collect()
 }
 
@@ -132,11 +140,39 @@ fn order_matches(rows: &[Value], order: &[Value]) -> bool {
         .eq(order.iter().filter_map(Value::as_str))
 }
 
+fn deletions(edit: &Value) -> impl Iterator<Item = &str> {
+    edit["delete"].as_str().into_iter().chain(strings(&edit["delete"]))
+}
+
 pub(crate) fn landed(rows: &[Value], edit: &Value) -> bool {
     let hidden: HashMap<_, _> = rows.iter().map(|row| (id(row), row["hidden"] == true)).collect();
     edit["hidden"].as_object().is_some_and(|changes| changes.iter().all(|(key, value)| {
         hidden.get(key.as_str()).is_some_and(|&hide| value == hide)
     })) && order_matches(rows, list(&edit["order"]))
+        && deletions(edit).all(|deleted| !rows.iter().any(|row| id(row) == deleted))
+        && (edit["add_collection"].is_null() || collection_row(rows,&edit["add_collection"]).is_some())
+}
+
+fn collection_field(source: &Value) -> Option<&'static str> {
+    match source.as_str()? {
+        "user" => Some("user_collection_id"),
+        "library" => Some("library_collection_id"),
+        _ => None,
+    }
+}
+
+fn collection_rows<'a>(rows: &'a [Value], pick: &Value) -> impl Iterator<Item = &'a Value> {
+    let identity = collection_field(&pick["source"]).zip(pick["id"].as_str().filter(|id| !id.is_empty()))
+        .map(|(field,id)| (field,id.to_owned()));
+    rows.iter().filter(move |row| identity.as_ref().is_some_and(|(field,id)| row[*field] == id.as_str()))
+}
+
+fn collection_row<'a>(rows: &'a [Value], pick: &Value) -> Option<&'a Value> {
+    collection_rows(rows,pick).next()
+}
+
+pub(crate) fn collection_is_pinned(rows: &Value, pick: &Value) -> bool {
+    collection_rows(list(rows),pick).any(|row| row["hidden"] != true)
 }
 
 pub(crate) struct Migration {
@@ -215,7 +251,7 @@ pub(crate) fn plan(
         fields.remove("created_at");
         fields.remove("updated_at");
     }
-    let (edit, legacy) = match change {
+    let (mut edit, legacy) = match change {
         Change::Save(edit) => (edit, None),
         Change::Import(m) => {
             if scope != Scope::Home || m.owner != owner || temporary(who) {
@@ -224,14 +260,36 @@ pub(crate) fn plan(
             (unconfigured(m.edit, &rows, &saved), Some(m.raw))
         }
     };
+    if edit["pin_collection"].is_object() {
+        let collection = edit["pin_collection"].clone();
+        if edit["pin_visible"] == true {
+            let mut matching = collection_rows(&rows,&collection);
+            if let Some(row) = matching.next() {
+                if row["hidden"] == true && !matching.any(|row| row["hidden"] != true) {
+                    edit["hidden"][id(row)] = false.into();
+                }
+            } else { edit["add_collection"] = collection; }
+        } else {
+            let mut custom = Vec::new();
+            for row in collection_rows(&rows,&collection).filter(|row| row["hidden"] != true) {
+                if row["custom"] == true { custom.push(id(row)); }
+                else { edit["hidden"][id(row)] = true.into(); }
+            }
+            edit["delete"] = json!(custom);
+        }
+    }
     let mut plan = Plan {
         owner, scope, edit, rows, legacy, outcome: "changed-elsewhere",
         refresh_custom: false, body: None,
     };
     if plan.legacy.is_some() && is_empty(&plan.edit) {
         plan.outcome = "already-configured";
+    } else if (plan.edit["pin_collection"].is_object() && plan.edit["add_collection"].is_null()
+        || plan.edit["add_collection"].is_object() && collection_row(&plan.rows,&plan.edit["add_collection"]).is_some())
+        && deletions(&plan.edit).next().is_none() && plan.edit["hidden"].as_object().is_some_and(|m| m.is_empty()) {
+        plan.outcome = "saved";
     } else if let Some((next, body)) = prepare(&plan.rows, &saved, layout, &plan.edit, allocate) {
-        plan.refresh_custom = plan.rows.iter().any(|row| row["custom"] == true);
+        plan.refresh_custom = next.iter().any(|row| row["custom"] == true);
         plan.body = Some(body);
         plan.rows = next;
         plan.outcome = "saved";
@@ -280,8 +338,17 @@ fn prepare(
             return None;
         }
     }
-    let next = with_edit(rows, edit);
+    let mut next = with_edit(rows, edit);
     let mut replaced = HashSet::new();
+    for deleted in deletions(edit) {
+        let row = rows.iter().find(|row| id(row) == deleted && row["custom"] == true)?;
+        if before.get(deleted).copied() != Some(&Value::Bool(true)) { return None }
+        let index = lookup(row)?;
+        if saved[index]["is_user_added"] != true { return None }
+        next.retain(|row| id(row) != deleted);
+        targets.push(deleted);
+        replaced.insert(index);
+    }
     let mut changed = Vec::new();
     for row in &next {
         if !targets.contains(&id(row)) { continue }
@@ -298,6 +365,23 @@ fn prepare(
         if order.is_some() { record["position"] = row["position"].clone(); }
         changed.push(record);
     }
+    let custom = &edit["add_collection"];
+    let mut created = None;
+    if custom.is_object() && collection_row(rows,custom).is_none() {
+        let field = collection_field(&custom["source"])?;
+        let collection = custom["id"].as_str().filter(|s| !s.is_empty())?;
+        let title = custom["title"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        let id = allocate();
+        if id.is_empty() || ids.contains(id.as_str()) { return None }
+        let position = rows.iter().filter_map(|row| row["position"].as_i64()).max().unwrap_or(-1).checked_add(1)?;
+        changed.push(json!({"id":id,"section_id":"","position":position,"hidden":false,
+            "is_user_added":true,"user_section_type":"collection","user_title":title,
+            "user_config":{(field):collection},"item_limit":20}));
+        next.push(json!({"id":id,"title":title,"position":position,"hidden":false,
+            "custom":true,"customized":true,(field):collection}));
+        created = Some(id);
+    }
+    targets.extend(created.as_deref());
     let body = if layout["scoped"] == true {
         json!({"listed_ids":targets, "overrides":changed})
     } else {
@@ -317,8 +401,9 @@ fn retire_local(store: &mut Store, who: &Value, edit: &Value) {
     let key = layout_key(who);
     let Some(mut local) = store.get(&key).as_deref().and_then(parse_layout) else { return };
     let order: HashSet<_> = strings(&edit["order"]).collect();
-    local["order"].as_array_mut().unwrap().retain(|v| !order.contains(text(v)));
-    local["hidden"].as_array_mut().unwrap().retain(|v| edit["hidden"].get(text(v)).is_none());
+    let deleted: HashSet<_> = deletions(edit).collect();
+    local["order"].as_array_mut().unwrap().retain(|v| !order.contains(text(v)) && !deleted.contains(text(v)));
+    local["hidden"].as_array_mut().unwrap().retain(|v| edit["hidden"].get(text(v)).is_none() && !deleted.contains(text(v)));
     if list(&local["order"]).is_empty() && list(&local["hidden"]).is_empty() {
         store.remove(&key);
     } else {

@@ -11,17 +11,17 @@ use plx_ui::{theme, theme::spool, Painter, Rect};
 
 /// How long an offer has its time (`SKIP_PROMPT_SECONDS`).
 const TIME_US: u32 = 10_000_000;
-const RIGHT: f32 = 1856.0;
+const RIGHT: f32 = 1840.0;
 const H: f32 = 119.0;
 /// The foot of the pill, alone and over the controls.
-const FOOT: (f32, f32) = (968.0, 680.0);
+const FOOT: (f32, f32) = (968.0, 738.0);
 /// From the pill's side to its words.
 const PAD: f32 = 68.0;
 const LINE: (f32, f32) = (40.0, 39.0);
 const EDGE: f32 = 4.0;
 const RADIUS: f32 = 56.0;
 /// Where the row's one stop is while the pill has the focus: the widest of the three. A click asks [`Pill::rect`].
-pub const STOP: Rect = Rect { x: 1520.0, y: 561.0, w: 336.0, h: H };
+pub const STOP: Rect = Rect { x: 1504.0, y: 619.0, w: 336.0, h: H };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pill {

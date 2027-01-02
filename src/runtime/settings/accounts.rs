@@ -37,6 +37,9 @@ impl Editor {
     }
 
     pub(super) fn accounts(&self, s: &mut State) -> Vec<Group> {
+        if self.host.entry().family_limited() {
+            return vec![Group::new("",vec![Row::note(self.ui.language().word(crate::localize::Key::LugeSwitchAdult))])];
+        }
         let saved = self.ui.saved();
         let active = saved.selected().ok().flatten().unwrap_or_default();
         let servers = saved.edit(|registry, store| registry.all(store)).unwrap_or_default();

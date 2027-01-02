@@ -681,3 +681,27 @@ fn home_removal_expired_settings_row_forgets_only_its_account_after_approval() {
     assert!(store.get(&shared).is_some() && child::pin_set(&store));
     assert!(f.io.take().is_none());
 }
+
+#[test]
+fn a_supported_caption_family_is_offered_saved_and_restored_when_refused() {
+    use crate::runtime::ui::CAPTION_FACES;
+    // A failed assertion must not leave the face named for the next test on this thread.
+    struct Clear;
+    impl Drop for Clear { fn drop(&mut self) { CAPTION_FACES.set(None) } }
+    let _clear = Clear;
+    CAPTION_FACES.set(Some(spool_handoff::SubtitleFamily::Serif));
+    for status in [200, 503] {
+        let (mut f, app, _) = ready();
+        app.editor().unwrap().draw();
+        let doc = page(&app);
+        let offered = list(&row(&doc,"subtitle-appearance-fontFamily")["pills"]).len();
+        assert_eq!(offered,2,"sans and serif only: {}",row(&doc,"subtitle-appearance-fontFamily"));
+        let original = app.state.borrow().look["fontFamily"].clone();
+        ok(&app,"subtitle-appearance-fontFamily");
+        f.tasks.drain();
+        let id = f.fetch().0;
+        f.answer(id,status,json!({}));
+        let shown = app.state.borrow().look["fontFamily"].clone();
+        assert_eq!(shown,if status == 200 { json!("serif") } else { original });
+    }
+}

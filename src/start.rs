@@ -10,6 +10,10 @@ use serde::Deserialize;
 const PILL: Ink = rgb(27, 28, 30);
 const DARK: Ink = rgb(8, 9, 10);
 const ROSE: Ink = rgb(255, 192, 192);
+const FIELD_WIDTH: f32 = 810.0;
+const FIELD_HEIGHT: f32 = 62.0;
+const REVEAL_INSET: f32 = 8.0;
+const REVEAL_SIDE: f32 = FIELD_HEIGHT - REVEAL_INSET * 2.0;
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
@@ -22,6 +26,9 @@ pub struct Step { pub kind: Kind, pub title: String, pub text: String, pub error
     /// Input must go back to the same question, even when it looks like the next.
     pub prompt: Option<Prompt>,
     pub scan: bool,
+    pub network: bool,
+    pub same_account: bool,
+    pub address_options_focus: bool,
     pub revision: u64,
     /// Over the pages, which stay as they are.
     pub over: bool,
@@ -42,7 +49,7 @@ pub(crate) struct Tex(pub u32, pub f32);
 impl Drop for Tex { fn drop(&mut self) { gfx::delete_tex(self.0) } }
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Act { Layer(u8), Named(usize), Type(String), Erase, Clear, Mic, Go, Call(&'static str), Person(usize) }
+pub enum Act { AddressOptions, Layer(u8), Named(usize), Type(String), Erase, Clear, Mic, Reveal, Go, Call(&'static str), Person(usize) }
 pub(crate) struct Box4 { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub act: Act }
 #[derive(Debug, PartialEq)]
 pub enum Did { Nothing, Moved, Call(&'static str, Option<String>) }
@@ -52,6 +59,7 @@ pub struct Page {
     /// What has the focus, by what it does: it stays when others come or go.
     on: Act,
     typed: String,
+    revealed: bool,
     /// Of the full keyboard: small letters, capitals, signs.
     layer: u8,
     /// The PIN is on its way to the server.
@@ -126,14 +134,16 @@ impl Step {
 
 impl Page {
     pub fn new(data: Step) -> Page {
-        let on = match data.kind { Kind::Server | Kind::Type => Act::Type("q".into()), Kind::Ask => Act::Named(0), Kind::Pin => Act::Type("1".into()), Kind::Profiles => Act::Person(0), _ => Act::Call(if data.error.is_empty() { "changeServer" } else { "newCode" }) };
+        let on = match data.kind { Kind::Server if data.address_options_focus => Act::AddressOptions, Kind::Server | Kind::Type => Act::Type("q".into()), Kind::Ask => Act::Named(0), Kind::Pin => Act::Type("1".into()), Kind::Profiles if data.people.is_empty() => Act::Named(0),
+            Kind::Profiles => Act::Person(0),
+            _ => Act::Call(if !data.error.is_empty() { "newCode" } else if data.same_account { "password" } else { "changeServer" }) };
         let typed = if matches!(data.kind, Kind::Server | Kind::Type) { data.value.clone() } else { String::new() };
-        Page { data, on, typed, layer: 0, sent: false, qr: None, ground: None }
+        Page { data, on, typed, revealed: false, layer: 0, sent: false, qr: None, ground: None }
     }
     /// The same step with news keeps its focus; the ground stays in any case.
     pub fn renew(&mut self, data: Step) {
         let ground = self.ground.take();
-        let same = self.data.kind == data.kind && (data.kind == Kind::Code || data.kind == Kind::Pin && data.busy && self.data.busy);
+        let same = self.data.kind == data.kind && (data.kind == Kind::Code && data.same_account == self.data.same_account || data.kind == Kind::Pin && data.busy && self.data.busy);
         let (failed, qr) = (self.data.error.is_empty() && !data.error.is_empty(), if same && self.data.qr == data.qr { self.qr.take() } else { None });
         let on = self.on.clone();
         *self = Page::new(data);
@@ -153,6 +163,7 @@ impl Page {
                 let mut all: Vec<Box4> = LETTERS.iter().enumerate().flat_map(|(r, line)| line.chars().enumerate().map(move |(c, ch)| b(x + c as f32 * 82.0, y + r as f32 * 68.0, 72.0, 58.0, Act::Type(ch.into())))).collect();
                 let y = y + 4.0 * 68.0;
                 for (at, w, act) in [(0.0, 154.0, Act::Type("https://".into())), (164.0, 72.0, Act::Type("_".into())), (246.0, 113.0, Act::Type(".com".into())), (369.0, 113.0, Act::Erase), (492.0, 113.0, Act::Clear), (615.0, 195.0, Act::Go)] { all.push(b(x + at, y, w, 58.0, act)) }
+                all.push(b(x,y+72.0,320.0,58.0,Act::AddressOptions));
                 all
             }
             Kind::Type => {
@@ -160,10 +171,14 @@ impl Page {
                 let mut all: Vec<Box4> = KEYS[self.layer as usize].iter().enumerate().flat_map(|(r, line)| line.chars().enumerate().map(move |(c, ch)| b(x + c as f32 * 82.0, y + r as f32 * 68.0, 72.0, 58.0, Act::Type(ch.into())))).collect();
                 let y = y + 4.0 * 68.0;
                 for (at, w, act) in [(0.0, 113.0, Act::Layer(if self.layer == 1 { 0 } else { 1 })), (123.0, 113.0, Act::Layer(if self.layer == 2 { 0 } else { 2 })), (246.0, 113.0, Act::Type(" ".into())), (369.0, 113.0, Act::Erase), (492.0, 113.0, Act::Clear), (615.0, 195.0, Act::Go)] { all.push(b(x + at, y, w, 58.0, act)) }
+                if self.data.secret {
+                    all.push(b(x + FIELD_WIDTH - REVEAL_INSET - REVEAL_SIDE,
+                        CARD.1 + 196.0 + REVEAL_INSET, REVEAL_SIDE, REVEAL_SIDE, Act::Reveal));
+                }
                 all
             }
             Kind::Ask => self.buttons(640.0),
-            Kind::Code => code_controls(!self.data.error.is_empty(), self.code_top() + 424.0 + self.error_room())
+            Kind::Code => code_controls(!self.data.error.is_empty(), self.data.network, self.data.same_account, self.code_top() + 424.0 + self.error_room())
                 .into_iter().map(|(area, _)| area).collect(),
             Kind::Profiles => {
                 let n = self.data.people.len();
@@ -213,8 +228,10 @@ impl Page {
         self.on = act;
         true
     }
+    pub fn conceal(&mut self) { self.revealed = false; }
     pub fn key(&mut self, key: Key) -> Did {
         if key == Key::Back {
+            self.conceal();
             return match self.data.kind { Kind::Server if !self.typed.is_empty() && self.typed != self.data.value => { self.typed.pop(); Did::Moved } Kind::Pin => Did::Call("pinBack", None), Kind::Type => Did::Call("typeBack", None), Kind::Ask => Did::Call("act", self.data.actions.first().map(|a| a.1.clone())), _ => Did::Call("startBack", None) };
         }
         let all = self.boxes();
@@ -239,8 +256,10 @@ impl Page {
             Act::Erase => { self.typed.pop(); }
             Act::Clear => self.typed.clear(),
             Act::Mic => return Did::Nothing,
+            Act::Reveal => self.revealed = !self.revealed,
             Act::Go if self.typed.is_empty() => return Did::Nothing,
-            Act::Go => { self.sent = true; return Did::Call(match self.data.kind { Kind::Pin => "pin", Kind::Type => "typed", _ => "server" }, Some(self.typed.clone())) }
+            Act::Go => { self.conceal(); self.sent = true; return Did::Call(match self.data.kind { Kind::Pin => "pin", Kind::Type => "typed", _ => "server" }, Some(self.typed.clone())) }
+            Act::AddressOptions => return Did::Call("serverOptions",Some(self.typed.clone())),
             Act::Call(what) => return Did::Call(what, None),
             Act::Person(n) => return self.data.people.get(n).map_or(Did::Nothing, |p| Did::Call("profile", Some(p.id.clone()))),
         }
@@ -268,7 +287,7 @@ impl Page {
 
     fn server(&mut self, ui: &mut Ui) {
         let (x, y) = CARD;
-        card(x - 49.0, y - 49.0, 908.0, 710.0, 28.0, 80.0, 0.45);
+        card(x - 49.0, y - 49.0, 908.0, if self.data.kind == Kind::Server { 772.0 } else { 710.0 }, 28.0, 80.0, 0.45);
         let full = self.data.kind == Kind::Type;
         spaced(&format!("{} FOR LG WEBOS", crate::APP.to_uppercase()), x, y, face(22, 700), GREY, 2.0);
         let lang = crate::localize::device();
@@ -278,20 +297,27 @@ impl Page {
         let (words, ink) = if self.data.error.is_empty() { (self.data.instruction(lang), faint(TEXT, 0.7)) } else { (self.data.error.as_str(), ROSE) };
         for (n, line) in wrap(words, 810.0, face(22, 400), 2).iter().enumerate() { put(line, x, y + 114.0 + 28.0 * n as f32, face(22, 400), ink) ; }
         let field = y + 196.0;
-        outline(x, field, 810.0, 62.0, 14.0, 2.0, white(0.4), rgb(11, 16, 25));
+        outline(x, field, FIELD_WIDTH, FIELD_HEIGHT, 14.0, 2.0, white(0.4), rgb(11, 16, 25));
         let f = face(24, 400);
-        let typed = if self.data.secret { "•".repeat(self.typed.chars().count()) } else { self.typed.clone() };
+        let typed = if self.data.secret && !self.revealed { "•".repeat(self.typed.chars().count()) } else { self.typed.clone() };
         if full && typed.is_empty() { fill(x + 21.0, field + 16.0, 2.0, 30.0, 0.0, TEXT) } else if typed.is_empty() { put("silo.example.com", x + 20.0, field + 16.0, f, white(0.4)); fill(x + 19.0, field + 16.0, 2.0, 30.0, 0.0, TEXT) } else {
             // The end is what is being typed.
             let mut from = 0;
-            while wide(&typed[from..], f) > 760.0 { from += typed[from..].chars().next().map_or(1, char::len_utf8) }
+            while wide(&typed[from..], f) > if self.data.secret { 760.0 - REVEAL_SIDE } else { 760.0 } { from += typed[from..].chars().next().map_or(1, char::len_utf8) }
             let end = put(&typed[from..], x + 20.0, field + 16.0, f, TEXT);
             fill((x + 21.0 + end).round(), field + 16.0, 2.0, 30.0, 0.0, TEXT);
         }
         for b in self.boxes() {
             let on = b.act == self.on;
-            let word = match &b.act { Act::Type(s) if s == " " => language().word(K::LugeSpace), Act::Type(s) => s.as_str(), Act::Clear => language().word(K::ShellFieldClear), Act::Layer(0) => "abc", Act::Layer(1) => "ABC", Act::Layer(_) => "#+=", Act::Go if full => self.data.label.as_str(), Act::Go => language().word(K::CompanionContinue), _ => "" };
+            if b.act == Act::Reveal {
+                fill(b.x, b.y, b.w, b.h, 9.0, if on { TEXT } else { white(0.10) });
+                let icon = if self.revealed { Icon::Eye } else { Icon::EyeOff };
+                ui.icon(icon, b.x + 11.0, b.y + 11.0, 24, 24, if on { DARK } else { TEXT });
+                continue
+            }
+            let word = match &b.act { Act::Type(s) if s == " " => language().word(K::LugeSpace), Act::Type(s) => s.as_str(), Act::AddressOptions => lang.word(K::LugeSetupAdvanced), Act::Clear => language().word(K::ShellFieldClear), Act::Layer(0) => "abc", Act::Layer(1) => "ABC", Act::Layer(_) => "#+=", Act::Go if full => self.data.label.as_str(), Act::Go => language().word(K::CompanionContinue), _ => "" };
             if b.act == Act::Go { button(&b, word, on, !self.typed.is_empty() && !self.sent); continue }
+            if b.act == Act::AddressOptions { button(&b, word, on, !self.sent); continue }
             cap(ui, &b, word, on);
         }
     }
@@ -324,7 +350,7 @@ impl Page {
             fill(x, y + 418.0, 667.0, 24.0 + 26.0 * lines.len() as f32, 12.0, [210.0 / 255.0, 64.0 / 255.0, 64.0 / 255.0, 0.15]);
             for (n, line) in lines.iter().enumerate() { put(line, x + 14.0, y + 430.0 + 26.0 * n as f32, face(22, 400), ROSE); }
         }
-        for (area, word) in code_controls(!d.error.is_empty(), y + 424.0 + self.error_room()) {
+        for (area, word) in code_controls(!d.error.is_empty(), d.network, d.same_account, y + 424.0 + self.error_room()) {
             button(&area, word, area.act == self.on, true);
         }
         let (qx, qy) = (1145.0, 305.0);
@@ -426,9 +452,10 @@ fn code_actions(error: bool) -> [(&'static str, &'static str); 3] {
     row
 }
 
-fn code_controls(error: bool, y: f32) -> Vec<(Box4, &'static str)> {
-    let actions = code_actions(error);
-    let shown = &actions[usize::from(!error)..];
+fn code_controls(error: bool, network: bool, same: bool, y: f32) -> Vec<(Box4, &'static str)> {
+    let mut actions = code_actions(error);
+    if network { actions[1].0 = language().word(K::CommonSignIn); }
+    let shown = &actions[usize::from(!error)..3-usize::from(same)];
     let natural = |word| wide(word, face(22, 600)).round() + 48.0;
     let need: f32 = shown.iter().map(|(w, _)| natural(*w)).sum();
     let room = 667.0 - 12.0 * (shown.len() - 1) as f32;
@@ -579,7 +606,7 @@ mod tests {
             tags += 1;
             for expired in [true, false] {
                 p.data.error = if expired { "expired".into() } else { String::new() };
-                let expected = code_controls(expired, p.code_top() + 424.0 + p.error_room());
+                let expected = code_controls(expired, false, false, p.code_top() + 424.0 + p.error_room());
                 let boxes = p.boxes();
                 assert_eq!(boxes.len(), if expired { 3 } else { 2 });
                 assert_eq!(expected.len(), boxes.len());
@@ -599,6 +626,19 @@ mod tests {
         assert_eq!(tags, 39);
     }
     fn page(kind: Kind) -> Page { Page::new(Step { kind, title: "Finn".into(), ..Step::default() }) }
+    #[test]
+    fn same_account_code_has_no_change_server_target() {
+        let mut p = page(Kind::Code);
+        p.data.same_account = true;
+        for error in ["", "Expired"] {
+            p.data.error = error.into();
+            let controls = p.boxes();
+            assert!(controls.iter().all(|b| b.act != Act::Call("changeServer")));
+            assert!(controls.iter().any(|b| b.act == Act::Call("password")));
+            assert_eq!(controls.iter().any(|b| b.act == Act::Call("newCode")), !error.is_empty());
+        }
+    }
+
     #[test]
     fn an_address_is_typed_with_the_arrows() {
         let mut p = page(Kind::Server);
@@ -630,6 +670,40 @@ mod tests {
         p.on = Act::Call("password");
         p.renew(code());
         assert_eq!(p.on, Act::Call("password"));
+    }
+
+    #[test]
+    fn password_keyboard_offers_a_visibility_control() {
+        let p = Page::new(Step { kind: Kind::Type, secret: true, ..Step::default() });
+        let area = p.boxes().into_iter().find(|b| b.act == Act::Reveal).unwrap();
+        assert_eq!(area.y - (CARD.1 + 196.0), REVEAL_INSET);
+        assert_eq!(FIELD_HEIGHT - (area.y - (CARD.1 + 196.0)) - area.h, REVEAL_INSET);
+        assert_eq!(CARD.0 + FIELD_WIDTH - area.x - area.w, REVEAL_INSET);
+        let p = Page::new(Step { kind: Kind::Type, secret: false, ..Step::default() });
+        assert!(!p.boxes().iter().any(|b| b.act == Act::Reveal));
+    }
+
+    #[test]
+    fn password_visibility_is_temporary_and_keeps_focus() {
+        let mut p = Page::new(Step { kind: Kind::Type, secret: true, ..Step::default() });
+        p.typed = "Example123".into();
+        assert!(!p.revealed);
+        let index = p.boxes().iter().position(|b| b.act == Act::Reveal).unwrap();
+        assert!(p.point(index));
+        assert_eq!(p.key(Key::Ok), Did::Moved);
+        assert!(p.revealed && p.on == Act::Reveal);
+        p.conceal();
+        assert!(!p.revealed);
+        p.key(Key::Ok);
+        assert!(p.revealed);
+        p.key(Key::Back);
+        assert!(!p.revealed);
+        p.key(Key::Ok);
+        p.on = Act::Go;
+        assert!(matches!(p.key(Key::Ok), Did::Call("typed", Some(_))));
+        assert!(!p.revealed);
+        p.renew(Step { kind: Kind::Type, secret: true, ..Step::default() });
+        assert!(!p.revealed);
     }
 
     #[test]

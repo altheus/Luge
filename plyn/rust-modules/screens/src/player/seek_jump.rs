@@ -37,8 +37,20 @@ impl PlayerScreen {
 
     fn commit_jump<H: AppLike>(&mut self, ps: &plx_media::route::PlaybackSession,
         forward: bool, now: u32, fx: &mut Effects<'_, H>, interval: plx_plex::plex::session::SkipInterval) {
-        if let Some(target) = self.jump_by(ps, signed_step(forward, interval), false, now) {
-            Self::ask(fx, PlayerReq::CommitSeek(target));
+        self.request_jump(ps, signed_step(forward, interval), false, now, fx);
+    }
+
+    pub(super) fn request_jump<H: AppLike>(&mut self, ps: &plx_media::route::PlaybackSession,
+        step: i64, keep_hud: bool, now: u32, fx: &mut Effects<'_, H>) {
+        let continued = self.seek_burst.snapshot().is_some_and(|(_, at)|
+            now.wrapping_sub(at) <= player_hud::seek_jump::BURST_GAP_MS);
+        if let Some(target_ns) = self.jump_by(ps, step, keep_hud, now) {
+            let req = if self.web() {
+                PlayerReq::CommitJump { target_ns, continued }
+            } else {
+                PlayerReq::CommitSeek(target_ns)
+            };
+            Self::ask(fx, req);
         }
     }
 
@@ -181,6 +193,11 @@ mod tests {
     }
 
     fn key(ps: &plx_media::route::PlaybackSession, page: &mut PlayerScreen, sym: u32, edge: Edge, now: u32) -> Vec<PlayerReq> {
+        remote(ps, page, sym, 0, edge, now)
+    }
+
+    fn remote(ps: &plx_media::route::PlaybackSession, page: &mut PlayerScreen, sym: u32, wcode: u32, edge: Edge, now: u32) -> Vec<PlayerReq> {
+        super::super::overlay_tests::publish_presentation_fixture(super::super::overlay_tests::presentation_fixture(ps));
         let cx = Cx {
             views: ps,
             tick: Tick::default(),
@@ -199,7 +216,7 @@ mod tests {
                 kind: InputKind::Key {
                     key: plx_machine::machine::Key::Other,
                     sym,
-                    wcode: 0,
+                    wcode,
                     edge,
                     at_edge: false,
                 },
@@ -213,6 +230,222 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn jumped(ps: &plx_media::route::PlaybackSession, at: u32) -> PlayerScreen {
+        use player_hud::web_look::{Look, Offer};
+        let step = std::num::NonZeroI32::new(10).unwrap();
+        let look = Look::new(Offer { next: true, audio: true, subtitles: true, back: step, forward: step, chapters: false });
+        let mut page = PlayerScreen::new(EntryId(9), std::sync::Arc::new(player_hud::loaded::classic_for_test().dressed(look)));
+        page.hud.dismissed = true;
+        page.hud.nav = page.home_nav();
+        assert!(matches!(key(ps, &mut page, consts::SDLK_RIGHT, Edge::Down, at).as_slice(), [PlayerReq::CommitJump { continued: false, .. }]));
+        assert!(page.timeline(ps, at).is_some(), "busy {:?}, HUD {}, burst {:?}", page.busy, page.hud_up(ps, at), page.seek_burst.snapshot());
+        page
+    }
+
+    #[test]
+    fn relative_jump_attribution_tracks_the_burst_including_wrap() {
+        let _g = plx_base::testlock::serial();
+        let playback = PlaybackFixture::new();
+        let ps = &playback.session;
+        let mut page = jumped(ps, u32::MAX - 499);
+        for (now, same) in [(1000, true), (2501, false)] {
+            let actions = key(ps, &mut page, consts::SDLK_RIGHT, Edge::Down, now);
+            assert!(matches!(actions.as_slice(), [PlayerReq::CommitJump { continued, .. }] if *continued == same));
+            assert!(key(ps, &mut page, consts::SDLK_RIGHT, Edge::Repeat, now + 1).is_empty());
+        }
+    }
+
+    #[test]
+    fn timeline_back_belongs_to_one_down_even_across_expiry_or_a_lost_release() {
+        let _g = plx_base::testlock::serial();
+        let playback = PlaybackFixture::new();
+        let ps = &playback.session;
+        for at in [1_000u32, u32::MAX - 100] {
+            for age in [2999, 3000] {
+                let mut page = jumped(ps, at);
+                let now = at.wrapping_add(age);
+                assert_eq!(page.timeline(ps, now).is_some(), age < 3000);
+                assert_ne!(page.clock_fingerprint(ps, at.wrapping_add(2999)), page.clock_fingerprint(ps, at.wrapping_add(3000)));
+                let exit = |r: Vec<PlayerReq>| r.contains(&PlayerReq::Exit);
+                assert_eq!(exit(key(ps, &mut page, consts::SDLK_ESCAPE, Edge::Down, now)), age == 3000);
+                assert!(page.timeline(ps, now).is_none());
+                assert!(!exit(key(ps, &mut page, consts::SDLK_ESCAPE, Edge::Repeat, now.wrapping_add(25))));
+                if age < 3000 {
+                    assert!(exit(key(ps, &mut page, consts::SDLK_ESCAPE, Edge::Down, now.wrapping_add(100))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_menu_opens_once_and_back_closes_only_the_menu() {
+        let _g = plx_base::testlock::serial();
+        let playback = PlaybackFixture::new();
+        let ps = &playback.session;
+        for (sym, code) in [(0x4000_0076, 118), (0x4000_0065, 101), (0, 118), (0, 101)] {
+            let mut page = jumped(ps, 1000);
+            let requests = remote(ps, &mut page, sym, code, Edge::Down, 1100);
+            let [PlayerReq::Command(HudCommand::OpenMore(root))] = requests.as_slice() else {
+                panic!("expected exactly one playback menu, got {requests:?}");
+            };
+            assert_eq!(*root, player_hud::command::MorePage::Root);
+            assert!(page.seek_burst.snapshot().is_none() && page.timeline(ps, 1100).is_none());
+            super::super::overlay_tests::check_menu_release_and_back(ps, *root, sym, code);
+            assert!(key(ps, &mut page, consts::SDLK_ESCAPE, Edge::Up, 1200).is_empty());
+            for (key, intent) in [(consts::WCODE_PLAY, Some(true)), (consts::WCODE_PAUSE, Some(false))] {
+                assert_eq!(remote(ps, &mut page, 0, key, Edge::Down, 1300), [PlayerReq::Transport(intent)]);
+                assert!(remote(ps, &mut page, 0, key, Edge::Up, 1400).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_keys_keep_bare_video_meanings_on_both_sides_of_expiry() {
+        let _g = plx_base::testlock::serial();
+        let playback = PlaybackFixture::new();
+        let ps = &playback.session;
+        for now in [3999, 4000] {
+            for sym in [consts::SDLK_RETURN, consts::SDLK_UP, consts::SDLK_DOWN, consts::SDLK_LEFT, consts::SDLK_RIGHT] {
+                let mut page = jumped(ps, 1000);
+                let actions = key(ps, &mut page, sym, Edge::Down, now);
+                assert!(!page.hud.visible_at_press);
+                match sym {
+                    consts::SDLK_LEFT | consts::SDLK_RIGHT => {
+                        assert!(matches!(actions.as_slice(), [PlayerReq::CommitJump { continued: false, .. }]));
+                        assert!(page.timeline(ps, now + 2999).is_some());
+                        assert!(page.timeline(ps, now + 3000).is_none());
+                    }
+                    consts::SDLK_DOWN => assert_eq!(actions, [PlayerReq::Command(HudCommand::ToggleSection(Section::Info))]),
+                    _ => {
+                        assert!(actions.is_empty());
+                        assert!(page.hud_up(ps, now));
+                        assert!(page.timeline(ps, now).is_none());
+                    }
+                }
+                assert!(key(ps, &mut page, sym, Edge::Repeat, now + 30).is_empty());
+            }
+            for (code, state) in [(consts::WCODE_PLAY, Some(true)), (consts::WCODE_PAUSE, Some(false)), (consts::WCODE_PLAYPAUSE, None)] {
+                let mut page = jumped(ps, 1000);
+                assert_eq!(remote(ps, &mut page, 0, code, Edge::Down, now), [PlayerReq::Transport(state)]);
+                assert!(page.timeline(ps, now).is_none());
+                assert!(remote(ps, &mut page, 0, code, Edge::Up, now + 30).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_paints_only_clocks_and_bar_without_stops_or_offers() {
+        let _g = plx_base::testlock::serial();
+        let playback = PlaybackFixture::new();
+        let ps = &playback.session;
+        let mut page = jumped(ps, 1000);
+        let _chapters = super::super::overlay_tests::named_chapters();
+        let rig = Rig::on_session(&page, EntryId(9), ps);
+        let meta = <TestHost as crate::registry::MetadataLike>::metadata(&rig.cx());
+        assert_eq!(player_hud::web_look::chapter_now(&page.model, meta).as_deref(), Some("Chapter 1"));
+        for now in [3999, 4000] {
+            let mut cx = rig.cx();
+            cx.tick.ms = now;
+            let mut frame = DrawFrame::new(&cx, plx_ui::Painter::recording());
+            let mut words = Vec::new();
+            plx_ui::record_walk(|| {
+                words = plx_ui::draw_census::capture_runs(|| Screen::<TestHost>::draw(&mut page, &mut frame));
+            });
+            assert!(frame.into_stops().is_empty());
+            assert!(page.visible_offer(ps, now).is_none());
+            assert_eq!(page.painted_controls(now), (now < 4000).then_some(false));
+            assert_eq!(words.len(), if now < 4000 { 2 } else { 0 }, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn timeline_slow_seeks_clamps_and_app_switches() {
+        let _g = plx_base::testlock::serial();
+        let _interval = super::super::overlay_tests::SkipIntervalGuard::set(plx_media::route::SkipInterval::Seconds60);
+        for now in [3999, 4000] {
+            for position in [0, 97_000_000_000] {
+                let mut playback = PlaybackFixture::new();
+                let mut page = jumped(&playback.session, 1000);
+                playback.update(|facts| facts.position_ns = Some(position));
+                super::super::overlay_tests::derive_state(&mut playback.session, plx_media::player::PlaybackState::Seeking);
+                let ps = &playback.session;
+                page.model.paused = true;
+                assert_eq!(page.timeline(ps, now), (now < 4000).then_some((position, 100_000_000_000)));
+                let mut rig = Rig::on_session(&page, EntryId(9), ps);
+                rig.deliver(&mut page, ScreenEvent::Suspend);
+                assert!(page.timeline(ps, now).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_yields_to_a_late_offer_and_never_acts_on_back_release() {
+        use plx_data::metadata::{Marker, MarkerKind};
+        let _g = plx_base::testlock::serial();
+        let playback = PlaybackFixture::new();
+        let ps = &playback.session;
+        for now in [3999, 4000] {
+            for next in [false, true] {
+                let mut page = jumped(ps, 1000);
+                let mut rig = Rig::on_session(&page, EntryId(9), ps);
+                page.model.advancing = true;
+                let marker = Marker { kind: if next { MarkerKind::Credits } else { MarkerKind::Intro },
+                    start_ms: 20_000, end_ms: 90_000, final_seg: next };
+                let slot = if next { ControlSlot::UpNext(marker) } else { ControlSlot::Skip(plx_appkit::skip_pill::prompt_for(marker)) };
+                rig.deliver(&mut page, ScreenEvent::App(AppMsg::PlayerFollowRow { slot, now }));
+                assert!(page.timeline(ps, now).is_none());
+                assert!(page.hud_up(ps, now));
+                for edge in [Edge::Repeat, Edge::Up] {
+                    let (_, reqs) = rig.key(&mut page, consts::SDLK_ESCAPE, 0, edge, now + 5);
+                    assert!(reqs.is_empty(), "{reqs:?}");
+                }
+                let (_, reqs) = rig.key(&mut page, consts::SDLK_ESCAPE, 0, Edge::Down, now + 20);
+                assert!(!reqs.contains(&PlayerReq::Exit));
+                if next { assert!(reqs.contains(&PlayerReq::DismissOffer(marker))); }
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_ff_tap_starts_on_release_and_a_hold_never_commits() {
+        let _g = plx_base::testlock::serial();
+        let playback = PlaybackFixture::new();
+        let ps = &playback.session;
+        for now in [3999, 4000] {
+            for sym in [consts::WCODE_FASTFORWARD, consts::WCODE_REWIND] {
+                let mut page = jumped(ps, 1000);
+                super::super::overlay_tests::set_dpad_input(InstantDpadSeeking::Off);
+                assert!(key(ps, &mut page, sym, Edge::Down, now).is_empty());
+                assert!(matches!(key(ps, &mut page, sym, Edge::Up, now + 50).as_slice(), [PlayerReq::CommitJump { continued: false, .. }]));
+                assert!(page.timeline(ps, now + 3049).is_some());
+                assert!(page.timeline(ps, now + 3050).is_none());
+                assert!(key(ps, &mut page, sym, Edge::Down, now + 4000).is_empty());
+                assert!(key(ps, &mut page, sym, Edge::Repeat, now + 4400).is_empty());
+                assert!(page.timeline(ps, now + 4400).is_none());
+                assert!(key(ps, &mut page, sym, Edge::Up, now + 4500).is_empty());
+                super::super::overlay_tests::set_dpad_input(InstantDpadSeeking::On);
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_follows_the_real_landing_and_yields_to_other_surfaces() {
+        let _g = plx_base::testlock::serial();
+        let mut playback = PlaybackFixture::new();
+        let mut page = jumped(&playback.session, 1000);
+        playback.update(|facts| facts.position_ns = Some(47_000_000_000));
+        assert_eq!(page.timeline(&playback.session, 3999), Some((47_000_000_000, 100_000_000_000)));
+        page.model.menu = Some(HudCommand::ToggleStats);
+        assert!(page.timeline(&playback.session, 3999).is_none());
+        page.model.menu = None;
+        page.set_model(HudModel { covered: true, ..page.model });
+        page.set_model(HudModel { covered: false, ..page.model });
+        assert!(page.timeline(&playback.session, 3999).is_none());
+        let mut page = jumped(&playback.session, 1000);
+        page.transport_reset(false);
+        assert!(page.timeline(&playback.session, 3999).is_none());
     }
 
     #[test]

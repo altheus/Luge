@@ -84,10 +84,9 @@ pub(crate) async fn get_catalog_item(client: &Client, who: &Session, id: &str, l
     title_card(&row, library)
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(crate) enum Place {
-    #[default]
-    Page,
+    Page { logo_width: bool },
     Player,
 }
 
@@ -96,11 +95,12 @@ pub(crate) async fn get_title_details(
 ) -> Result<Value> {
     let mut args = scoped(id, library);
     match caps.photo_widths(client, who).await {
-        Ok(true) => args["photo"] = match place { Place::Page => "page", Place::Player => "player" }.into(),
+        Ok(true) => args["photo"] = match place { Place::Page { .. } => "page", Place::Player => "player" }.into(),
         Err(Error::Changed) => return Err(Error::Changed),
         // Optional capability. Retry a failed discovery on the next visit.
         Ok(false) | Err(_) => {}
     }
+    if matches!(place, Place::Page { logo_width: true }) { args["logoWidth"] = true.into(); }
     let mut reply = catalog(client, who, "titleDetails", args).await?;
     let item = title_card(&reply["item"], library)?;
     let mut details = json!({"item":item});
@@ -123,8 +123,10 @@ pub(crate) async fn get_markers(client: &Client, who: &Session, id: &str) -> Res
     catalog(client, who, "markers", json!({"id":id})).await
 }
 
-pub(crate) async fn get_similar_items(client: &Client, who: &Session, id: &str) -> Result<Value> {
-    let rows = catalog(client, who, "similar", json!({"id":id})).await?;
+pub(crate) async fn get_similar_items(client: &Client, who: &Session, id: &str, logo_width: bool) -> Result<Value> {
+    let mut args = json!({"id":id});
+    if logo_width { args["logoWidth"] = true.into(); }
+    let rows = catalog(client, who, "similar", args).await?;
     Ok(Value::Array(catalog_items(&rows)?))
 }
 
@@ -188,6 +190,33 @@ pub(crate) async fn get_episodes(
     Ok(in_library(episode_cards(rows, id)?, library))
 }
 
+// The ordinary episode projection supplies its own series and library. A selectable
+// snapshot must reject a contradictory answer before those fields are replaced.
+#[cfg(feature = "player")]
+pub(super) async fn shelf_episodes(
+    client: &Client, who: &Session, series: &str, season: u32, library: Option<&str>,
+) -> Result<Value> {
+    let mut args = scoped(series, library);
+    args["season"] = season.into();
+    let mut rows = catalog(client, who, "episodes", args).await?;
+    let agrees = |raw: &Value, expected: Option<&str>| raw.is_null()
+        || expected.is_some_and(|id| raw == id || raw.as_u64().is_some_and(|n| n.to_string() == id));
+    rows.as_array_mut().ok_or_else(Error::invalid)?.retain(|row| {
+        let id = if row["content_id"].is_null() { &row["id"] } else { &row["content_id"] };
+        (id.as_u64().is_some() || id.as_str().is_some_and(|s| !s.trim().is_empty()
+            && !matches!(s, "." | "..") && !s.chars().any(char::is_control)))
+            && (row["type"].is_null() || row["type"] == "episode")
+            && agrees(&row["series_id"], Some(series)) && agrees(&row["library_id"], library)
+            && row["season_number"] == season && row["episode_number"].as_u64().is_some()
+            && (row["episode_number_end"].is_null() || row["episode_number_end"].as_u64()
+                .zip(row["episode_number"].as_u64()).is_some_and(|(end, start)| end >= start))
+            && (row["files"].is_null() || row["files"].as_array().is_some_and(|files|
+                files.iter().any(|file| file.is_object() && agrees(&file["library_id"], library)
+                    && (file["unreadable"].is_null() || file["unreadable"] == false))))
+    });
+    Ok(in_library(episode_cards(rows, series)?, library))
+}
+
 pub(crate) async fn get_unavailable_episodes_capability(client: &Client, who: &Session) -> Result<Value> {
     catalog(client, who, "unavailableEpisodesCapability", json!({})).await
 }
@@ -241,6 +270,7 @@ async fn personal_page_list(client: &Client, who: &Session, list: &'static str) 
     let mut seen = HashSet::new();
     let mut args = json!({"list":list});
     loop {
+        if list == "not-interested" && seen.len() >= 100 { return Err(Error::invalid()) }
         let page = catalog(client, who, "personalPage", args).await?;
         items.extend(catalog_items(&page["items"])?);
         match &page["nextCursor"] {
@@ -261,6 +291,28 @@ pub(crate) async fn get_favorites(client: &Client, who: &Session) -> Result<Valu
 
 pub(crate) async fn get_watchlist(client: &Client, who: &Session) -> Result<Value> {
     personal_page_list(client, who, "watchlist").await
+}
+
+pub(crate) async fn not_interested_available(client: &Client, who: &Session) -> Result<bool> {
+    if who.temporary() || who.fields()["profileId"].as_str().is_none_or(str::is_empty)
+        || crate::runtime::account::profile::childs_app(who.fields()) { return Ok(false) }
+    catalog(client, who, "notInterestedCapability", json!({})).await?.as_bool().ok_or_else(Error::invalid)
+}
+
+pub(crate) async fn get_not_interested(client: &Client, who: &Session) -> Result<Value> {
+    personal_page_list(client, who, "not-interested").await
+}
+
+pub(crate) async fn set_not_interested(client: &Client, who: &Session, id: &str, enabled: bool,
+    current: &dyn Fn() -> bool) -> Result<()> {
+    use crate::runtime::{client::Request, library::segment};
+    if who.temporary() || id.trim().is_empty() || crate::runtime::account::profile::childs_app(who.fields()) {
+        return Err(Error::Changed)
+    }
+    let method = if enabled { "PUT" } else { "DELETE" };
+    let request = Request::write(method, format!("/not-interested/{}",segment(id)), None).without_replay();
+    let reply = client.response(who, &request, &|| !current()).await?;
+    if reply.status == 204 { Ok(()) } else { Err(Error::http(&reply)) }
 }
 
 async fn member(client: &Client, who: &Session, caps: &Capabilities, list: &'static str, id: &str) -> Result<Value> {

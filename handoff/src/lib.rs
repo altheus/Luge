@@ -145,9 +145,34 @@ pub enum LiveUpdate {
     Clear,
 }
 
+/// Local transport choices. The host owns the deadline across order changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SleepChoice { Off, Minutes(u16), EndOfEpisode }
+
+impl SleepChoice {
+    pub fn allowed(self, can_end_episode: bool) -> bool {
+        match self {
+            Self::Off => true,
+            Self::Minutes(n) => matches!(n, 5 | 15 | 30 | 45 | 60 | 90 | 120),
+            Self::EndOfEpisode => can_end_episode,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepMenu {
+    pub revision: u64,
+    pub choice: SleepChoice,
+    pub can_end_episode: bool,
+}
+
 /// One film or episode, ready to play.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Order {
+    /// Local timing grant, play and attempt. Never accepted or sent on the wire.
+    #[serde(skip)]
+    pub timing: Option<(u16, u32, u16)>,
     /// The web app's own name for this play. Every event carries it back.
     pub id: String,
     pub media: Link,
@@ -212,6 +237,8 @@ pub struct Order {
     /// Absent for older clients and when no in-play tools are available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption_tools: Option<CaptionMenu>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep: Option<SleepMenu>,
     #[serde(default)]
     pub chapters: Vec<Chapter>,
     #[serde(default)]
@@ -335,10 +362,21 @@ impl Default for Settings {
     }
 }
 
+/// A requested text family. Missing or unavailable uses the player's usual face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleFamily {
+    SansSerif,
+    Serif,
+    Monospace,
+}
+
 /// Sizes in px of a 1920x1080 picture. Colours as they shall appear: dimmed already where the viewer
 /// wants subtitles dimmer over HDR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SubtitleLook {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<SubtitleFamily>,
     pub size_px: u16,
     /// Under the last line.
     pub gap_px: u16,
@@ -562,6 +600,7 @@ pub struct Person {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Command {
+    SleepChanged { order_id: String, menu: SleepMenu, auto_next: bool },
     /// The viewer chose this title and the web app is asking the server for it. Shown at once, instead of
     /// whatever plays now. [`Command::Play`] with the same id follows, or [`Command::Stop`].
     Opening {
@@ -629,6 +668,7 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "is", rename_all = "snake_case")]
 pub enum Event {
+    SetSleep { order_id: String, revision: u64, choice: SleepChoice },
     CaptionTool { order_id: String, epoch: u64, revision: u64, row: u16, at_ms: u64 },
     /// Any older receipt, page or picture was invalidated at the player.
     CaptionDismissed { order_id: String, epoch: u64 },
@@ -882,6 +922,19 @@ mod tests {
             subtitle: Some("a".into()), secondary_subtitle: Some("b".into()) };
         assert_eq!(serde_json::from_value::<Command>(serde_json::to_value(&change).unwrap()).unwrap(), change);
         assert_eq!(serde_json::from_value::<Event>(serde_json::to_value(&report).unwrap()).unwrap(), report);
+    }
+
+    #[test]
+    fn sleep_requires_an_offer_and_preserves_choice_and_revision() {
+        let Command::Play { order } = serde_json::from_str(ORDER).unwrap() else { panic!() };
+        assert_eq!(order.sleep, None);
+        for choice in [SleepChoice::Off, SleepChoice::Minutes(90), SleepChoice::EndOfEpisode] {
+            let press = Event::SetSleep { order_id: order.id.clone(), revision: 3, choice };
+            assert_eq!(serde_json::from_slice::<Event>(&serde_json::to_vec(&press).unwrap()).unwrap(), press);
+            let menu = SleepMenu { revision: 4, choice, can_end_episode: true };
+            let answer = Command::SleepChanged { order_id: order.id.clone(), menu, auto_next: false };
+            assert_eq!(serde_json::from_slice::<Command>(&serde_json::to_vec(&answer).unwrap()).unwrap(), answer);
+        }
     }
 
     #[test]

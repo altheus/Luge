@@ -2302,7 +2302,7 @@ fn native_caption_ordered_hdr_text_preserves_independent_coverage() {
     let mut engine = Engine::default();
     for level in [255, 128] {
         let style = TextStyle::ordered(SubtitleLook {
-            size_px: 54, gap_px: 90, top: false,
+            family: None, size_px: 54, gap_px: 90, top: false,
             text: Paint { rgb: [level; 3], alpha: 128 },
             outline: None, shadow: false, boxed: None,
         }, None);
@@ -2592,4 +2592,13 @@ fn wave_alias_only_changes_visible_dialogue_in_scripts_and_packets() {
     let script = "Title: 〜\nFormat: Start, End, Text\nDialogue: 0,1,東京〜京都\n";
     assert_eq!(&*wave_dialogue(script.as_bytes(), false), script.replace("東京〜", "東京～").as_bytes());
     assert!(matches!(wave_dialogue(b"0,0,Default,,0,0,0,,Hello", true), std::borrow::Cow::Borrowed(_)));
+}
+
+#[test]
+fn optional_caption_family_emoji_tags_only_the_dialogue_body() {
+    let source = "Dialogue: 0,0:00:00.00,0:00:02.00,Default,😀,0,0,0,,{\\i1}A😀日\\N\n";
+    let rewritten = caption_fallback(source.as_bytes(), false, |glyph| (glyph == '😀').then_some("Noto Emoji")).unwrap();
+    assert_eq!(String::from_utf8(rewritten).unwrap(),
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,😀,0,0,0,,{\\i1}A{\\fnNoto Emoji}😀{\\fn}日\\N\n");
+    assert!(caption_fallback(b"0,0,Default,,0,0,0,,plain", true, |glyph| (glyph == '😀').then_some("Noto Emoji")).is_none());
 }

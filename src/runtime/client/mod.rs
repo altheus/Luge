@@ -69,7 +69,7 @@ impl Client {
         let map = args.as_object_mut().ok_or_else(Error::invalid)?;
         map.insert("op".into(), op.into());
         map.remove("client_device");
-        if matches!(op, "password" | "setup" | "signup" | "poll") {
+        if matches!(op, "networkLogin" | "password" | "setup" | "signup" | "poll") {
             map.insert("client_device".into(), self.device_id()?.into());
         }
         let poll = op == "deviceCall" && args["route"] == "sync";
@@ -83,7 +83,7 @@ impl Client {
     }
 
     pub async fn public(&self, server: &str, op: &'static str, args: Value) -> Result<Value> {
-        if !matches!(op, "needsSetup" | "invites" | "checkAddress" | "password" | "setup" | "signup") {
+        if !matches!(op, "providers" | "needsSetup" | "invites" | "checkAddress" | "networkLogin" | "password" | "setup" | "signup") {
             return Err(Error::invalid())
         }
         self.exchange(server, op, args).await
@@ -102,7 +102,7 @@ impl Client {
         let fields = args.as_object().ok_or_else(Error::invalid)?;
         if !current() || fields.contains_key("access") || fields.contains_key("refresh") ||
             fields.get("profile").is_some_and(|p| *p != who.profile()) ||
-            matches!(op, "password" | "setup" | "signup" | "renew" | "signOut" | "pair" | "poll") {
+            matches!(op, "providers" | "networkLogin" | "password" | "setup" | "signup" | "renew" | "signOut" | "pair" | "poll") {
             return Err(Error::Changed)
         }
         if !sent.is_empty() {
@@ -110,6 +110,9 @@ impl Client {
             let reply = self.exchange(who.server(), op, args.clone()).await;
             self.check(who)?;
             if !current() { return Err(Error::Changed) }
+            // A limit write requires a fresh household check before any new attempt.
+            if op == "updateProfile" && ["max_advisory_age", "require_advisory_age", "max_playback_quality"]
+                .iter().any(|key| args["fields"].get(*key).is_some()) { return reply; }
             if !matches!(&reply, Err(err) if err.status() == Some(401)) { return reply }
         }
         self.refresh(who, &sent, &refresh).await?;
@@ -222,6 +225,20 @@ impl Client {
             previous = Some(reply);
         }
         Err(Error::invalid())
+    }
+
+    pub fn retire_households(&self) {
+        self.0.pairing.borrow_mut().clear();
+        self.0.saved.borrow_mut().clear();
+        self.0.accounts.retire_events();
+    }
+
+    pub async fn fresh_pair(&self, url: &str) -> Result<Value> {
+        self.exchange(url,"pair",json!({})).await
+    }
+
+    pub async fn fresh_poll(&self, url: &str, ticket: &str) -> Result<Value> {
+        self.exchange(url,"poll",json!({"saved":ticket})).await
     }
 
     fn pairing_key(server: &str) -> Result<String> {

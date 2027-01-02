@@ -6,6 +6,17 @@
 //! After Silo's own televisions (silo-android `TvSiloCastReceiver`, silo-apple `TVControlReceiver`), with one step more: a phone
 //! on the right server waits until the viewer allows it on the television, once.
 mod access;
+
+// Revoke old devices in the same snapshot as the household change.
+// A sealed remote remains sealed, with a new key.
+pub(crate) fn retire_access(store: &mut crate::store::Store) -> bool {
+    store.remove(KEY);
+    if store.get(access::SECRET).is_some() {
+        let Some(key) = crate::remote::Pairing::generate() else { return false };
+        store.set(access::SECRET.into(),key.encoded().as_str().to_owned());
+    }
+    true
+}
 mod allowed;
 #[cfg(test)]
 pub use access::SECRET;
@@ -126,6 +137,14 @@ fn token() -> Option<String> { crate::core::random(32) }
 fn epoch() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) }
 
 impl Phones {
+    pub(crate) fn retire_households(&mut self, store: &crate::store::Store) {
+        let mut next = Self::from_store(store,self.now);
+        next.count = self.count;
+        next.generation = self.generation + 1;
+        next.out.push(Out::Remote(json!({"do":"stop"})));
+        *self = next;
+    }
+
     /// `kept`: what is stored under `KEY`.
     pub fn new(kept: Option<&str>, now: Instant) -> Phones {
         Phones { now, out: vec![], access: Access::default(), generation: 0, port: None, allowed: Allowed::read(kept), tv: None, phones: BTreeMap::new(), ready: None, issued: None, refused: HashMap::new(), asking: VecDeque::new(), asked: None, starting: None, player: None, said: None, look: now, doing: BTreeMap::new(), pending: None, lent: vec![], current: None, calls: HashMap::new(), count: 0 }

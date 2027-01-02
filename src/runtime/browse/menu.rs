@@ -16,14 +16,24 @@ impl Change {
 }
 
 enum Choice {
-    Together, Remove(String), History(String), Launch(Rc<dyn Fn()>), Change(Change), GoToShow(String),
+    Play, Together, Remove(String), History(String), Launch(Rc<dyn Fn()>), Change(Change), GoToShow(String),
 }
 
 impl Browse {
-    pub(super) fn title_menu(&self, id: &str) {
+    pub(super) fn title_menu(&self, id: &str, library: Option<&Value>) {
         let Ok(p) = self.page() else { return };
+        if self.ui.at("grid","not-interested") {
+            self.not_interested_menu(&p,id);
+            return
+        }
         let Ok(cards) = self.ui.cards(&p.who) else { return };
-        let item = cards.borrow().latest(id).ok().flatten().cloned();
+        let item = {
+            let cards = cards.borrow();
+            match library {
+                Some(scope) => cards.item(id, scope.as_str()),
+                None => cards.latest(id),
+            }.ok().flatten().cloned()
+        };
         if let Some(item) = item {
             if !id.starts_with("request:") && matches!(text(&item["Type"]), "Movie" | "Series" | "Episode") {
                 self.menu(&p, &item, None);
@@ -36,18 +46,19 @@ impl Browse {
             self.ui.launch_line(item)
         } else { None };
         let revision = self.choices(p, item, title, launch.clone(), None);
-        if !matches!(text(&item["Type"]), "Movie" | "Series") { return }
+        if item["Type"] == "Episode" && !self.ui.at("rails", "home") { return }
+        if !matches!(text(&item["Type"]), "Movie" | "Series" | "Episode") { return }
         let Ok(caps) = self.ui.caps(&p.who) else { return };
         let (this,p,item,title) = (self.clone(),p.clone(),item.clone(),title.map(str::to_owned));
         self.ui.spawn(async move {
             let client = this.ui.client();
             let id = text(&item["Id"]);
-            let Ok((list, favorite)) = pair(
+            let Ok((Value::Bool(list), Value::Bool(favorite))) = pair(
                 titles::is_in_watchlist(client, &p.who, &caps, id),
                 titles::is_favorite(client, &p.who, &caps, id),
             ).await else { return };
             if this.current(&p) && this.ui.current_panel() == revision {
-                this.choices(&p, &item, title.as_deref(), launch, Some((list == true, favorite == true)));
+                this.choices(&p, &item, title.as_deref(), launch, Some((list, favorite)));
             }
         });
     }
@@ -58,6 +69,11 @@ impl Browse {
         let mut lines = vec![];
         let mut actions = vec![];
         if let Some(title) = title {
+            let resume = crate::runtime::catalog::episodes::resume_position(item) > 0.0;
+            let label = if resume { lang.caption(K::DetailResume, "Resume") }
+                else { lang.caption(K::CommonPlay, "Play") };
+            lines.push(json!({"label":label}));
+            actions.push(Choice::Play);
             let under = if dropped_series_id(item).is_some() { "Watching this series again brings it back to Home" } else { "" };
             lines.push(json!({"label":format!("Remove from {title}"),"under":under}));
             actions.push(Choice::Remove(title.into()));
@@ -73,13 +89,7 @@ impl Browse {
             lines.push(json!({"label":"Play on Another Screen","more":true}));
             actions.push(Choice::Launch(launch));
         }
-        if let Some((listed,liked)) = membership {
-            lines.push(json!({"label":lang.watchlist_action(listed)}));
-            actions.push(Choice::Change(Change::List(!listed)));
-            lines.push(json!({"label":lang.favorite_action(liked)}));
-            actions.push(Choice::Change(Change::Favorite(!liked)));
-        }
-        if matches!(text(&item["Type"]), "Movie" | "Episode") && crate::runtime::rooms::eligible(&p.who) {
+        if matches!(text(&item["Type"]), "Movie" | "Episode") && crate::runtime::rooms::offered(&self.ui, &p.who) {
             lines.push(json!({"label":lang.caption(K::WatchPartyPickerWatchTogether, "Watch Together"),"more":true}));
             actions.push(Choice::Together);
         }
@@ -87,13 +97,24 @@ impl Browse {
             lines.push(json!({"label":lang.caption(K::DetailGoToSeries, "Go to Series"),"more":true}));
             actions.push(Choice::GoToShow(id.into()));
         }
+        // Late membership reads must never move a focused action.
+        if let Some((listed,liked)) = membership {
+            lines.push(json!({"label":lang.watchlist_action(listed)}));
+            actions.push(Choice::Change(Change::List(!listed)));
+            lines.push(json!({"label":lang.favorite_action(liked)}));
+            actions.push(Choice::Change(Change::Favorite(!liked)));
+        }
         let (this,p,item) = (self.clone(),p.clone(),item.clone());
         self.ui.panel(json!({"action_menu":true,"title":item["Name"],"text":meta(lang,&item,false),"lines":lines}), move |n| {
             if !this.current(&p) { return }
             match actions.get(n) {
+                Some(Choice::Play) => {
+                    this.ui.close();
+                    this.play_card(&p, item.clone());
+                }
                 Some(Choice::GoToShow(id)) => {
                     this.ui.close();
-                    this.ui.page("go", "", json!(["series", id]));
+                    this.ui.go_title(&p.who, "series", id, item["LibraryId"].as_str(), &item["SeriesName"], None);
                 }
                 Some(Choice::Together) => crate::runtime::rooms::menu(&this.ui, item.clone(), json!({})),
                 Some(Choice::Launch(run)) => run(),

@@ -450,7 +450,7 @@ fn series_preserves_rail_order_spanning_episodes_and_shields_every_unwatched_sti
                 else {
                     reply(&mut f, id, json!([{"content_id":"e2","season_number":2,"episode_number":5,
                         "episode_number_end":6,"title":"Double","overview":"secret","runtime":60,
-                        "still_url":"/still","spanned_episodes":[{"content_id":"also","episode_number":6}]}]));
+                        "still_url":"/still","spanned_episodes":[{"content_id":"also","episode_number":6,"title":"Second part","overview":"Second twist"}]}]));
                     reply(&mut f, first.take().unwrap(), json!([{"content_id":"e1","season_number":1,
                         "episode_number":1,"title":"Pilot","runtime":50,"user_data":{"position_seconds":90}}]));
                 }
@@ -480,14 +480,34 @@ fn series_preserves_rail_order_spanning_episodes_and_shields_every_unwatched_sti
     assert_eq!(rows[0]["title"], "4 missing episodes");
     assert_eq!(rows[0]["request_season"],"two");
     assert!(rows[2]["request_season"].is_null());
-    assert_eq!(rows[0]["meta"], "E1–E4");
+    assert_eq!(rows[0]["meta"], "E1–E4 · Expand");
     assert_eq!(rows[1]["title"], "S02E05–E06 · Double");
     assert_eq!(rows[1]["meta"], "1h");
     assert_eq!(rows[1]["overview"], "Double");
+    assert_eq!(rows[1]["spans"][1],json!({"id":"also","number":6,"overview":"Second part"}));
     assert_eq!(rows[2]["badge"], "Upcoming");
     for row in list(rows) { assert_eq!(row["image"], format!("{HOME}/safe")); }
     assert!(text(&data["credit"]).contains("Starring Star"));
     assert_eq!(pages.series_extras("s").unwrap()["studios"], json!(["Studio"]));
+
+    let run = rows[0]["gap_run"].clone();
+    pages.action("toggleGap", &[json!("s"),run.clone()]);
+    let expanded = last_page(&pages,"series");
+    let opened = list(&expanded["series"]["seasons"][1]["episodes"]);
+    let missing: Vec<_> = opened.iter().filter(|row| row["badge"] == "Missing").collect();
+    assert_eq!(missing.len(), 6);
+    for row in missing {
+        assert_eq!(row["id"], "");
+        assert_eq!(row["play"], "");
+        assert_eq!(row["overview"], "");
+    }
+    pages.action("toggleGap", &[json!("s"),run]);
+    assert_eq!(last_page(&pages,"series")["series"]["seasons"][1]["episodes"], *rows);
+    if let Some(folder) = std::env::var_os("LUGE_CAPTURE_GAPS") {
+        let folder = std::path::PathBuf::from(folder);
+        std::fs::write(folder.join("folded-runtime.json"),data.to_string()).unwrap();
+        std::fs::write(folder.join("expanded-runtime.json"),expanded.to_string()).unwrap();
+    }
 
     f.io.deliver(timer.unwrap(), Reply::Elapsed);
     f.tasks.drain();
@@ -574,6 +594,32 @@ fn ratings_back_clear_and_watchlist_failure_use_original_title_and_revision() {
     f.reply(fresh, json!({"error":{"network":true}}));
     assert!(pages.film("m").unwrap().listed);
     assert!(matches!(pages.ui.take(), Some(Effect::Notice(s)) if s.starts_with("Couldn't change your watchlist.")));
+}
+
+#[test]
+fn failed_seasons_can_retry_in_the_same_series_visit() {
+    let (mut f, pages) = setup(false);
+    begin(&pages, "series", "s");
+    pages.show("series", "s");
+    let visit = pages.ui.visit();
+    let season_read = |f: &mut Fixture| {
+        f.tasks.drain();
+        std::iter::from_fn(|| f.io.take()).find_map(|(id, work)| match work {
+            Work::Silo { command, .. } if command["op"] == "seasons" => Some((id, command)),
+            _ => None,
+        }).expect("expected seasons read")
+    };
+    let (first, _) = season_read(&mut f);
+    f.reply(first, json!({"error":{"network":true}}));
+    let effects: Vec<_> = std::iter::from_fn(|| pages.ui.take()).collect();
+    assert!(effects.into_iter().any(|effect| matches!(effect,
+        Effect::Page(kind, _, data) if kind == "series" && data["series"]["seasons_failed"] == true)));
+    assert!(pages.action("seriesRetry", &[json!("s")]));
+    let (retry, command) = season_read(&mut f);
+    assert_eq!(command["id"], "s");
+    assert_eq!(pages.ui.visit(), visit);
+    reply(&mut f, retry, json!([]));
+    assert_eq!(last_page(&pages,"series")["series"]["seasons_failed"], false);
 }
 
 #[test]
@@ -752,6 +798,8 @@ fn mandatory_season_failure_is_sanitized_while_optional_title_failures_leave_the
             f.reply(id, json!({"error":{"network":true}}));
         }
     }
+    assert!(matches!(pages.ui.take(), Some(Effect::Page(kind, id, data))
+        if kind == "series" && id == "s" && data["series"]["seasons_failed"] == true));
     assert!(matches!(pages.ui.take(), Some(Effect::Failed(kind, id, words))
         if kind == "series" && id == "s" && words.starts_with("This page couldn't be loaded.")
             && !words.contains("never render")));
@@ -882,5 +930,277 @@ impl Details {
             show.away.insert(2,vec![json!({"IndexNumber":1,"ParentIndexNumber":2,"AirDate":"2001-01-01"})]);
         }
         pages.action("seriesOn",&[json!("")]);
+    }
+}
+
+#[test]
+fn movie_favorite_and_inline_rating_use_only_the_visible_title() {
+    let (mut f, pages) = setup(false);
+    film_visit(&mut f, &pages, None);
+    pages.action("more", &[json!("m")]);
+    pick(&pages, "Add to Favorites", 0);
+    f.tasks.drain();
+    let (write, args) = f.operation("setMembership");
+    assert_eq!((&args["list"], &args["id"], &args["enabled"]), (&json!("favorites"), &json!("m"), &json!(true)));
+    f.reply(write, json!({"error":{"network":true}}));
+    pages.action("more", &[json!("m")]);
+    pick(&pages, "Add to Favorites", 0);
+    f.tasks.drain();
+    let (write, _) = f.operation("setMembership");
+    reply(&mut f, write, Value::Null);
+    pages.action("more", &[json!("m")]);
+    pick(&pages, "Remove from Favorites", 0);
+    f.tasks.drain();
+    let (write, args) = f.operation("setMembership");
+    assert_eq!(args["enabled"], false);
+    reply(&mut f, write, Value::Null);
+    pages.action("inlineRating", &[json!("other"),json!(4)]);
+    pages.action("inlineRating", &[json!("m"),json!(11)]);
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
+    pages.action("inlineRating", &[json!("m"),json!(7)]);
+    f.tasks.drain();
+    let (id, args) = f.operation("rateTitle");
+    assert_eq!(args["rating"], 7.0);
+    reply(&mut f, id, Value::Null);
+    assert_eq!(pages.film("m").unwrap().detail["UserRating"], 7);
+}
+
+#[test]
+fn calendar_anchor_is_single_visit_scoped_and_accepts_specials() {
+    for stale in [false, true] {
+        let (mut f, pages) = setup(false);
+        begin(&pages, "calendar", "");
+        let who = pages.ui.session().unwrap();
+        let card = json!({"Type":"Episode","Id":"e","Name":"Extra","SeriesId":"s",
+            "ParentIndexNumber":0,"LibraryId":"9"});
+        let projected = pages.ui.cards(&who).unwrap().borrow_mut().card(&card, false, false).unwrap();
+        assert_eq!(projected["episode"], true);
+        assert!(pages.action("openEpisode", &[json!("e"),json!("9")]));
+        assert_eq!(last_page(&pages,"go"), json!(["series","s"]));
+        if stale { begin(&pages,"grid","search"); }
+        begin(&pages,"series","s");
+        pages.show("series","s");
+        let record = pages.record("series","s").unwrap();
+        {
+            let title = record.borrow();
+            let show = title.show.as_ref().unwrap();
+            assert_eq!(show.requested.as_deref(), (!stale).then_some("e"));
+            assert_eq!(show.season, (!stale).then_some(0));
+        }
+        f.tasks.drain();
+        let mut requests = Vec::new();
+        while let Some((_, work)) = f.io.take() {
+            if let Work::Silo { command, .. } = work {
+                if command["op"] == "seasons" { requests.push(command); }
+            }
+        }
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["library"].as_str(), (!stale).then_some("9"));
+    }
+}
+
+#[test]
+fn episode_and_season_holds_send_distinct_targets_and_ignore_stale_selections() {
+    for (action, target) in [("episodeMenu","e"),("seasonMenu","season")] {
+        for stale in [false,true] {
+            let (mut f, pages) = setup(false);
+            begin(&pages, "series", "s");
+            pages.show("series","s");
+            f.tasks.drain();
+            while f.io.take().is_some() {}
+            let title = pages.record("series","s").unwrap();
+            {
+                let mut title = title.borrow_mut();
+                let show = title.show.as_mut().unwrap();
+                show.seasons = vec![json!({"IndexNumber":0,"Id":"season"})];
+                show.episodes = vec![(0,vec![json!({"Id":"e","Type":"Episode","ParentIndexNumber":0,
+                    "Name":"Extra","UserData":{"Played":false}})])];
+            }
+            assert!(pages.action(action, &[json!("s"),json!("e")]));
+            let panel = last_page(&pages,"panel");
+            assert_eq!(panel["lines"][0]["label"], "Mark as Watched");
+            if stale { begin(&pages,"grid","search"); }
+            pages.ui.choose(pages.ui.current_panel(),0);
+            f.tasks.drain();
+            let mut ids = vec![];
+            while let Some((_, Work::Silo { command,.. })) = f.io.take() {
+                if command["op"] == "setWatched" { ids.push(command["id"].clone()); }
+            }
+            assert_eq!(ids, if stale { vec![] } else { vec![json!(target)] });
+        }
+    }
+}
+
+#[test]
+fn explicit_episode_beats_server_suggestion_once_even_when_already_watched() {
+    let (mut f, pages) = setup(false);
+    begin(&pages, "rails", "home");
+    let who = pages.ui.session().unwrap();
+    let item = json!({"Id":"e2","Type":"Episode","SeriesId":"s","ParentIndexNumber":2,"LibraryId":"north"});
+    pages.ui.cards(&who).unwrap().borrow_mut().card(&item, true, true).unwrap();
+    pages.action("openEpisode", &[json!("e2"),json!("north")]);
+    assert_eq!(last_page(&pages,"go"),json!(["series","s"]));
+    begin(&pages,"series","s");
+    pages.show("series","s");
+    f.tasks.drain();
+    while let Some((id, work)) = f.io.take() {
+        let Work::Silo { command,.. } = work else { continue };
+        match text(&command["op"]) {
+            "photoWidths" | "personalLists" | "membership" | "unavailableEpisodesCapability" => reply(&mut f, id, json!(false)),
+            "similar" => reply(&mut f, id, json!([])),
+            "titleDetails" => reply(&mut f, id, json!({"item":{"content_id":"s","type":"series","title":"Series","play_content_id":"e1"}})),
+            "seasons" => reply(&mut f, id, json!([{"id":"one","season_number":1},{"id":"two","season_number":2}])),
+            "episodes" => {
+                assert_eq!(command["library"], "north");
+                let rows = if command["season"] == 1 { json!([{"content_id":"e1","season_number":1,"episode_number":1}]) }
+                    else { json!([{"content_id":"other","season_number":2,"episode_number":1},
+                        {"content_id":"e2","season_number":2,"episode_number":2,"user_data":{"played":true}}]) };
+                reply(&mut f, id, rows);
+            }
+            _ => panic!("unexpected operation"),
+        }
+    }
+    let frame = last_page(&pages,"series");
+    assert_eq!(frame["series"]["season"],1);
+    assert_eq!(frame["series"]["seasons"][1]["at"],1);
+    assert_eq!(frame["series"]["focus_episode"],true);
+    pages.action("seriesOn", &[json!("other")]);
+    assert_eq!(last_page(&pages,"series")["series"]["seasons"][1]["at"],0);
+}
+
+#[test]
+fn retry_from_an_episode_only_lifts_protection_for_a_confirmed_current_viewer() {
+    let (mut f,pages) = setup(false);
+    begin(&pages,"series","s");
+    pages.show("series","s");
+    f.tasks.drain();
+    while f.io.take().is_some() {}
+    let title = pages.record("series","s").unwrap();
+    let episode = json!({"Id":"e","Type":"Episode","ParentIndexNumber":1,
+        "Name":"Pilot","Overview":"The twist","UserData":{"Played":false}});
+    title.borrow_mut().show.as_mut().unwrap().episodes = vec![(1, vec![episode.clone()])];
+    let who = pages.ui.session().unwrap();
+    let cards = pages.ui.cards(&who).unwrap();
+    assert!(cards.borrow().for_display(&episode)["Overview"].is_null());
+    for confirmed in [false,true] {
+        pages.action("episodeMenu", &[json!("s"),json!("e")]);
+        let panel = last_page(&pages,"panel");
+        assert_eq!(panel["lines"][1]["label"],"Retry spoiler settings");
+        if let Some(folder) = std::env::var_os("LUGE_CAPTURE_HOLDS") {
+            let path = std::path::PathBuf::from(folder).join("spoilers-retry-runtime.json");
+            std::fs::write(path,panel.to_string()).unwrap();
+        }
+        pages.ui.choose(pages.ui.current_panel(),1);
+        f.tasks.drain();
+        let (ticket,Work::Fetch {method,url,..}) = f.fetch() else { unreachable!() };
+        assert_eq!(method,"GET");
+        assert!(url.contains("catalog.hide_unwatched_episode_images"));
+        assert!(url.contains("catalog.hide_unwatched_episode_overviews"));
+        let [images, descriptions] = titles::cards::EPISODE_SPOILERS;
+        f.answer(ticket,200,if confirmed {
+            json!({"items":[{"key":images,"value":true},{"key":descriptions,"value":false}]})
+        } else { json!({"items":[{"key":descriptions,"value":false}]}) });
+        assert_eq!(cards.borrow().for_display(&episode)["Overview"].as_str(), confirmed.then_some("The twist"));
+    }
+    pages.action("episodeMenu", &[json!("s"),json!("e")]);
+    assert_eq!(last_page(&pages,"panel")["lines"].as_array().unwrap().len(),1);
+}
+
+#[test]
+fn late_episode_membership_and_denials_do_not_replace_back_or_write_a_different_profile() {
+    for leave in [false, true] {
+        let (mut f, pages) = setup(true);
+        begin(&pages, "series", "s");
+        pages.show("series","s");
+        f.tasks.drain();
+        let mut capability = None;
+        while let Some((id, work)) = f.io.take() {
+            if matches!(work, Work::Silo { ref command,.. } if command["op"] == "personalLists") {
+                capability = Some(id);
+            }
+        }
+        let title = pages.record("series","s").unwrap();
+        title.borrow_mut().show.as_mut().unwrap().episodes = vec![(1, vec![json!({
+            "Id":"e","Type":"Episode","ParentIndexNumber":1,"Name":"Pilot","UserData":{"Played":false}
+        })])];
+        pages.action("episodeMenu", &[json!("s"),json!("e")]);
+        let revision = pages.ui.current_panel();
+        let actions = last_page(&pages,"panel");
+        assert_eq!(actions["lines"].as_array().unwrap().len(),2);
+        assert_eq!(actions["lines"][1]["label"],"Retry spoiler settings");
+        f.tasks.drain();
+        if leave { pages.ui.panel_back(revision); }
+        reply(&mut f, capability.unwrap(), json!(false));
+        while let Some((id, work)) = f.io.take() {
+            let Work::Silo { command,.. } = work else { continue };
+            assert_eq!(command["op"], "membership");
+            assert_eq!(command["modern"], false);
+            f.reply(id, json!({"error":{"status":403}}));
+        }
+        assert_eq!(pages.ui.current_panel(), if leave { 0 } else { revision });
+        assert!(f.io.take().is_none());
+    }
+}
+
+#[test]
+fn series_failure_keeps_notice_heading_and_retry_in_either_reply_order() {
+    use crate::{draw, localize, view::Message, Key};
+    use std::time::{Duration, Instant};
+
+    for known in [false, true] {
+        for seasons_first in [false, true] {
+            let (mut f, pages) = setup(false);
+            if known {
+                let cards = pages.ui.cards(&pages.ui.session().unwrap()).unwrap();
+                cards.borrow_mut().card(&json!({"Id":"s","Type":"Series","Name":"Known"}), false, false).unwrap();
+            }
+            begin(&pages, "series", "s");
+            pages.show("series", "s");
+            f.tasks.drain();
+            let mut seasons = None;
+            let mut details = None;
+            while let Some((id, work)) = f.io.take() {
+                let Work::Silo { command, .. } = work else { panic!("expected native operation") };
+                match text(&command["op"]) {
+                    "seasons" => seasons = Some(id),
+                    "titleDetails" => details = Some(id),
+                    "photoWidths" => reply(&mut f, id, json!(false)),
+                    _ => {}
+                }
+            }
+            let now = Instant::now();
+            let mut app = crate::pages::App::new(crate::core::Core::fixture());
+            app.take(Message::Start(crate::start::Step { kind: crate::start::Kind::None, ..Default::default() }), now);
+            app.take(Message::Go(("series".into(), "s".into())), now);
+            let mut ui = draw::Ui::fixture();
+            ui.now = now;
+            let mut order = [seasons.unwrap(), details.unwrap()];
+            if !seasons_first { order.reverse(); }
+            for read in [None, Some(order[0]), Some(order[1])] {
+                if let Some(id) = read { f.reply(id, json!({"error":{"network":true}})); }
+                while let Some(effect) = pages.ui.take() {
+                    let message = match effect {
+                        Effect::Page(kind, id, data) if kind == "series" =>
+                            Message::read(&kind, id, &data.to_string()).unwrap(),
+                        Effect::Failed(kind, id, words) => Message::Failed((kind, id), words),
+                        _ => continue,
+                    };
+                    app.take(message, now);
+                }
+                draw::paint_text(|| app.draw(&mut ui));
+            }
+            let words = draw::paint_text(|| app.draw(&mut ui));
+            let heading = if known { "Known" } else { "Untitled" };
+            assert!(words.iter().any(|w| w.font == draw::face(72, 900) && w.text == heading));
+            assert!(words.iter().any(|w| w.text.starts_with("This page couldn't be loaded.")));
+            let error = localize::label(localize::Key::LugeBrowseEpisodesFailed, "Couldn’t load episodes");
+            assert!(words.iter().any(|w| w.text == error));
+            // Play, Watchlist, More, Retry. The focused label expands after movement.
+            for _ in 0..3 { assert!(app.key(Key::Right, now)); }
+            ui.now = now + Duration::from_secs(1);
+            let focused = draw::paint_text(|| app.draw(&mut ui));
+            assert!(focused.iter().any(|w| w.text == "Retry"));
+        }
     }
 }

@@ -233,6 +233,7 @@ impl PendingExtensionPlay {
 pub(crate) mod events;
 pub(crate) mod lifecycle;
 pub(crate) mod playback;
+mod return_title;
 pub(crate) mod spool;
 pub use spool::{set_pages, Pages, Passthrough, Recovery};
 pub(crate) mod spool_stats;

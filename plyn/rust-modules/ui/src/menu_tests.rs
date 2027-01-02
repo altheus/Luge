@@ -314,13 +314,13 @@ fn every_host_derives_exactly_one_ground_and_glass_never_stands_on_video() {
         Host::Sheet { anchor: anchor() },
         Host::Video { anchor: anchor(), placement: crate::popover::Placement::PLAYER_MENU, shade: Shade::Sheet, need_h: None },
         Host::Page,
-        Host::Web,
+        Host::Web { left: 600.0, foot: 754.0 },
     ];
     for host in hosts {
         let want = match host {
             Host::Grows { .. } | Host::BesideGlass { .. } => Surface::Glass,
             Host::Sheet { .. } => Surface::Sheet,
-            Host::Video { .. } | Host::Web => Surface::Flat,
+            Host::Video { .. } | Host::Web { .. } => Surface::Flat,
             Host::Page => Surface::Page,
         };
         assert_eq!(menu(host, Class::Action).surface(), want, "the menu derives it from its host");
@@ -982,25 +982,31 @@ fn left_and_right_step_a_focused_stepper_pressed_or_held() {
 
 // ---- Spool's card ------------------------------------------------------------------------------
 
-/// The web player's card: one corner, growing upward, there and gone at once, and nothing dimmed behind it.
+/// The player's card stands over the button that opened it, as Silo's does, and keeps that corner: it grows upward,
+/// is there and gone at once, and dims nothing. By the right margin it moves in, by the room its pages need.
 #[test]
-fn the_web_card_keeps_its_corner_and_neither_moves_nor_dims() {
-    let mut m = menu(Host::Web, Class::Action);
+fn the_web_card_stands_over_its_button_and_neither_moves_nor_dims() {
+    let mut m = menu(Host::Web { left: 600.0, foot: 754.0 }, Class::Action);
     step(&mut m, Event::Opening);
     // three rows and the air over and under them
     let root = m.panel_rect(&M);
-    assert_eq!((root.x, root.y, root.w, root.h), (1184.0, 776.0 - 256.0, 640.0, 256.0));
+    assert_eq!((root.x, root.y, root.w, root.h), (600.0, 754.0 - 256.0, 640.0, 256.0));
     step(&mut m, Event::Ok(Id::Go.key().0));
     let page = m.shown_rect(&M);
-    assert_eq!((page.x + page.w, page.y + page.h, page.w), (1824.0, 776.0, 720.0), "a page is wider, from the same corner, on its first frame");
+    assert_eq!((page.x, page.y + page.h, page.w), (600.0, 754.0, 720.0), "a page is wider, from the same corner, on its first frame");
     assert_eq!(m.state().motion, Motion::Rest);
     step(&mut m, Event::Back);
     assert_eq!(m.shown_rect(&M).w, 640.0);
+    for (left, at) in [(0.0, 80.0), (1700.0, 1120.0)] {
+        let mut m = menu(Host::Web { left, foot: 754.0 }, Class::Action);
+        step(&mut m, Event::Opening);
+        assert_eq!(m.panel_rect(&M).x, at);
+    }
 }
 
 #[test]
 fn left_and_right_do_nothing_on_the_web_card() {
-    let mut m = menu(Host::Web, Class::Action);
+    let mut m = menu(Host::Web { left: 600.0, foot: 754.0 }, Class::Action);
     assert_eq!(step(&mut m, Event::Right(Some(Id::Go.key().0))), Out::Stay);
     assert_eq!(m.state().stack, Stack::Root, "RIGHT opens no page");
     step(&mut m, Event::Ok(Id::Go.key().0));

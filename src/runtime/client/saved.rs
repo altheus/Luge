@@ -50,6 +50,8 @@ impl Saved {
         let _ = self.edit(|reg, store| reg.retry_renewals(store, ms));
     }
 
+    pub(super) fn retire_events(&self) { self.consequences.borrow_mut().clear(); }
+
     pub fn renew(&self, owner: &Value, pair: &Value) -> Result<()> {
         match self.edit(|reg, store| reg.renew_session(store, owner, pair)) {
             Ok(Renewal::Saved) => (),

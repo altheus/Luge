@@ -169,6 +169,59 @@ pub(crate) async fn get_watch_detail(ui: &Ui, who: &Session, item: &Value, reloa
     result
 }
 
+/// A prepared switch must still own the exact Watch read at commit.
+#[cfg(feature = "player")]
+pub(crate) struct ShelfWatch {
+    read: Pending,
+    owner: Session,
+    item: Value,
+    watch: Value,
+    file: Value,
+    choices: Value,
+}
+
+#[cfg(feature = "player")]
+impl ShelfWatch {
+    pub(crate) async fn prepare(ui: &Ui, who: &Session, item: &Value) -> Option<Self> {
+        Self::prepare_for(ui, who, item, None).await
+    }
+
+    pub(crate) async fn prepare_for(ui: &Ui, who: &Session, item: &Value,
+        origin: Option<(&str, &str, f64)>) -> Option<Self> {
+        if who.temporary() { return None }
+        let read = ui.watches().begin(ui, who, item, true).ok()?;
+        let watch = read.wait().await.ok()?;
+        if !audio::matches_watch(item, &watch) { return None }
+        let choices = if let Some((file, edition, at)) = origin {
+            let entry = crate::silo::Films::return_entry(&watch, file, edition, at)?;
+            let cuts = playback_editions(&watch, ui.resolution_for(who));
+            if !cuts.iter().any(|cut| cut["id"] == edition && list(&cut["fileIds"]).iter().any(|v|
+                v == file || v.as_u64().is_some_and(|id| id.to_string() == file))) { return None }
+            json!({"fileId":entry, "editionId":edition, "pinsVersion":true})
+        } else { json!({}) };
+        let file = select_playback_version(&watch, &choices, ui.resolution_for(who))?["file_id"].clone();
+        if file.is_null() { return None }
+        let receipt = Self { read, owner: who.clone(), item: item.clone(), watch, file, choices };
+        receipt.valid(ui, who, item).then_some(receipt)
+    }
+
+    fn valid(&self, ui: &Ui, who: &Session, item: &Value) -> bool {
+        !who.temporary() && self.owner.same_page_scope(who) && self.item == *item
+            && ui.client().check(who).is_ok()
+            && ui.watches().check_start_audio(who, item, &self.read).is_ok()
+            && select_playback_version(&self.watch, &self.choices, ui.resolution_for(who))
+                .is_some_and(|file| file["file_id"] == self.file)
+    }
+
+    pub(crate) fn finish(self, ui: &Ui, who: &Session, item: &Value) -> Option<Value> {
+        self.finish_for(ui, who, item).map(|(watch, _)| watch)
+    }
+
+    pub(crate) fn finish_for(self, ui: &Ui, who: &Session, item: &Value) -> Option<(Value, Value)> {
+        self.valid(ui, who, item).then_some((self.watch, self.choices))
+    }
+}
+
 // A retry with an exact mix does not consult the saved preference, but
 // still requires the current viewer's valid, unchanged title read.
 pub(crate) async fn retry_watch(ui: &Ui, who: &Session, item: &Value) -> Result<Value> {
@@ -200,7 +253,10 @@ pub(crate) async fn watch_start(ui: &Ui, who: &Session, item: &Value) -> Result<
     // An audio change can finish while the optional movie read is pending.
     ui.watches().check_start_audio(who, item, &read)?;
     if select_playback_version(&watch, &json!({}), ui.resolution()).is_none() { return Ok(None) }
-    let item = detail.map_or_else(|| item.clone(), |more| with_title_read(item, &more));
+    let item = detail.map_or_else(|| item.clone(), |mut more| {
+        crate::runtime::library::cards::preserve_names(&mut more, item);
+        with_title_read(item, &more)
+    });
     let start = title_start(&item, Some(&watch), &json!({}), ui.resolution());
     Ok(Some((item, start["startPosition"].clone(), watch)))
 }

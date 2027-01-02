@@ -50,6 +50,7 @@ pub mod web_pill;
 pub mod web_start;
 pub mod web_stats;
 mod web_wash;
+pub mod web_words;
 use plx_gfx::gfx::{delete_tex, upload_rgba};
 use plx_machine::machine::Measure;
 // The caption's look (face, pitch, wrap, lift, anchors) is one definition, media's `text_style`,

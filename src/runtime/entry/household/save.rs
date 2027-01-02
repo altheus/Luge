@@ -34,12 +34,32 @@ impl Form {
         if let Some(tags) = self.tags.as_ref().filter(|tags| **tags != self.loaded_tags) {
             fields["excluded_tags"] = json!(tags);
         }
+        if let Some(edit) = &self.caps { edit.patch(&mut fields); }
         fields["name"] = self.name.trim().into();
         Ok(fields)
     }
 }
 
 impl Entry {
+    fn limit_error(&self, message: &str, confirmed: Option<limits::Edit>) {
+        use crate::localize::Key;
+        let Some((_, proof)) = self.manager() else { return };
+        let language = self.ui.language();
+        let Some((mut panel, _)) = self.form(|f| {
+            f.caps = confirmed;
+            f.panel(text(&proof,"id"), language)
+        }) else { return };
+        self.advance();
+        self.state.borrow_mut().managing = Default::default();
+        let lines = panel["lines"].as_array_mut().unwrap();
+        lines.retain(|line| line["limit"] == true);
+        let unknown = lines.is_empty();
+        lines.push(json!({"label":language.word(Key::CommonDone)}));
+        panel["text"] = if unknown { language.word(Key::LugeUnknownLimits) } else { message }.into();
+        panel["at"] = 0.into();
+        self.panel(panel, |app,_| app.choose(""), |app| app.choose(""));
+    }
+
     fn save_error(&self, message: String) {
         self.change(|f| { f.busy = false; f.error = message; }, false);
     }
@@ -53,6 +73,7 @@ impl Entry {
             Ok(fields) => fields,
             Err(words) => return self.save_error(words.into()),
         };
+        let limits = self.form(|f| f.caps.clone().filter(|e| e.changed())).flatten();
         let mut args = json!({"manager":proof,"fields":fields});
         let (op, fallback) = if let Some(id) = id {
             if child && who.fields()["profileId"] == id && who.fields()["profileIsChild"] != true {
@@ -76,7 +97,7 @@ impl Entry {
         let offer = child && who.fields()["profileIsChild"] == false;
         // The authorized PATCH already owns its proof. If editing this
         // viewer activated a lock, no later action can reuse that proof.
-        let locked = self.locked();
+        let locked = self.locked() || self.family_limited();
         if locked {
             self.state.borrow_mut().managing = Default::default();
             self.ui.close();
@@ -88,6 +109,26 @@ impl Entry {
         let (app, step) = (self.clone(), self.step());
         self.ui.spawn(async move {
             let current = || step == app.step() && if locked { app.chooser().is_some() } else { app.manager().is_some() };
+            if let Some(edit) = limits {
+                let id = text(&args,"id");
+                let read = |data: &Value| {
+                    let (live, manager) = app.manager()?;
+                    if manager != proof { return None; }
+                    limits::Edit::read(data, &manager, id, live.fields(), live.temporary() || app.locked())
+                };
+                let before = app.ui.client().guarded(&who, "editableProfiles", json!({}), &current).await;
+                if !current() { return; }
+                let before = before.as_ref().ok().and_then(read);
+                if !edit.matches(before.as_ref(), false) { return app.limit_error(fallback, before); }
+                let reply = app.ui.client().guarded(&who, op, args.clone(), &current).await;
+                if !current() { return; }
+                let after = app.ui.client().guarded(&who, "editableProfiles", json!({}), &current).await;
+                if !current() { return; }
+                let after = after.as_ref().ok().and_then(read);
+                if reply.is_err() || !edit.matches(after.as_ref(), true) { return app.limit_error(fallback, after); }
+                app.ui.close();
+                return app.load_profiles("", Some(offer));
+            }
             let reply = app.ui.client().guarded(&who, op, args, &current).await;
             if !current() { return; }
             if locked {

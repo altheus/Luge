@@ -9,6 +9,7 @@ use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::sys::{self, SDL_AudioSpec, AUDIO_S16LSB, SDL_INIT_AUDIO};
 use crate::SdlFlavor;
@@ -240,8 +241,15 @@ enum AudioCmd {
     Stop,
 }
 
+#[derive(Default)]
+struct WorkerLife {
+    busy: bool,
+    retiring: bool,
+}
+
 fn run_audio_worker<D>(
     rx: Receiver<AudioCmd>,
+    life: &Mutex<WorkerLife>,
     mut open_fn: impl FnMut(&Arc<Mutex<SharedPlayback>>) -> Option<D>,
     mut activate_fn: impl FnMut(&D),
     mut close_fn: impl FnMut(D),
@@ -254,12 +262,18 @@ fn run_audio_worker<D>(
         }
         if let Some(prev) = active.take() {
             close_fn(prev);
+            life.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
         }
         if let AudioCmd::Play(shared) = cmd {
             // Bind outside `if` under Edition 2021 so the MutexGuard drops before SDL calls.
             let already_cancelled = shared.lock().unwrap_or_else(|e| e.into_inner()).finished;
             if already_cancelled {
                 continue;
+            }
+            {
+                let mut life = life.lock().unwrap_or_else(|e| e.into_inner());
+                if life.retiring { continue }
+                life.busy = true;
             }
             if let Some(dev) = open_fn(&shared) {
                 let cancelled = shared.lock().unwrap_or_else(|e| e.into_inner()).finished;
@@ -268,29 +282,34 @@ fn run_audio_worker<D>(
                 } else {
                     activate_fn(&dev);
                     active = Some(dev);
+                    continue;
                 }
             } else {
                 on_open_fail();
                 shared.lock().unwrap_or_else(|e| e.into_inner()).finished = true;
             }
+            life.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
         }
     }
     if let Some(prev) = active.take() {
         close_fn(prev);
     }
+    life.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
 }
 
 struct SdlWorker {
     tx: Option<Sender<AudioCmd>>,
     handle: Option<JoinHandle<()>>,
+    life: Arc<Mutex<WorkerLife>>,
+    ended: Receiver<()>,
+    timed_out: bool,
 }
 
 impl SdlWorker {
     fn spawn(flavor: SdlFlavor) -> Option<Self> {
-        let (tx, rx) = mpsc::channel();
-        let handle = plx_base::task::spawn("theme-audio", move || {
+        Self::start(move |rx, life| {
             run_audio_worker(
-                rx,
+                rx, life,
                 |shared| OpenSdlDevice::open(flavor, shared),
                 |dev| {
                     plx_base::eventlog::log("theme-music: audio device opened");
@@ -299,8 +318,34 @@ impl SdlWorker {
                 OpenSdlDevice::close,
                 || plx_base::eventlog::log("theme-music: audio open failed"),
             );
+        })
+    }
+
+    fn start(run: impl FnOnce(Receiver<AudioCmd>, &Mutex<WorkerLife>) + Send + 'static) -> Option<Self> {
+        let (tx, rx) = mpsc::channel();
+        let (done, ended) = mpsc::channel();
+        let life = Arc::new(Mutex::new(WorkerLife::default()));
+        let worker_life = Arc::clone(&life);
+        let handle = plx_base::task::spawn("theme-audio", move || {
+            run(rx, &worker_life);
+            let _ = done.send(());
         })?;
-        Some(Self { tx: Some(tx), handle: Some(handle) })
+        Some(Self { tx: Some(tx), handle: Some(handle), life, ended, timed_out: false })
+    }
+
+    fn retire(&mut self) {
+        self.life.lock().unwrap_or_else(|e| e.into_inner()).retiring = true;
+        drop(self.tx.take());
+    }
+
+    fn wait_for_retirement(&mut self, timeout: Duration) {
+        if self.timed_out || !self.life.lock().unwrap_or_else(|e| e.into_inner()).busy {
+            return;
+        }
+        if self.ended.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+            self.timed_out = true;
+            plx_base::eventlog::log("theme-music: audio release timed out; starting film");
+        }
     }
 
     fn send(&self, cmd: AudioCmd) {
@@ -358,6 +403,12 @@ impl ThemeAudioSink {
         }
         match &mut self.backend {
             Backend::Sdl { flavor, worker, current } => {
+                if let Some(retiring) = worker.as_ref().filter(|w| w.tx.is_none()) {
+                    if !retiring.handle.as_ref().is_some_and(JoinHandle::is_finished) {
+                        return false;
+                    }
+                    *worker = None;
+                }
                 if worker.is_none() {
                     *worker = SdlWorker::spawn(*flavor);
                 }
@@ -407,38 +458,54 @@ impl ThemeAudioSink {
         }
     }
 
-    /// Poll once per frame; returns `true` and queues off-thread device close when playback finishes.
+    /// Cut page audio and let its worker exit after closing SDL. Never join here.
+    pub fn retire(&mut self) {
+        self.stop_immediate();
+        if let Backend::Sdl { worker: Some(worker), .. } = &mut self.backend {
+            worker.retire();
+        }
+    }
+
+    /// The film boundary may wait for an in-flight open or close once.
+    pub fn wait_for_retirement(&mut self, timeout: Duration) {
+        if let Backend::Sdl { worker: Some(worker), .. } = &mut self.backend {
+            worker.wait_for_retirement(timeout);
+        }
+    }
+
+    /// Poll once per frame; returns true when the current output reaches a terminal state.
     pub fn poll_finished(&mut self) -> bool {
+        self.poll_completed().is_some()
+    }
+
+    /// Retire the terminal output. True means its samples were played to the end.
+    /// A failed open or early fade is terminal but cannot authorize a loop.
+    pub fn poll_completed(&mut self) -> Option<bool> {
+        let completed = |st: &SharedPlayback| {
+            st.finished.then(|| st.cursor_frame >= st.pcm.len() / BYTES_PER_FRAME)
+        };
         match &mut self.backend {
             Backend::Sdl { worker, current, .. } => {
-                let done = current
-                    .as_ref()
-                    .is_some_and(|shared| shared.lock().unwrap_or_else(|e| e.into_inner()).finished);
-                if done {
-                    *current = None;
-                    if let Some(ref w) = *worker {
-                        w.send(AudioCmd::Stop);
-                    }
-                    true
-                } else {
-                    false
+                let shared = current.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+                let done = completed(&shared)?;
+                drop(shared);
+                *current = None;
+                if let Some(worker) = worker {
+                    worker.send(AudioCmd::Stop);
                 }
+                Some(done)
             }
             Backend::Stub { open } => {
-                let done = open.as_ref().is_some_and(|st| st.finished);
-                if done {
-                    *open = None;
-                    true
-                } else {
-                    false
-                }
+                let done = completed(open.as_ref()?)?;
+                *open = None;
+                Some(done)
             }
         }
     }
 
     /// Stop playback immediately and join the audio worker so no SDL audio calls race `SDL_Quit`.
     pub fn shutdown(&mut self) {
-        self.stop_immediate();
+        self.retire();
         if let Backend::Sdl { worker, .. } = &mut self.backend {
             if let Some(mut w) = worker.take() {
                 w.shutdown();
@@ -473,6 +540,111 @@ impl Drop for ThemeAudioSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_shutdown_waits_for_the_open_device_to_close() {
+        let (events, seen) = mpsc::channel();
+        let worker = SdlWorker::start(move |rx, life| {
+            let opened = events.clone();
+            run_audio_worker(rx, life, |_| Some(()),
+                |_| opened.send("theme device active").unwrap(),
+                |_| events.send("theme device closed").unwrap(),
+                || unreachable!());
+        }).unwrap();
+        let mut sink = ThemeAudioSink {
+            backend: Backend::Sdl {
+                flavor: SdlFlavor::Stock, worker: Some(worker), current: None,
+            }
+        };
+        assert!(sink.play(Arc::from([0u8; 8])));
+        let active = seen.recv().unwrap();
+        sink.shutdown();
+        let closed = seen.try_recv().expect("device close already completed");
+        assert_eq!([active, closed], ["theme device active", "theme device closed"]);
+        assert!(!sink.is_active());
+        println!("{active} -> {closed} -> shutdown returned");
+    }
+
+    #[test]
+    fn slow_theme_open_or_close_does_not_hold_navigation_or_film() {
+        for stall_open in [true, false] {
+            let (entered, seen) = mpsc::channel();
+            let open_entered = entered.clone();
+            let (release, stalled) = mpsc::channel();
+            let stalled = std::sync::Arc::new(Mutex::new(stalled));
+            let open_stall = stalled.clone();
+            let worker = SdlWorker::start(move |rx, life| {
+                run_audio_worker(rx, life, |_| {
+                    open_entered.send(()).unwrap();
+                    if stall_open { let _ = open_stall.lock().unwrap().recv(); }
+                    Some(())
+                }, |_| {}, |_| {
+                    if !stall_open { let _ = stalled.lock().unwrap().recv(); }
+                }, || unreachable!());
+            }).unwrap();
+            let mut sink = ThemeAudioSink {
+                backend: Backend::Sdl {
+                    flavor: SdlFlavor::Stock, worker: Some(worker), current: None,
+                }
+            };
+            assert!(sink.play(Arc::from([0u8; 8])));
+            seen.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            let (result, observed) = mpsc::channel();
+            let check = std::thread::spawn(move || {
+                sink.retire();
+                result.send("page returned").unwrap();
+                let timeout = Duration::from_millis(30);
+                let began = std::time::Instant::now();
+                sink.wait_for_retirement(timeout);
+                assert!(began.elapsed() >= timeout, "an in-flight SDL call must get the close budget");
+                result.send("film command sent").unwrap();
+                assert!(!sink.play(Arc::from([0u8; 8])));
+                sink.wait_for_retirement(Duration::from_secs(5));
+                result.send("no second wait").unwrap();
+                sink
+            });
+            let expected = ["page returned", "film command sent", "no second wait"];
+            let reports = expected.map(|_| observed.recv_timeout(Duration::from_secs(1)));
+            release.send(()).unwrap();
+            let mut sink = check.join().unwrap();
+            assert_eq!(reports, expected.map(Ok));
+            sink.shutdown();
+            let phase = if stall_open { "open" } else { "close" };
+            println!("stalled {phase}: page returned -> film command sent after bounded wait -> no second wait");
+        }
+    }
+
+    #[test]
+    fn bounded_film_wait_sees_a_normal_device_close() {
+        let (events, seen) = mpsc::channel();
+        let worker = SdlWorker::start(move |rx, life| {
+            let opened = events.clone();
+            run_audio_worker(rx, life, |_| Some(()),
+                |_| opened.send("active").unwrap(),
+                |_| events.send("closed").unwrap(),
+                || unreachable!());
+        }).unwrap();
+        let mut sink = ThemeAudioSink {
+            backend: Backend::Sdl {
+                flavor: SdlFlavor::Stock, worker: Some(worker), current: None,
+            }
+        };
+        assert!(sink.play(Arc::from([0u8; 8])));
+        assert_eq!(seen.recv_timeout(Duration::from_secs(2)), Ok("active"));
+        sink.retire();
+        sink.wait_for_retirement(Duration::from_millis(500));
+        assert_eq!(seen.try_recv(), Ok("closed"));
+    }
+
+    #[test]
+    fn unused_theme_sink_has_no_film_wait() {
+        let mut sink = ThemeAudioSink::sdl(SdlFlavor::Stock);
+        sink.retire();
+        let began = std::time::Instant::now();
+        sink.wait_for_retirement(Duration::from_secs(3));
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
 
     fn constant_pcm(frames: usize, sample: i16) -> Arc<[u8]> {
         let mut buf = Vec::with_capacity(frames * BYTES_PER_FRAME);
@@ -574,7 +746,7 @@ mod tests {
             let events = std::cell::RefCell::new(Vec::new());
             let mut next_id = 0usize;
             run_audio_worker(
-                rx,
+                rx, &Mutex::new(WorkerLife::default()),
                 |s| {
                     next_id += 1;
                     if Arc::ptr_eq(s, &failing_c) {

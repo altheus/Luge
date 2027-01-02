@@ -378,10 +378,10 @@ fn hardware_mirrors_only_acknowledged_values_and_never_uses_another_profile() {
 #[test]
 fn advisory_changes_reach_the_catalog_only_after_acknowledgement() {
     let (mut f, app, _) = ready();
-    assert!(!app.state.borrow().runs.contains_key(AGE));
+    assert!(app.state.borrow().runs.contains_key(AGE));
     let cards = app.ui.cards(&app.ui.session().unwrap()).unwrap();
     for status in [503, 204] {
-        app.editor().unwrap().save(AGE, json!(true));
+        ok(&app, AGE);
         let id = fetch(&mut f, "PUT", "/settings/values/catalog.show_advisory_age").0;
         assert!(!cards.borrow().display.advisory_age);
         f.answer(id, status, json!({}));
@@ -648,5 +648,367 @@ fn subtitle_brightness_and_scope_keep_the_last_confirmed_levels_in_either_reply_
                 assert!(f.io.take().is_none());
             }
         }
+    }
+}
+
+#[test]
+fn advisory_control_requires_a_boolean_profile_server_definition() {
+    let (_, app, _) = ready();
+    let _ = page(&app);
+    assert!(app.state.borrow().field(AGE).is_some());
+    app.editor().unwrap().draw();
+    assert!(rows(&page(&app)).any(|r| r["key"] == AGE && r["on"] == false));
+    for variant in [json!(null), json!({"key":AGE,"value_schema":{"type":"string"},"allowed_scopes":["profile"]}),
+        json!({"key":AGE,"value_schema":{"type":"boolean"},"allowed_scopes":["device"]})] {
+        let mut s = app.state.borrow_mut();
+        let definitions = s.contract.as_mut().unwrap()["definitions"].as_array_mut().unwrap();
+        definitions.retain(|d| d["key"] != AGE);
+        if !variant.is_null() { definitions.push(variant); }
+        drop(s);
+        app.editor().unwrap().draw();
+        assert!(!rows(&page(&app)).any(|r| r["key"] == AGE));
+    }
+}
+
+#[test]
+fn app_language_waits_for_projection_and_saves_match_device_as_profile_null() {
+    let (mut f, app, _) = ready();
+    assert!(rows(&page(&app)).all(|row| row["key"] != APP_LANGUAGE));
+    {
+        let mut state = app.state.borrow_mut();
+        state.contract.as_mut().unwrap()["definitions"].as_array_mut().unwrap().retain(|field| field["key"] != APP_LANGUAGE);
+        state.contract.as_mut().unwrap()["definitions"].as_array_mut().unwrap().push(json!({
+            "key":APP_LANGUAGE, "allowed_scopes":["profile","profile_device"], "persistence":"server"
+        }));
+    }
+    app.editor().unwrap().draw();
+    assert!(rows(&page(&app)).all(|row| row["key"] != APP_LANGUAGE));
+    {
+        let mut state = app.state.borrow_mut();
+        state.values[APP_LANGUAGE] = json!("de");
+        state.sources.insert(APP_LANGUAGE.into(),"profile_device".into());
+    }
+    app.editor().unwrap().draw();
+    let general = page(&app);
+    assert_eq!(row(&general, APP_LANGUAGE)["value"], "Deutsch");
+    ok(&app, APP_LANGUAGE);
+    let picker = page(&app);
+    let lines = list(&picker["over"]["lines"]);
+    assert_eq!(lines.len(), 40);
+    assert!(lines.iter().any(|line| line["label"] == "Deutsch" && line["on"] == true));
+    if let Some(folder) = std::env::var_os("LUGE_CAPTURE_SETTINGS") {
+        let folder = std::path::PathBuf::from(folder);
+        std::fs::write(folder.join("app-language-runtime.json"), general.to_string()).unwrap();
+        std::fs::write(folder.join("app-language-picker-runtime.json"), picker.to_string()).unwrap();
+    }
+    pick(&app, 0);
+    let (put, body) = fetch(&mut f, "PUT", "/settings/values/ui.app_language?scope=profile&profile_id=one");
+    assert_eq!(body, json!({"value":null}));
+    f.answer(put, 200, json!({}));
+    let clear = fetch(&mut f, "DELETE", "/settings/values/ui.app_language?scope=profile_device&profile_id=one&device_id=test-tv").0;
+    f.answer(clear, 204, Value::Null);
+    let read = fetch(&mut f, "GET", "/settings/values/effective?keys=ui.app_language").0;
+    f.answer(read, 200, json!({"items":[{"key":APP_LANGUAGE,"value":null,"source":"profile"}]}));
+    assert_eq!(app.state.borrow().values[APP_LANGUAGE], Value::Null);
+    assert!(!app.state.borrow().saving.contains(APP_LANGUAGE));
+}
+
+#[test]
+fn fallback_picker_is_gated_and_uses_the_confirmed_profile() {
+    let (mut f, app, _) = ready();
+    assert!(rows(&page(&app)).all(|row| row["key"] != FALLBACK));
+    let editor = app.editor().unwrap();
+    {
+        let mut state = app.state.borrow_mut();
+        state.contract.as_mut().unwrap()["definitions"].as_array_mut().unwrap().push(json!({
+            "key":FALLBACK,"persistence":"remote","allowed_scopes":["profile","profile_device"],
+            "value_schema":{"type":"language_tag","nullable":true},"suggested_options":"playback_subtitle_languages"
+        }));
+        state.values[FALLBACK] = Value::Null;
+    }
+    editor.draw();
+    let general = page(&app);
+    assert_eq!(row(&general,FALLBACK)["value"],"None");
+    ok(&app,FALLBACK);
+    let picker = page(&app);
+    assert_eq!(picker["over"]["title"],"Fallback subtitle language");
+    let french = list(&picker["over"]["lines"]).iter().position(|line| line["label"] == "French").unwrap();
+    if let Some(folder) = std::env::var_os("LUGE_CAPTURE_SETTINGS") {
+        let folder = std::path::PathBuf::from(folder);
+        std::fs::write(folder.join("subtitle-fallback-runtime.json"),general.to_string()).unwrap();
+        std::fs::write(folder.join("subtitle-fallback-picker-runtime.json"),picker.to_string()).unwrap();
+    }
+    pick(&app,french);
+    let (id, body) = fetch(&mut f,"PUT","/settings/values/playback.subtitle_fallback_language?scope=profile&profile_id=one");
+    assert_eq!(body["value"],"fr");
+    f.answer(id,200,json!({}));
+    assert_eq!(app.state.borrow().values[FALLBACK],"fr");
+}
+
+#[test]
+fn poster_size_saves_a_tv_family_preference_and_projects_the_readback() {
+    let (mut f, app, _) = ready();
+    {
+        let mut state = app.state.borrow_mut();
+        state.values[CARD_PRESENTATION] = json!({"poster_size":"standard","caption":"title_metadata"});
+        state.sources.insert(CARD_PRESENTATION.into(),"profile_client".into());
+    }
+    app.editor().unwrap().draw();
+    let appearance = page(&app);
+    let poster = row(&appearance,CARD_PRESENTATION);
+    assert_eq!(poster["at"],1);
+    if let Some(folder) = std::env::var_os("LUGE_CAPTURE_SETTINGS") {
+        let path = std::path::PathBuf::from(folder).join("poster-size-runtime.json");
+        std::fs::write(path,appearance.to_string()).unwrap();
+    }
+    ok(&app,CARD_PRESENTATION);
+    let (id, body) = fetch(&mut f,"PUT","/settings/values/ui.card_presentation?scope=profile_client&profile_id=one");
+    assert_eq!(body["value"],json!({"poster_size":"large","caption":"title_metadata"}));
+    f.answer(id,200,json!({}));
+    let read = fetch(&mut f,"GET","/settings/values/effective?keys=ui.card_presentation").0;
+    f.answer(read,200,json!({"items":[{"key":CARD_PRESENTATION,"value":body["value"],"source":"profile_client"}]}));
+    let cards = app.ui.cards(&app.ui.session().unwrap()).unwrap();
+    assert_eq!(cards.borrow().poster_size,crate::view::PosterSize::Large);
+}
+
+#[test]
+fn explicit_held_retry_reads_the_original_viewer_scope_before_one_write() {
+    for changed in [false,true] {
+        let (mut f, app, _) = ready();
+        {
+            let mut state = app.state.borrow_mut();
+            state.values[META] = json!("en");
+            state.sources.insert(META.into(),"profile".into());
+        }
+        app.editor().unwrap().save(META,json!("fr"));
+        let id = fetch(&mut f,"PUT","/settings/values/catalog.metadata_language?scope=profile&profile_id=one").0;
+        f.io.deliver(id,Reply::Http(None));
+        f.tasks.drain();
+        let held = page(&app);
+        assert!(rows(&held).any(|row| row["key"] == "held-catalog.metadata_language"));
+        ok(&app,"held-catalog.metadata_language");
+        let menu = page(&app);
+        assert_eq!(menu["over"]["lines"][0]["label"],"Try Again");
+        if let Some(folder) = std::env::var_os("LUGE_CAPTURE_SETTINGS") {
+            let folder = std::path::PathBuf::from(folder);
+            std::fs::write(folder.join("held-preference-runtime.json"),held.to_string()).unwrap();
+            std::fs::write(folder.join("held-preference-menu-runtime.json"),menu.to_string()).unwrap();
+        }
+        pick(&app,0);
+        let id = fetch(&mut f,"GET","/settings/values/effective?keys=catalog.metadata_language").0;
+        let old = if changed { "de" } else { "en" };
+        f.answer(id,200,json!({"items":[{"key":META,"value":old,"source":"profile"}]}));
+        if !changed {
+            let (id, body) = fetch(&mut f,"PUT","/settings/values/catalog.metadata_language?scope=profile&profile_id=one");
+            assert_eq!(body["value"],"fr");
+            f.answer(id,200,json!({}));
+        }
+        let id = fetch(&mut f,"GET","/settings/values/effective?keys=catalog.metadata_language").0;
+        f.answer(id,200,json!({"items":[{"key":META,"value":if changed {"de"} else {"fr"},"source":"profile"}]}));
+        assert_eq!(app.state.borrow().held.contains_key(META),changed);
+        if changed {
+            ok(&app,"held-catalog.metadata_language");
+            choose(&app,"Discard Held Change");
+        }
+        assert!(!app.state.borrow().held.contains_key(META));
+        assert!(f.io.take().is_none());
+    }
+}
+
+#[test]
+fn held_preference_action_cannot_follow_a_profile_switch() {
+    let (mut f, app, _) = ready();
+    {
+        let mut state = app.state.borrow_mut();
+        state.values[META] = json!("en");
+        state.sources.insert(META.into(),"profile".into());
+    }
+    app.editor().unwrap().save(META,json!("fr"));
+    let id = fetch(&mut f,"PUT","/settings/values/catalog.metadata_language?scope=profile&profile_id=one").0;
+    f.io.deliver(id,Reply::Http(None));
+    f.tasks.drain();
+    ok(&app,"held-catalog.metadata_language");
+    assert_eq!(page(&app)["over"]["lines"][0]["label"],"Try Again");
+    switch(&f);
+    pick(&app,0);
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
+}
+
+#[cfg(feature = "player")]
+#[test]
+fn theme_controls_require_supported_delivery_and_confirmed_device_preferences() {
+    struct Silent;
+    impl crate::runtime::ui::theme::ThemeMusic for Silent {
+        fn available(&self) -> bool { true }
+        fn set_theme_music(&self, _: Option<crate::runtime::ui::theme::ThemeRequest>) {}
+    }
+
+    let (mut f, app, _) = ready();
+    let editor = app.editor().unwrap();
+    assert!(rows(&page(&app)).all(|row| row["key"] != "theme-music"));
+    let controller: Rc<dyn crate::runtime::ui::theme::ThemeMusic> = Rc::new(Silent);
+    app.ui.bind_theme_music(&controller);
+    editor.discover_theme();
+    let id = fetch(&mut f,"GET","/catalog/themes/capabilities").0;
+    let caps = json!({"state":"available","allowed":true,"delivery":"local_direct_play"});
+    f.answer(id,200,caps.clone());
+    let keys = "/settings/values/effective?keys=ui.theme_music_enabled&keys=ui.theme_music_loop";
+    let reported = |enabled,repeat| json!({"items":[{"key":THEME[0],"value":enabled,"source":"profile_device"},
+        {"key":THEME[1],"value":repeat,"source":"profile_device"}]});
+    let id = fetch(&mut f,"GET",keys).0;
+    f.answer(id,200,reported(false,false));
+    let frame = page(&app);
+    let theme = row(&frame,"theme-music");
+    assert_eq!(theme["label"],"Theme music");
+    if let Some(folder) = std::env::var_os("LUGE_CAPTURE_SETTINGS") {
+        std::fs::write(std::path::PathBuf::from(folder).join("theme-music-runtime.json"),frame.to_string()).unwrap();
+    }
+
+    editor.set_theme_mode(Some("loop"));
+    let id = fetch(&mut f,"GET","/catalog/themes/capabilities").0;
+    f.answer(id,200,caps.clone());
+    for key in [THEME[1],THEME[0]] {
+        let path = format!("/settings/values/{key}?scope=profile_device&profile_id=one");
+        let (id,body) = fetch(&mut f,"PUT",&path);
+        assert_eq!(body["value"],true);
+        f.answer(id,200,json!({}));
+    }
+    let id = fetch(&mut f,"GET",keys).0;
+    f.answer(id,200,reported(true,true));
+    assert!(THEME.iter().all(|key| app.state.borrow().values[*key] == true));
+    assert_eq!(row(&page(&app),"theme-use-profile")["label"],"Use Profile Setting");
+    ok(&app,"theme-use-profile");
+    let id = fetch(&mut f,"GET","/catalog/themes/capabilities").0;
+    f.answer(id,200,caps);
+    for key in THEME {
+        let path = format!("/settings/values/{key}?scope=profile_device&profile_id=one");
+        let (id,body) = fetch(&mut f,"DELETE",&path);
+        assert!(body.is_null());
+        f.answer(id,204,Value::Null);
+    }
+    let id = fetch(&mut f,"GET",keys).0;
+    f.answer(id,200,json!({"items":[{"key":THEME[0],"value":true,"source":"profile"},
+        {"key":THEME[1],"value":false,"source":"profile"}]}));
+    assert_eq!(row(&page(&app),"theme-music")["at"],1);
+    assert!(f.io.take().is_none());
+}
+
+#[test]
+fn held_preference_retry_does_nothing_after_sign_out() {
+    let (mut f, app, _) = ready();
+    {
+        let mut state = app.state.borrow_mut();
+        state.values[META] = json!("en");
+        state.sources.insert(META.into(),"profile".into());
+    }
+    app.editor().unwrap().save(META,json!("fr"));
+    let id = fetch(&mut f,"PUT","/settings/values/catalog.metadata_language?scope=profile&profile_id=one").0;
+    f.io.deliver(id,Reply::Http(None));
+    f.tasks.drain();
+    ok(&app,"held-catalog.metadata_language");
+    assert_eq!(page(&app)["over"]["lines"][0]["label"],"Try Again");
+    f.saved.edit(|reg,store| reg.remove_account(store,HOME,Some("reader"))).unwrap();
+    assert!(f.saved.active().is_none());
+    pick(&app,0);
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
+}
+
+const BACK: &str = "player.video_skip_back_seconds";
+const FORWARD: &str = "player.video_skip_forward_seconds";
+const SKIP_READ: &str = "/settings/values/effective?keys=player.video_skip_back_seconds&keys=player.video_skip_forward_seconds";
+
+const AUDIOBOOK: [&str; 2] = ["player.audiobook_skip_back_seconds", "player.audiobook_skip_forward_seconds"];
+
+// Audiobook rows keep showing what they had, with their picker, whatever the video check does.
+fn audiobooks_unchanged(app: &Rc<Settings>, doc: &Value) {
+    assert_eq!(AUDIOBOOK.map(|key| text(&row(doc, key)["value"]).to_owned()), ["20 seconds", "60 seconds"]);
+    ok(app, AUDIOBOOK[0]);
+    assert_eq!(page(app)["over"]["kind"], "pick");
+    assert!(app.action("settingsClose", &[]));
+}
+
+// A later visit whose values read fails after the contract is already known.
+fn failed_skip_check() -> (Fixture, Rc<Settings>, Rc<Services>) {
+    let (mut f, app, services) = ready();
+    {
+        let mut s = app.state.borrow_mut();
+        s.values[BACK] = json!(10);
+        for (key, seconds) in AUDIOBOOK.into_iter().zip([20, 60]) { s.values[key] = json!(seconds); }
+    }
+    app.editor().unwrap().load();
+    f.tasks.drain();
+    let mut open = vec![];
+    while let Some((id, work)) = f.io.take() { open.push((id, work)); }
+    for (id, work) in open {
+        let Work::Fetch { url, .. } = work else { panic!("unexpected work") };
+        if url.ends_with(api::CONTRACT) { f.answer(id, 200, contract()); }
+        else { f.answer(id, 503, Value::Null); }
+    }
+    f.tasks.drain();
+    assert!(f.io.take().is_none());
+    (f, app, services)
+}
+
+fn skips(rows_of: &Value) -> [String; 2] {
+    [BACK, FORWARD].map(|key| text(&row(rows_of, key)["value"]).to_owned())
+}
+
+fn answer_skips(f: &mut Fixture, id: u64) {
+    f.answer(id, 200, json!({"items":[
+        {"key":BACK,"value":15,"source":"profile"},{"key":FORWARD,"value":45,"source":"profile"}]}));
+}
+
+#[test]
+fn a_failed_skip_check_retries_only_those_values_once() {
+    let (mut f, app, _) = failed_skip_check();
+    let doc = page(&app);
+    assert_eq!(skips(&doc), ["Try again", "Try again"]);
+    audiobooks_unchanged(&app, &doc);
+    let loading = app.ui.language().word(crate::localize::Key::CommonLoading);
+    assert!(f.io.take().is_none(), "nothing is asked until the viewer does");
+    app.state.borrow_mut().values[META] = json!("fr");
+    for fail in [true, false] {
+        ok(&app, FORWARD);
+        ok(&app, FORWARD);
+        ok(&app, BACK);
+        let doc = page(&app);
+        assert_eq!(skips(&doc), [loading, loading]);
+        audiobooks_unchanged(&app, &doc);
+        let (id, body) = fetch(&mut f, "GET", SKIP_READ);
+        assert!(body.is_null());
+        assert!(f.io.take().is_none(), "one read at a time");
+        if fail {
+            f.answer(id, 503, Value::Null);
+            f.tasks.drain();
+            assert_eq!(skips(&page(&app)), ["Try again", "Try again"]);
+        } else {
+            answer_skips(&mut f, id);
+            f.tasks.drain();
+            assert_eq!(skips(&page(&app)), ["15 seconds", "45 seconds"]);
+        }
+        assert!(f.io.take().is_none(), "no write or follow-up");
+    }
+    assert_eq!(app.state.borrow().values[META], "fr");
+}
+
+#[test]
+fn a_stale_skip_reply_is_dropped() {
+    // Another profile, or a newer full read, owns the page by the time it lands.
+    for newer_read in [false, true] {
+        let (mut f, app, _) = failed_skip_check();
+        ok(&app, BACK);
+        let id = fetch(&mut f, "GET", SKIP_READ).0;
+        if newer_read {
+            app.editor().unwrap().load();
+            f.tasks.drain();
+            while f.io.take().is_some() {}
+        } else { switch(&f); }
+        answer_skips(&mut f, id);
+        f.tasks.drain();
+        assert_eq!(app.state.borrow().values[BACK], 10, "newer read {newer_read}");
+        assert!(app.state.borrow().values.get(FORWARD).is_none());
+        assert!(f.io.take().is_none());
     }
 }

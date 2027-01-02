@@ -178,14 +178,14 @@ fn capital(words: &str) -> String {
 
 fn release(item: &Value) -> Value {
     let episode = item["type"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("episode"));
-    let name = item["episodeTitle"].as_str().filter(|s| !s.is_empty())
-        .unwrap_or_else(|| item["title"].as_str().unwrap_or_default());
+    use super::library::cards::heading_text;
+    let name = heading_text(&item["episodeTitle"]).or_else(|| heading_text(&item["title"]));
     let mut card = json!({
         "Id":item["contentId"], "Name":name, "Type":if episode { "Episode" } else { "Movie" },
         "UserData":{"Played":item["watched"]}
     });
     for (from, to) in [
-        ("posterThumbhash", "PosterThumbhash"), ("posterUrl", "PosterUrl"),
+        ("posterThumbhash", "PosterThumbhash"), ("posterUrl", "PosterUrl"), ("logoUrl", "LogoUrl"),
         ("episodeNumber", "IndexNumber"), ("seasonNumber", "ParentIndexNumber"),
     ] {
         if let Some(value) = item.get(from) { card[to] = value.clone(); }

@@ -83,6 +83,23 @@ fn pair(token: &str) -> Value {
 }
 
 #[test]
+fn renaming_a_server_updates_only_its_display_name() {
+    let (_disk, mut store, mut reg) = fixture();
+    let before = reg.active(&store).unwrap().unwrap();
+    let original = json!(reg.all(&store).unwrap());
+    assert!(matches!(reg.rename_server(&mut store, "two", HOME, "Test", "Other"), Err(Error::Changed)));
+    reg.rename_server(&mut store, "two", AWAY, "Test", "  Film room  ").unwrap();
+    assert_eq!(reg.active(&store).unwrap(), Some(before));
+    let after = reg.all(&store).unwrap();
+    let renamed = after.iter().find(|row| row["id"] == "two").unwrap();
+    assert_eq!(renamed["name"], "Film room");
+    let mut renamed = renamed.clone();
+    renamed["name"] = json!("Test");
+    assert_eq!(&renamed, original.as_array().unwrap().iter().find(|row| row["id"] == "two").unwrap());
+    assert!(matches!(reg.rename_server(&mut store, "two", AWAY, "Test", "Other"), Err(Error::Changed)));
+}
+
+#[test]
 fn legacy_adoption_retries_without_reading_or_destroying_an_opaque_sibling() {
     let (disk, mut store, mut reg) = fixture();
     let mut first = row("one", HOME);

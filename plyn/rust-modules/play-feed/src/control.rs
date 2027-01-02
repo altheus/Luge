@@ -357,6 +357,7 @@ impl FeedLoad for FeedBackend {
         self.resources.is_live().then(|| {
             let mut facts = feed_pump::native_feed_facts();
             facts.raw.load = self.resources.load_raw();
+            facts.raw.seek_picture = self.resources.seek_picture();
             facts.raw.seek_style = self.resources.sink().effective_seek_style();
             facts
         })
@@ -699,6 +700,30 @@ pub(crate) mod tests {
         control.reset(ResetScope::Stop, &mut || {});
         assert!(!FEED_TX.paused.load(Acquire), "a real stop clears it");
         FEED_SHARED.reset_session();
+    }
+
+    #[test]
+    fn reset_keeps_only_an_open_preroll_mute_for_the_next_pipeline() {
+        let _serial = plx_base::testlock::serial();
+        // SAFETY: this test uses only the host sink.
+        let mt = unsafe { MainThread::assume() };
+        FEED_TX.reset();
+        FEED_TX.commit_paused(true);
+        assert!(FEED_TX.begin_paused_seek());
+        FEED_TX.note_preroll_muted(30);
+        let mut old = backend();
+        old.reset(ResetScope::Reload, &mut || {});
+        assert!(FEED_TX.preroll_muted(), "a continuing preroll still owes its volume");
+        FEED_TX.finish_seek_preroll();
+        old.reset(ResetScope::Reload, &mut || {});
+        assert!(!FEED_TX.preroll_muted(), "the closed preroll belonged to the released sink");
+        let sink = std::sync::Arc::new(crate::host_sink::HostPacketSink::new(
+            crate::host_sink::HostHooks::over(&crate::host_sink::NoFrames),
+        ));
+        let mut next = FeedBackend::new(FeedResources::new(&FEED_SHARED, &HOOKS, sink.clone()));
+        next.restore_preroll_volume(&mt);
+        assert!(sink.verb_order().is_empty(), "no volume call on the fresh sink");
+        next.reset(ResetScope::Stop, &mut || {});
     }
 
     /// A fresh play advances playback_generation (`BeginPlayback`), and `FeedLoad::sample()`
@@ -2247,6 +2272,54 @@ pub(crate) mod tests {
             "fresh post-seek sample after sink.seek must publish immediately"
         );
         assert_eq!(FEED_SHARED.frames.load(AOrd::Acquire), 1);
+
+        // A second seek while paused can report a fresh poll at the keyframe
+        // before the pipeline has enough data for Play. That poll must not
+        // close the muted preroll or publish an unconfirmed bookmark.
+        FEED_TX.commit_paused(true);
+        FEED_SHARED.seek_epoch.store(3, AOrd::Relaxed);
+        b1.apply_inplace_seek_pre(&mt, 8_000_000_000, 0);
+        assert!(FEED_TX.own_paused_seek(8_000_000_000));
+        b1.apply_inplace_seek_post(8_000_000_000, 200);
+        {
+            let engine = b1.resources_mut().engine().unwrap();
+            engine.flushed = false;
+            engine.rebase_pending = false;
+            engine.seek_base_pts = 7_500_000_000;
+            engine.max_fed_video_pts = 8_500_000_000;
+        }
+        let poll = |ns| apply_events_to_shared(&FEED_SHARED, &[SinkEvent::Position { media: Timestamp(ns) }]);
+        poll(7_500_000_000);
+        assert!(!b1.paused_seek_step(210, false, false).finish, "poll before Play");
+        {
+            let engine = b1.resources_mut().engine().unwrap();
+            engine.prime_play = false;
+            assert!(engine.timing.is_none());
+            engine.seek_picture.waiting.as_mut().unwrap().play = Some(crate::feed_state::SegmentPlay {
+                position_tick: FEED_SHARED.dg_pos_ticks.load(AOrd::Acquire),
+                displayed: FEED_SHARED.sink_mailbox.displayed_sequence(),
+                waiting_since: None,
+            });
+            engine.segment_landing.as_mut().unwrap().play = Some(crate::feed_state::SegmentPlay {
+                position_tick: FEED_SHARED.dg_pos_ticks.load(AOrd::Acquire),
+                displayed: FEED_SHARED.sink_mailbox.displayed_sequence(),
+                waiting_since: None,
+            });
+        }
+        assert!(!b1.stuck_seek_due(220, true, false, 1200));
+        assert!(!b1.paused_seek_step(220, false, false).finish, "same poll after Play");
+        poll(10_000_000_000);
+        assert!(!b1.stuck_seek_due(230, true, false, 1200));
+        assert!(!b1.paused_seek_step(230, false, false).finish, "old clock outside the fed range");
+        assert!(b1.sample().unwrap().raw.seek_picture.is_none());
+        poll(7_520_000_000);
+        assert!(!b1.stuck_seek_due(240, true, false, 1200));
+        assert!(b1.paused_seek_step(240, false, false).finish);
+        assert_eq!(FEED_SHARED.seek_landed_epoch.load(AOrd::Acquire), 3);
+        assert_eq!(b1.sample().unwrap().raw.seek_picture.map(|v| v.0), Some(3));
+        assert_eq!(FEED_SHARED.playpos_ns.load(AOrd::Relaxed), 7_520_000_000);
+        FEED_TX.reset();
+
         let _ = b1.dispatch(
             BackendKind::Feed,
             &mt,

@@ -26,7 +26,7 @@ fn person_card(person: &Value) -> Value {
 }
 
 impl Grid {
-    fn shown(&self) -> Vec<&Value> {
+    pub(super) fn shown(&self) -> Vec<&Value> {
         if self.look != "personal" || self.sort.is_empty() { return self.parts.boxes.iter().chain(&self.items).collect() }
         let filter = text(&self.filters["is"][0]);
         let mut items: Vec<_> = self.items.iter().filter(|item| {
@@ -43,7 +43,7 @@ impl Grid {
                 _ => true,
             }
         }).collect();
-        if self.sort != "added" {
+        if self.sort != "added" && self.saved_sort.is_none() {
             let first = match self.sort.as_str() { "movies" => "Movie", "series" => "Series", _ => "" };
             items.sort_by_cached_key(|item| (!first.is_empty() && item["Type"] != first, text(&item["Name"]).to_lowercase()));
         }
@@ -165,7 +165,7 @@ impl Grid {
         } else { ["",""] };
         let title = if self.id == "search" { lang.caption(K::SearchTitle,&self.title) } else { &self.title };
         let mut data = json!({
-            "tabs":self.tabs(lang),"look":if self.look == "collections" { "collection" } else { self.look },"eyebrow":self.eyebrow,"title":title,"pills":self.pills(),
+            "tabs":self.tabs(lang),"look":if self.look == "collections" { "collection" } else { self.look },"eyebrow":self.eyebrow,"title":title,"pills":self.pills(lang),
             "letters":if self.look == "browse" { LETTERS } else { &[] as &[&str] },
             "letter":letter,"query":self.query,"words":self.words,"note":note,
             "awaiting_search":self.pending_search || (waiting && cards.is_empty() && error.is_empty()),
@@ -203,7 +203,8 @@ impl Browse {
             grid.projection.set((grid.projection.get().0, start.elapsed()));
             (grid.id.clone(),data)
         };
-        if let Ok(data) = data {
+        if let Ok(mut data) = data {
+            data["poster_size"] = json!(cache.borrow().poster_size);
             self.ui.page("grid",&id,data);
             if !self.ui.at("grid", &id) { return }
             let (this, page, handle) = (self.clone(), p.clone(), handle.clone());

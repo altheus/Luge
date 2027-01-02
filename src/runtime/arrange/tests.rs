@@ -476,3 +476,28 @@ fn local_order_and_visibility_survive_store_restart_for_only_the_right_profile_a
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0]["id"], "a");
 }
+
+#[test]
+fn moving_to_an_end_preserves_the_order_of_the_other_rows() {
+    let mut page = Arrange::default();
+    let show = send(&mut page, json!({"op":"show"}));
+    let rows = json!({"rows":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}]});
+    reply(&mut page, &show[2], rows);
+    let moved = send(&mut page, json!({"op":"arrangeMove","arg":"a","by":3}));
+    assert_eq!(moved[1]["edit"]["order"], json!(["b","c","d","a"]));
+}
+
+#[test]
+fn end_moves_and_zero_move_preserve_order() {
+    for (id, by, expected) in [("c", -2, json!(["c","a","b","d"])), ("b", 2, json!(["a","c","d","b"])), ("b", 1, json!(["a","c","b","d"]))] {
+        let mut page = Arrange::default();
+        let show = send(&mut page, json!({"op":"show"}));
+        reply(&mut page, &show[2], json!({"rows":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}]}));
+        assert!(send(&mut page, json!({"op":"arrangeMove","arg":id,"by":0})).is_empty());
+        let moved = send(&mut page, json!({"op":"arrangeMove","arg":id,"by":by}));
+        assert_eq!(moved[1]["edit"]["order"], expected);
+        let recover = fail(&mut page, &moved[1]);
+        let recovered = reply(&mut page, &recover[1], json!({"rows":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}]}));
+        assert_eq!(recovered[0]["data"]["rows"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a","b","c","d"]);
+    }
+}

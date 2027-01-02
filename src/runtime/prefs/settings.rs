@@ -206,13 +206,11 @@ pub(crate) fn next_episode_writes(mode: &str, can_disable: bool) -> Vec<(&'stati
     result
 }
 
-// Preserve the legacy manifest mapping for the hidden theme music rows.
-#[cfg(test)]
+// The same mode mapping drives the settings row and page audio.
 pub(crate) fn theme_music_mode(enabled: bool, repeat: bool) -> &'static str {
     if !enabled { "off" } else if repeat { "loop" } else { "once" }
 }
 
-#[cfg(test)]
 pub(crate) fn theme_music_writes(mode: &str, can_repeat: bool) -> Vec<(&'static str, bool)> {
     let mut result = vec![("ui.theme_music_enabled", mode != "off")];
     if can_repeat { result.push(("ui.theme_music_loop", mode == "loop")); }

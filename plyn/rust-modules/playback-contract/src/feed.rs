@@ -552,6 +552,8 @@ pub struct FeedRaw {
     /// at its new position; 0 before any, and again after the session's reset. A seek is in
     /// flight while the player's requested epoch is above this one.
     pub seek_landed_epoch: u32,
+    /// First fresh post-Play picture for an in-place seek. Independent of transport settlement.
+    pub seek_picture: Option<(u32, std::time::Instant)>,
     /// Where the feed's last in-place seek was aimed (what the demuxer re-opens at); `None` before
     /// any seek this session.
     pub seek_target_ns: Option<i64>,
@@ -776,7 +778,7 @@ impl FeedRaw {
         },
         decoder_revocations: 0, native_audio_refusals: 0, file_size: 0,
         applied_rate_permille: crate::RATE_NORMAL, speed_audio_ok: None, vpres_count: 0,
-        pts_shift: 0, pipeline_eos: false, seek_landed_epoch: 0, seek_target_ns: None,
+        pts_shift: 0, pipeline_eos: false, seek_landed_epoch: 0, seek_picture: None, seek_target_ns: None,
         seek_requeue: SeekRequeue::NONE, cb_err_num: 0, http_status: 0, live_stalled: false,
         probe_actual_video: 0, probe_actual_audio: 0, rpu_dovi: None,
         diag: FeedDiag::IDLE,

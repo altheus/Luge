@@ -14,6 +14,7 @@ mod performance;
 mod privacy;
 mod review;
 mod video;
+mod watch_together;
 
 struct Services {
     entry: Entry,
@@ -211,7 +212,7 @@ fn discovery_projects_the_native_sections_only_after_required_reads() {
     assert_eq!(row(&doc, "player.hdr_enabled")["on"], false);
     assert!(local::read_local_setting(&f.saved.store.borrow(), "player.hdr_enabled").is_none());
     for hidden in ["screensaver","accent-colour","poster-size","ui.text_scale","theme-music","use-profile-theme-music",
-        "subtitle-match-device", "subtitle-appearance-fontFamily", "player.native_player", AGE] {
+        "subtitle-match-device", "subtitle-appearance-fontFamily", "player.native_player"] {
         assert!(!rows(&doc).any(|r| r["key"] == hidden));
         assert!(!app.state.borrow().runs.contains_key(hidden));
         ok(&app, hidden);
@@ -651,4 +652,27 @@ fn tv_badge_request_status_is_visible_when_no_layout_is_set() {
     let card = cards.borrow_mut().card(&item,false,false).unwrap();
     assert_eq!(card["mediaBadge"][0]["label"],"Pending");
     assert_eq!(card["mediaBadge"][0]["position"],"top-left");
+}
+
+#[test]
+fn restricted_settings_keep_preferences_but_no_sign_out_or_accounts() {
+    for kind in ["child","unknown","adult","first"] { for pin in [false,true] {
+        let mut v=viewer();
+        if kind=="child" { v["profileIsChild"]=true.into(); }
+        if kind=="unknown" || kind=="first" { v.as_object_mut().unwrap().remove("profileIsChild"); }
+        if kind=="first" { for k in ["profileId","profileToken"] {v.as_object_mut().unwrap().remove(k);} }
+        let (f, app, _) = setup_with(Fixture::writable(v));
+        if pin { f.saved.store.borrow_mut().set("silo-webos-child-pin-v1".into(),"set".into()); }
+        app.show();
+        let doc=page(&app);
+        let limited = !pin && matches!(kind,"child"|"unknown");
+        assert_eq!(doc["limited"],limited,"{kind} {pin}");
+        assert_eq!(rows(&doc).any(|r| r["key"]=="change-account"),!limited);
+        assert!(doc["sections"][0]["groups"].is_array());
+        if limited {
+            assert!(!rows(&doc).any(|r| r["key"]=="change-server" || text(&r["key"]).starts_with("account-")));
+            app.action("settingsSignOut",&[]);
+            assert!(app.state.borrow().over.is_none());
+        }
+    }}
 }

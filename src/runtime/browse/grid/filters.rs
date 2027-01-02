@@ -1,17 +1,78 @@
 use super::*;
+use crate::localize::Key as K;
 
 type Pairs = &'static [(&'static str,&'static str)];
-const SORT: Pairs = &[("added","Date Added"),("title","Title A–Z"),("movies","Movies First"),("series","Series First")];
+const SORT: Pairs = &[("added","Recently Saved"),("title","Title A–Z"),("movies","Movies"),("series","Series")];
 const FILTER: Pairs = &[("all","All items"),("movies","Movies"),("series","Series"),("episodes","Episodes"),
     ("unwatched","Unwatched"),("in-progress","In progress"),("watched","Watched")];
 const WATCH: Pairs = &[("unwatched","Unwatched"),("in_progress","In Progress"),("watched","Watched"),
     ("favorited","Favorited"),("watchlist","Watchlist")];
+const SEARCH_TYPES: [(Option<&str>, K, &str); 3] = [
+    (None, K::LugeBrowseSearchAll, "All"),
+    (Some("movie"), K::LugeBrowseSearchMovies, "Movies"),
+    (Some("series"), K::LugeBrowseSearchSeries, "Series"),
+];
 
 fn label<'a>(pairs: Pairs, id: &'a str) -> &'a str {
     pairs.iter().find(|pair| pair.0 == id).map_or(id, |p| p.1)
 }
 
+fn personal_order_label<'a>(lang: crate::localize::Language, id: &str, fallback: &'a str) -> &'a str {
+    match id {
+        "added" => lang.caption(K::LugeBrowseRecentlySaved, fallback),
+        "title" => lang.caption(K::LugeBrowseTitleAscending, fallback),
+        "movies" => lang.word(K::LugeBrowseMoviesFirst),
+        "series" => lang.word(K::LugeBrowseSeriesFirst),
+        _ => fallback,
+    }
+}
+
+fn saved_sort_label(lang: crate::localize::Language, id: &str) -> &str {
+    let (key, label) = match id {
+        "title" => (K::LugeBrowseSortTitle, "Title"),
+        "added_at" => (K::LugeBrowseSortAdded, "Date Added"),
+        "release_date" => (K::LugeBrowseSortReleased, "Release Date"),
+        "last_air_date" => (K::LugeBrowseSortLatestEpisodeAirDate, "Latest Episode Air Date"),
+        "latest_episode_added" => (K::LugeBrowseSortLatestEpisodeAdded, "Latest Episode Added"),
+        "year" => (K::LugeBrowseSortYear, "Year"),
+        "content_rating" => (K::LugeBrowseSortContentRating, "Content Rating"),
+        "runtime" => (K::LugeBrowseSortDuration, "Duration"),
+        "rating_imdb" => (K::LugeBrowseSortImdbRating, "IMDb Rating"),
+        "rating_tmdb" => (K::LugeBrowseSortTmdbRating, "TMDB Rating"),
+        "rating_rt_critic" => (K::LugeBrowseSortRtCriticRating, "RT Critic Rating"),
+        "rating_rt_audience" => (K::LugeBrowseSortRtAudienceRating, "RT Audience Rating"),
+        "resolution" => (K::LugeBrowseSortResolution, "Resolution"),
+        "bitrate" => (K::LugeBrowseSortBitrate, "Bitrate"),
+        _ => return id,
+    };
+    lang.caption(key, label)
+}
+
+fn facet_label<'a>(lang: crate::localize::Language, id: &str, title: &'a str) -> &'a str {
+    let key = match id {
+        "genre" => K::LugeBrowseFacetGenre,
+        "decade" => K::LugeBrowseFacetDecade,
+        "watch_status" => K::LugeBrowseFacetWatchStatus,
+        "content_rating" => K::LugeBrowseFacetContentRating,
+        "resolution" => K::LugeBrowseFacetResolution,
+        "dynamic_range" => K::LugeBrowseFacetDynamicRange,
+        "studio" => K::LugeBrowseFacetStudio,
+        "network" => K::LugeBrowseFacetNetwork,
+        "country" => K::LugeBrowseFacetCountry,
+        "audio_language" => K::LugeBrowseFacetAudioLanguage,
+        "subtitle_language" => K::LugeBrowseFacetSubtitleLanguage,
+        "original_language" => K::LugeBrowseFacetOriginalLanguage,
+        _ => return title,
+    };
+    lang.caption(key, title)
+}
+
 impl Grid {
+    fn has_filters(&self) -> bool {
+        !self.letter.is_empty() || !query_groups(&self.filters).is_empty()
+            || matches!(self.filters["is"][0].as_str(), Some(kind) if kind != "all")
+    }
+
     fn fields(&self) -> Vec<Value> {
         let kind = sort_relevance(&[self.library["type"].as_str().unwrap_or("movies")], self.kind.unwrap_or_default());
         let mut fields = sort_options(kind,&json!({"includePersonalized":true,"shownRatingSources":self.ratings,"keep":self.sort}));
@@ -21,13 +82,29 @@ impl Grid {
         fields
     }
 
-    pub(super) fn pills(&self) -> Value {
+    pub(super) fn pills(&self, lang: crate::localize::Language) -> Value {
+        if self.id == "search" {
+            let (_, key, label) = SEARCH_TYPES.iter().find(|row| row.0 == self.search_type).unwrap();
+            return json!([{"what":"search-type","icon":"filter","label":lang.caption(*key,label),"dim":""}])
+        }
+        if let Some((movie,started)) = self.box_target() {
+            let label = if started { lang.caption(K::LugeBrowseBoxContinue,"Continue") }
+                else { lang.caption(K::CommonPlay,"Play") };
+            return json!([{"what":"box-play","icon":"play","label":label,"dim":movie["Name"]}])
+        }
         if self.look == "personal" && !self.sort.is_empty() {
             let filter = self.filters["is"][0].as_str().unwrap_or("all");
-            return json!([
-                {"what":"sort","icon":"sort","label":format!("Sort · {}",label(SORT,&self.sort)),"dim":""},
-                {"what":"filter","icon":"filter","label":format!("Filter · {}",label(FILTER,filter)),"dim":""}
-            ])
+            let sort = self.saved_sort.as_ref().map(|(id,_)| saved_sort_label(lang,id)).unwrap_or_else(|| personal_order_label(lang,&self.sort,label(SORT,&self.sort)));
+            let mut pills = json!([
+                {"what":"sort","icon":"sort","label":format!("{} · {sort}",lang.caption(K::LibrarySort,"Sort")),"dim":""},
+                {"what":"filter","icon":"filter","label":format!("{} · {}",lang.caption(K::FiltersTitle,"Filter"),label(FILTER,filter)),"dim":""}
+            ]);
+            if self.here && !self.busy && self.error.is_empty() && self.shown().is_empty() && self.has_filters() {
+                pills.as_array_mut().unwrap().push(json!({
+                    "what":"clear-filters","icon":"filter","label":lang.caption(K::LugeBrowseClearFilters,"Clear filters"),"dim":""
+                }));
+            }
+            return pills
         }
         if matches!(self.source, Source::Collections(_)) && !self.items.is_empty() {
             return json!([{"what":"groups","label":"Browse by group","icon":"filter","dim":""}])
@@ -37,10 +114,27 @@ impl Grid {
         let fields = self.fields();
         let sort = fields.iter().find(|row| row["id"] == self.sort).map_or(self.sort.as_str(), |row| text(&row["label"]));
         let sort = if self.sort == "collection" { "Collection Order" } else { sort };
+        let filter = lang.caption(K::FiltersTitle,"Filter");
+        let sort_label = lang.caption(K::LibrarySort,"Sort");
         let mut pills = json!([
-            {"what":"sort","icon":"sort","label":format!("Sort · {sort}"),"dim":sort_direction_label(&self.sort,&self.order)},
-            {"what":"filter","icon":"filter","label":if count > 0 { format!("Filter · {count}") } else { "Filter".into() },"dim":""}
+            {"what":"sort","icon":"sort","label":format!("{sort_label} · {sort}"),"dim":sort_direction_label(&self.sort,&self.order)},
+            {"what":"filter","icon":"filter","label":if count > 0 { format!("{filter} · {count}") } else { filter.into() },"dim":""}
         ]);
+        let sharing = self.sharing.as_ref().filter(|_| !self.sharing_write);
+        if self.home_pin.is_some() || sharing.is_some() {
+            let state = sharing.map(|share| lang.word(if share.shared { K::LugeBrowseVisibleHousehold }
+                else { K::LugeBrowseOnlyThisProfile }));
+            pills.as_array_mut().unwrap().push(json!({
+                "what":"collection-placement","icon":"settings","label":lang.word(K::LugeBrowseWhereItShows),
+                "dim":state.unwrap_or_default()
+            }));
+        }
+        if self.here && !self.busy && self.error.is_empty() && self.items.is_empty()
+            && self.cursor.is_none() && self.has_filters() {
+            pills.as_array_mut().unwrap().push(json!({
+                "what":"clear-filters","icon":"filter","label":lang.caption(K::LugeBrowseClearFilters,"Clear filters"),"dim":""
+            }));
+        }
         if self.shuffle_allowed {
             let label = if self.scope.is_object() { "Shuffle Collection" } else { "Shuffle Library" };
             pills.as_array_mut().unwrap().push(json!({"what":"shuffle","icon":"switch","label":label,"dim":""}));
@@ -92,6 +186,46 @@ struct Draft {
 
 impl Browse {
     pub(super) fn pill(&self, p: &Page, handle: &Handle, what: &str) {
+        if what == "collection-placement" {
+            self.collection_placement_menu(p,handle);
+            return
+        }
+        if what == "box-play" {
+            let movie = handle.borrow().box_target().map(|(row,_)| row.clone());
+            if let Some(movie) = movie.filter(|_| self.current(p)) { self.play_card(p, movie); }
+            return
+        }
+        if what == "search-type" {
+            if handle.borrow().id != "search" { return }
+            let now = handle.borrow().search_type;
+            let lang = self.ui.language();
+            let rows: Vec<_> = SEARCH_TYPES.iter().map(|&(kind,key,label)| {
+                json!({"label":lang.caption(key,label),"selected":kind == now})
+            }).collect();
+            let (this, p, handle) = (self.clone(), p.clone(), handle.clone());
+            self.ui.panel(json!({"title":lang.caption(K::LugeBrowseSearchType,"Media Type"),"lines":rows}), move |i| {
+                if !this.current(&p) { return }
+                let Some(&(kind,_,_)) = SEARCH_TYPES.get(i) else { return };
+                this.ui.close();
+                if kind == handle.borrow().search_type { return }
+                handle.borrow_mut().search_type = kind;
+                let query = handle.borrow().query.clone();
+                this.typing(&p, &handle, &query);
+            }, None);
+            return
+        }
+        if what == "clear-filters" {
+            {
+                let mut grid = handle.borrow_mut();
+                if !matches!(grid.source, Source::Catalog(_) | Source::Personal(_)) || grid.busy || !grid.shown().is_empty()
+                    || grid.cursor.is_some() || !grid.has_filters() { return }
+                grid.filters = json!({});
+                grid.letter.clear();
+                grid.all = true;
+            }
+            self.anew(p,handle);
+            return
+        }
         let grid = handle.borrow();
         let (this,p,handle) = (self.clone(),p.clone(),handle.clone());
         if what == "shuffle" {
@@ -129,20 +263,64 @@ impl Browse {
                 }
             },None);
         } else if grid.look == "personal" {
+            if !matches!(grid.source, Source::Personal(_)) || !matches!(what, "sort" | "filter") { return }
             let sort = what == "sort";
             let pairs = if sort { SORT } else { FILTER };
             let now = if sort { grid.sort.as_str() } else { grid.filters["is"][0].as_str().unwrap_or("all") };
-            let at = pairs.iter().position(|pair| pair.0 == now).map_or(-1, |n| n as i32);
-            let lines: Vec<_> = pairs.iter().map(|&(id,words)| json!({"label":words,"on":id == now,"round":true})).collect();
+            let lang = self.ui.language();
+            let advanced = grid.options.is_some();
+            let fields = if sort && advanced {
+                sort_options("any",&json!({"shownRatingSources":grid.ratings})).into_iter().filter(|v| {
+                    let id = text(&v["id"]);
+                    !matches!(id, "author" | "narrator" | "series")
+                        && id.strip_prefix("rating_").is_none_or(|source| list(&grid.ratings).iter().any(|rating| rating == source))
+                }).collect::<Vec<_>>()
+            } else { vec![] };
+            let mut at = pairs.iter().position(|pair| pair.0 == now).map_or(-1, |n| n as i32);
+            let mut lines: Vec<_> = pairs.iter().map(|&(id,words)| json!({"label":if sort { personal_order_label(lang,id,words) } else { words },
+                "selected":id == now && (!sort || grid.saved_sort.is_none())})).collect();
+            if sort {
+                for field in &fields {
+                    let id = text(&field["id"]);
+                    let selected = grid.saved_sort.as_ref().filter(|(saved,_)| saved == id);
+                    if selected.is_some() { at = lines.len() as i32; }
+                    lines.push(json!({"label":saved_sort_label(lang,id),"selected":selected.is_some(),
+                        "value":selected.map(|(_,order)| sort_direction_label(id,order))}));
+                }
+            } else if advanced {
+                lines.push(json!({"label":lang.caption(K::LugeBrowseAdvancedFilters,"Library Filters"),"more":true}));
+            }
             drop(grid);
-            self.ui.panel(json!({"eyebrow":if sort { "SORT BY" } else { "FILTER BY" },
-                "title":if sort { "Sort" } else { "Filter" },"at":at,"lines":lines}), move |n| {
+            self.ui.panel(json!({"eyebrow":lang.word(if sort { K::LugeBrowseSortBy } else { K::LugeBrowseFilterBy }).to_uppercase(),
+                "title":if sort { lang.caption(K::LibrarySort,"Sort") } else { lang.caption(K::FiltersTitle,"Filter") },"at":at,"lines":lines}), move |n| {
                 if !this.current(&p) { return }
-                let Some(&(id,_)) = pairs.get(n) else { return };
-                if sort { handle.borrow_mut().sort = id.into(); }
-                else { handle.borrow_mut().filters = json!({"is":[id]}); }
+                if !sort && advanced && n == pairs.len() {
+                    let draft = {
+                        let grid = handle.borrow();
+                        Draft { page:p.clone(), handle:handle.clone(), facets:Rc::new(facets(grid.options.as_ref().unwrap())),
+                            keep:None, filters:grid.filters.clone(), all:grid.all }
+                    };
+                    this.filters(draft,0);
+                    return
+                }
+                let mut reload = false;
+                if let Some(&(id,_)) = pairs.get(n) {
+                    let mut grid = handle.borrow_mut();
+                    if sort {
+                        grid.sort = id.into();
+                        reload = grid.saved_sort.take().is_some();
+                    } else { grid.filters["is"] = json!([id]); }
+                } else if let Some(field) = n.checked_sub(pairs.len()).and_then(|i| fields.get(i)) {
+                    let mut grid = handle.borrow_mut();
+                    let id = key(&field["id"]);
+                    let order = grid.saved_sort.as_ref().filter(|(saved,_)| saved == &id).map_or_else(
+                        || key(&field["order"]), |(_,order)| if order == "asc" { "desc".into() } else { "asc".into() });
+                    grid.saved_sort = Some((id,order));
+                    reload = true;
+                } else { return }
                 this.ui.close();
-                this.draw_grid(&p,&handle);
+                if reload { this.anew(&p,&handle); }
+                else { this.draw_grid(&p,&handle); }
             },None);
         } else if what == "filter" {
             let draft = Draft { page:p, handle, facets:Rc::new(facets(grid.options.as_ref().unwrap_or(&Value::Null))),
@@ -156,10 +334,12 @@ impl Browse {
                 let on = field["id"] == grid.sort;
                 let value = if !on { String::new() } else if grid.sort == "collection" { "Default".into() }
                     else { format!("{} {}",sort_direction_label(&grid.sort,&grid.order),if grid.order == "asc" { "↑" } else { "↓" }) };
-                json!({"label":field["label"],"on":on,"value":value})
+                json!({"label":field["label"],"selected":on,"value":value})
             }).collect();
             drop(grid);
-            self.ui.panel(json!({"eyebrow":"SORT BY","title":"Sort","at":at,"lines":lines}),move |n| {
+            let lang = self.ui.language();
+            self.ui.panel(json!({"eyebrow":lang.word(K::LugeBrowseSortBy).to_uppercase(),
+                "title":lang.caption(K::LibrarySort,"Sort"),"at":at,"lines":lines}),move |n| {
                 if !this.current(&p) { return }
                 let Some(field) = fields.get(n) else { return };
                 let scope = handle.borrow().scope.clone();
@@ -213,16 +393,17 @@ impl Browse {
                 [one] => facet.options.iter().find(|pair| one == &pair.0).map(|p| p.1.clone()).unwrap_or_else(|| key(one)),
                 selected => format!("{} selected",selected.len()),
             };
-            json!({"label":facet.title,"more":true,"value":value})
+            json!({"label":facet_label(self.ui.language(),facet.id,facet.title),"more":true,"value":value})
         }).collect();
         let n = lines.len();
-        lines.push(json!({"label":"MATCH","heading":true}));
-        lines.push(json!({"label":"All selected filters","on":draft.all,"round":true}));
-        lines.push(json!({"label":"Any selected filter","on":!draft.all,"round":true}));
+        let lang = self.ui.language();
+        lines.push(json!({"label":lang.word(K::LugeBrowseFilterMatch).to_uppercase(),"heading":true}));
+        lines.push(json!({"label":lang.word(K::LugeBrowseFilterMatchAll),"selected":draft.all}));
+        lines.push(json!({"label":lang.word(K::LugeBrowseFilterMatchAny),"selected":!draft.all}));
         if let Some(key) = &draft.keep {
             let preserve = read_preserve(&self.ui.saved().store.borrow(),Some(key));
-            lines.push(json!({"label":"OPTIONS","heading":true}));
-            lines.push(json!({"label":"Preserve sort & filters","on":preserve}));
+            lines.push(json!({"label":lang.word(K::LugeBrowseFilterOptions).to_uppercase(),"heading":true}));
+            lines.push(json!({"label":lang.word(K::LugeBrowsePreserveFilters),"on":preserve}));
         }
         let reset = lines.len();
         let can_reset = draft.filters.as_object().is_some_and(|map| map.values().any(|v| !list(v).is_empty()));
@@ -276,21 +457,63 @@ impl Browse {
     }
 
     fn inside(&self, draft: Draft, n: usize) {
+        self.facet_panel(draft,n,String::new(),0);
+    }
+
+    fn facet_panel(&self, draft: Draft, n: usize, prefix: String, at: usize) {
         let facet = &draft.facets[n];
         let single = facet.id == "watch_status";
-        let lines: Vec<_> = facet.options.iter().map(|(value,label)| {
+        let search = facet.options.len() > 12;
+        let clear = !list(&draft.filters[facet.id]).is_empty();
+        let needle = prefix.to_lowercase();
+        let options: Vec<_> = facet.options.iter().filter(|(_,label)| label.to_lowercase().starts_with(&needle)).cloned().collect();
+        let mut lines: Vec<_> = options.iter().map(|(value,label)| {
             let on = list(&draft.filters[facet.id]).iter().any(|v| v == value);
-            let mut line = json!({"label":label,"on":on});
-            if single { line["round"] = true.into(); }
-            line
+            if single { json!({"label":label,"selected":on}) } else { json!({"label":label,"on":on}) }
         }).collect();
+        if clear {
+            lines.insert(0, json!({"label":self.ui.language().caption(K::FiltersClear,"Clear")}));
+        }
+        let search_at = usize::from(clear);
+        if search {
+            lines.insert(search_at, json!({"label":self.ui.language().caption(K::NavSearch,"Search"),"value":prefix,"more":true}));
+        }
+        if !prefix.is_empty() {
+            lines.insert(search_at + 1, json!({"label":self.ui.language().caption(K::ShellFieldClear,"Clear")}));
+        }
         let (app,outer) = (self.clone(),draft.clone());
         let back = Rc::new(move || { if app.current(&outer.page) { app.filters(outer.clone(),n); } });
         let this = self.clone();
-        self.ui.panel(json!({"eyebrow":"FILTER","title":facet.title,"at":0,"lines":lines}),move |i| {
+        let lang = self.ui.language();
+        let title = facet_label(lang,facet.id,facet.title);
+        let instructions = lang.caption(K::LugeBrowseFacetPrefix,"Search by the start of the name.");
+        let empty = lang.caption(K::SearchEmpty,"No results");
+        self.ui.panel(json!({"eyebrow":"FILTER","title":title,"at":at,"lines":lines,
+            "text":if !prefix.is_empty() && options.is_empty() { empty } else { "" }}),move |i| {
             if !this.current(&draft.page) { return }
             let facet = &draft.facets[n];
-            let Some((value,_)) = facet.options.get(i) else { return };
+            if clear && i == 0 {
+                let mut next = draft.clone();
+                next.filters.as_object_mut().unwrap().remove(facet.id);
+                return this.facet_panel(next,n,prefix.clone(),0)
+            }
+            if search && i == search_at {
+                let (app,draft) = (this.clone(),draft.clone());
+                let (back, prior, original) = (app.clone(), draft.clone(), prefix.clone());
+                let title = facet_label(lang,facet.id,facet.title);
+                this.ui.panel_text(title,instructions,&prefix,lang.caption(K::NavSearch,"Search"),
+                    move |entered| {
+                        if app.current(&draft.page) { app.facet_panel(draft.clone(),n,entered.trim().into(),search_at); }
+                    }, Rc::new(move || {
+                        if back.current(&prior.page) { back.facet_panel(prior.clone(),n,original.clone(),search_at); }
+                    }));
+                return
+            }
+            if !prefix.is_empty() && i == search_at + 1 {
+                return this.facet_panel(draft.clone(),n,String::new(),search_at)
+            }
+            let reserved = usize::from(clear) + usize::from(search) + usize::from(!prefix.is_empty());
+            let Some((value,_)) = i.checked_sub(reserved).and_then(|n| options.get(n)) else { return };
             let mut chosen = list(&draft.filters[facet.id]).to_vec();
             if chosen.iter().any(|v| v == value) { chosen.retain(|v| v != value); }
             else {
@@ -299,7 +522,8 @@ impl Browse {
             }
             let mut next = draft.clone();
             next.filters[facet.id] = Value::Array(chosen);
-            this.inside(next,n);
+            let at = i - usize::from(clear) + usize::from(!list(&next.filters[facet.id]).is_empty());
+            this.facet_panel(next,n,prefix.clone(),at);
         },Some(back));
     }
 }

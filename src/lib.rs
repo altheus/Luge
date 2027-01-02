@@ -6,6 +6,7 @@
 //! key <Left|Right|Up|Down|Ok|Back>, wait <ms>, rest (until nothing moves or is on its way), shot <file.png>, stats, quit.
 /// The app's name; it and every picture of it are in brand/ (brand/make.sh).
 pub const APP: &str = include_str!("../brand/name");
+pub(crate) const TITLE_LOGO_WIDTH: u32 = 880;
 mod action;
 mod localize;
 mod arrange;
@@ -160,7 +161,7 @@ pub fn main() {
         let mut ev = [0u8; 128];
         while event::poll(&mut ev) {
             match event::decode(hooks.flavor, &ev) {
-                Some(event::Decoded::Quit) => return,
+                Some(event::Decoded::Quit) => { app.core.shutdown_theme(); return }
                 Some(event::Decoded::Key { state, sym, .. }) if state & 0xff == 1 => {
                     let key = match sym { 0x4000_0050 => Key::Left, 0x4000_004F => Key::Right, 0x4000_0052 => Key::Up, 0x4000_0051 => Key::Down, 13 => Key::Ok, 27 | 8 => Key::Back, _ => continue };
                     if app.key(key, now) { dirty = true; pressed = Some(now) }
@@ -199,7 +200,7 @@ pub fn main() {
                     frames.clear();
                     true
                 }
-                Some(Order::Quit) => return,
+                Some(Order::Quit) => { app.core.shutdown_theme(); return }
             };
             if done { waiting = None }
         }

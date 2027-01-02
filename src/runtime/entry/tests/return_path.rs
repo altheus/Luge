@@ -142,7 +142,8 @@ fn offline_home_retries_appearance_on_the_same_login_before_showing_episode_art(
         f.io.deliver(id, Reply::Http(None));
     }
     f.tasks.drain();
-    assert!(attempted && matches!(app.ui.take(), Some(Effect::Failed(k, i, _)) if k == "rails" && i == "home"));
+    assert!(attempted && matches!(app.ui.take(), Some(Effect::Page(k, i, data))
+        if k == "rails" && i == "home" && data["rows"] == json!([]) && data["empty"]["settings"] == true));
 
     show();
     f.tasks.drain();

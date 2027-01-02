@@ -34,6 +34,8 @@ pub struct ScreenInputs {
     pub running_language: plx_os::i18n::Preference,
     /// Complete app-boundary presentation; controlled hosts never sample live diagnostics.
     pub player_presentation: plx_appkit::player_hud::Presentation,
+    /// Only the current visit and its bounded, filtered display rows, never the host handle.
+    pub player_shelf: Option<crate::player::shelf::Snapshot>,
     /// Effective app-boundary capture, including optimistic picks not yet persisted.
     /// Absent in cold/legacy hosts: resolve only this host's retained Session and Profile.
     pub preferences: Option<plx_plex::plex::session::ProfilePrefs>,
@@ -79,7 +81,7 @@ impl Default for ScreenInputs {
             profile: Arc::new(CurrentProfile { user: None, generation: 0, stamp: String::new() }),
             current_server: ServerId::UNSET, servers: Default::default(), deletable: Default::default(), grants: Arc::new(GrantInputs::default()),
             grant_generation: 0, resolution_offered: false, receiver_offer: plx_os::tv::sound::ReceiverOffer::None, backends: plx_media::route::BackendSet::FEED, runtime_policy: RuntimePolicy::default(), preferences: None,
-            install_language: Default::default(), running_language: Default::default(), player_presentation: Default::default(),
+            install_language: Default::default(), running_language: Default::default(), player_presentation: Default::default(), player_shelf: None,
             allow_preview: true, extension_menu_row: None,
             system_face: None, watch_party: Default::default(),
             update: Default::default(), update_check_offered: false }
@@ -113,6 +115,7 @@ impl ScreenInputs {
         self.runtime_policy == other.runtime_policy
             && self.install_language == other.install_language
             && self.running_language == other.running_language
+            && self.player_shelf == other.player_shelf
             && self.player_presentation == other.player_presentation
                     && self.preferences == other.preferences
             && self.visible_generation == other.visible_generation
@@ -169,7 +172,7 @@ pub(crate) fn capture_fixture() -> ScreenInputs {
         profile: session::current_snapshot(),
         current_server: plx_plex::plex::current_server(), servers: Arc::new(servers), deletable: Default::default(), grant_generation: grant::revision(),
         resolution_offered: plx_os::tv::device::ui_resolution_offered(), receiver_offer: plx_os::tv::sound::current_offer(), runtime_policy: RuntimePolicy::default(),
-        install_language: plx_os::i18n::saved_preference(), running_language: plx_os::i18n::current().preference(), player_presentation: Default::default(),
+        install_language: plx_os::i18n::saved_preference(), running_language: plx_os::i18n::current().preference(), player_presentation: Default::default(), player_shelf: None,
         backends: plx_media::route::BackendSet::FEED,
         allow_preview: true,
         extension_menu_row: None,

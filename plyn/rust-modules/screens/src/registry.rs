@@ -345,6 +345,7 @@ pub enum BackCursorChange {
 /// So the panel decides and the loop performs, exactly as `LibraryReq` does for the Library.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerReq {
+    Shelf(crate::player::shelf::Input),
     BackCursor {
         owner: MachineId,
         playback: u32,
@@ -387,6 +388,8 @@ pub enum PlayerReq {
     /// Resume, and re-pauses on the landing — which is why this is a request rather than something
     /// `PlayerScreen` performs.
     CommitSeek(i64),
+    /// A relative tap or HUD step, distinct from a scrub or a chapter pick.
+    CommitJump { target_ns: i64, continued: bool },
     /// Apply the `…` popover's chosen row.
     More(plx_appkit::more_menu::Action),
     /// Keep the transport alive while a panel is being read (`HUD_MENU_MS`), or hand it the
@@ -429,6 +432,8 @@ pub enum PlayerReq {
     /// same dip. A stand-in's meaning depends on the segment it offers, which the app resolves on
     /// the committing frame (`app::playback::activate_ctrl_row`), so it carries no command.
     StandIn,
+    /// A viewer dismissed an Up Next offer on this attempt.
+    DismissNext(plx_media::route::RouteStartAttempt),
     /// **BACK over a Skip / Up Next offer** — retire this exact segment in the metadata store's
     /// skipped set (`MetadataCmd::MarkSkipped`). The store's skipped set is the only dismissal
     /// state and the row is re-resolved from it every frame, which is what turns the offer into
@@ -3812,7 +3817,9 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0x4987_1f2b_9eb5_3126.
 // In-app update fallback sheet (#1607): add `AppArg::UpdatePanel` (`ARG_SHAPE`) and `account_menu::update_panel::SHAPE` (`SCREEN_SHAPES`).
 // Previous pin: 0x7170_e872_96a3_c48a.
-const SCREEN_SHAPES_PIN: u64 = 0x93aa_44dc_567d_ab42;
+// Player records the skipped intro's scope, entry, playback and marker start so returning
+// cannot repeat an automatic skip. Previous pin: 0x93aa_44dc_567d_ab42.
+const SCREEN_SHAPES_PIN: u64 = 0xf4cd_25c3_bdea_e909;
 
 #[cfg(test)]
 mod arg_tests {

@@ -75,7 +75,7 @@ fn trim(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn be16(bytes: &[u8], at: usize) -> Option<usize> {
+pub(super) fn be16(bytes: &[u8], at: usize) -> Option<usize> {
     let end = at.checked_add(2)?;
     Some(u16::from_be_bytes(bytes.get(at..end)?.try_into().ok()?) as usize)
 }
@@ -86,7 +86,7 @@ fn be32(bytes: &[u8], at: usize) -> Option<usize> {
 }
 
 /// The bytes of table `tag` of the sfnt whose offset table starts at `start`.
-fn table<'a>(bytes: &'a [u8], start: usize, tag: &[u8; 4]) -> Option<&'a [u8]> {
+pub(super) fn table<'a>(bytes: &'a [u8], start: usize, tag: &[u8; 4]) -> Option<&'a [u8]> {
     let count = be16(bytes, start.checked_add(4)?)?;
     let directory = start.checked_add(12)?;
     for i in 0..count {

@@ -404,6 +404,9 @@ fn same_id_in_a_library_and_search_keeps_the_selected_copy_on_back() {
     tv.answer("/catalog?",movies());
     let cards = tv.app.ui.cards(&tv.app.ui.session().unwrap()).unwrap();
     assert!(cards.borrow().latest("hd").unwrap().unwrap().get("LibraryId").is_none());
+    let search = tv.last("grid");
+    let card = serde_json::from_value(search["cards"][0].clone()).unwrap();
+    assert!(matches!(crate::pages::Did::card(&card), crate::pages::Did::Title(_, None, Some(_))));
     tv.show("grid","browse:movies:4");
     let mut refreshed = movies();
     refreshed["page"] = json!({"has_more":true,"next_cursor":"fresh"});
@@ -454,6 +457,85 @@ fn browse_retries_skips_duplicate_pages_and_refreshes_membership_and_sort() {
     let frame = tv.last("grid");
     assert_eq!(list(&frame["cards"]).len(),1);
     assert_eq!(frame["cards"][0]["id"],"sorted");
+}
+
+#[test]
+fn search_scope_retires_broad_results_and_scopes_the_next_request() {
+    let mut tv = Tv::new();
+    tv.show("grid", "search");
+    let old_people = search(&mut tv, "Same", true);
+    let old_titles = tv.fetch("/catalog?");
+    tv.act("gridPill", &[json!("search-type")]);
+    let choices = tv.last("panel");
+    assert_eq!(choices["lines"][0]["tick"],4);
+    assert_eq!(choices["lines"][2]["tick"],3);
+    tv.choose(2);
+    tv.elapse(350);
+    tv.answer("/catalog/search/capabilities", json!({"people_media_scope":true}));
+    let (people, Work::Silo { command, .. }) = tv.work(|w| matches!(w, Work::Silo { command, .. } if command["op"] == "searchPeople"))
+        else { panic!("expected people search") };
+    assert_eq!(command["scope"], "series");
+    tv.f.reply(old_people, json!({"ok":[{"id":"stale","name":"Earlier"}]}));
+    tv.f.answer(old_titles, 200, movies());
+    assert!(list(&tv.last("grid")["cards"]).is_empty());
+    let (titles, Work::Fetch { url, .. }) = tv.work(|w| matches!(w, Work::Fetch { url, .. } if url.contains("/catalog?")))
+        else { panic!("expected title search") };
+    assert!(url.contains("type=series&"));
+    tv.f.reply(people, json!({"ok":[]}));
+    tv.f.answer(titles, 200, json!({"items":[
+        {"content_id":"show","type":"series","title":"The Harbour"},
+        {"content_id":"film","type":"movie","title":"The Crossing"}
+    ]}));
+    assert_eq!(list(&tv.last("grid")["cards"]).iter().map(|row| text(&row["id"])).collect::<Vec<_>>(), ["show"]);
+}
+
+#[test]
+fn box_set_continue_uses_the_first_unfinished_movie_in_server_order() {
+    let mut tv = Tv::new();
+    tv.show("grid", "boxset:4:10:Synthetic collection");
+    tv.answer("/catalog/box-sets/10", json!({
+        "id":"10","library_id":"4","title":"Synthetic collection","items":[
+            {"type":"movie","content_id":"z","title":"A","user_state":{"played":true}},
+            {"type":"movie","content_id":"m","title":"Z","user_state":{"played":false}},
+            {"type":"movie","content_id":"a","title":"B","user_state":{"played":false}}
+        ]
+    }));
+    let frame = tv.last("grid");
+    assert_eq!(frame["pills"][0]["what"], "box-play");
+    assert_eq!(frame["pills"][0]["label"], "Continue");
+    assert_eq!(frame["pills"][0]["dim"], "Z");
+    tv.act("gridPill", &[json!("box-play")]);
+    let (_, Work::Silo { command, .. }) = tv.work(|work| matches!(work,
+        Work::Silo { command, .. } if command["op"] == "catalogItem")) else { panic!() };
+    assert_eq!(command["id"], "m");
+    assert_eq!(command["library"], "4");
+}
+
+#[test]
+fn empty_library_can_clear_its_filters_without_entering_the_picker() {
+    let mut tv = Tv::new();
+    tv.show("grid","browse:movies:4");
+    tv.reply("libraries",json!([{"id":4,"type":"mixed"}]));
+    tv.answer("/images/capabilities",json!({}));
+    tv.answer("/catalog?",movies());
+    tv.answer("/catalog/filters",json!({"genres":["Comedy","Drama"]}));
+    tv.answer("/capabilities/ratings",json!({"sources":[]}));
+    tv.act("gridPill",&[json!("filter")]);
+    tv.choose(0);
+    tv.choose(0);
+    assert_eq!(tv.last("panel")["lines"][0]["label"],"Clear");
+    tv.choose(0);
+    tv.choose(1);
+    tv.back();
+    tv.back();
+    tv.answer("/catalog/query",json!({"items":[]}));
+    let frame = tv.last("grid");
+    assert_eq!(frame["pills"][2]["what"], "clear-filters");
+    tv.act("gridPill",&[json!("clear-filters")]);
+    tv.answer("/catalog?",movies());
+    let frame = tv.last("grid");
+    assert_eq!(list(&frame["cards"]).len(), 2);
+    assert!(!list(&frame["pills"]).iter().any(|row| row["what"] == "clear-filters"));
 }
 
 #[test]
@@ -604,6 +686,107 @@ fn section_keeps_the_card_library_and_colons_in_titles() {
     assert_eq!(grid["note"],"2 items");
     let cards = tv.app.ui.cards(&tv.app.ui.session().unwrap()).unwrap();
     assert_eq!(cards.borrow().latest("uhd").unwrap().unwrap()["LibraryId"],"7");
+}
+
+#[test]
+fn saved_list_sort_labels_are_distinct_with_or_without_library_sorting() {
+    for source in ["favorites", "watchlist"] {
+        let mut tv = Tv::new();
+        tv.show("grid",source);
+        if source == "watchlist" { tv.answer("/requests/status",json!({})); }
+        tv.reply("personalPage",json!({"items":[{"content_id":"m","type":"movie","title":"One"}]}));
+        for advanced in [false,true] {
+            if advanced {
+                tv.answer("/catalog/filters",json!({"genres":["Drama"]}));
+                tv.answer("/capabilities/ratings",json!({"sources":[]}));
+            }
+            tv.act("gridPill",&[json!("sort")]);
+            let frame = tv.last("panel");
+            let mut labels = std::collections::HashSet::new();
+            for row in list(&frame["lines"]) {
+                let name = text(&row["label"]);
+                assert!(labels.insert(name.to_lowercase()), "{source}: duplicate sort label {name}");
+                assert!(matches!(row["tick"].as_u64(), Some(3 | 4)));
+            }
+            assert!(labels.contains("recently saved"));
+            assert_eq!(labels.contains("date added"),advanced);
+            tv.back();
+        }
+    }
+}
+
+#[test]
+fn not_interested_list_retries_and_restores_only_the_current_viewers_item() {
+    let mut tv = Tv::new();
+    tv.show("grid","not-interested");
+    tv.reply("notInterestedCapability",json!(false));
+    assert!(!text(&tv.last("grid")["error"]).is_empty());
+    tv.act("gridRetry",&[]);
+    tv.reply("notInterestedCapability",json!(true));
+    tv.reply("personalPage",json!({"items":[{"content_id":"m/a","type":"movie","title":"One"}]}));
+    let frame = tv.last("grid");
+    assert_eq!(frame["cards"][0]["open"],json!(["film","m/a"]));
+    tv.act("titleMenu",&[json!("m/a")]);
+    let menu = tv.last("panel");
+    capture("not-interested-list",&frame);
+    capture("not-interested-restore",&menu);
+    tv.choose(0);
+    tv.reply("notInterestedCapability",json!(true));
+    let (ticket,write) = tv.work(|work| matches!(work,Work::Fetch {method,..} if *method == "DELETE"));
+    assert!(matches!(write,Work::Fetch {url,..} if url.ends_with("/not-interested/m%2Fa")));
+    tv.f.answer(ticket,204,Value::Null);
+    assert!(list(&tv.last("grid")["cards"]).is_empty());
+}
+
+#[test]
+fn saved_list_sort_stitches_all_catalog_pages_without_adding_foreign_items() {
+    let mut tv = Tv::new();
+    tv.show("grid","favorites");
+    let saved = json!({"items":[
+        {"content_id":"episode","type":"episode","title":"The episode"},
+        {"content_id":"a","type":"movie","title":"First"},
+        {"content_id":"b","type":"movie","title":"Second"}
+    ]});
+    tv.reply("personalPage",saved.clone());
+    tv.answer("/catalog/filters?source=favorites",json!({"genres":["Drama"]}));
+    tv.answer("/capabilities/ratings",json!({"sources":[]}));
+    tv.act("gridPill",&[json!("sort")]);
+    let panel = tv.last("panel");
+    let released = list(&panel["lines"]).iter().position(|row| row["label"] == "Release Date").unwrap();
+    tv.choose(released);
+    tv.reply("personalPage",saved);
+    tv.answer("/images/capabilities",json!({}));
+    tv.answer("/catalog?source=favorites",json!({"items":[{"content_id":"foreign"},{"content_id":"b"}],
+        "page":{"has_more":true,"next_cursor":"more"}}));
+    tv.answer("/catalog?source=favorites",json!({"items":[{"content_id":"a"}]}));
+    let grid = tv.last("grid");
+    let names: Vec<_> = list(&grid["cards"]).iter().map(|row| text(&row["id"])).collect();
+    assert_eq!(names, ["b","a","episode"]);
+}
+
+#[test]
+fn facet_prefix_keeps_only_matching_values_and_retires_backed_out_input() {
+    let mut tv = Tv::new();
+    tv.show("grid","browse:movies:4");
+    tv.reply("libraries",json!([{"id":4,"type":"mixed"}]));
+    tv.answer("/images/capabilities",json!({}));
+    tv.answer("/catalog?",movies());
+    let mut genres: Vec<_> = (0..13).map(|n| format!("Genre {n}")).collect();
+    genres.extend(["Drama".into(),"Dramedy".into(),"Melodrama".into()]);
+    tv.answer("/catalog/filters",json!({"genres":genres}));
+    tv.answer("/capabilities/ratings",json!({"sources":[]}));
+    tv.act("gridPill",&[json!("filter")]);
+    tv.choose(0);
+    tv.choose(0);
+    let old = tv.app.ui.current_panel();
+    tv.back();
+    tv.act("panelText",&[json!(old),json!("Dra")]);
+    assert_eq!(tv.last("panel")["lines"][1]["label"],"Drama");
+    tv.choose(0);
+    tv.act("panelText",&[json!(tv.app.ui.current_panel()),json!("dRa")]);
+    let panel = tv.last("panel");
+    let rows: Vec<_> = list(&panel["lines"]).iter().map(|row| text(&row["label"])).collect();
+    assert_eq!(rows, ["Search","Clear","Drama","Dramedy"]);
 }
 
 #[test]
@@ -977,6 +1160,131 @@ fn collection_panel_navigation_from_groups_pushes_the_selected_source() {
     }
 }
 
+
+#[test]
+fn collection_placement_reads_home_and_the_selected_library_before_offering_writes() {
+    let mut tv = Tv::new();
+    tv.show("grid","collection:user_collection::games:Board games");
+    tv.answer("/profile/sections/flags",json!({"scoped_override_replace":true}));
+    tv.answer("/profile/sections/settings?scope=home",json!({"items":[{
+        "id":"a","section_type":"collection","config":{"user_collection_id":"games"}
+    }]}));
+    let frame = tv.last("grid");
+    assert!(list(&frame["pills"]).iter().any(|pill| pill["what"] == "collection-placement"));
+    capture("placement-page",&frame);
+    tv.act("gridPill",&[json!("collection-placement")]);
+    let home = tv.last("panel");
+    assert_eq!(home["lines"][0]["label"],"On Home");
+    assert_eq!(home["lines"][0]["tick"],2);
+    capture("placement-home",&home);
+    tv.choose(1);
+    tv.reply("libraries",json!([{"id":7,"name":"Movies","type":"movies"}]));
+    tv.choose(0);
+    tv.answer("/profile/sections/flags",json!({"scoped_override_replace":true}));
+    tv.answer("/profile/sections/settings?scope=library&library_id=7",json!({"items":[]}));
+    let panel = tv.last("panel");
+    assert_eq!(panel["title"],"Movies");
+    assert_eq!(panel["lines"][0]["tick"],1);
+    capture("placement-library",&panel);
+    tv.back();
+    tv.reply("libraries",json!([{"id":4,"name":"Other","type":"mixed"},{"id":7,"name":"Movies","type":"movies"}]));
+    assert_eq!(tv.last("panel")["at"],1);
+    tv.drain();
+    assert!(!tv.queue.iter().any(|(_, work)| matches!(work,Work::Fetch {method,..} if *method != "GET")));
+}
+
+#[test]
+fn server_collection_without_a_verified_library_offers_home_only() {
+    let mut tv = Tv::new();
+    let route = "collection:library_collection:0:games:Board games";
+    tv.show("grid",route);
+    tv.reply("libraries",json!([{"id":0,"name":"Movies","type":"movies"}]));
+    tv.answer("/profile/sections/flags",json!({"scoped_override_replace":true}));
+    tv.answer("/profile/sections/settings?scope=home",json!({"items":[]}));
+    tv.act("gridPill",&[json!("collection-placement")]);
+    let panel = tv.last("panel");
+    assert_eq!(panel["lines"][0]["label"],"Pin to Home");
+    assert_eq!(panel["lines"][1]["label"],"Cancel");
+    assert_eq!(list(&panel["lines"]).len(),2);
+}
+
+#[test]
+fn collection_sharing_rechecks_the_current_owner_and_recovers_a_conflict_by_reading_only() {
+    fn record(tv: &mut Tv, etag: &str, profile: &str, shared: bool) {
+        let ticket = tv.fetch("/collections/house");
+        let body = json!({"id":"house","name":"Board games","creator_profile_id":profile,"is_shared":shared});
+        tv.f.io.deliver(ticket,Reply::Http(Some(Rc::new(crate::http::Answer {
+            status:200, heads:vec![("Content-Type".into(),"application/json".into()),("ETag".into(),etag.into())],
+            body:body.to_string().into_bytes()
+        }))));
+        tv.f.tasks.drain();
+    }
+    let mut viewer = viewer();
+    viewer["profileIsChild"] = false.into();
+    let mut tv = Tv::as_viewer(viewer);
+    tv.show("grid","collection:user_collection::house:Board games");
+    tv.answer("/profile/sections/flags",json!({"scoped_override_replace":true}));
+    tv.answer("/profile/sections/settings?scope=home",json!({"items":[]}));
+    tv.answer("/collections/capabilities",json!({"state":"available","allowed":true,"login_sharing":true}));
+    record(&mut tv,"\"v1\"","one",false);
+    let grid = tv.last("grid");
+    assert!(list(&grid["pills"]).iter().any(|pill| pill["what"] == "collection-placement"
+        && pill["dim"] == "Only this profile"));
+    tv.act("gridPill",&[json!("collection-placement")]);
+    let placement = tv.last("panel");
+    assert_eq!(placement["lines"][2]["label"],"Only this profile");
+    tv.choose(2);
+    let menu = tv.last("panel");
+    tv.choose(0);
+    let confirm = tv.last("panel");
+    if let Some(folder) = std::env::var_os("LUGE_CAPTURE_SHARING") {
+        let folder = std::path::PathBuf::from(folder);
+        for (name,doc) in [("sharing-grid",grid),("sharing-placement",placement),("sharing-menu",menu),("sharing-confirm",confirm)] {
+            std::fs::write(folder.join(format!("{name}-runtime.json")),doc.to_string()).unwrap();
+        }
+    }
+    tv.drain();
+    assert!(!tv.queue.iter().any(|(_, work)| matches!(work,Work::Fetch {method:"PATCH",..})));
+    tv.choose(1);
+    tv.answer("/collections/capabilities",json!({"state":"available","allowed":true,"login_sharing":true}));
+    record(&mut tv,"\"fresh\"","one",false);
+    let (ticket,work) = tv.work(|work| matches!(work,Work::Fetch {method:"PATCH",..}));
+    assert!(matches!(work,Work::Fetch {url,heads,body,..}
+        if url.ends_with("/collections/house") && heads.lines().any(|line| line == "if-match: \"fresh\"")
+            && serde_json::from_str::<Value>(&body).ok() == Some(json!({"is_shared":true}))));
+    tv.f.answer(ticket,412,json!({}));
+    tv.answer("/collections/capabilities",json!({"state":"available","allowed":true,"login_sharing":true}));
+    record(&mut tv,"\"v2\"","one",false);
+    assert_eq!(tv.last("panel")["text"],"Only this profile");
+    tv.drain();
+    assert!(!tv.queue.iter().any(|(_, work)| matches!(work,Work::Fetch {method:"PATCH",..})));
+}
+
+#[test]
+fn collection_sharing_cannot_save_if_the_confirmation_read_has_no_strong_tag() {
+    let mut profile = viewer();
+    profile["profileIsChild"] = false.into();
+    let mut tv = Tv::as_viewer(profile);
+    tv.show("grid","collection:user_collection::house:Board games");
+    let cap = json!({"state":"available","allowed":true,"login_sharing":true});
+    tv.answer("/collections/capabilities",cap.clone());
+    let record = json!({"id":"house","name":"Board games","creator_profile_id":"one","is_shared":false});
+    let ticket = tv.fetch("/collections/house");
+    tv.f.io.deliver(ticket,Reply::Http(Some(Rc::new(crate::http::Answer {
+        status:200, heads:vec![("Content-Type".into(),"application/json".into()),("ETag".into(),"\"version\"".into())],
+        body:record.to_string().into_bytes()
+    }))));
+    tv.f.tasks.drain();
+    tv.act("gridPill",&[json!("collection-placement")]);
+    tv.choose(0);
+    tv.choose(1);
+    tv.answer("/collections/capabilities",cap);
+    tv.answer("/collections/house",record);
+    tv.drain();
+    assert!(!tv.queue.iter().any(|(_, work)| matches!(work,Work::Fetch {method:"PATCH",..})));
+    assert!(list(&tv.last("grid")["pills"]).iter().all(|pill| pill["what"] != "collection-placement"));
+}
+
 fn shuffle_grid(kind: &str, allowed: bool) -> Tv {
     let mut tv = Tv::new();
     let route = match kind {
@@ -1123,7 +1431,7 @@ fn large_grid_projection_across_pages_keeps_focus_and_actions() {
             wall = Some(screen);
         }
         assert_eq!(wall.as_mut().unwrap().key(Key::Ok,now),
-            Did::Hold(("film".into(),"99".into()),Action::one("titleMenu","99")));
+            Did::Title(("film".into(),"99".into()),Some("4".into()),Some(Action::two("titleMenu","99","4"))));
     }
 }
 

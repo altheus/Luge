@@ -118,6 +118,39 @@ pub(crate) fn apply_more_action(ps: &mut plx_media::route::PlaybackSession, pa: 
     apply_more_action_with_pages(ps, pa, bridge, MoreTarget::Present(present), a);
 }
 
+// Check permissions before consuming the one-shot receipt. The provider also
+// validates solo order, attempt, epoch and the ten-second landing window.
+fn return_to_position(
+    ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    allowed: bool,
+    take: impl FnOnce(&plx_media::route::PlaybackSession) -> Option<plx_media::spool::UndoReceipt>,
+) {
+    if !allowed || plx_media::route::is_live(ps) || plx_media::route::play_pending()
+        || plx_media::player::seek_pending(ps).is_some() { return; }
+    if let Some(receipt) = take(ps) {
+        commit_seek(ps, pa, receipt.from_ns);
+    }
+}
+
+// Mount and confirm against the same immutable Spool order. The final
+// check belongs to Spool, after pending peer commands have run.
+fn next_attempt(
+    ps: &plx_media::route::PlaybackSession,
+    active_order: &str,
+    allowed: bool,
+) -> Option<plx_media::route::RouteStartAttempt> {
+    if !allowed { return None; }
+    let next = plx_appkit::more_menu::NextPrompt::read(ps)?;
+    (next.order == active_order && next.matches_queue(ps)).then_some(next.attempt)
+}
+
+fn offered_next(ps: &plx_media::route::PlaybackSession, bridge: &super::bridge::Bridge)
+    -> Option<plx_media::route::RouteStartAttempt> {
+    let about = plx_media::spool::about()?;
+    next_attempt(ps, &about.id, bridge.room_allows().queue && !bridge.watch_party_takes_presses())
+}
+
 fn apply_more_action_with_pages(
     ps: &mut plx_media::route::PlaybackSession,
     pa: &mut plx_media::player::adapter::PlayerAdapter,
@@ -126,6 +159,26 @@ fn apply_more_action_with_pages(
     a: plx_appkit::more_menu::Action,
 ) {
     match a {
+        plx_appkit::more_menu::Action::ConfirmNext { attempt } => {
+            if offered_next(ps, bridge) == Some(attempt) {
+                super::spool::ask(super::spool::Ask::ConfirmNext { attempt });
+            }
+        }
+        plx_appkit::more_menu::Action::ReturnToPosition { playback, epoch } => {
+            let allowed = !bridge.watch_party_takes_presses() && bridge.room_allows().skip;
+            return_to_position(ps, pa, allowed, |ps| plx_media::spool::take_undo(ps, playback, epoch));
+        }
+        plx_appkit::more_menu::Action::SetAutoplay { attempt, enabled } => {
+            if !bridge.watch_party_takes_presses() && bridge.room_allows().queue
+                && plx_media::spool::autoplay(ps) == Some((attempt, !enabled)) {
+                super::spool::ask(super::spool::Ask::SetAutoplay { attempt, enabled });
+            }
+        }
+        plx_appkit::more_menu::Action::SetSleep { playback, choice } => {
+            if plx_media::spool::sleep_state(ps).is_some_and(|s| s.playback == playback && choice.allowed(s.can_end_episode)) {
+                super::spool::ask(super::spool::Ask::SetSleep { playback, choice });
+            }
+        }
         plx_appkit::more_menu::Action::ToggleStats => crate::app::diagnostics::toggle(),
         plx_appkit::more_menu::Action::Signal => crate::app::diagnostics::toggle_signal(),
         // A rung of the playback-quality ladder — a routing POLICY, not a number handed to a
@@ -1293,9 +1346,13 @@ pub(crate) fn player_requests(
     // Accepted user intent always wins the frame, even if its terminal effect was queued later.
     let auto_retired = reqs.iter().any(|r| matches!(r, PlayerReq::Exit | PlayerReq::CancelAutoSkip(_)));
     let auto_blocked = reqs.iter().any(|r| matches!(r, PlayerReq::Exit | PlayerReq::SeekTo(_)
+        | PlayerReq::CommitJump { .. } | PlayerReq::More(plx_appkit::more_menu::Action::ReturnToPosition { .. } | plx_appkit::more_menu::Action::ConfirmNext { .. })
         | PlayerReq::Transport(_) | PlayerReq::Command(_) | PlayerReq::StandIn | PlayerReq::CancelAutoSkip(_)));
     for req in reqs {
         match req {
+            PlayerReq::Shelf(action) => {
+                bridge.retained.shelf_action(action, pages, player.session.attempt_view().attempt());
+            }
             PlayerReq::BackCursor { owner, playback, change } => {
                 if Some((owner, playback)) == cursor_target {
                     performed.back_cursor = Some(((owner, playback), change));
@@ -1337,7 +1394,12 @@ pub(crate) fn player_requests(
                     && plx_media::player::seek_pending(&player.session).is_none() && active == Some(id.marker)
                     && plx_media::player::is_playing(&player.session)
                     && super::bridge::player(pages).is_some_and(|screen| screen.accepts_auto_skip(id)) {
+                    let before = plx_media::spool::undo_epoch(&player.session);
                     perform_skip_prompt(player, pa, repause_at, plx_appkit::skip_pill::prompt_for(id.marker), refresh_hubs, pages, bridge);
+                    if id.marker.kind == plx_data::metadata::MarkerKind::Intro
+                        && before != plx_media::spool::undo_epoch(&player.session) {
+                        plx_media::spool::note_auto_intro(&player.session, id.marker.start_ms.saturating_mul(1_000_000));
+                    }
                     performed.slot_refresh = true;
                     outcome = OfferOutcome::Applied;
                 }
@@ -1380,6 +1442,17 @@ pub(crate) fn player_requests(
             }
             // …and its twin, which does NOT resume: the scrub bar is how a paused film is moved.
             // The pump keeps the pause across it (see `commit_seek`).
+            PlayerReq::CommitJump { target_ns, continued } => {
+                if !bridge.watch_party_route(now, super::watch_party::Press::Seek { position_ns: target_ns }) {
+                    let ps = &mut player.session;
+                    let origin = plx_media::player::observed_position_ns(ps);
+                    let before = plx_media::spool::undo_epoch(ps);
+                    commit_seek(ps, pa, target_ns);
+                    if before != plx_media::spool::undo_epoch(ps) {
+                        plx_media::spool::note_jump(ps, origin, continued);
+                    }
+                }
+            }
             PlayerReq::CommitSeek(ns) => {
                 if !bridge.watch_party_route(now, super::watch_party::Press::Seek { position_ns: ns }) {
                     commit_seek(&mut player.session, pa, ns);
@@ -1415,6 +1488,12 @@ pub(crate) fn player_requests(
             // Keyboard and pointer presses both arrive here after the dispatcher's commit.
             PlayerReq::Command(command) => {
                 perform_hud_command(command, player, pa, repause_at, now, refresh_hubs, pages, bridge)
+            }
+            PlayerReq::DismissNext(attempt) => {
+                if player.session.attempt_view().attempt() == Some(attempt)
+                    && !bridge.watch_party_takes_presses() && bridge.room_allows().queue {
+                    super::spool::ask(super::spool::Ask::DismissNext { attempt });
+                }
             }
             PlayerReq::StandIn => {
                 if let Some(ctrl) = super::bridge::player(pages).map(|screen| screen.slot) {
@@ -1970,7 +2049,7 @@ pub(super) fn play_item_now_with<R: PlaybackResources>(
 /// SURFACES on the player page's own `ModalStack`, so each owns its input outright:
 /// `screens::player::overlay::PlayerOverlayScreen::key` is the one ladder they now share, and the
 /// predicate's `key` term — a transport press must reach the toggle and leave the panel up — is
-/// `OverlayKind::swallows_transport` plus the `PlayerReq::Transport` forward that replaces the
+/// the `PlayerReq::Transport` forward that replaces the
 /// fall-through a surface cannot perform. The decisions those arms used to make with the player
 /// adapter, the route and the trail in scope arrive back here as `PlayerReq`, drained by
 /// [`player_requests`].)
@@ -2066,7 +2145,7 @@ fn seed_menu_anchor(
 /// [`apply_transport`], a `seek` is the burst of [`PlayerScreen::jump_by`](plx_screens::player::PlayerScreen::jump_by) then [`commit_seek`],
 /// the Info card's two actions are [`from_beginning`] and [`go_to_detail`].
 ///
-/// Except Previous and Next, which hand the queue to the transport and leave the HUD as it is, a
+/// Except Previous and non-Spool Next, which hand the queue to the transport and leave the HUD as it is, a
 /// performed command keeps the transport up and extends its linger.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn perform_hud_command(
@@ -2092,6 +2171,12 @@ pub(crate) fn perform_hud_command(
         HudCommand::Previous => {
             queue_transport::step(&mut player.session, pa, QueueStep::Previous, pages, bridge);
             return;
+        }
+        HudCommand::Next if plx_media::spool::on() => {
+            let Some(attempt) = offered_next(&player.session, bridge) else { return };
+            let kind = OverlayKind::More { page: Some(plx_appkit::more_menu::MorePage::Next(attempt)) };
+            seed_menu_anchor(pages, bridge, kind);
+            super::bridge::open_player_overlay(&player.session, bridge.metadata_view(), pages, kind);
         }
         HudCommand::Next => {
             queue_transport::step(&mut player.session, pa, QueueStep::Next, pages, bridge);
@@ -2125,6 +2210,7 @@ pub(crate) fn perform_hud_command(
                 go_to_detail(player, pa, repause_at, refresh_hubs, &rk, pages, bridge);
             }
         }
+        HudCommand::ReturnTitle | HudCommand::Shelf(_) => {} // Only a scoped Shelf request may open the picker.
         HudCommand::ToggleStats => crate::app::diagnostics::toggle(),
         // The player goes on until Spool answers with a stop.
         HudCommand::WebPlayer => {
@@ -2348,6 +2434,54 @@ pub(crate) fn land_play_then_observe<S: ?Sized>(
 #[cfg(all(test, feature = "play-feed"))]
 mod paused_seek_tests {
     use super::*;
+
+    #[test]
+    fn next_attempt_requires_permission_and_the_current_spool_order() {
+        let _serial = plx_base::testlock::serial();
+        use plx_media::route::{RouteStartAttempt, seed_queue_for_test};
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        let attempt = RouteStartAttempt::fixture();
+        ps.begin_attempt_view(attempt, plx_media::player::attempt_view::Backend::Feed);
+        let row = |rk: &str| plx_plex::plex::QueueRow { rk: rk.into(), title: "Next".into(), ..Default::default() };
+        let descriptor = || Some(plx_media::route::UpNext {
+            rk: "a:next".into(), ep_title: "Next".into(), ..Default::default()
+        });
+        seed_queue_for_test(&mut ps, "a", vec![row("a"), row("a:next")], descriptor());
+        for state in [plx_media::player::PlaybackState::Playing, plx_media::player::PlaybackState::Paused] {
+            plx_media::player::swap_state_for_test(&mut ps, state);
+            assert_eq!(next_attempt(&ps, "a", true), Some(attempt));
+            assert_eq!(next_attempt(&ps, "b", true), None);
+            assert_eq!(next_attempt(&ps, "a", false), None);
+        }
+        assert_eq!(next_attempt(&ps.publication(), "a", true), None);
+        let mut changed = row("a:next");
+        changed.title = "Replacement".into();
+        seed_queue_for_test(&mut ps, "a", vec![row("a"), changed], descriptor());
+        assert_eq!(next_attempt(&ps, "a", true), None);
+        seed_queue_for_test(&mut ps, "a", vec![row("a"), row("b:next")], descriptor());
+        assert_eq!(next_attempt(&ps, "a", true), None);
+    }
+
+    #[test]
+    fn paused_return_only_consumes_a_permitted_landing_and_never_resumes() {
+        let _g = plx_base::testlock::serial();
+        let tx = &plx_play_feed::shared::FEED_TX;
+        let shared = &plx_play_feed::shared::FEED_SHARED;
+        let saved = (tx.paused.load(Relaxed), tx.seek_to_ns.load(Relaxed), shared.seeking.load(Relaxed));
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        let mut pa = crate::app::adapters::backends::test_adapter();
+        plx_media::player::commit_paused(&mut ps, &mut pa, true);
+        let receipt = plx_media::spool::UndoReceipt { playback: 9, epoch: 5, from_ns: 17_000_000_000, auto_intro: true };
+        return_to_position(&mut ps, &mut pa, false, |_| panic!("denied return spent the offer"));
+        return_to_position(&mut ps, &mut pa, true, |_| None);
+        assert_eq!(tx.seek_to_ns.load(Relaxed), saved.1);
+        return_to_position(&mut ps, &mut pa, true, |_| Some(receipt));
+        let result = (tx.seek_to_ns.load(Relaxed), tx.paused.load(Relaxed), resume_pend(&ps));
+        plx_media::player::commit_paused(&mut ps, &mut pa, saved.0);
+        tx.seek_to_ns.store(saved.1, Relaxed);
+        shared.seeking.store(saved.2, Relaxed);
+        assert_eq!(result, (receipt.from_ns, true, false));
+    }
 
     /// Every state this touches is a crate global, so the body holds `testlock::serial()`.
     #[test]

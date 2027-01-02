@@ -1939,7 +1939,22 @@ fn pump_frame(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::P
             }
             plx_playback_contract::feed::StuckSeekAction::Reload => {
                 super::log(&format!("seek: in-place stuck → reload at {}s", tgt / 1_000_000_000));
-                settle_reload(super::engine::reload_at(ps, pa, tgt), "stuck in-place seek reload", ps);
+                let outcome = super::engine::reload_at(ps, pa, tgt);
+                // A refused reload can leave the old pipeline playing its muted preroll.
+                // No picture was confirmed. Retire a sink that also refuses the re-pause
+                // instead of making it audible under the failure readout.
+                if outcome != super::engine::ReloadOutcome::Started && ps.readout().seek_preroll() {
+                    super::finish_seek_preroll(ps, pa);
+                    if pa.is_live() {
+                        if super::pause(ps, pa) {
+                            super::restore_preroll_volume(pa);
+                        } else {
+                            super::route_start::teardown(ps, pa, super::route_start::Teardown::Reload,
+                                plx_playback_contract::StopReason::Replace);
+                        }
+                    }
+                }
+                settle_reload(outcome, "stuck in-place seek reload", ps);
                 return;
             }
         }
@@ -7412,6 +7427,17 @@ mod native_seek_pump_tests {
         }
     }
 
+    // The rig freezes the sink clock. Deliver the same post-Play observation as a live
+    // sink, so the feed samples both the frame and the corresponding position tick.
+    fn present_at_keyframe(rig: &mut Rig) {
+        use plx_playback_contract::packet_sink::{SinkEvent, Timestamp};
+        let media = Timestamp(rig.eng().seek_base_pts);
+        let before = FEED_SHARED.dg_pos_ticks.load(Relaxed);
+        rig.pa.host_sink().push_test_event(SinkEvent::Position { media });
+        rig.pa.drain_feed_events_for_test();
+        assert_ne!(FEED_SHARED.dg_pos_ticks.load(Relaxed), before);
+    }
+
     #[test]
     fn a_bare_native_seek_while_viewer_paused_lands_in_place_and_ends_paused() {
         let _serial = plx_base::testlock::serial();
@@ -7428,12 +7454,12 @@ mod native_seek_pump_tests {
         assert!(!rig.eng().flushed && !rig.eng().rebase_pending, "the keyframe reached feed_stream's rebase");
         assert!(!rig.eng().prime_play, "the preroll clock started");
         assert_eq!(rig.pa.host_sink().seek_log(), vec![TARGET_NS / 1_000_000], "one Seek, at the keyframe");
+        present_at_keyframe(&mut rig);
         rig.now += 5_000;
         for _ in 0..3 {
             rig.frame();
         }
         assert!(reloads().is_empty(), "no stuck-watchdog reload");
-        FEED_SHARED.frames.store(1, Relaxed);
         rig.frame();
         assert!(!FEED_TX.seek_preroll_active(), "the preroll closed on the landing");
         assert!(FEED_TX.paused.load(Acquire), "the viewer is still paused");
@@ -7918,7 +7944,7 @@ mod native_seek_pump_tests {
         }
         assert!(rig.pa.host_sink().play_calls() > plays, "the prime Play fired through the opened gate");
         rig.pa.host_sink().set_pause_refusal(true); // sink refuses the re-pause
-        FEED_SHARED.frames.store(1, Relaxed);
+        present_at_keyframe(&mut rig);
         for _ in 0..3 {
             rig.frame();
         }
@@ -7941,6 +7967,54 @@ mod native_seek_pump_tests {
         }
     }
 
+    fn time_out_without_position(rig: &mut Rig) {
+        paused_seek_playing_its_preroll(rig);
+        rig.pa.host_sink().hush_clock(true);
+        assert_eq!(rig.pa.host_sink().volume(), 0);
+        let ticks = FEED_SHARED.dg_pos_ticks.load(Relaxed);
+        FEED_SHARED.frames.fetch_add(1, Relaxed);
+        rig.frame();
+        assert!(FEED_TX.seek_preroll_active(), "a frame counter alone cannot prove landing");
+        assert!(reloads().is_empty());
+        rig.now += 4_001;
+        rig.frame();
+        assert_eq!(FEED_SHARED.dg_pos_ticks.load(Relaxed), ticks);
+        assert_eq!(reloads(), vec![TARGET_NS], "the watchdog tries the original target once");
+        assert_eq!(preroll_at_reload(), vec![true], "a fresh Load inherits the open gate");
+    }
+
+    #[test]
+    fn frames_without_position_reach_the_watchdog_and_a_failed_reload_ends_paused_and_unmuted() {
+        let _serial = plx_base::testlock::serial();
+        let mut rig = Rig::new_neutral();
+        time_out_without_position(&mut rig);
+        // This rig has no route. The rejected reload must not leave the old sink playing muted.
+        rig.assert_ended_paused();
+        assert!(!FEED_TX.preroll_muted());
+        assert_eq!(rig.pa.host_sink().volume(), 100);
+        assert_eq!(rig.ps.readout().state(), plx_playback_contract::readout::PlaybackState::Error);
+        assert!(!rig.ps.readout().feed_allowed());
+    }
+
+    #[test]
+    fn a_sink_refusing_both_watchdog_recovery_and_pause_is_released_while_muted() {
+        let _serial = plx_base::testlock::serial();
+        let mut rig = Rig::new_neutral();
+        paused_seek_playing_its_preroll(&mut rig);
+        rig.pa.host_sink().hush_clock(true);
+        rig.pa.host_sink().set_pause_refusal(true);
+        FEED_SHARED.frames.fetch_add(1, Relaxed);
+        rig.now += 4_001;
+        rig.frame();
+        assert_eq!(reloads(), vec![TARGET_NS]);
+        assert!(!rig.pa.is_live());
+        assert!(FEED_TX.paused.load(Acquire));
+        assert!(!FEED_TX.seek_preroll_active());
+        assert!(!FEED_TX.preroll_muted());
+        assert!(!rig.pa.host_sink().verb_order().iter().any(|v| v == "volume:100"));
+        assert_eq!(rig.ps.readout().state(), plx_playback_contract::readout::PlaybackState::Error);
+    }
+
     /// The preroll's Play window is audible, so the sink is muted BEFORE that Play and the volume
     /// is given back only AFTER the accepted re-pause: the order is the whole fix.
     #[test]
@@ -7949,7 +8023,7 @@ mod native_seek_pump_tests {
         let mut rig = Rig::new_neutral();
         paused_seek_playing_its_preroll(&mut rig);
         assert_eq!(rig.pa.host_sink().volume(), 0, "sanity: muted while the preroll plays");
-        FEED_SHARED.frames.store(1, Relaxed);
+        present_at_keyframe(&mut rig);
         for _ in 0..3 {
             rig.frame();
         }

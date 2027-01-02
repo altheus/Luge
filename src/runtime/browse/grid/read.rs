@@ -12,6 +12,7 @@ struct Read {
     options: Value,
     params: Option<crate::runtime::library::Params>,
     query: String,
+    search_type: Option<&'static str>,
     ticket: u64,
     mode: Mode,
 }
@@ -35,7 +36,7 @@ impl Read {
     async fn get(&self, app: &Browse, p: &Page, handle: &Handle) -> Result<Reply> {
         let api = app.ui.library(&p.who)?;
         let (client,who,cursor) = (app.ui.client(),&p.who,self.cursor.as_deref());
-        let page = match &self.source {
+        let mut page = match &self.source {
             Source::Catalog(n) => api.get_library_items_page(*n,&self.options).await?,
             Source::Collections(n) => {
                 let rows = titles::get_library_collections(client,who,*n).await?;
@@ -44,6 +45,14 @@ impl Read {
             }
             Source::Section(data) => api.get_section_browse_page(data,cursor).await?,
             Source::BoxSet(library,id) => api.get_box_set(id,library).await?,
+            Source::NotInterested => {
+                if !titles::not_interested_available(client,who).await? {
+                    return Err(Error::Plain(app.ui.language().word(crate::localize::Key::LugeBrowseNotInterestedFailed)))
+                }
+                if !self.accepts(app,p,handle) { return Err(Error::Changed) }
+                let items = titles::get_not_interested(client,who).await?;
+                json!({"items":items})
+            }
             Source::Personal(true) => json!({"items":titles::get_favorites(client,who).await?}),
             Source::Personal(false) => {
                 // The first titles read moves newly available entries onto the library list.
@@ -100,7 +109,46 @@ impl Read {
             }
             Source::Search => return self.search(app,p,handle,api).await,
         };
+        if matches!(self.source, Source::Personal(_)) {
+            self.arrange_saved(app,p,handle,&api,&mut page).await?;
+        }
         Ok(Reply { page, params:None })
+    }
+
+    async fn arrange_saved(&self, app: &Browse, p: &Page, handle: &Handle, api: &Library, page: &mut Value) -> Result<()> {
+        let filtered = !list(&self.options["groups"]).is_empty();
+        let sorted = self.options["sort"] != "collection";
+        if !filtered && !sorted { return Ok(()) }
+        let mut options = self.options.clone();
+        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..100 {
+            if !self.accepts(app,p,handle) { return Err(Error::Changed) }
+            let answer = api.get_library_items_page(None, &options).await?;
+            if !self.accepts(app,p,handle) { return Err(Error::Changed) }
+            ids.extend(list(&answer["items"]).iter().map(|row| key(&row["Id"])));
+            let Some(cursor) = answer["nextCursor"].as_str() else {
+                let raw = page["items"].as_array_mut().ok_or_else(Error::invalid)?;
+                let by_id: HashMap<_,_> = raw.iter().map(|row| (text(&row["Id"]),row)).collect();
+                let mut unique = std::collections::HashSet::new();
+                let arranged = if sorted {
+                    let mut ordered: Vec<_> = ids.iter().filter_map(|id| {
+                        unique.insert(id.as_str()).then(|| by_id.get(id.as_str()).copied()).flatten().cloned()
+                    }).collect();
+                    if !filtered { ordered.extend(raw.iter().filter(|row| !unique.contains(text(&row["Id"]))).cloned()); }
+                    ordered
+                } else {
+                    let matches: std::collections::HashSet<_> = ids.iter().map(String::as_str).collect();
+                    raw.iter().filter(|row| matches.contains(text(&row["Id"]))).cloned().collect()
+                };
+                *raw = arranged;
+                if filtered { page["missing"] = json!([]); }
+                return Ok(())
+            };
+            if !seen.insert(cursor.to_owned()) { break }
+            options["cursor"] = cursor.into();
+        }
+        Err(Error::Plain("This list has changed. Open it again."))
     }
 
     async fn search(&self, app: &Browse, p: &Page, handle: &Handle, api: Library) -> Result<Reply> {
@@ -112,20 +160,27 @@ impl Read {
         let caps = api.search_capabilities().await.unwrap_or_default();
         if !self.accepts(app,p,handle) { return Err(Error::Changed) }
         let episodes = caps["video_with_episodes_scope"] == true;
-        let scope = if episodes { Some("video_with_episodes") }
+        let scope = if self.search_type.is_some() && caps["people_media_scope"] == true { self.search_type }
+            else if episodes { Some("video_with_episodes") }
             else if caps["people_media_scope"] == true { Some("video") } else { None };
+        let people = self.search_type.is_none() || caps["people_media_scope"] == true;
+        let boxes = self.search_type != Some("series");
         {
             let mut grid = handle.borrow_mut();
-            if caps.is_null() { grid.parts.failed.push("Episodes"); }
+            if caps.is_null() && self.search_type.is_none() { grid.parts.failed.push("Episodes"); }
             grid.parts.ticket = Some(self.ticket);
-            grid.parts.pending = 2;
+            grid.parts.pending = usize::from(people) + usize::from(boxes);
         }
-        let (ui,who,query) = (app.ui.clone(),p.who.clone(),self.query.clone());
-        app.search_part(p,handle,self.ticket,"People",async move {
-            titles::search_people(ui.client(),&who,&query,scope).await
-        });
-        let (library,query) = (api.clone(),self.query.clone());
-        app.search_part(p,handle,self.ticket,"Box sets",async move { library.search_box_sets(&query).await });
+        if people {
+            let (ui,who,query) = (app.ui.clone(),p.who.clone(),self.query.clone());
+            app.search_part(p,handle,self.ticket,"People",async move {
+                titles::search_people(ui.client(),&who,&query,scope).await
+            });
+        }
+        if boxes {
+            let (library,query) = (api.clone(),self.query.clone());
+            app.search_part(p,handle,self.ticket,"Box sets",async move { library.search_box_sets(&query).await });
+        }
         if let Some(grant) = app.request_grant(p).filter(|_| self.query.chars().count() >= 2) {
             {
                 let mut grid = handle.borrow_mut();
@@ -147,7 +202,8 @@ impl Read {
                 result
             });
         }
-        let params = api.search_params(&self.query,episodes).await?;
+        let kind = self.search_type.unwrap_or(if episodes { "video_with_episodes" } else { "video" });
+        let params = api.search_params(&self.query,kind).await?;
         if !self.accepts(app,p,handle) { return Err(Error::Changed) }
         let page = api.search_page(params.clone(),None).await?;
         Ok(Reply { page, params:Some(params) })
@@ -183,7 +239,7 @@ impl Browse {
             }
             let cursor = if mode == Mode::More { grid.cursor.clone() } else { None };
             Read { params:grid.search_params.clone(), source:grid.source.clone(), view:grid.view.clone(), options:grid.catalog_options(cursor.as_deref()),
-                query:grid.query.trim().to_owned(), ticket:grid.ticket, cursor, mode }
+                query:grid.query.trim().to_owned(), search_type:grid.search_type, ticket:grid.ticket, cursor, mode }
         };
         if mode != Mode::More { self.draw_grid(p,handle); }
         let (this,p,handle) = (self.clone(),p.clone(),handle.clone());
@@ -197,6 +253,10 @@ impl Browse {
             match result {
                 Ok(reply) => {
                     let mut items = list(&reply.page["items"]).to_vec();
+                    if let Some(kind) = read.search_type {
+                        let expected = if kind == "movie" { "Movie" } else { "Series" };
+                        items.retain(|row| row["Type"] == expected);
+                    }
                     if matches!(read.source, Source::Requests) { items = this.request_items(&items); }
                     if matches!(read.source, Source::Personal(false)) {
                         if requests::may(&reply.page["status"]) {
@@ -231,7 +291,7 @@ impl Browse {
                         grid.order = effective["order"].as_str().unwrap_or("asc").into();
                     }
                     let before = grid.items.len();
-                    if read.mode == Mode::Tab || matches!(read.source, Source::Collections(_)) { grid.items = items; }
+                    if read.mode == Mode::Tab || matches!(read.source, Source::Collections(_) | Source::NotInterested) { grid.items = items; }
                     else { append_distinct(&mut grid.items,items); }
                     grid.cursor = reply.page["nextCursor"].as_str().map(str::to_owned);
                     grid.paged = matches!(read.source, Source::Catalog(_)) && (read.mode == Mode::More || grid.cursor.is_some());
@@ -252,7 +312,10 @@ impl Browse {
                 }
                 Err(error) => {
                     let mut grid = handle.borrow_mut();
-                    if read.mode == Mode::First && grid.id == "search" {
+                    if matches!(read.source, Source::NotInterested) {
+                        grid.items.clear();
+                        grid.error = this.ui.language().word(crate::localize::Key::LugeBrowseNotInterestedFailed).into();
+                    } else if read.mode == Mode::First && grid.id == "search" {
                         grid.parts.failed.push("Titles");
                     } else if read.mode == Mode::Tab {
                         grid.view = grid.shown.clone();
@@ -364,6 +427,7 @@ impl Browse {
                         let kind = text(&row["mediaType"]);
                         let id = row["tmdbId"].as_u64().unwrap_or_default();
                         row["availability"] != "available" && matches!(kind, "movie" | "series")
+                            && grid.search_type.is_none_or(|selected| selected == kind)
                             && id > 0 && seen.insert((kind.to_owned(),id))
                     }).cloned().collect();
                     grid.parts.requests = this.request_items(&suggestions);
@@ -395,11 +459,15 @@ impl Browse {
     pub(super) fn grid_options(&self, p: &Page, handle: &Handle) {
         let (n,scope,ready) = {
             let mut grid = handle.borrow_mut();
-            let Source::Catalog(n) = grid.source else { return };
+            let (n,scope) = match grid.source {
+                Source::Catalog(n) => (n,grid.scope.clone()),
+                Source::Personal(favorites) => (None,json!({"source":if favorites {"favorites"} else {"watchlist"}})),
+                _ => return,
+            };
             if grid.options.is_some() || grid.loading_options.is_some() { return }
             let ready = Shared::default();
             grid.loading_options = Some(ready.clone());
-            (n,grid.scope.clone(),ready)
+            (n,scope,ready)
         };
         let Ok(api) = self.ui.library(&p.who) else {
             handle.borrow_mut().loading_options = None;

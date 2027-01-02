@@ -2464,6 +2464,11 @@ impl Transport {
     /// OS taking the screen) delivers `PlayerScreen::transport_reset(true)` from the loop's
     /// background arm.
     pub fn reset_for_reload(&self) {
+        // A closed preroll has no handoff. Its muted sink has been released, so a
+        // later pump tick must not restore volume on a replacement pipeline.
+        if !self.seek_preroll_active() {
+            self.preroll_volume.store(PREROLL_VOLUME_NONE, Ordering::Release);
+        }
         self.started.store(false, Ordering::Relaxed);
         self.seek_to_ns.store(-1, Ordering::Relaxed);
     }

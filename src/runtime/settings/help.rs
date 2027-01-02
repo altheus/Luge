@@ -72,7 +72,7 @@ impl Editor {
             "acknowledgements" => return Some(format!("The services whose data {} shows, and {}'s license.", app(), app())),
             "source-code" => "Matching source and build instructions",
             "report-problem" => "Scan with your phone to review a bug report that includes the app version.",
-            "diag-debug-logging" | "diag-view-logs" => "Keep diagnostic messages on this TV until you clear them.",
+            "diag-debug-logging" | "diag-view-logs" => "Keep timings in memory on this TV for up to 24 hours.",
             _ => return None,
         };
         Some(words.into())

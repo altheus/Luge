@@ -1,5 +1,5 @@
 //! Queue transport policy and existing-queue window refresh for the episode controls.
-use super::{cur_rk, cur_sid, pq_id, pq_item_id, pq_version, with_queue, PlaybackSession};
+use super::{cur_sid, current_queue_keys, pq_id, pq_version, with_queue, PlaybackSession};
 use plx_plex::plex::{queue_index_of, QueueRow, ServerId};
 use std::sync::Arc;
 use std::time::Duration;
@@ -148,7 +148,8 @@ pub enum QueueStep {
 /// The row now playing among `rows`, by the queue's identity rule (item id, rating key as the
 /// fallback).
 fn current_index(ps: &PlaybackSession, rows: &[QueueRow]) -> Option<usize> {
-    queue_index_of(rows, pq_item_id(ps).parse().unwrap_or(0), cur_sid(ps), &cur_rk(ps))
+    let (item_id, rk) = current_queue_keys(ps);
+    queue_index_of(rows, item_id.parse().unwrap_or(0), cur_sid(ps), rk)
 }
 
 fn neighbor(rows: &[QueueRow], current: usize, step: QueueStep) -> Option<&QueueRow> {

@@ -1044,3 +1044,19 @@ fn an_explicit_zero_from_the_phone_is_different_from_omitting_progress() {
         assert_eq!(launch.playback.from(), from);
     }
 }
+
+#[test]
+fn replacing_households_disconnects_approved_phones_and_ignores_old_connections() {
+    let mut r = Room::plain();
+    r.comes("c1","d1",json!({}));
+    assert!(r.t.phones["c1"].authorized);
+    let generation = r.t.generation;
+    let mut store = crate::store::Store::default();
+    store.set(KEY.into(),r.t.allowed());
+    assert!(retire_access(&mut store));
+    r.t.retire_households(&store);
+    assert!(!r.t.allowed.has("d1") && r.t.phones.is_empty() && r.t.calls.is_empty());
+    assert!(matches!(r.t.orders().as_slice(),[Out::Remote(v)] if v["do"]=="stop"));
+    r.t.heard(json!({"type":"connected","id":"c1","generation":generation}),r.now);
+    assert!(r.t.phones.is_empty());
+}

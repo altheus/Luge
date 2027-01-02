@@ -12,6 +12,13 @@ mod home;
 mod pick;
 mod requests;
 
+fn capture(name: &str, data: &Value) {
+    if let Some(folder) = std::env::var_os("LUGE_CAPTURE_HOLDS") {
+        let path = std::path::PathBuf::from(folder).join(format!("{name}-runtime.json"));
+        std::fs::write(path,data.to_string()).unwrap();
+    }
+}
+
 struct Tv {
     f: Fixture,
     app: Browse,
@@ -178,11 +185,16 @@ fn for_you_initial_failure_is_scoped_to_the_current_page() {
         tv.f.answer(read,503,json!({}));
         let mut failed = false;
         while let Some(effect) = tv.app.ui.take() {
-            if let Effect::Failed(kind,id,_) = effect {
+            if let Effect::Page(kind,id,data) = effect {
                 assert_eq!((kind.as_str(),id.as_str()),("rails","foryou"));
+                assert!(list(&data["rows"]).is_empty());
+                assert_eq!(data["empty"]["settings"],false);
+                assert!(!text(&data["empty"]["title"]).is_empty());
                 failed = true;
             }
         }
         assert_eq!(failed,!stale);
     }
 }
+
+mod title_art;

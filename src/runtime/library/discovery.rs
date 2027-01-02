@@ -11,7 +11,7 @@ fn release(day: &Value, row: &Value) -> Value {
         ("episode_title","episodeTitle"), ("series_id","seriesId"),
         ("season_number","seasonNumber"), ("episode_number","episodeNumber"),
         ("air_date","airDate"), ("air_time","airTime"), ("poster_url","posterUrl"),
-        ("poster_thumbhash","posterThumbhash"),
+        ("poster_thumbhash","posterThumbhash"), ("logo_url","logoUrl"),
     ]);
     if let Some(date) = nonempty(&row["local_air_date"]) {
         item["localAirDate"] = date.into();
@@ -79,6 +79,7 @@ impl Library {
         for (field, value) in [("start",start), ("end",end), ("filter",filter), ("timezone",timezone)] {
             params.add(field, value);
         }
+        self.add_known_logo_width(&mut params);
         let calendar = self.get(params.path("/calendar")).await?;
         let mut days = vec![];
         for day in array(&calendar["events"])? {
@@ -136,7 +137,15 @@ impl RequestAccess<'_> {
 
     pub(crate) async fn get_request_detail(&self, item: &Value) -> Result<Value> {
         let data = self.get(format!("/requests/detail/{}", route(item))).await?;
-        Ok(suggestion(&data))
+        let mut detail = suggestion(&data);
+        let related: Vec<_> = list(&data["recommendations"]).iter().filter(|row| {
+            matches!(row["media_type"].as_str(), Some("movie" | "series"))
+                && row["tmdb_id"].as_u64().unwrap_or_default() > 0
+                && nonempty(&row["title"]).is_some()
+                && (row["media_type"] != data["media_type"] || row["tmdb_id"] != data["tmdb_id"])
+        }).take(20).map(suggestion).collect();
+        if !related.is_empty() { detail["related"] = Value::Array(related); }
+        Ok(detail)
     }
 
     pub(crate) async fn get_my_requests(&self) -> Result<Value> {

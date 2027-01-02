@@ -68,6 +68,16 @@ fn planning(method: &str, url: &str) -> bool {
     }
 }
 
+fn theme_api(method: &str, url: &str) -> bool {
+    let Some((_, route)) = url.split('?').next().and_then(|path| path.rsplit_once("/api/v2/catalog/"))
+        else { return false };
+    match method {
+        "GET" => route == "themes/capabilities",
+        "POST" => route.starts_with("items/") && route.contains("/themes/") && route.ends_with("/playback"),
+        _ => false,
+    }
+}
+
 /// `heads`: "name: value" lines. "COUNT" is a GET that keeps nothing: the body is how many bytes came in ten seconds at most. `None`: no whole answer. Never says an address or a header.
 pub fn ask(method: &str, url: &str, heads: &str, body: &str) -> Option<Answer> {
     if !(url.starts_with("https://") || url.starts_with("http://")) { return None }
@@ -82,7 +92,7 @@ pub fn ask(method: &str, url: &str, heads: &str, body: &str) -> Option<Answer> {
         let Line { curl, easy } = line.as_ref()?;
         let mut to = url.to_string();
         let api = url.split('?').next()?.contains("/api/v2/") && method != "COUNT" && !heads.is_empty();
-        let deadline = planning(method, url).then(|| Instant::now() + Duration::from_millis(PLAN_TIMEOUT_MS));
+        let deadline = (planning(method, url) || theme_api(method, url)).then(|| Instant::now() + Duration::from_millis(PLAN_TIMEOUT_MS));
         let mut trusted = true;
         for _ in 0..=HOPS {
             // Do not accept another origin's JSON as the server's reply. A
@@ -96,14 +106,48 @@ pub fn ask(method: &str, url: &str, heads: &str, body: &str) -> Option<Answer> {
                 Some(end) => Some(end.checked_duration_since(Instant::now())?.as_millis().max(1) as c_long),
                 None => None,
             };
-            let (answer, next) = unsafe { once(curl, *easy, method, &to, if trusted { heads } else { "" }, body, agent, timeout)? };
+            let (answer, next) = unsafe { once(curl, *easy, method, &to, if trusted { heads } else { "" }, body, agent, timeout, None)? };
             match next { Some(next) if matches!(method, "GET" | "COUNT") => to = next, _ => return Some(answer) }
         }
         None
     })
 }
 
-unsafe fn once(curl: &Curl, easy: *mut c_void, method: &str, url: &str, heads: &str, body: &str, user_agent: &str, timeout: Option<c_long>) -> Option<(Answer, Option<String>)> {
+/// Fetch a private theme without account headers, persistence or redirects.
+#[cfg(feature = "player")]
+pub(crate) fn theme_audio(url: &str, cancelled: &std::sync::atomic::AtomicBool) -> Option<Vec<u8>> {
+    use std::sync::atomic::Ordering;
+    if cancelled.load(Ordering::Acquire) { return None }
+    let curl = curl()?;
+    let easy = unsafe { (curl.easy_init)() };
+    if easy.is_null() { return None }
+    let line = Line { curl, easy };
+    let (answer, _) = unsafe {
+        once(line.curl, line.easy, "GET", url, "", "", PRODUCT, Some(12_000), Some(cancelled))
+    }?;
+    if answer.status != 200 || answer.body.is_empty() || cancelled.load(Ordering::Acquire)
+        || !answer.heads.iter().any(|(key, value)| key == "content-type" && value == "audio/mpeg") {
+        return None;
+    }
+    Some(answer.body)
+}
+
+const THEME_BYTES: usize = 8 * 1024 * 1024;
+
+unsafe extern "C" fn take_theme(data: *const u8, size: usize, count: usize, into: *mut Vec<u8>) -> usize {
+    let Some(n) = size.checked_mul(count) else { return 0 };
+    if n > THEME_BYTES.saturating_sub((*into).len()) {
+        return 0;
+    }
+    take(data, size, count, into)
+}
+
+unsafe extern "C" fn cancel_theme(ptr: *const std::sync::atomic::AtomicBool,
+    _: i64, downloaded: i64, _: i64, _: i64) -> c_int {
+    c_int::from((*ptr).load(std::sync::atomic::Ordering::Acquire) || downloaded > THEME_BYTES as i64)
+}
+
+unsafe fn once(curl: &Curl, easy: *mut c_void, method: &str, url: &str, heads: &str, body: &str, user_agent: &str, timeout: Option<c_long>, theme_cancel: Option<&std::sync::atomic::AtomicBool>) -> Option<(Answer, Option<String>)> {
     let set = curl.setopt;
     (curl.easy_reset)(easy); // keeps its open connections
     let unused = curl.prepare(easy, &read_ahead::Request { url, user_agent, ca_file: None, headers: &[] });
@@ -125,7 +169,19 @@ unsafe fn once(curl: &Curl, easy: *mut c_void, method: &str, url: &str, heads: &
     // A lost response must never repeat an account or device change.
     let device_write = matches!(method, "PATCH" | "DELETE") && url.split(['?', '#']).next()
         .is_some_and(|s| s.contains("/api/v2/devices/") || s.contains("/api/v2/auth/sessions/"));
-    if stop || device_write || (method == "POST" && (timeout.is_some() || job)) {
+    let trust_write = url.split(['?', '#']).next().and_then(|s| s.rsplit_once("/api/v2/"))
+        .is_some_and(|(_, route)| match method {
+            "POST" => matches!(route, "auth/login" | "auth/refresh" | "auth/device/poll" | "profiles")
+                || (route.starts_with("profiles/") && route.ends_with("/verify-pin"))
+                || (route.starts_with("auth/network/") && route.ends_with("/sign-in")),
+            "PATCH" => route.starts_with("profiles/"),
+            _ => false,
+        });
+    let collection_write = method == "PATCH" && url.split(['?', '#']).next()
+        .and_then(|s| s.rsplit_once("/api/v2/"))
+        .and_then(|(_, path)| path.strip_prefix("collections/"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+    if stop || device_write || trust_write || collection_write || (method == "POST" && (timeout.is_some() || job)) {
         set(easy, FRESH_CONNECT, 1 as c_long);
     }
     let counting = method == "COUNT";
@@ -137,9 +193,19 @@ unsafe fn once(curl: &Curl, easy: *mut c_void, method: &str, url: &str, heads: &
         set(easy, POSTFIELDS, body.as_ptr() as *const c_char);
     }
     if method != "HEAD" { set(easy, CUSTOMREQUEST, how.as_ptr()); }
+    if let Some(cancelled) = theme_cancel {
+        const NOPROGRESS: c_int = 43;
+        const XFERINFODATA: c_int = 10057;
+        const XFERINFOFUNCTION: c_int = 20219;
+        set(easy, XFERINFODATA, cancelled as *const _);
+        let progress = cancel_theme as unsafe extern "C" fn(*const _, i64, i64, i64, i64) -> c_int;
+        set(easy, XFERINFOFUNCTION, progress);
+        set(easy, NOPROGRESS, 0 as c_long);
+    }
     let (mut top, mut got) = (Vec::<u8>::new(), Vec::<u8>::new());
     let taker = take as unsafe extern "C" fn(*const u8, usize, usize, *mut Vec<u8>) -> usize;
-    set(easy, raw::WRITEFUNCTION, taker);
+    let writer = if theme_cancel.is_some() { take_theme } else { taker };
+    set(easy, raw::WRITEFUNCTION, writer);
     set(easy, raw::WRITEDATA, &mut got as *mut Vec<u8>);
     let mut many = 0usize;
     if counting {
@@ -154,12 +220,15 @@ unsafe fn once(curl: &Curl, easy: *mut c_void, method: &str, url: &str, heads: &
     if counting { if rc == TOO_SLOW && many > 0 { rc = 0 } got = many.to_string().into_bytes() }
     let mut status: c_long = 0;
     (curl.getinfo)(easy, RESPONSE_CODE, &mut status as *mut c_long);
-    let next = if rc == 0 { curl.redirect(easy, url) } else { None };
+    let next = if rc == 0 && theme_cancel.is_none() { curl.redirect(easy, url) } else { None };
     // The handle outlives what it points to here.
     (curl.easy_reset)(easy);
     (curl.slist_free)(list);
     (curl.slist_free)(unused);
-    if rc != 0 { crate::say(&format!("http: no whole answer, curl {rc}")); return None }
+    if rc != 0 {
+        if theme_cancel.is_none() { crate::say(&format!("http: no whole answer, curl {rc}")); }
+        return None;
+    }
     Some((Answer { status: status as u16, heads: last_heads(&top), body: got }, next))
 }
 
@@ -179,6 +248,21 @@ mod tests {
     fn only_the_last_answers_headers_count() {
         let got = last_heads(b"HTTP/1.1 100 Continue\r\nx: 1\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: a: b\r\n\r\n");
         assert_eq!(got, [("content-type".to_string(), "a: b".to_string())]);
+    }
+
+    #[cfg(feature = "player")]
+    #[test]
+    fn theme_transfer_keeps_requests_anonymous_and_does_not_follow_redirects() {
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let (port, seen) = server(vec![String::from("HTTP/1.1 302 Found\r\nLocation: /retired\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")]);
+        assert!(theme_audio(&format!("http://127.0.0.1:{port}/theme?token=synthetic"), &cancelled).is_none());
+        let requests = seen.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let wire = requests[0].to_ascii_lowercase();
+        assert!(wire.contains("get /theme?token=synthetic"));
+        for header in ["authorization:", "x-profile-id:", "x-profile-token:", "cookie:"] {
+            assert!(!wire.contains(header));
+        }
     }
 
     /// Answers each connection's requests with `answers`, one after the other, and gives what was asked.
@@ -264,6 +348,27 @@ mod tests {
         one_write("DELETE", "devices/fixture/settings");
         one_write("DELETE", "devices/fixture");
         one_write("DELETE", "auth/sessions/fixture");
+    }
+
+    #[test]
+    fn lost_replies_never_repeat_network_login_or_profile_edits() {
+        one_write("POST", "auth/network/5/sign-in");
+        one_write("PATCH", "profiles/two");
+    }
+
+    #[test]
+    fn lost_replies_never_repeat_login_refresh_or_profile_creation() {
+        for route in ["auth/login", "auth/refresh", "auth/device/poll", "profiles"] { one_write("POST", route); }
+    }
+
+    #[test]
+    fn trust_followup_profile_pin_uses_a_fresh_connection_once() {
+        one_write("POST","profiles/child%20or%20adult/verify-pin");
+    }
+
+    #[test]
+    fn curl_only_sends_a_collection_patch_once_when_the_reply_is_lost() {
+        one_write("PATCH", "collections/fixture");
     }
 
     fn one_write(method: &'static str, path: &'static str) {

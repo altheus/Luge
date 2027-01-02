@@ -747,6 +747,7 @@ pub(crate) struct BridgeRetained {
     watchlist_capture: plx_data::stores::watchlist_job::SnapshotCache,
     clock_facts: std::sync::Arc<plx_plex::plex::ClockFacts>,
     clock_scratch: plx_plex::plex::ClockFacts,
+    shelf_input: Option<super::spool::ShelfInput>,
     screen_inputs: plx_screens::inputs::ScreenInputs,
     screen_grant_key: Option<(u64, u64)>,
     screen_cache_revision: Option<(u64, u64)>,
@@ -899,6 +900,182 @@ impl Bridge<'_> {
             if !io.admissions.is_empty() { io.failure = Some("unconsumed synchronous admission"); }
             io.admissions = admissions;
         }
+    }
+}
+
+fn host_visit(id: plx_screens::player::shelf::Visit) -> crate::host::ShelfId {
+    crate::host::ShelfId { visit: id.visit, request: id.request }
+}
+
+// An overlay can own input while Player remains the top page. A new
+// Player entry can also inherit the same underlying playback attempt.
+fn shelf_owner(pages: &Dispatcher<AppHost>) -> Option<EntryId> {
+    let entry = pages.nav.top_page()?.id;
+    (pages.nav.input_owner() == Some(InputOwner::Entry(entry)) && player(pages).is_some()).then_some(entry)
+}
+
+fn player_shelf_kind(kind: crate::host::ShelfKind) -> plx_appkit::player_hud::command::ShelfKind {
+    use plx_appkit::player_hud::command::ShelfKind;
+    match kind {
+        crate::host::ShelfKind::Episodes => ShelfKind::Episodes,
+        crate::host::ShelfKind::OnDeck => ShelfKind::OnDeck,
+    }
+}
+
+impl BridgeRetained {
+    pub(super) fn available_return(&self) -> Option<(plx_media::route::RouteStartAttempt, u64, std::sync::Arc<str>)> {
+        self.shelf_input.as_ref()?.return_offer().filter(|(_, key, title)| *key != 0 && !title.trim().is_empty())
+    }
+
+    pub(super) fn available_shelf(&self) -> Option<(plx_media::route::RouteStartAttempt, plx_appkit::player_hud::command::ShelfKind)> {
+        let (attempt, kind) = self.shelf_input.as_ref()?.available()?;
+        Some((attempt, player_shelf_kind(kind)))
+    }
+
+    pub(super) fn attach_shelf(&mut self, pages: &Dispatcher<AppHost>, next: Option<super::spool::ShelfInput>) {
+        let owner = shelf_owner(pages);
+        let next = next.filter(|_| owner.is_some());
+        if let Some(view) = &self.screen_inputs.player_shelf {
+            let id = host_visit(view.id);
+            if owner != Some(view.opener.entry)
+                || next.as_ref().is_none_or(|h| matches!(h.view(id), super::spool::ShelfView::Retired)) {
+                if let Some(old) = &self.shelf_input { old.cancel(id); }
+                self.set_shelf(None);
+            }
+        }
+        self.shelf_input = next;
+    }
+
+    fn set_shelf(&mut self, next: Option<plx_screens::player::shelf::Snapshot>) {
+        let inputs = &mut self.screen_inputs;
+        if inputs.player_shelf != next {
+            inputs.player_shelf = next;
+            inputs.revision = inputs.revision.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn publish_shelf(&mut self) {
+        use super::spool::ShelfView;
+        use plx_screens::player::shelf::{Phase, Pick, Row};
+        let Some(current) = &self.screen_inputs.player_shelf else { return };
+        let Some(handle) = &self.shelf_input else { return self.set_shelf(None) };
+        let id = host_visit(current.id);
+        if let Phase::Returning { label, refused } = &current.phase {
+            match handle.view(id) {
+                ShelfView::Preparing | ShelfView::Committing => {}
+                ShelfView::Refused(_) => {
+                    if !refused {
+                        self.set_shelf(Some(plx_screens::player::shelf::Snapshot {
+                            phase: Phase::Returning { label: label.clone(), refused: true }, ..*current
+                        }));
+                    }
+                }
+                _ => {
+                    handle.cancel(id);
+                    self.set_shelf(None);
+                }
+            }
+            return;
+        }
+        // A successful empty episode lookup can lead to On Deck on the same visit.
+        // Keep that heading during preparation. Retry still checks the original offer.
+        let mut displayed = current.displayed;
+        let phase = match handle.view(id) {
+            ShelfView::Opening => Phase::Opening,
+            ShelfView::Preparing => Phase::Preparing,
+            ShelfView::Committing => Phase::Committing,
+            ShelfView::Empty(kind) => {
+                displayed = player_shelf_kind(kind);
+                Phase::Empty
+            }
+            ShelfView::Refused(kind) => {
+                displayed = player_shelf_kind(kind);
+                Phase::Refused
+            }
+            ShelfView::Retired => return self.set_shelf(None),
+            ShelfView::Ready { kind, revision, rows } => {
+                displayed = player_shelf_kind(kind);
+                if !(1..=kind.limit()).contains(&rows.len()) {
+                    handle.cancel(id);
+                    return self.set_shelf(None);
+                }
+                // Spool validates unique keys and immutable rows before publication.
+                if current.displayed == displayed && matches!(&current.phase, Phase::Ready { focused, .. } if focused.revision == revision) { return }
+                let rows: std::sync::Arc<[Row]> = rows.iter().map(|row| Row {
+                    pick: Pick { id: current.id, revision, key: row.key },
+                    main: row.main.clone(), sub: row.sub.clone(),
+                }).collect();
+                Phase::Ready { focused: rows[0].pick, rows }
+            }
+        };
+        if phase != current.phase || displayed != current.displayed {
+            self.set_shelf(Some(plx_screens::player::shelf::Snapshot { phase, displayed, ..*current }));
+        }
+    }
+
+    pub(super) fn shelf_action(&mut self, input: plx_screens::player::shelf::Input,
+        pages: &mut Dispatcher<AppHost>, attempt: Option<plx_media::route::RouteStartAttempt>) {
+        use plx_screens::player::shelf::{Input, Phase, Snapshot, Visit};
+        let Some(handle) = &self.shelf_input else { return };
+        let current = self.screen_inputs.player_shelf.as_ref();
+        let owner = shelf_owner(pages);
+        if let Some(view) = current {
+            if owner != Some(view.opener.entry) || attempt != Some(view.attempt) {
+                handle.cancel(host_visit(view.id));
+                return self.set_shelf(None);
+            }
+        }
+        let (attempt, offered, opener) = match (input, current) {
+            (Input::Cancel(id), Some(view)) if id == view.id => {
+                handle.cancel(host_visit(id));
+                if pages.focus() != Some(view.opener) {
+                    pages.set_focus(Some(view.opener));
+                }
+                return self.set_shelf(None);
+            }
+            (Input::ReturnTitle { attempt: want, key, opener }, None) if Some(want) == attempt
+                && owner == Some(opener.entry) && pages.focus() == Some(opener) => {
+                let Some(offered) = handle.return_source(key).map(player_shelf_kind) else { return };
+                let Some(look) = player(pages).and_then(|page| page.compiled.web()) else { return };
+                if look.return_offer != self.available_return()
+                    || !matches!(&look.return_offer, Some((a, k, _)) if *a == want && *k == key) { return }
+                let Some(label) = look.return_label.clone() else { return };
+                let Some(id) = handle.return_to(want, key) else { return };
+                return self.set_shelf(Some(Snapshot {
+                    id: Visit { visit: id.visit, request: id.request }, attempt: want, offered, displayed: offered, opener,
+                    phase: Phase::Returning { label, refused: false },
+                }));
+            }
+            (Input::Open { attempt: want, offered, opener }, None) if Some(want) == attempt
+                && self.available_shelf() == Some((want, offered))
+                && owner == Some(opener.entry) && pages.focus() == Some(opener) => (want, offered, opener),
+            (Input::Retry(id), Some(view)) if id == view.id
+                && self.available_shelf() == Some(view.offer())
+                && matches!(view.phase, Phase::Empty | Phase::Refused) => {
+                handle.cancel(host_visit(id));
+                (view.attempt, view.offered, view.opener)
+            }
+            (Input::Focus { from, to }, Some(view)) if view.contains(to) => {
+                let Phase::Ready { rows, focused } = &view.phase else { return };
+                if *focused != from { return }
+                return self.set_shelf(Some(Snapshot {
+                    phase: Phase::Ready { rows: rows.clone(), focused: to }, ..*view
+                }));
+            }
+            (Input::Select(pick) | Input::Pointer(pick), Some(view)) if view.contains(pick)
+                && (matches!(input, Input::Pointer(_))
+                    || matches!(&view.phase, Phase::Ready { focused, .. } if *focused == pick)) => {
+                handle.select(crate::host::ShelfPick {
+                    id: host_visit(pick.id), key: pick.key, revision: pick.revision,
+                });
+                return self.publish_shelf();
+            }
+            _ => return,
+        };
+        let next = handle.open(attempt).map(|id| Snapshot {
+            id: Visit { visit: id.visit, request: id.request }, attempt, offered, displayed: offered, opener, phase: Phase::Opening,
+        });
+        self.set_shelf(next);
     }
 }
 
@@ -1186,7 +1363,7 @@ impl BridgeRetained {
             watchlist_capture: Default::default(),
             clock_facts: Default::default(),
             clock_scratch: Default::default(),
-            screen_inputs: Default::default(), screen_grant_key: None, screen_cache_revision: None, screen_grant_session: Default::default(), live_screen_inputs,
+            shelf_input: None, screen_inputs: Default::default(), screen_grant_key: None, screen_cache_revision: None, screen_grant_session: Default::default(), live_screen_inputs,
             watch_party_notice_seat: None,
             card_motion_policy: if live_screen_inputs { Default::default() } else { super::card_motion_policy::Capture::neutral() },
 

@@ -1,0 +1,275 @@
+{
+  "en": {
+    "luge.debugLabel": "Debug",
+    "luge.debugTimings": "Playback timings",
+    "luge.debugView": "View steps",
+    "luge.debugGroup": "Local Debug Logs",
+    "luge.debugExpiry": "On this TV for up to 24 hours. Leaving or closing Luge clears the readings."
+  },
+  "es": {
+    "luge.debugLabel": "Depuración",
+    "luge.debugTimings": "Tiempos de reproducción",
+    "luge.debugView": "Ver pasos",
+    "luge.debugGroup": "Registros de depuración locales",
+    "luge.debugExpiry": "En este televisor durante un máximo de 24 horas. Los datos se borran al salir de Luge o cerrarlo."
+  },
+  "de": {
+    "luge.debugLabel": "Fehlersuche",
+    "luge.debugTimings": "Wiedergabezeiten",
+    "luge.debugView": "Schritte anzeigen",
+    "luge.debugGroup": "Lokale Diagnoseprotokolle",
+    "luge.debugExpiry": "Bis zu 24 Stunden auf diesem Fernseher. Beim Verlassen oder Schließen von Luge werden die Messwerte gelöscht."
+  },
+  "fr": {
+    "luge.debugLabel": "Débogage",
+    "luge.debugTimings": "Temps de lecture",
+    "luge.debugView": "Voir les étapes",
+    "luge.debugGroup": "Journaux de débogage locaux",
+    "luge.debugExpiry": "Sur ce téléviseur pendant 24 heures maximum. Les mesures sont effacées dès que vous quittez ou fermez Luge."
+  },
+  "pt-BR": {
+    "luge.debugLabel": "Depuração",
+    "luge.debugTimings": "Tempos de reprodução",
+    "luge.debugView": "Ver etapas",
+    "luge.debugGroup": "Registros de depuração locais",
+    "luge.debugExpiry": "Nesta TV por até 24 horas. Sair do Luge ou fechar o app apaga as medições."
+  },
+  "nl": {
+    "luge.debugLabel": "Foutopsporing",
+    "luge.debugTimings": "Afspeeltijden",
+    "luge.debugView": "Stappen bekijken",
+    "luge.debugGroup": "Lokale foutopsporingslogboeken",
+    "luge.debugExpiry": "Maximaal 24 uur op deze tv. De metingen worden gewist als je Luge verlaat of sluit."
+  },
+  "it": {
+    "luge.debugLabel": "Debug",
+    "luge.debugTimings": "Tempi di riproduzione",
+    "luge.debugView": "Vedi passaggi",
+    "luge.debugGroup": "Registri di debug locali",
+    "luge.debugExpiry": "Su questo televisore per un massimo di 24 ore. Le misurazioni vengono eliminate quando esci da Luge o lo chiudi."
+  },
+  "pl": {
+    "luge.debugLabel": "Debugowanie",
+    "luge.debugTimings": "Czasy odtwarzania",
+    "luge.debugView": "Zobacz etapy",
+    "luge.debugGroup": "Lokalne dzienniki debugowania",
+    "luge.debugExpiry": "Na tym telewizorze przez maksymalnie 24 godziny. Opuszczenie lub zamknięcie aplikacji Luge usuwa pomiary."
+  },
+  "tr": {
+    "luge.debugLabel": "Hata ayıklama",
+    "luge.debugTimings": "Oynatma süreleri",
+    "luge.debugView": "Adımları göster",
+    "luge.debugGroup": "Yerel hata ayıklama günlükleri",
+    "luge.debugExpiry": "Bu TV’de en fazla 24 saat tutulur. Luge’den ayrıldığınızda veya uygulamayı kapattığınızda ölçümler silinir."
+  },
+  "sv": {
+    "luge.debugLabel": "Felsökning",
+    "luge.debugTimings": "Uppspelningstider",
+    "luge.debugView": "Visa steg",
+    "luge.debugGroup": "Lokala felsökningsloggar",
+    "luge.debugExpiry": "På den här tv:n i högst 24 timmar. Mätvärdena raderas när du lämnar eller stänger Luge."
+  },
+  "da": {
+    "luge.debugLabel": "Fejlfinding",
+    "luge.debugTimings": "Afspilningstider",
+    "luge.debugView": "Vis trin",
+    "luge.debugGroup": "Lokale fejlfindingslogfiler",
+    "luge.debugExpiry": "På dette tv i op til 24 timer. Målingerne slettes, når du forlader eller lukker Luge."
+  },
+  "nb": {
+    "luge.debugLabel": "Feilsøking",
+    "luge.debugTimings": "Avspillingstider",
+    "luge.debugView": "Vis trinn",
+    "luge.debugGroup": "Lokale feilsøkingslogger",
+    "luge.debugExpiry": "På denne TV-en i opptil 24 timer. Målingene slettes når du forlater eller lukker Luge."
+  },
+  "fi": {
+    "luge.debugLabel": "Vianmääritys",
+    "luge.debugTimings": "Toiston ajat",
+    "luge.debugView": "Näytä vaiheet",
+    "luge.debugGroup": "Paikalliset vianmäärityslokit",
+    "luge.debugExpiry": "Tässä televisiossa enintään 24 tuntia. Mittaukset poistetaan, kun poistut Lugesta tai suljet sen."
+  },
+  "cs": {
+    "luge.debugLabel": "Ladění",
+    "luge.debugTimings": "Časy přehrávání",
+    "luge.debugView": "Zobrazit kroky",
+    "luge.debugGroup": "Místní protokoly ladění",
+    "luge.debugExpiry": "Na této televizi až 24 hodin. Opuštěním nebo zavřením aplikace Luge měření vymažete."
+  },
+  "hr": {
+    "luge.debugLabel": "Otklanjanje pogrešaka",
+    "luge.debugTimings": "Vremena reprodukcije",
+    "luge.debugView": "Prikaži korake",
+    "luge.debugGroup": "Lokalni zapisnici pogrešaka",
+    "luge.debugExpiry": "Na ovom televizoru najviše 24 sata. Mjerenja se brišu kad napustite ili zatvorite Luge."
+  },
+  "ru": {
+    "luge.debugLabel": "Отладка",
+    "luge.debugTimings": "Время воспроизведения",
+    "luge.debugView": "Показать этапы",
+    "luge.debugGroup": "Локальные журналы отладки",
+    "luge.debugExpiry": "На этом телевизоре до 24 часов. Данные удаляются при выходе из Luge или закрытии приложения."
+  },
+  "uk": {
+    "luge.debugLabel": "Налагодження",
+    "luge.debugTimings": "Час відтворення",
+    "luge.debugView": "Показати етапи",
+    "luge.debugGroup": "Локальні журнали налагодження",
+    "luge.debugExpiry": "На цьому телевізорі до 24 годин. Дані видаляються, коли ви виходите з Luge або закриваєте застосунок."
+  },
+  "ja": {
+    "luge.debugLabel": "デバッグ",
+    "luge.debugTimings": "再生所要時間",
+    "luge.debugView": "手順を表示",
+    "luge.debugGroup": "ローカルデバッグログ",
+    "luge.debugExpiry": "このテレビに最長24時間保存します。Luge から離れるか、アプリを閉じると測定値が消去されます。"
+  },
+  "ko": {
+    "luge.debugLabel": "디버그",
+    "luge.debugTimings": "재생 소요 시간",
+    "luge.debugView": "단계 보기",
+    "luge.debugGroup": "로컬 디버그 로그",
+    "luge.debugExpiry": "이 TV에 최대 24시간 동안 보관됩니다. Luge에서 나가거나 앱을 닫으면 측정값이 삭제됩니다."
+  },
+  "zh-Hans": {
+    "luge.debugLabel": "调试",
+    "luge.debugTimings": "播放耗时",
+    "luge.debugView": "查看步骤",
+    "luge.debugGroup": "本地调试日志",
+    "luge.debugExpiry": "在此电视上最多保留 24 小时。离开或关闭 Luge 时，测量数据将被清除。"
+  },
+  "zh-Hant": {
+    "luge.debugLabel": "偵錯",
+    "luge.debugTimings": "播放耗時",
+    "luge.debugView": "查看步驟",
+    "luge.debugGroup": "本機偵錯記錄",
+    "luge.debugExpiry": "在這台電視上最多保留 24 小時。離開或關閉 Luge 時會清除測量資料。"
+  },
+  "ar": {
+    "luge.debugLabel": "تصحيح الأخطاء",
+    "luge.debugTimings": "أوقات التشغيل",
+    "luge.debugView": "عرض الخطوات",
+    "luge.debugGroup": "سجلات تصحيح الأخطاء المحلية",
+    "luge.debugExpiry": "على هذا التلفزيون لمدة تصل إلى 24 ساعة. تُحذف القياسات عند مغادرة Luge أو إغلاقه."
+  },
+  "hu": {
+    "luge.debugLabel": "Hibakeresés",
+    "luge.debugTimings": "Lejátszási idők",
+    "luge.debugView": "Lépések megtekintése",
+    "luge.debugGroup": "Helyi hibakeresési naplók",
+    "luge.debugExpiry": "Ezen a tévén legfeljebb 24 óráig. A mérések törlődnek, ha elhagyja vagy bezárja a Luge alkalmazást."
+  },
+  "ro": {
+    "luge.debugLabel": "Depanare",
+    "luge.debugTimings": "Timpi de redare",
+    "luge.debugView": "Vezi pașii",
+    "luge.debugGroup": "Jurnale locale de depanare",
+    "luge.debugExpiry": "Pe acest televizor timp de cel mult 24 de ore. Măsurătorile se șterg când părăsești sau închizi Luge."
+  },
+  "sk": {
+    "luge.debugLabel": "Ladenie",
+    "luge.debugTimings": "Časy prehrávania",
+    "luge.debugView": "Zobraziť kroky",
+    "luge.debugGroup": "Miestne denníky ladenia",
+    "luge.debugExpiry": "Na tomto televízore najviac 24 hodín. Keď aplikáciu Luge opustíte alebo zatvoríte, merania sa vymažú."
+  },
+  "sl": {
+    "luge.debugLabel": "Odpravljanje napak",
+    "luge.debugTimings": "Časi predvajanja",
+    "luge.debugView": "Prikaži korake",
+    "luge.debugGroup": "Lokalni dnevniki odpravljanja napak",
+    "luge.debugExpiry": "Na tem televizorju največ 24 ur. Meritve se izbrišejo, ko zapustite ali zaprete aplikacijo Luge."
+  },
+  "bg": {
+    "luge.debugLabel": "Отстраняване на грешки",
+    "luge.debugTimings": "Времена на възпроизвеждане",
+    "luge.debugView": "Показване на стъпките",
+    "luge.debugGroup": "Локални дневници за грешки",
+    "luge.debugExpiry": "На този телевизор до 24 часа. Измерванията се изтриват, когато напуснете или затворите Luge."
+  },
+  "el": {
+    "luge.debugLabel": "Εντοπισμός σφαλμάτων",
+    "luge.debugTimings": "Χρόνοι αναπαραγωγής",
+    "luge.debugView": "Προβολή βημάτων",
+    "luge.debugGroup": "Τοπικά αρχεία καταγραφής σφαλμάτων",
+    "luge.debugExpiry": "Σε αυτήν την τηλεόραση για έως 24 ώρες. Οι μετρήσεις διαγράφονται όταν φεύγετε από το Luge ή το κλείνετε."
+  },
+  "ca": {
+    "luge.debugLabel": "Depuració",
+    "luge.debugTimings": "Temps de reproducció",
+    "luge.debugView": "Mostra els passos",
+    "luge.debugGroup": "Registres de depuració locals",
+    "luge.debugExpiry": "En aquest televisor durant un màxim de 24 hores. Les mesures s’esborren en sortir de Luge o tancar-lo."
+  },
+  "lt": {
+    "luge.debugLabel": "Derinimas",
+    "luge.debugTimings": "Atkūrimo trukmė",
+    "luge.debugView": "Rodyti veiksmus",
+    "luge.debugGroup": "Vietiniai derinimo žurnalai",
+    "luge.debugExpiry": "Šiame televizoriuje iki 24 valandų. Matavimai ištrinami išėjus iš „Luge“ arba uždarius programėlę."
+  },
+  "lv": {
+    "luge.debugLabel": "Atkļūdošana",
+    "luge.debugTimings": "Atskaņošanas laiki",
+    "luge.debugView": "Rādīt darbības",
+    "luge.debugGroup": "Vietējie atkļūdošanas žurnāli",
+    "luge.debugExpiry": "Šajā televizorā līdz 24 stundām. Mērījumi tiek dzēsti, kad pametat vai aizverat lietotni Luge."
+  },
+  "et": {
+    "luge.debugLabel": "Silumine",
+    "luge.debugTimings": "Taasesituse ajad",
+    "luge.debugView": "Kuva etapid",
+    "luge.debugGroup": "Kohalikud silumislogid",
+    "luge.debugExpiry": "Selles teleris kuni 24 tundi. Mõõtmised kustutatakse, kui lahkute Lugest või sulgete selle."
+  },
+  "vi": {
+    "luge.debugLabel": "Gỡ lỗi",
+    "luge.debugTimings": "Thời gian phát",
+    "luge.debugView": "Xem các bước",
+    "luge.debugGroup": "Nhật ký gỡ lỗi cục bộ",
+    "luge.debugExpiry": "Trên TV này trong tối đa 24 giờ. Các số đo sẽ bị xóa khi bạn rời khỏi hoặc đóng Luge."
+  },
+  "pt-PT": {
+    "luge.debugLabel": "Depuração",
+    "luge.debugTimings": "Tempos de reprodução",
+    "luge.debugView": "Ver passos",
+    "luge.debugGroup": "Registos de depuração locais",
+    "luge.debugExpiry": "Neste televisor até 24 horas. As medições são apagadas ao sair do Luge ou ao fechar a aplicação."
+  },
+  "id": {
+    "luge.debugLabel": "Debug",
+    "luge.debugTimings": "Waktu pemutaran",
+    "luge.debugView": "Lihat langkah",
+    "luge.debugGroup": "Log debug lokal",
+    "luge.debugExpiry": "Di TV ini hingga 24 jam. Hasil pengukuran dihapus saat Anda keluar dari Luge atau menutupnya."
+  },
+  "ms": {
+    "luge.debugLabel": "Nyahpepijat",
+    "luge.debugTimings": "Masa main balik",
+    "luge.debugView": "Lihat langkah",
+    "luge.debugGroup": "Log nyahpepijat setempat",
+    "luge.debugExpiry": "Pada TV ini sehingga 24 jam. Bacaan dipadam apabila anda meninggalkan atau menutup Luge."
+  },
+  "he": {
+    "luge.debugLabel": "ניפוי שגיאות",
+    "luge.debugTimings": "זמני הפעלה",
+    "luge.debugView": "הצגת השלבים",
+    "luge.debugGroup": "יומני ניפוי שגיאות מקומיים",
+    "luge.debugExpiry": "בטלוויזיה הזו למשך עד 24 שעות. המדידות נמחקות בעת יציאה מ־Luge או סגירת האפליקציה."
+  },
+  "hi": {
+    "luge.debugLabel": "डीबग",
+    "luge.debugTimings": "प्लेबैक का समय",
+    "luge.debugView": "चरण देखें",
+    "luge.debugGroup": "स्थानीय डीबग लॉग",
+    "luge.debugExpiry": "इस टीवी पर ज़्यादा से ज़्यादा 24 घंटे तक। Luge से बाहर जाने या इसे बंद करने पर माप मिट जाते हैं।"
+  },
+  "th": {
+    "luge.debugLabel": "แก้ไขข้อบกพร่อง",
+    "luge.debugTimings": "เวลาในการเล่น",
+    "luge.debugView": "ดูขั้นตอน",
+    "luge.debugGroup": "บันทึกการแก้ไขข้อบกพร่องในเครื่อง",
+    "luge.debugExpiry": "เก็บไว้ในทีวีเครื่องนี้สูงสุด 24 ชั่วโมง ระบบจะลบค่าที่วัดได้เมื่อคุณออกจากหรือปิด Luge"
+  }
+}

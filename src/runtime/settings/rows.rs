@@ -80,6 +80,23 @@ impl State {
         rows
     }
 
+    fn video_skip_group(&self, language: crate::localize::Language) -> Group {
+        use crate::localize::Key;
+        let [back, forward] = VIDEO_SKIPS;
+        let words = match self.video_skips {
+            Check::Failed => Some(Key::CommonTryAgain),
+            Check::Running => Some(Key::CommonLoading),
+            Check::Read => None,
+        };
+        if let Some(words) = words.filter(|_| self.has(back) && self.has(forward)) {
+            // The rows keep their keys, so the focus stays through a retry.
+            let rows = [(back, "Skip Back"), (forward, "Skip Forward")].into_iter()
+                .map(|(key, label)| Row::value(key, label, language.word(words), Action::RetrySkips)).collect();
+            return Group::new("Video", rows)
+        }
+        self.skips("Video", back, forward, "A newer Silo server is needed to change video skips.")
+    }
+
     fn skips(&self, title: &str, back: &'static str, forward: &'static str, missing: &str) -> Group {
         if !self.has(back) || !self.has(forward) { return Group::new(title, vec![Row::note(missing)]) }
         let rows = [(back, "Skip Back"), (forward, "Skip Forward")].into_iter().map(|(key, label)| {
@@ -92,12 +109,35 @@ impl State {
 }
 
 impl Editor {
+    /// An adult, as checked on this visit, who may use Watch Together.
+    pub(super) fn may_switch_rooms(&self, s: &State) -> bool { s.adult && crate::runtime::rooms::eligible(&self.who) }
+
+    fn watch_together_row(&self, s: &State) -> Option<Row> {
+        use crate::localize::Key;
+        self.may_switch_rooms(s).then(|| {
+            let language = self.ui.language();
+            let label = language.word(Key::WatchPartyPickerWatchTogether);
+            // The switch covers every profile on this TV.
+            let named = format!("{label} · {}", language.word(Key::SettingsSubtitlesThisDeviceOnly));
+            let on = crate::runtime::rooms::enabled(&self.ui.saved().store.borrow());
+            let turn = Action::Local("watch-together", json!(!on));
+            let turn = if !on { turn } else {
+                Action::Confirm(label, language.word(Key::LugeRoomsSetting), language.word(Key::DetailActionOff), Box::new(turn))
+            };
+            Row::toggle("watch-together", &named, on, turn)
+        })
+    }
+
     pub(super) fn general(&self, s: &State) -> Vec<Group> {
-        vec![
+        let mut languages: Vec<_> = self.app_language_row(s).into_iter().collect();
+        languages.extend(s.metadata_rows());
+        let mut groups = vec![
             Group::new("Startup", vec![Row::value("profile-launch", "Profile Selection", launch(&self.ui).1, Action::LaunchPicker)]),
-            Group::new("Languages", s.metadata_rows()),
-            Group::new("Features", s.plain(BOOKS, "Audiobooks").into_iter().collect()),
-        ]
+            Group::new("Languages", languages),
+            Group::new("Features", s.plain(BOOKS, "Audiobooks").into_iter().chain(self.watch_together_row(s)).collect()),
+        ];
+        groups.extend(self.held_group(s));
+        groups
     }
 
     pub(super) fn launch_picker(&self) {
@@ -121,13 +161,22 @@ impl Editor {
                 }
             }
         }
+        if s.not_interested_available == Some(true) {
+            let label = self.ui.language().word(crate::localize::Key::LugeBrowseNotInterestedTitle);
+            home.push(Row::plain(json!({"key":"not-interested","kind":"value","label":label,
+                "open":["grid","not-interested"]})));
+        }
         let mut titles = vec![];
+        if !self.who.temporary() && !text(&self.who.fields()["profileId"]).is_empty() && s.field(AGE).is_some_and(|field| field["value_schema"]["type"] == "boolean" && s.remote(AGE) && list(&field["allowed_scopes"]).iter().any(|scope| scope == "profile")) {
+            titles.extend(s.plain(AGE, "Show Advisory Age"));
+        }
         if s.has(ART) {
             let show = s.values[ART] != false;
             let all = s.sources.get(ART).is_some_and(|s| s == "profile");
             titles.push(Row::toggle(ART, "Show title art", show, Action::TitleArt(!show, all, all)));
             titles.push(Row::toggle("ui.title_art.all", "Apply to all devices", all, Action::TitleArt(show, !all, all)));
         }
+        titles.extend(self.theme_rows(s));
         let spoilers = [(IMAGES, "Hide unwatched episode images"), (DESCRIPTIONS, "Hide unwatched episode descriptions")]
             .into_iter().filter(|(k,_)| s.has(k)).map(|(key, label)| {
                 Row::toggle(key, label, s.values[key] == true, Action::Spoiler(key))
@@ -136,6 +185,7 @@ impl Editor {
             Group::new("Home", home),
             Group::new("Accessibility", vec![Row::toggle("reduce-motion", "Reduce Motion", reduced,
                 Action::Local("reduce-motion", json!(!reduced)))]),
+            Group::new(self.ui.language().word(crate::localize::Key::LugeCards), self.poster_row(s).into_iter().collect()),
             Group::new("Title Pages", titles),
             Group::new("Poster Badges", s.badge_rows()),
             Group::new("Spoilers", spoilers),
@@ -202,8 +252,7 @@ impl Editor {
             Group::new("Video quality", quality),
             Group::new("Connection", connection),
             Group::new("Audio & episodes", episodes),
-            s.skips("Video", "player.video_skip_back_seconds", "player.video_skip_forward_seconds",
-                "A newer Silo server is needed to change video skips."),
+            s.video_skip_group(self.ui.language()),
             s.skips("Audiobooks", "player.audiobook_skip_back_seconds", "player.audiobook_skip_forward_seconds",
                 "This server cannot sync audiobook skips across devices."),
             Group::new("Picture & sound", vec![Row::plain(json!({"key":"playback-advanced","kind":"value","label":"Picture & Sound","leads":"advanced"}))]),

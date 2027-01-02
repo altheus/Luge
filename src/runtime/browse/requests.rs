@@ -1,4 +1,5 @@
 use super::*;
+use crate::localize::Key as K;
 use crate::runtime::library::discovery::request_artwork_url;
 use std::cell::Cell;
 
@@ -152,6 +153,9 @@ impl Requests {
         let mut item = self.item(&found);
         item["CardCaption"] = caption(&row["year"], &status).into();
         item["RequestStatus"] = stage(row).into();
+        if record_action(row, &self.status).is_some() {
+            item["RequestHoldRecord"] = row["id"].clone();
+        }
         item
     }
 
@@ -167,14 +171,24 @@ impl Requests {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Action { Go, Create, Season(u64), Watchlist(bool), Follow, Cancel, Remove, Close }
+#[derive(Clone, Copy, PartialEq)]
+enum Action { Go, Create, Season(u64), Watchlist(bool), Follow, Cancel, Remove, Related(usize), Retry, Close }
+
+fn record_action(row: &Value, status: &Value) -> Option<Action> {
+    if !may(status) || text(&row["id"]).is_empty() { return None }
+    if row["outcome"] == "active" && row["state"] == "pending" { Some(Action::Cancel) }
+    else if status["remove_failed_supported"] == true && row["removable"] == true { Some(Action::Remove) }
+    else { None }
+}
 
 struct Dialog {
     page: Page,
     epoch: u64,
     id: String,
     busy: Cell<bool>,
+    previous: Option<Rc<Dialog>>,
+    focus: Cell<Option<usize>>,
+    shortcut: bool,
 }
 
 impl Browse {
@@ -190,6 +204,12 @@ impl Browse {
         for (i,rail) in rails.iter().enumerate() {
             let mut row = cards.borrow_mut().row(rail, true)?;
             if i == 0 {
+                for (card, item) in row["cards"].as_array_mut().unwrap().iter_mut().zip(list(&rail["items"])) {
+                    if let Some(record) = item["RequestHoldRecord"].as_str() {
+                        card["hold"] = json!({"name":"requestHold","args":[card["id"],record]});
+                    }
+                }
+
                 row["cards"].as_array_mut().unwrap().insert(0, json!({
                     "hold":null,"id":"search","open":["grid","requestsearch"],"title":"Search",
                     "meta":"Movies and series","image":"","progress":0,"watched":false,
@@ -253,6 +273,52 @@ impl Browse {
     }
 
     pub(super) fn request(&self, key: &str) {
+        self.open_request(key, None);
+    }
+
+    pub(super) fn request_hold(&self, key: &str, record: &str) {
+        if !self.ui.at("rails","requests") || self.requests_denied() { return }
+        let Ok(page) = self.page() else { return };
+        if childs_app(page.who.fields()) || page.who.temporary() { return }
+        let find = |app: &Browse| {
+            let state = app.state.borrow();
+            let requests = &state.requests;
+            let row = requests.mine.iter().find(|row| row["id"] == record && id(row) == key)?;
+            Some((row.clone(), record_action(row, &requests.status)?))
+        };
+        let Some((row, action)) = find(self) else { return };
+        let entry = Rc::new(Dialog { page, epoch:self.request_epoch(), id:key.into(),
+            busy:Cell::new(false), previous:None, focus:Cell::new(None), shortcut:true });
+        let lang = self.ui.language();
+        let label = if action == Action::Cancel { lang.word(K::LugeBrowseRequestCancel) }
+            else { lang.word(K::LugeBrowseRequestRemove) };
+        let close = lang.word(K::CommonCancel);
+        let this = self.clone();
+        let (key, record) = (key.to_owned(),record.to_owned());
+        self.ui.panel(json!({"title":row["title"],"action_menu":true,
+            "lines":[{"label":label,"danger":true},{"label":close}]}),move |n| {
+            if n != 0 { this.ui.close(); return }
+            if !this.current_request(&entry) { return }
+            let caption = if action == Action::Remove { lang.word(K::LugeBrowseRequestRemoveConfirm) } else { label };
+            let (app, entry, key, record) = (this.clone(),entry.clone(),key.clone(),record.clone());
+            this.ui.ask(caption,text(&row["title"]),label,move || {
+                if !app.current_request(&entry) || !app.ui.at("rails","requests") { return }
+                let actual = {
+                    let state = app.state.borrow();
+                    let requests = &state.requests;
+                    requests.mine.iter().find(|row| row["id"] == record && id(row) == key
+                        && record_action(row,&requests.status) == Some(action)).cloned()
+                };
+                let Some(row) = actual else { return };
+                if action == Action::Remove { app.remove_request(entry.clone(), &row); }
+                else if !entry.busy.replace(true) {
+                    app.write_request(entry.clone(), Action::Cancel, Value::Null, row);
+                }
+            },lang.word(K::LugeBrowseRequestKeep),true);
+        },None);
+    }
+
+    fn open_request(&self, key: &str, previous: Option<Rc<Dialog>>) {
         if self.requests_denied() || self.ui.at("rails","requests") && !may(&self.state.borrow().requests.status) { return }
         let Ok(p) = self.page() else { return };
         if childs_app(p.who.fields()) { return }
@@ -260,7 +326,7 @@ impl Browse {
         let Ok(api) = self.ui.library(&p.who) else { return };
         let search = self.ui.at("grid","search");
         if search && self.request_grant(&p).is_none() { return }
-        let dialog = Rc::new(Dialog { page:p, epoch:self.request_epoch(), id:key.into(), busy:Cell::new(true) });
+        let dialog = Rc::new(Dialog { page:p, epoch:self.request_epoch(), id:key.into(), busy:Cell::new(true), previous, focus:Cell::new(None), shortcut:false });
         let revision = self.request_list(&dialog, "");
         let this = self.clone();
         self.ui.spawn(async move {
@@ -288,13 +354,15 @@ impl Browse {
                 return
             }
             dialog.busy.set(false);
+            let failed = this.ui.language().word(K::LugeBrowseRequestDetailFailed);
             let error = match reply {
-                Ok(found) => {
+                Ok(found) if id(&found) == dialog.id => {
                     this.state.borrow_mut().requests.known.insert(dialog.id.clone(),found);
                     String::new()
                 }
                 Err(Error::Changed) => return,
-                Err(error) => error.text("Couldn't load request details."),
+                Err(Error::Network) => this.ui.language().word(K::LugeBrowseRequestNetworkFailed).into(),
+                _ => failed.into(),
             };
             this.request_list(&dialog, &error);
         });
@@ -349,6 +417,17 @@ impl Browse {
         if ready && may(&status) && status["remove_failed_supported"] == true && own["removable"] == true {
             add(json!({"label":"Remove request","danger":true}), Action::Remove);
         }
+        if !error.is_empty() {
+            add(json!({"label":self.ui.language().caption(K::CommonRetry,"Retry")}), Action::Retry);
+        }
+        let related = list(&item["related"]);
+        if ready && may(&status) && !related.is_empty() {
+            let heading = self.ui.language().caption(K::ForYouRecommendations,"Recommendations");
+            add(json!({"label":heading,"heading":true}), Action::Close);
+            for (n,item) in related.iter().enumerate() {
+                add(json!({"label":item["title"],"more":true}), Action::Related(n));
+            }
+        }
         add(json!({"label":"Close"}), Action::Close);
         let reason = if own["status"].is_null() { &item["reason"] } else { &own["status"] };
         let mut message = if available { "Available in your library.".to_owned() }
@@ -360,8 +439,17 @@ impl Browse {
         if !text(&item["overview"]).is_empty() { message.push(' '); message.push_str(text(&item["overview"])); }
         let eyebrow = [text(&item["mediaType"]),&key(&item["year"])].into_iter()
             .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ").to_uppercase();
-        let input = json!({"eyebrow":eyebrow,"title":item["title"],"text":if error.is_empty() { &message } else { error },"lines":lines});
+        let focus = dialog.focus.take();
+        let input = json!({"at":focus,"resetFocus":focus.is_some(),"eyebrow":eyebrow,"title":item["title"],"text":if error.is_empty() { &message } else { error },"lines":lines});
         let (this,d) = (self.clone(),dialog.clone());
+        let back = dialog.previous.as_ref().map(|previous| {
+            let (app, previous) = (self.clone(), previous.clone());
+            Rc::new(move || {
+                if app.current_request(&previous) { app.request_list(&previous, ""); }
+                else { app.ui.close(); }
+            }) as Rc<dyn Fn()>
+        });
+        let close = back.clone();
         self.ui.panel(input, move |n| {
             if !this.current(&d.page) { return }
             if !this.current_request(&d) {
@@ -373,9 +461,19 @@ impl Browse {
                 Action::Go => {
                     this.ui.close();
                     let kind = if item["mediaType"] == "series" { "series" } else { "film" };
-                    this.ui.page("go", "", json!([kind,item["libraryContentId"]]));
+                    this.ui.go_title(&d.page.who, kind, &key(&item["libraryContentId"]), None, &item["title"], None);
                 }
-                Action::Close => this.ui.close(),
+                Action::Close => {
+                    if let Some(back) = &close { back(); } else { this.ui.close(); }
+                }
+                Action::Retry => this.open_request(&d.id, d.previous.clone()),
+                Action::Related(index) => {
+                    let Some(related) = list(&item["related"]).get(index) else { return };
+                    let key = id(related);
+                    this.state.borrow_mut().requests.known.entry(key.clone()).or_insert_with(|| related.clone());
+                    d.focus.set(Some(n));
+                    this.open_request(&key, Some(d.clone()));
+                }
                 Action::Watchlist(on) => this.confirm_watchlist(&d,&item,on),
                 Action::Season(n) if !d.busy.replace(true) => {
                     let mut selected = item.clone();
@@ -391,7 +489,7 @@ impl Browse {
                 _ if !d.busy.replace(true) => this.write_request(d.clone(),action,item.clone(),own.clone()),
                 _ => {}
             }
-        }, None)
+        }, back)
     }
 
     fn confirm_watchlist(&self, dialog: &Rc<Dialog>, item: &Value, on: bool) {
@@ -464,7 +562,10 @@ impl Browse {
                 Err(Error::Changed) => return,
                 Err(error) => {
                     let message = if matches!(action,Action::Create) { error.refusal(failed) } else { error.text(failed) };
-                    if visible { this.request_list(&d, &message); }
+                    if visible {
+                        if d.shortcut { this.ui.notice(&message); }
+                        else { this.request_list(&d, &message); }
+                    }
                     return
                 }
             };
@@ -497,7 +598,7 @@ impl Browse {
                 if matches!(action, Action::Create) {
                     this.ui.close();
                     this.ui.notice(&format!("Request submitted for {}.",text(&row["title"])));
-                } else { this.request_list(&d,""); }
+                } else if !d.shortcut { this.request_list(&d,""); }
             }
             if !matches!(action,Action::Follow) && this.ui.at("rails","requests") { let _ = this.draw_requests(&d.page); }
         });

@@ -9,21 +9,56 @@ impl Layout {
     pub(super) async fn sections(
         &self, owner: &Rc<Viewer>, library: Option<i64>, save: Option<(Value, Value)>,
     ) -> Result<Value> {
+        let scope = library.map_or(Scope::Home, Scope::Library);
+        self.queued(owner,async {
+            match save {
+                Some((layout, edit)) if edit["reset"] == true => self.reset(owner,scope,&layout).await,
+                Some((layout, edit)) => self.change(owner,scope,&layout,Change::Save(edit)).await,
+                None => self.load(owner,scope).await,
+            }
+        }).await
+    }
+
+    async fn queued<T>(&self, owner: &Rc<Viewer>, work: impl Future<Output = Result<T>>) -> Result<T> {
         let key = catalog::home_rails_key(owner.who.fields());
         let done = Shared::default();
-        let previous = self.state.borrow_mut().tails.insert(key.clone(), done.clone());
+        let previous = self.browse.layout_writes.borrow_mut().insert(key.clone(), done.clone());
         if let Some(previous) = previous { previous.wait().await }
-        let scope = library.map_or(Scope::Home, Scope::Library);
-        let result = match save {
-            Some((layout, edit)) => self.change(owner, scope, &layout, Change::Save(edit)).await,
-            None => self.load(owner, scope).await,
-        };
-        let mut state = self.state.borrow_mut();
-        if state.tails.get(&key).is_some_and(|tail| tail.same(&done)) {
-            state.tails.remove(&key);
-        }
+        let result = work.await;
+        let mut writes = self.browse.layout_writes.borrow_mut();
+        if writes.get(&key).is_some_and(|tail| tail.same(&done)) { writes.remove(&key); }
         done.finish(());
         result
+    }
+
+    /// The placement menu and editor use the same write queue.
+    pub(crate) async fn collection_pin(
+        ui: crate::runtime::ui::Ui, browse: crate::runtime::browse::Browse,
+        who: crate::runtime::client::Session, scope: Scope, collection: &Value, change: Option<bool>,
+        current: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        if who.temporary() || !current() { return Err(Error::Changed) }
+        let owner = Rc::new(Viewer { generation:ui.viewer(), who });
+        let app = Self::new(ui,browse);
+        app.state.borrow_mut().owner = Some(owner.clone());
+        app.queued(&owner,async {
+            if !current() { return Err(Error::Changed) }
+            let flags = app.get(&owner,layout::FLAGS).await?;
+            let reply = app.get(&owner,scope.path(true)).await?;
+            if !current() { return Err(Error::Changed) }
+            let baseline = layout::layout(&flags,&reply).map_err(|_| Error::invalid())?;
+            if let Some(on) = change {
+                if layout::collection_is_pinned(&baseline["rows"],collection) != on {
+                    let edit = serde_json::json!({"pin_collection":collection,"pin_visible":on,"hidden":{}});
+                    app.change_if(&owner,scope,&baseline,Change::Save(edit),current).await?;
+                }
+                if !current() { return Err(Error::Changed) }
+                let reply = app.get(&owner,scope.path(true)).await?;
+                let rows = layout::settings(&reply).map_err(|_| Error::invalid())?;
+                return Ok(layout::collection_is_pinned(&Value::Array(rows),collection))
+            }
+            Ok(layout::collection_is_pinned(&baseline["rows"],collection))
+        }).await
     }
 
     async fn get(&self, owner: &Rc<Viewer>, path: impl Into<String>) -> Result<Value> {
@@ -76,13 +111,54 @@ impl Layout {
         }).await
     }
 
+    async fn reset(&self, owner: &Rc<Viewer>, scope: Scope, layout: &Value) -> Result<Value> {
+        self.check(owner)?;
+        let who = &owner.who;
+        if who.temporary() || !layout["rows"].is_array() { return Err(Error::Changed) }
+        let reset = Request::write("DELETE",scope.path(false),None).without_replay();
+        let response = self.ui.client().request(who,reset).await;
+        self.check(owner)?;
+        if let Err(error) = &response {
+            if *error != Error::Network && !error.status().is_some_and(|status| status >= 500) {
+                return Err(error.clone())
+            }
+        }
+        // A dropped reply is inconclusive. Confirm the override list is
+        // empty before retiring this viewer's old local layout.
+        let (settings,raw) = self.snapshot(owner,scope).await?;
+        if !raw["items"].as_array().is_some_and(Vec::is_empty) {
+            return Err(response.err().unwrap_or(Error::invalid()))
+        }
+        let rows = layout::settings(&settings).map_err(|_| Error::invalid())?;
+        if scope == Scope::Home {
+            self.browse.with_home_cache(who, |cache| {
+                let saved = self.ui.saved();
+                let mut store = saved.store.borrow_mut();
+                store.remove(&layout::layout_key(who.fields()));
+                cache.update_synced(who.fields(),&rows);
+            })?;
+            self.browse.home_layout_confirmed(who,&rows);
+        }
+        Ok(serde_json::json!({"rows":rows,"outcome":"saved"}))
+    }
+
     async fn change(
         &self, owner: &Rc<Viewer>, scope: Scope, current: &Value, change: Change,
     ) -> Result<Value> {
+        self.change_if(owner,scope,current,change,&|| true).await
+    }
+
+    async fn change_if(
+        &self, owner: &Rc<Viewer>, scope: Scope, current: &Value, change: Change,
+        visible: &dyn Fn() -> bool,
+    ) -> Result<Value> {
+        if !visible() { return Err(Error::Changed) }
         let (rows, raw) = self.snapshot(owner, scope).await?;
         let who = &owner.who;
         let mut failed = false;
         let importing = matches!(&change, Change::Import(_));
+        let custom = matches!(&change,Change::Save(edit) if edit["add_collection"].is_object()
+            || edit["delete"].is_string() || edit["pin_collection"].is_object());
         let plan = layout::plan(who.fields(), scope, current, change, &rows, &raw, || {
             crate::core::random(16).unwrap_or_else(|| {
                 failed = true;
@@ -95,7 +171,8 @@ impl Layout {
         let confirmation = if let Some(body) = &plan.body {
             self.check(owner)?;
             let put = Request::write("PUT", scope.path(false), Some(body));
-            match self.ui.client().request(who, put).await {
+            let put = if custom { put.without_replay() } else { put };
+            match self.ui.client().request_when(who,put,visible).await {
                 Err(_) => {
                     // A replacement may have landed even if its reply was
                     // lost. Read once and let the plan verify the edit.

@@ -2940,7 +2940,14 @@ mod tests {
         // `"Extension{kind:u32}"` (`SCREEN_SHAPES`, only the screen half moves): previously 0xa291_b164_274b_3065.
         // In-app update fallback sheet (#1607): adds `AppArg::UpdatePanel` (`ARG_SHAPE`) and
         // `account_menu::update_panel::SHAPE` (`SCREEN_SHAPES`, only the screen half moves): previously 0x14cb_b288_c056_fd99.
-        assert_eq!(state_fp(), 0x345a_ffcb_245a_001f, "current V13 producer census");
+        // Player skipped_intro changes only the screen half. Refuse the previous V13 census
+        // before decoding any input recorded without the consumed intro.
+        assert_eq!(state_fp(), 0xddb6_8600_cf97_d964, "current V13 producer census");
+        let old = 0x345a_ffcb_245a_001f;
+        assert_ne!(state_fp(), old, "the census before Player recorded skipped_intro");
+        let manifest = format!(r#"{{"schema": {}, "state_fp": {old}}}"#, plx_ui::rec::SCHEMA);
+        assert_eq!(Recording::parse(&manifest, &[], state_fp()).err(),
+            Some(RecError::StateShape { theirs: old, ours: state_fp() }));
         assert_ne!(state_fp(), 0x14cb_b288_c056_fd99, "the census before AppArg::UpdatePanel");
         assert_ne!(state_fp(), 0xa291_b164_274b_3065, "the census before AppArg::Extension");
         assert_ne!(state_fp(), 0x8203_7c2e_b468_11a1, "the census before media deletion");

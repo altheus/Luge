@@ -1718,15 +1718,19 @@ pub mod spool {
     pub const INK_ON_FOCUS: [f32; 4] = rgb8(0x0b, 0x0b, 0x0c);
     /// laid over the picture at a weight: a button's edge, the bar
     pub const LIFT: [f32; 4] = super::WHITE;
-    pub const BAND_INTRO: [f32; 4] = rgb8(0x22, 0xd3, 0xee);
-    pub const BAND_RECAP: [f32; 4] = rgb8(0x8b, 0xc3, 0x4a);
-    pub const BAND_CREDITS: [f32; 4] = rgb8(0xff, 0xb7, 0x4d);
+    pub const BAND_INTRO: [f32; 4] = rgb8(0x51, 0xa2, 0xff);
+    pub const BAND_RECAP: [f32; 4] = rgb8(0xff, 0x89, 0x04);
+    pub const BAND_CREDITS: [f32; 4] = rgb8(0xc2, 0x7a, 0xff);
     /// the show's name over the title
     pub const EYEBROW: i32 = face(22, 600);
     pub const TITLE: i32 = face(54, 700);
     /// the episode code beside the title
     pub const CODE: i32 = clock(27, 500);
     pub const CLOCK: i32 = clock(27, 600);
+    /// the time of day
+    pub const NOW: i32 = clock(36, 600);
+    /// a button's name
+    pub const BUTTON: i32 = face(24, 600);
     /// the name of the chapter that plays
     pub const NAME: i32 = face(27, 600);
     /// a chapter's: its name, its start on the picture, and its number where there is no picture
@@ -1737,7 +1741,7 @@ pub mod spool {
     /// a menu's row; its value is [`CARD`]'s face, its second line [`ROW_VALUE`]'s
     pub const MENU_ROW: i32 = face(32, 500);
     /// a menu's card, over the picture
-    pub const MENU_GROUND: [f32; 4] = super::with_a(rgb8(0x1a, 0x1a, 0x1a), 0.88);
+    pub const MENU_GROUND: [f32; 4] = super::with_a(rgb8(0x1a, 0x1a, 0x1a), 0.96);
     pub const MENU_EDGE: [f32; 4] = super::with_a(LIFT, 0.14);
     /// Info
     pub const HEADLINE: i32 = face(46, 700);

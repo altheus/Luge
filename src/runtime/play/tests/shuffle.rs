@@ -85,3 +85,36 @@ fn only_transient_shuffle_failures_keep_the_confirmed_next_item() {
         assert!(run.previous.borrow().is_none());
     }
 }
+
+#[test]
+fn manual_shuffle_binds_the_displayed_card_and_only_positive_counts_allow_replacement() {
+    use super::super::shuffle::playback_advance;
+    use crate::runtime::details::shuffle::Advance;
+    for (status, shown) in [(200, "fresh"), (503, "cached")] {
+        let (mut f, play, _, who) = setup();
+        play.ui.begin_page("series", "s");
+        let mut detail = watch();
+        detail["content_id"] = "e".into();
+        detail["series_id"] = "s".into();
+        play.start_shuffle(who, fixture_pick(&picks("cached")), detail, None);
+        let id = queued(&mut f).into_iter().find_map(|(id, work)| match work {
+            Work::Fetch { url, .. } if url.ends_with("/shuffles/test-1") => Some(id),
+            _ => None,
+        }).unwrap();
+        f.answer(id, status, picks("fresh"));
+        let run = play.on().unwrap();
+        let manual = json!({"count":0});
+        assert_eq!(playback_advance(&manual, &run), Some(Advance::Confirmed(shown.into())));
+        assert_eq!(playback_advance(&manual, &run), None);
+        for bad in [json!({}), json!({"Id":" "}), json!({"Id":2})] {
+            run.next.replace(Some(bad));
+            assert_eq!(playback_advance(&manual, &run), None);
+        }
+        for bad in [json!({}), json!({"count":-1}), json!({"count":"1"})] {
+            run.next.replace(Some(json!({"Id":"fresh"})));
+            assert_eq!(playback_advance(&bad, &run), None);
+        }
+        run.next.replace(Some(json!({"Id":"fresh"})));
+        assert_eq!(playback_advance(&json!({"count":2}), &run), Some(Advance::Automatic(2)));
+    }
+}

@@ -55,7 +55,12 @@ struct Stop {
 }
 /// The timer, which goes on from one title to the next.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Sleep { pub at: Option<u64>, pub episode: bool }
+pub struct Sleep {
+    pub at: Option<u64>,
+    pub episode: bool,
+    /// The original choice stays selected even as the remaining time falls.
+    pub minutes: Option<u16>,
+}
 
 #[derive(Default)]
 pub struct Desk {

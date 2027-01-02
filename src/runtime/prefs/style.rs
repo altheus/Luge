@@ -125,63 +125,55 @@ pub(crate) fn parse_appearance(input: &Value) -> Value {
     look
 }
 
-// Compatibility cases for a saved device preference. Native playback has
-// no caption bridge and sends the app look and brightness independently.
-#[cfg(test)]
-pub(crate) fn device_caption_request() -> Value {
-    json!({
-        "uri":"luna://com.webos.settingsservice/getSystemSettings",
-        "params":{"category":"caption", "keys":[
-            "captionSize","captionTextColor","captionTextOpacity","captionBgColor","captionBgOpacity","captionEdgeType"
-        ]}
-    })
-}
-
-#[cfg(test)]
-fn alpha(value: &Value) -> Option<u8> {
-    match value.as_str()? {
+pub(crate) fn caption_style(reply: &Value) -> Option<Value> {
+    if reply["returnValue"] != true
+        || reply.get("category").is_some_and(|v| v != "caption")
+        || reply.get("method").is_some_and(|v| v != "getSystemSettings")
+        || reply.get("subscribed").is_some_and(|v| v != false)
+    {
+        return None;
+    }
+    let tv = &reply["settings"];
+    if tv["captionStyle"] != "manual" {
+        return None;
+    }
+    let size = match tv["captionSize"].as_str()? {
+        "small" => "small",
+        "standard" => "large",
+        "large" => "xlarge",
+        _ => return None,
+    };
+    let colour = |field: &str| {
+        let name = tv[field].as_str()?;
+        CAPTION_COLORS.iter().find(|(label, _)| label.eq_ignore_ascii_case(name))
+            .map(|&(_, hex)| hex)
+            .filter(|_| name.bytes().all(|c| c.is_ascii_lowercase()) && name != "gray")
+    };
+    let opacity = |field: &str| match tv[field].as_str()? {
         "transparent" => Some(0),
         "translucent" => Some(60),
-        "solid" | "flash" => Some(100),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn device_appearance(base: &Value, reply: &Value) -> Value {
-    let mut style = base.clone();
-    let lg = &reply["settings"];
-    if !lg.is_object() || reply["returnValue"] == false { return style }
-    let size = match lg["captionSize"].as_str() {
-        Some("standard") => Some("large"),
-        Some("small") => Some("small"),
-        Some("large") => Some("xlarge"),
+        "solid" => Some(100),
         _ => None,
     };
-    if let Some(size) = size { style["fontSize"] = size.into(); }
-    if let Some(opacity) = alpha(&lg["captionTextOpacity"]) { style["textOpacity"] = opacity.into(); }
-    for (source, key) in [("captionTextColor", "fontColor"), ("captionBgColor", "backgroundColor")] {
-        if let Some((_, hex)) = CAPTION_COLORS.iter().find(|(name, _)| lg[source] == name.to_ascii_lowercase()) {
-            style[key] = Value::from(*hex);
-        }
+    let background = opacity("captionBgOpacity")?;
+    let text_opacity = opacity("captionTextOpacity")?;
+    let edge_colour = colour("captionEdgeColor")?;
+    let edge = match tv["captionEdgeType"].as_str()? {
+        "none" => Some(false),
+        "uniform" => Some(true),
+        // Luge's plain-text renderer has no bevel or directional edge effect.
+        "raised" | "depressed" | "left_drop_shadow" | "right_drop_shadow" => None,
+        _ => return None,
+    };
+    let mut look = json!({
+        "fontSize":size, "fontColor":colour("captionTextColor")?,
+        "backgroundColor":colour("captionBgColor")?,
+        "backgroundOpacity":background, "backgroundStyle":if background == 0 { "none" } else { "box" },
+    });
+    if text_opacity > 0 { look["textOpacity"] = text_opacity.into(); }
+    if let Some(edge) = edge {
+        look["textOutline"] = edge.into();
+        look["textOutlineColor"] = edge_colour.into();
     }
-    if let Some(opacity) = alpha(&lg["captionBgOpacity"]) {
-        style["backgroundOpacity"] = opacity.into();
-        style["backgroundStyle"] = json!(if opacity == 0 { "none" } else { "box" });
-    }
-    if let Some(edge) = lg["captionEdgeType"].as_str().filter(|s| !s.is_empty()) {
-        style["textOutline"] = (edge != "none").into();
-    }
-    style
-}
-
-/// Some(Null) represents a failed device call with matching still enabled.
-/// None means the device is unavailable or the viewer has opted out.
-#[cfg(test)]
-pub(crate) fn caption_extras(look: &Value, brightness: &Value, device_reply: Option<&Value>) -> Value {
-    let base = parse_appearance(look);
-    match device_reply {
-        Some(reply) => json!({"look":device_appearance(&base, reply)}),
-        None => json!({"look":base,"bright":parse_brightness(brightness)}),
-    }
+    Some(look)
 }

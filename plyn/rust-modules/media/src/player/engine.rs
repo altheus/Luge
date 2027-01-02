@@ -370,6 +370,7 @@ mod prime_livelock_tests {
         let _ = sink.open(&mt, &open, SinkEpoch(native_epoch));
         FEED_SHARED.ensure_initial_clock_hold_for_test();
         Engine {
+            timing: None, timing_play: None, seek_picture: Default::default(),
             shared: &FEED_SHARED,
             attempt: crate::route::RouteStartAttempt::fixture().contract_id(),
             native_epoch,

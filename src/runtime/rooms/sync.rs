@@ -538,7 +538,7 @@ mod bookmark_stall {
     fn slow_local_load_does_not_buffer_the_group_or_time_out_while_playing() {
         let (ui, play, who) = crate::runtime::play::room_fixture();
         let owner = Owner { mix:None, ui, who, play, viewer:0, visit:0, epoch:0,
-            panel:Cell::new(0), run:Cell::new(Some(1)), base:Cell::new(1) };
+            panel:Cell::new(0), run:Cell::new(Some(1)), base:Cell::new(1), unknown_code: Default::default() };
         let mut link = wire::offline();
         let mut player = Player { session:"mine".into(), attach:1, command:Some(Command {
             key:"play".into(), issued:0, at:1, seconds:10.0, state:"playing".into()

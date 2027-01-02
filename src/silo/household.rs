@@ -130,10 +130,16 @@ mod tests {
 
     #[test]
     fn a_profile_needs_both_pin_approval_and_a_usable_token() {
-        for data in [json!({"valid":false,"profile_token":"profile"}), json!({"valid":true}), json!({"valid":true,"profile_token":"x\ny"})] {
-            let send = |_: &str, _: &str, _: &str, _: &str| answer(data.clone());
+        for data in [json!({"valid":false}), json!({"valid":false,"profile_token":"profile"}), json!({"valid":true}), json!({"valid":true,"profile_token":"x\ny"})] {
+            let sends = std::cell::Cell::new(0);
+            let send = |_: &str, _: &str, _: &str, _: &str| {
+                sends.set(sends.get() + 1);
+                answer(data.clone())
+            };
             let client = Client { server: "https://silo.test", send: &send };
             let problem = client.household(verify()).err().unwrap();
+            assert_eq!(sends.get(), 1);
+            assert_eq!(problem.status, 0);
             assert_eq!(problem.message, Some("The PIN was not accepted."));
         }
     }

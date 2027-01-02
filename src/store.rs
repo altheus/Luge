@@ -29,6 +29,7 @@ pub struct Store {
     /// An absent store at this launch, never persisted. An unreadable or
     /// conflicting store does not establish that this is the first visit.
     pub(crate) first_visit: bool,
+    restart_required: bool,
     changed: bool,
     reported_failure: bool,
     observer: Option<fn(&str, Option<&str>)>,
@@ -176,7 +177,15 @@ impl Store {
         false
     }
 
+    pub(crate) fn require_restart(&mut self) {
+        self.restart_required = true;
+        self.places.clear();
+    }
+
+    pub(crate) fn recovery_restart(&self) -> bool { self.restart_required }
+
     pub(crate) fn fenced(&self) -> bool {
+        if self.restart_required { return true; }
         #[cfg(any(test, feature = "tv"))]
         { return self.vault.as_ref().is_some_and(|v| v.failed) }
         #[cfg(not(any(test, feature = "tv")))]
@@ -394,6 +403,7 @@ impl Store {
     }
 
     fn persist(&mut self, text: &str) -> bool {
+        if self.restart_required { return false; }
         self.persist_with(text, File::sync_all) == Save::Durable
     }
 
@@ -433,7 +443,7 @@ impl Store {
 
     /// Keep failed writes dirty so the next save can retry without a new edit.
     pub fn save(&mut self) {
-        if !self.changed || self.provisional() || (self.places.is_empty() && !self.protected()) || self.fenced() { return }
+        if self.restart_required || !self.changed || self.provisional() || (self.places.is_empty() && !self.protected()) || self.fenced() { return }
         let Ok(text) = self.payload(&self.all) else { return };
         if self.persist(&text) { return }
         if !self.fenced() && !self.reported_failure {
@@ -489,6 +499,23 @@ mod tests {
         std::fs::write(&file, "{}").unwrap();
         std::fs::write(media.join("internal/.test-spool.json"), "{}").unwrap();
         assert!(!open().first_visit);
+        std::fs::remove_dir_all(media).unwrap();
+    }
+
+    #[test]
+    fn old_account_in_a_partial_or_competing_file_cannot_reopen_after_recovery() {
+        let media = std::env::temp_dir().join(format!("luge-moved-{}",std::process::id()));
+        std::fs::create_dir_all(media.join("developer/temp")).unwrap();
+        std::fs::create_dir(media.join("internal")).unwrap();
+        let open = || Store::open_tv(&media,"test");
+        let retired = serde_json::json!([{"id":"a","url":"https://old.test","accounts":[{"userId":"old"}]}]);
+        let old = serde_json::json!([{"id":"a","url":"https://old.test","accounts":[{"userId":"old","session":{"refreshToken":"synthetic"}}]}]);
+        let document = |rows:&serde_json::Value| serde_json::json!({(REGISTRY):rows.to_string()}).to_string();
+        std::fs::write(media.join("developer/test-spool.json"),document(&retired)).unwrap();
+        std::fs::write(media.join("developer/test-spool.json.new"),document(&old)).unwrap();
+        assert!(open().get(REGISTRY)==Some(retired.to_string()));
+        std::fs::write(media.join("internal/.test-spool.json"),document(&old)).unwrap();
+        assert!(open().get(REGISTRY).is_none());
         std::fs::remove_dir_all(media).unwrap();
     }
 

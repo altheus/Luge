@@ -1,3 +1,4 @@
+mod network;
 use super::*;
 use crate::localize::Key as LabelKey;
 
@@ -28,16 +29,20 @@ pub(super) struct Login {
     destination: Destination,
     recovery: Option<Rc<child::Owner>>,
     approved: bool,
+    replacement: Option<String>,
 }
 
 impl Login {
     pub(super) fn capture(app: &Entry) -> Option<Self> {
         let s = app.state.borrow();
-        Some(Self { step: app.step(), destination: app.destination()?,
+        Some(Self { step: app.step(), destination: app.destination()?, replacement: app.replacement(),
             recovery: s.recovery.clone(), approved: app.approved() })
     }
 
+    fn url(&self) -> &str { self.replacement.as_deref().unwrap_or(&self.destination.url) }
+
     pub(super) fn current(&self, app: &Entry) -> bool {
+        if self.replacement != app.replacement() || (self.replacement.is_some() && !app.move_current()) { return false; }
         if self.step != app.step() || app.destination().as_ref() != Some(&self.destination) { return false; }
         let s = app.state.borrow();
         if self.approved != app.approved() { return false; }
@@ -59,16 +64,29 @@ impl Login {
 }
 
 impl Entry {
-    pub(super) fn begin(&self, notice: &str) {
+    #[cfg(any(test, feature = "tv"))]
+    pub(crate) fn after_setup(&self, history: profile::SetupVisibility) {
+        self.begin_after("", history.longest);
+        // Launch may clear an older persisted timer. Restore the current
+        // absence only afterwards, using the original hide time.
+        if !self.awaiting_storage() {
+            self.ui.saved().edit(|_, store| self.state.borrow_mut().visibility.restore(store, history));
+        }
+    }
+
+    pub(super) fn begin(&self, notice: &str) { self.begin_after(notice, 0); }
+
+    fn begin_after(&self, notice: &str, elapsed: u64) {
         if self.awaiting_storage() { return }
         use profile::Destination::*;
         let result = self.ui.saved().edit(|registry, store| {
             registry.migrate_sign_ins(store)?;
-            registry.at_launch(store, self.ui.now(), !notice.is_empty())
+            registry.at_launch_after(store, self.ui.now(), !notice.is_empty(), elapsed)
         });
         match result {
             Ok(Server) => self.ask_server("", "", None),
             Ok(Accounts) => self.accounts(true),
+            Ok(SignIn) if self.expired_child() => self.family_expiry(),
             Ok(SignIn) => {
                 if let Some(dest) = self.destination() { self.sign_in(&dest.url, false, notice); }
             }
@@ -86,23 +104,36 @@ impl Entry {
     }
 
     pub(super) fn server(&self, typed: &str) {
+        if self.moving() { return self.move_address(typed); }
+        if self.family_limited() { return self.restart(); }
         let url = address(typed);
         if url.is_empty() { return self.ask_server("", "", None); }
+        let Ok(root) = client::root(&url) else {
+            return self.ask_server("", "Enter the Silo server address without account details or a query.", None);
+        };
+        if Self::unusable_port(typed) {
+            return self.ask_server(typed,crate::localize::device().word(crate::localize::Key::LugeSetupInvalidPort),None);
+        }
+        if root.starts_with("http://") {
+            return self.confirm_cleartext(typed,&url);
+        }
+        self.probe_server(typed,&url);
+    }
+
+    pub(super) fn probe_server(&self, typed: &str, url: &str) {
         let step = self.advance();
         self.wait("Checking the server…");
-        if client::root(&url).is_err() {
-            return self.ask_server("", "Enter the Silo server address without account details or a query.", None);
-        }
         let (app, raw) = (self.clone(), typed.to_owned());
         let target = self.destination();
         // Completion of either branch retires this step. The address probe
         // is advisory and must never hold up a Silo connection indefinitely.
-        let (timer, fallback) = (app.clone(), url.clone());
+        let (timer, fallback) = (app.clone(), url.to_owned());
         let original = target.clone();
         self.ui.spawn(async move {
             timer.ui.delay(3000).await;
             if step == timer.step() && original == timer.destination() { timer.accept_server(&fallback); }
         });
+        let url = url.to_owned();
         self.ui.spawn(async move {
             if step != app.step() || target != app.destination() { return; }
             let jellyfin = app.ui.client().public(&url, "checkAddress", json!({})).await;
@@ -114,6 +145,7 @@ impl Entry {
     }
 
     fn accept_server(&self, url: &str) {
+        if self.family_limited() { return self.restart(); }
         // The probe and its timeout race. Retire both before opening a PIN
         // prompt so a late reply cannot confirm or replace that prompt.
         if self.locked() {
@@ -126,7 +158,9 @@ impl Entry {
         let approved = self.approved();
         let corrected = self.state.borrow_mut().corrected.take();
         let result = self.ui.saved().edit(|reg, store| {
+            let fresh_tv = reg.all(store)?.is_empty();
             let row = reg.upsert(store, url, None, self.ui.now())?;
+            if fresh_tv { profile::arm_launch_offer(store); }
             if let Some(id) = corrected {
                 if row["id"] != id && reg.all(store)?.iter().any(|r| r["id"] == id && rows(&r["accounts"]).is_empty()) {
                     reg.remove(store, &id)?;
@@ -164,16 +198,21 @@ impl Entry {
             "Scan with your phone. You can also visit the address below and type the sign-in code."
         } else { notice };
         self.state.borrow_mut().code_destination = Some(login.destination.clone());
-        self.draw(json!({"kind":"code","prompt":"create","scan":notice.is_empty(),
+        self.draw(json!({"kind":"code","same_account":self.moving() || self.family_limited(),"prompt":"create","scan":notice.is_empty(),
             "title":"Use another device","text":words,"status":"Creating sign-in code…"}));
-        if fresh { let _ = self.ui.client().clear_pairing(url); }
-        if login.recovery.is_none() {
+        if !self.moving() && fresh { let _ = self.ui.client().clear_pairing(url); }
+        if !self.moving() && login.recovery.is_none() && !self.family_limited() {
             for op in ["needsSetup", "invites"] {
                 let (app, attempt) = (self.clone(), login.clone());
                 self.ui.spawn(async move {
                     if !attempt.current(&app) { return; }
                     let url = &attempt.destination.url;
-                    let Ok(flag) = app.ui.client().public(url, op, json!({})).await else { return };
+                    let result = app.ui.client().public(url, op, json!({})).await;
+                    if op == "invites" {
+                        let (reader, login) = (app.clone(),attempt.clone());
+                        app.ui.spawn(async move { reader.discover(&login).await; });
+                    }
+                    let Ok(flag) = result else { return };
                     if !attempt.current(&app) { return; }
                     if op == "invites" {
                         let mut s = app.state.borrow_mut();
@@ -202,9 +241,10 @@ impl Entry {
     }
 
     async fn pair(&self, login: Login) {
-        let url = &login.destination.url;
+        let url = login.url();
         if !login.current(self) { return; }
-        let answer = self.ui.client().pair(url).await;
+        let isolated = login.replacement.is_some() || account::network_disabled(&self.ui.saved().store.borrow());
+        let answer = if isolated { self.ui.client().fresh_pair(url).await } else { self.ui.client().pair(url).await };
         if !login.current(self) { return login.cancel(self); }
         let mut pending = match answer {
             Ok(data) => data,
@@ -219,10 +259,11 @@ impl Entry {
         loop {
             self.ui.delay(delay.saturating_mul(1000)).await;
             if !login.current(self) { return login.cancel(self); }
-            let result = self.ui.client().poll(url, text(&pending,"saved")).await;
+            let result = if isolated { self.ui.client().fresh_poll(url,text(&pending,"saved")).await }
+                else { self.ui.client().poll(url, text(&pending,"saved")).await };
             if let Ok(reply) = &result {
                 if reply["status"] == "approved" {
-                    if let Err(error) = self.signed_in(&login, &reply["session"]) {
+                    if let Err(error) = self.accept_login(&login, &reply["session"],true) {
                         if login.current(self) { self.say(json!({"error":error.text("Couldn't sign in.")})); }
                     }
                     return;
@@ -266,6 +307,10 @@ impl Entry {
     }
 
     pub(super) fn signed_in(&self, login: &Login, grant: &Value) -> Result<()> {
+        self.accept_login(login,grant,false)
+    }
+
+    fn accept_login(&self, login: &Login, grant: &Value, credentials: bool) -> Result<()> {
         if self.awaiting_storage() { return Err(Error::Changed) }
         if !matches!(grant.get("temporary"), None | Some(Value::Null) | Some(Value::Bool(false))) {
             return Err(Error::Changed);
@@ -273,14 +318,14 @@ impl Entry {
         // Transport lowercases only the scheme. Match its validated root,
         // then keep the selected spelling for the registry, recovery and
         // stale-grant checks. Never fold a host or mount, or migrate a row.
-        let destination = &login.destination.url;
+        let destination = login.url();
         let roots = (client::root(text(grant, "serverUrl")), client::root(destination));
         if !matches!(roots, (Ok(from), Ok(to)) if from == to) {
             if login.recovery.is_some() { login.cancel(self); }
             return Err(Error::Changed);
         }
         let mut local;
-        let grant = if text(grant, "serverUrl") == destination.as_str() {
+        let grant = if text(grant, "serverUrl") == destination {
             grant
         } else {
             local = grant.clone();
@@ -292,13 +337,30 @@ impl Entry {
             login.cancel(self);
             return Err(Error::Changed);
         }
+        if login.replacement.is_some() {
+            if !credentials { return Err(Error::Changed); }
+            return self.commit_move(grant);
+        }
+        if self.family_limited() {
+            let Some(user) = login.destination.user.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                self.discard(grant);
+                return Err(Error::Changed);
+            };
+            if grant["userId"] != user || !grant["profileId"].is_null() || !grant["profileToken"].is_null() {
+                self.discard(grant);
+                return Err(Error::Plain("Sign in to the locked account."));
+            }
+        }
         let now = self.ui.now();
         let result = self.ui.saved().edit(|reg, store| {
-            if login.approved && login.recovery.is_none() {
-                child::install_approved_login(reg, store, grant, now)
-            } else {
-                child::install_login(reg, store, grant, login.recovery.as_deref(), now)
-            }
+            let mut install = |reg: &mut account::Registry| {
+                if login.approved && login.recovery.is_none() {
+                    child::install_approved_login(reg, store, grant, now)
+                } else {
+                    child::install_login(reg, store, grant, login.recovery.as_deref(), now)
+                }
+            };
+            if credentials { reg.with_credentials(grant,install) } else { install(reg) }
         });
         if let Err(error) = result {
             self.discard(grant);
@@ -329,6 +391,8 @@ impl Entry {
             let s = self.state.borrow();
             s.recovery.is_none() && s.invites.contains(&dest.url)
         };
+        if self.moving() || self.family_limited() { return self.username("",None); }
+        if self.provider_menu(invite) { return; }
         if !invite { return self.username("", None); }
         self.panel(json!({"title":"Without a phone","lines":[
             {"label":"Sign in with a password","more":true},{"label":"Create an account","more":true}]}),
@@ -343,7 +407,7 @@ impl Entry {
         self.advance();
         let Some(login) = Login::capture(self) else { return self.ask_server("", "", None) };
         if !login.current(self) { return login.cancel(self); }
-        let name = name.or_else(|| self.ui.saved().store.borrow().get("silo-username")).unwrap_or_default();
+        let name = name.or_else(|| (!self.moving()).then(|| self.ui.saved().store.borrow().get("silo-username")).flatten()).unwrap_or_default();
         self.type_line(json!({"title":entry_label(LabelKey::TvSignInFormTitle,"Sign in with a password"),"text":entry_label(LabelKey::SignInForgotLoginPlaceholder,"Username or email"),
             "value":name,"error":error,"label":entry_label(LabelKey::FirstRunTourNext,"Next")}), move |app, input| {
             if !login.current(app) { return login.cancel(app); }
@@ -360,10 +424,11 @@ impl Entry {
                 let next = app.clone();
                 app.ui.spawn(async move {
                     if !login.current(&next) { return login.cancel(&next); }
-                    let result = next.ui.client().public(&login.destination.url, "password",
+                    let result = next.ui.client().public(login.url(), "password",
                         json!({"username":name,"password":secret})).await;
                     let result = result.and_then(|grant| {
-                        next.signed_in(&login, &grant)?;
+                        next.accept_login(&login, &grant,true)?;
+                        if login.replacement.is_some() { return Ok(()); }
                         if let Some(user) = grant["username"].as_str() {
                             next.ui.saved().store.borrow_mut().set("silo-username".into(), user.into());
                         }

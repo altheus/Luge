@@ -1775,7 +1775,7 @@ impl TrackMenuState {
             item_sidecars: Vec::new(),
         };
         // both tabs' pages are choices with sub-lines: a picker (HEADLINE rows)
-        let menu = Menu::new(host(anchor), Class::Picker, BAND_BASE);
+        let menu = Menu::new(host(anchor, tab == 1 || plx_media::route::cur_sub_sid(ps) != 0), Class::Picker, BAND_BASE);
         let mut s = TrackMenuState { core, menu, background_owner: None };
         s.sync_item(ps, meta);
         s.rebuild(ps, meta, tab);
@@ -2761,9 +2761,9 @@ impl TrackCore {
 
 /// **The Tracks menu's card over the video plane**: flat, hung from the control row by the player's placement, at the
 /// player's dim weight. The anchor is the rect the host names, the segment's ([`TrackMenuState::new_with_preferences`]).
-fn host(anchor: Rect) -> Host {
+fn host(anchor: Rect, captions: bool) -> Host {
     if plx_media::spool::on() {
-        return Host::Web;
+        return crate::player_hud::web_look::menu_host(anchor, captions);
     }
     Host::Video {
         anchor: [anchor.x, anchor.y, anchor.w, anchor.h].map(f32::to_bits),
@@ -5907,7 +5907,7 @@ mod focus_tests {
             search_watching: false,
             item_sidecars: Vec::new(),
         };
-        let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect()), Class::Picker, BAND_BASE);
+        let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect(), false), Class::Picker, BAND_BASE);
         *menu.form_mut() = form;
         TrackMenuState { core, menu, background_owner: None }
     }

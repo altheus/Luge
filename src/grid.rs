@@ -4,14 +4,14 @@ use crate::action::Action;
 use crate::draw::*;
 use crate::localize::{label as tr, Key as K};
 use crate::pages::{Did, Screen};
+use crate::pictures::{Fit, PageArt};
 use crate::start::{cap, near, Act, Box4};
-use crate::view::{Data, Grid, Look};
+use crate::view::{Data, Grid, Look, PosterSize};
 use crate::{voice, Key};
 use plx_gfx::gfx;
 use std::time::Instant;
 
 const DARK: Ink = rgb(8, 9, 10);
-const COLUMNS: usize = 6;
 /// Under the bar.
 const TOP: f32 = 144.0;
 
@@ -61,11 +61,14 @@ pub struct Page {
     read: f32,
     /// The pointer chose what has the focus: nothing moves under it.
     pointed: bool,
+    saved_list_focus: Option<String>,
 }
 impl Page {
     pub fn new(data: Grid, barred: bool) -> Page {
-        let zone = if data.look == Look::Search { Zone::Keys } else { Zone::Cards };
-        let mut p = Page { tab: 0, fresh: data.look == Look::Person, bio: None, whole: false, read: 0.0, pointed: false, zone, at: 0, pill: 0, letter: data.letter, word: 0, key: Act::Type("t".into()), typed: data.query.clone(), scroll: Move::at(0.0), wanted: 0, barred, data };
+        let zone = if data.look == Look::Search { Zone::Keys }
+            else if data.pills.first().is_some_and(|p| p.what == "box-play") { Zone::Pills }
+            else { Zone::Cards };
+        let mut p = Page { tab: 0, fresh: data.look == Look::Person, bio: None, whole: false, read: 0.0, pointed: false, saved_list_focus: None, zone, at: 0, pill: 0, letter: data.letter, word: 0, key: Act::Type("t".into()), typed: data.query.clone(), scroll: Move::at(0.0), wanted: 0, barred, data };
         p.settle();
         p
     }
@@ -84,7 +87,11 @@ impl Page {
         words.max(248.0) + 28.0
     }
     fn shape(&self) -> Shape {
-        let s = shape(self.data.look);
+        let mut s = shape(self.data.look);
+        let scale = self.data.poster_size.scale();
+        s.row += (scale - 1.0) * s.size.1;
+        s.size = (s.size.0 * scale, s.size.1 * scale);
+        s.step *= scale;
         if self.data.look != Look::Person { return s }
         Shape { y: self.heading() + if self.data.tabs.is_empty() { 64.0 } else { 128.0 }, ..s }
     }
@@ -96,12 +103,15 @@ impl Page {
         for (x, w, act) in [(0.0, 318.0, Act::Type(" ".into())), (328.0, 72.0, Act::Mic), (410.0, 113.0, Act::Erase), (533.0, 113.0, Act::Clear), (656.0, 154.0, Act::Go)] { all.push(b(x, 4, w, act)) }
         all
     }
-    fn rows(&self) -> usize { self.data.cards.len().div_ceil(COLUMNS) }
+    fn columns(&self) -> usize {
+        match self.data.poster_size { PosterSize::Compact => 7, PosterSize::Standard => 6, PosterSize::Large => 5 }
+    }
+    fn rows(&self) -> usize { self.data.cards.len().div_ceil(self.columns()) }
     /// Where the page stands for the row with the focus: near the middle, as far as the ends allow.
     fn follow(&mut self, now: Instant, ms: u64) {
         if self.pointed { return }
         let s = self.shape();
-        let row = self.at / COLUMNS;
+        let row = self.at / self.columns();
         let to = if self.data.look == Look::Person {
             match self.zone {
                 Zone::Cards if row > 0 || s.y + s.size.1 + 90.0 > 1080.0 => {
@@ -144,7 +154,7 @@ impl Page {
             (Key::Back, _) => return Did::Nothing,
             (_, Zone::Keys) => return self.keyboard(key, &zones),
             (Key::Ok, Zone::Field) => self.zone = Zone::Keys,
-            (Key::Ok, _) if !self.data.error.is_empty() => return Did::Call(Action::new("gridRetry")),
+            (Key::Ok, zone) if zone != Zone::Pills && !self.data.error.is_empty() => return Did::Call(Action::new("gridRetry")),
             (Key::Ok, Zone::Words) => {
                 let Some(word) = self.data.words.get(self.word) else { self.zone = Zone::Keys; return Did::Call(Action::new("gridClearWords")) };
                 self.typed = word.clone();
@@ -165,10 +175,10 @@ impl Page {
             (Key::Down, Zone::Letters) if self.letter + 1 < self.data.letters.len() => self.letter += 1,
             (Key::Left, Zone::Letters) => self.zone = if self.data.cards.is_empty() { Zone::Pills } else { Zone::Cards },
             (_, Zone::Letters) => return Did::Nothing,
-            (Key::Up, Zone::Cards) if self.at >= COLUMNS => self.at -= COLUMNS,
-            (Key::Down, Zone::Cards) if self.at / COLUMNS + 1 < self.rows() => self.at = (self.at + COLUMNS).min(self.data.cards.len() - 1),
-            (Key::Left, Zone::Cards) if self.at % COLUMNS > 0 => self.at -= 1,
-            (Key::Right, Zone::Cards) if self.at % COLUMNS + 1 < COLUMNS && self.at + 1 < self.data.cards.len() => self.at += 1,
+            (Key::Up, Zone::Cards) if self.at >= self.columns() => self.at -= self.columns(),
+            (Key::Down, Zone::Cards) if self.at / self.columns() + 1 < self.rows() => self.at = (self.at + self.columns()).min(self.data.cards.len() - 1),
+            (Key::Left, Zone::Cards) if self.at % self.columns() > 0 => self.at -= 1,
+            (Key::Right, Zone::Cards) if self.at % self.columns() + 1 < self.columns() && self.at + 1 < self.data.cards.len() => self.at += 1,
             (Key::Right, Zone::Cards) if !self.data.letters.is_empty() => { self.zone = Zone::Letters; self.letter = self.data.letter }
             (Key::Up, Zone::Words) if self.word > 0 => self.word -= 1,
             (Key::Down, Zone::Words) if self.word < self.data.words.len() => self.word += 1,
@@ -212,16 +222,19 @@ impl Page {
     fn pills(&self, ui: &mut Ui, x: f32, y: f32) {
         let mut x = x;
         for (n, p) in self.data.pills.iter().enumerate() {
-            let dim = if p.dim.is_empty() { 0.0 } else { 7.0 + wide(&p.dim, face(22, 500)).round() };
+            let detail = cut(&p.dim, 540.0, face(22, 500));
+            let dim = if detail.is_empty() { 0.0 } else { 7.0 + wide(&detail, face(22, 500)).round() };
             let words = wide(&p.label, face(24, 500)).round();
             let w = 52.0 + words + dim + 29.0;
             spot(x, y, w, 59.0, self::on(Zone::Pills, n));
             let on = !ui.away && self.zone == Zone::Pills && self.pill == n;
             if on { ring(x, y, w, 59.0, 29.5); fill(x, y, w, 59.0, 29.5, white(0.94)) } else { outline(x, y, w, 59.0, 29.5, 1.0, white(0.16), white(0.08)) }
             let ink = if on { DARK } else { white(0.92) };
-            if let Some(i) = Icon::named(&p.icon) { ui.icon(i, x + 24.0, y + 20.0, 20, 20, ink) }
+            if let Some(i) = if p.what == "box-play" { Some(Icon::Play) } else { Icon::named(&p.icon) } {
+                ui.icon(i, x + 24.0, y + 20.0, 20, 20, ink);
+            }
             put(&p.label, x + 52.0, y + 15.0, face(24, 500), ink);
-            put(&p.dim, x + 59.0 + words, y + 16.0, face(22, 500), if on { faint(DARK, 0.6) } else { white(0.6) });
+            put(&detail, x + 59.0 + words, y + 16.0, face(22, 500), if on { faint(DARK, 0.6) } else { white(0.6) });
             x += w + 16.0;
         }
     }
@@ -241,7 +254,10 @@ impl Page {
                 put(&cut(&d.title, 1700.0, face(52, 900)), 88.0, 186.0 - up, face(52, 900), TEXT);
                 self.pills(ui, 88.0, 282.0 - up);
             }
-            Look::Search => self.field(ui, up),
+            Look::Search => {
+                self.field(ui, up);
+                if !voice::keyboard() { self.pills(ui, 1160.0, 186.0 - up); }
+            }
             Look::Person => self.person(ui, up),
         }
     }
@@ -356,6 +372,10 @@ impl Page {
 }
 
 impl Screen for Page {
+    fn focused_play(&mut self) -> Did {
+        if self.zone != Zone::Cards { return Did::Nothing }
+        self.data.cards.get(self.at).map_or(Did::Nothing, Did::play_card)
+    }
     fn key(&mut self, key: Key, now: Instant) -> Did {
         self.fresh = false;
         self.pointed &= key == Key::Ok;
@@ -363,7 +383,7 @@ impl Screen for Page {
         self.follow(now, 170);
         // The next titles before the last ones are reached.
         let end = key == Key::Down && self.zone == Zone::Cards && did == Did::Nothing;
-        if (did == Did::Moved || end) && self.data.more && self.wanted != self.data.cards.len() && self.at / COLUMNS + 4 > self.rows() {
+        if (did == Did::Moved || end) && self.data.more && self.wanted != self.data.cards.len() && self.at / self.columns() + 4 > self.rows() {
             self.wanted = self.data.cards.len();
             let fetch = Action::new("gridMore");
             return if end { Did::Retry(fetch) } else { Did::Call(fetch) };
@@ -424,9 +444,22 @@ impl Screen for Page {
         let Data::Grid(data) = data else { return };
         // A focused card follows its title through a refresh. From the sort and filter
         // controls, Down enters the new list at the top, even if the old title is far below.
-        let on = self.data.cards.get(self.at).map(|c| c.id.clone());
+        let mut on = self.data.cards.get(self.at).map(|c| c.id.clone());
+        if self.data.look == Look::Personal && data.look == Look::Personal && self.zone == Zone::Cards {
+            if data.busy && data.cards.is_empty() {
+                if on.is_some() { self.saved_list_focus = on.clone(); }
+            } else {
+                on = self.saved_list_focus.take().or(on);
+            }
+        } else {
+            self.saved_list_focus = None;
+        }
         let first = self.data.cards.first().map(|c| c.id.clone());
         self.data = *data;
+        if first.is_none() && self.zone == Zone::Cards
+            && self.data.pills.first().is_some_and(|p| p.what == "box-play") {
+            self.zone = Zone::Pills;
+        }
         // A continuation can finish without adding a card. Let the next move retry.
         if self.data.more { self.wanted = 0; }
         if self.data.cards.first().map(|c| &c.id) != first.as_ref() { (self.wanted, self.pointed) = (0, false) }
@@ -446,6 +479,26 @@ impl Screen for Page {
         self.follow(now, 0);
     }
 
+    fn keep_art(&self, saved: &mut PageArt, now: Instant) {
+        let s = self.shape();
+        let up = self.scroll.px(now);
+        let top = if self.barred { TOP } else { 0.0 };
+        saved.retain(|url, w, h, fit| {
+            if fit != Fit::Cover { return false }
+            if (w, h) == (200, 300) && 248.0 - up > top
+                && self.data.person.as_ref().is_some_and(|p| p.photo == url) { return true }
+            if (w, h) != (s.size.0 as u32, s.size.1 as u32) { return false }
+            let columns = self.columns();
+            self.data.cards.chunks(columns).enumerate().any(|(row, cards)| {
+                let y = s.y + row as f32 * s.row - up;
+                y < 1080.0 && y + s.size.1 > top
+                    && cards.iter().enumerate().any(|(col, card)| {
+                        s.x + col as f32 * s.step < 1920.0 && card.image.as_deref() == Some(url)
+                    })
+            })
+        });
+    }
+
     fn draw(&mut self, ui: &mut Ui) {
         if let (Some(p), None) = (&self.data.person, &self.bio) {
             let lines = |most| wrap(&p.bio, 804.0, face(24, 400), most);
@@ -456,18 +509,22 @@ impl Screen for Page {
         let up = self.scroll.px(ui.now);
         let top = if self.barred { TOP } else { 0.0 };
         clip(0.0, top, 1920.0, 1080.0 - top);
+        ui.art.clip_cover(248.0 - up <= top);
         self.head(ui, up);
+        ui.art.clip_cover(false);
         if !ui.away && self.zone == Zone::Cards { expect_cue() }
         for (n, c) in self.data.cards.iter().enumerate() {
-            let (x, y) = (s.x + (n % COLUMNS) as f32 * s.step, s.y + (n / COLUMNS) as f32 * s.row - up);
+            let (x, y) = (s.x + (n % self.columns()) as f32 * s.step, s.y + (n / self.columns()) as f32 * s.row - up);
             // One row more on each side is asked for, so it is there when it comes in.
             if y + s.row < -s.row || y > 1080.0 + s.row { continue }
-            if y + s.row < 0.0 || y > 1080.0 { ui.art.ready(c.image.as_deref().unwrap_or(""), s.size.0 as u32, s.size.1 as u32, crate::pictures::Fit::Cover, ui.now); continue }
+            if y + s.row < 0.0 || y > 1080.0 { ui.art.ready(c.image.as_deref().unwrap_or(""), s.size.0 as u32, s.size.1 as u32, Fit::Cover, ui.now); continue }
             spot(x, y, s.size.0, s.size.1 + 80.0, on(Zone::Cards, n));
             let focused = !ui.away && self.zone == Zone::Cards && n == self.at;
             if focused { cue(x, y, s.size.0, s.size.1, top, 1080.0) }
+            ui.art.clip_cover(x >= 1920.0 || y >= 1080.0 || y + s.size.1 <= top);
             card(ui, on(Zone::Cards, n), c, x, y, s.size, s.grow, focused);
         }
+        ui.art.clip_cover(false);
         unclip();
         let d = &self.data;
         if !d.error.is_empty() {
@@ -495,10 +552,29 @@ mod tests {
     use super::*;
     use crate::view::{Card, Pill};
     fn wall(look: Look, cards: usize) -> Grid {
-        let card = |n: usize| Card { id: n.to_string(), open: ("film".into(), n.to_string()), title: String::new(), meta: String::new(), image: None, media_badge: None, progress: 0.0, watched: false, hero: None, hold: None };
+        let card = |n: usize| Card { library: None, episode: false, id: n.to_string(), open: ("film".into(), n.to_string()), title: String::new(), meta: String::new(), image: None, media_badge: None, progress: 0.0, watched: false, logo: None, hero: None, hold: None };
         let pills = if look == Look::Browse { vec![Pill { what: "sort".into(), icon: "sort".into(), label: String::new(), dim: String::new() }] } else { vec![] };
-        Grid { person: None, tabs: vec![], look, eyebrow: String::new(), title: String::new(), pills, letters: if look == Look::Browse { vec!["All".into(), "#".into()] } else { vec![] }, letter: 0, query: String::new(), words: vec![], awaiting_search: false, note: String::new(), cards: (0..cards).map(card).collect(), more: true, busy: false, error: String::new(), empty: Default::default() }
+        Grid { poster_size:PosterSize::Standard, person: None, tabs: vec![], look, eyebrow: String::new(), title: String::new(), pills, letters: if look == Look::Browse { vec!["All".into(), "#".into()] } else { vec![] }, letter: 0, query: String::new(), words: vec![], awaiting_search: false, note: String::new(), cards: (0..cards).map(card).collect(), more: true, busy: false, error: String::new(), empty: Default::default() }
     }
+    #[test]
+    fn saved_list_refresh_restores_the_same_card_across_its_loading_frame() {
+        let now = Instant::now();
+        let mut data = wall(Look::Personal, 4);
+        data.more = false;
+        let mut page = Page::new(data, true);
+        assert_eq!(page.key(Key::Right, now), Did::Moved);
+        let mut loading = wall(Look::Personal, 0);
+        loading.busy = true;
+        loading.more = false;
+        page.renew(Data::Grid(Box::new(loading)), now);
+        assert_eq!(page.key(Key::Ok, now), Did::Nothing);
+        let mut refreshed = wall(Look::Personal, 4);
+        refreshed.more = false;
+        refreshed.cards.reverse();
+        page.renew(Data::Grid(Box::new(refreshed)), now);
+        assert_eq!(page.key(Key::Ok, now), Did::Title(("film".into(), "1".into()), None, None));
+    }
+
     #[test]
     fn search_keyboard_retries_and_an_edit_removes_old_targets_immediately() {
         let mut data = wall(Look::Search, 0);
@@ -534,7 +610,7 @@ mod tests {
         let menu = Action::one("titleMenu", "0");
         data.cards[0].hold = Some(menu.clone());
         let mut page = Page::new(data, true);
-        assert_eq!(page.key(Key::Ok, Instant::now()), Did::Hold(("film".into(), "0".into()), menu));
+        assert_eq!(page.key(Key::Ok, Instant::now()), Did::Title(("film".into(), "0".into()), None, Some(Action::two("titleMenu", "0", None::<String>))));
     }
 
     #[test]
@@ -558,11 +634,11 @@ mod tests {
         let next = p.key(Key::Down, now);
         assert_eq!(next, Did::Call(Action::new("gridMore")));
         assert!(next.moves_focus());
-        assert_eq!(p.at, 2 * COLUMNS);
+        assert_eq!(p.at, 2 * p.columns());
         assert_eq!(p.key(Key::Right, now), Did::Moved);
         for _ in 0..2 { p.key(Key::Down, now); }
         assert_eq!(p.at, 25, "a short last row takes the focus at its end");
-        assert_eq!(p.key(Key::Ok, now), Did::Open(("film".into(), "25".into())));
+        assert_eq!(p.key(Key::Ok, now), Did::Title(("film".into(), "25".into()), None, None));
         for _ in 0..4 { p.key(Key::Up, now); }
         assert_eq!(p.zone, Zone::Cards);
         p.key(Key::Up, now);
@@ -582,10 +658,10 @@ mod tests {
         assert_eq!(p.key(Key::Ok, now), Did::Call(Action::one("gridPill", "sort")));
         p.renew(reversed(), now);
         p.key(Key::Down, now);
-        assert_eq!(p.key(Key::Ok, now), Did::Open(("film".into(), "100".into())));
+        assert_eq!(p.key(Key::Ok, now), Did::Title(("film".into(), "100".into()), None, None));
         p.renew(Data::Grid(Box::new(wall(Look::Browse, 101))), now);
         assert_eq!(p.at, 100);
-        assert_eq!(p.key(Key::Ok, now), Did::Open(("film".into(), "100".into())));
+        assert_eq!(p.key(Key::Ok, now), Did::Title(("film".into(), "100".into()), None, None));
     }
     #[test]
     fn reading_a_long_biography_keeps_focus_while_the_page_scrolls() {

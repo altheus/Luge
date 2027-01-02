@@ -171,10 +171,10 @@ mod tests {
         p.begin(Some(lower), 310, false);
         assert_eq!(p.lift, 0.125);
         let y = lower.paint_rect(&measure, p.lift).y;
-        assert_eq!(y, 813.0);
+        assert_eq!(y, 820.0);
         p.begin(Some(upper), 310, false);
         assert_eq!(upper.paint_rect(&measure, p.lift).y, y);
-        assert_eq!(upper.rect(&measure).y, 561.0);
+        assert_eq!(upper.rect(&measure).y, 619.0, "nearer the lower timeline");
         p.begin(Some(upper), 530, false);
         assert_eq!(p.lift, 1.0);
         p.begin(Some(lower), 540, false);

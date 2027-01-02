@@ -308,15 +308,27 @@ pub fn subtitle(tracks: &[Value], by: &Value) -> Option<i64> {
         if wanted.is_none() && mode != "always" { return forced(&by["audioLanguage"]) }
         if mode != "always" && sound == wanted { return forced(&by["preferredLanguage"]) }
         // A series seen with SDH keeps it where the very track is missing, and none moves to a commentary by itself.
-        let rank = |t: &Value| -> Rank {
-            if !last.is_object() { return plain(t, &by["preferredLanguage"]) }
+        let rank = |t: &Value, tag: &Value| -> Rank {
+            if !last.is_object() { return plain(t, tag) }
             let [source, forced, impaired, codec, name] = likeness(t, last).map(i64::from);
-            [vec![(commentary(&t["title"]) != commentary(&last["label"])) as i64, -(4 * source + 2 * forced + 2 * impaired + codec + name)], plain(t, &by["preferredLanguage"])].concat()
+            [vec![(commentary(&t["title"]) != commentary(&last["label"])) as i64, -(4 * source + 2 * forced + 2 * impaired + codec + name)], plain(t, tag)].concat()
         };
         // Always without a language still requests full dialogue. An explicit
         // blank above disables automatic selection for this title.
-        can.iter().copied().filter(|t| wanted.is_none() || language(&t["language"]) == wanted)
-            .min_by_key(|t| rank(t)).or_else(|| forced(&by["audioLanguage"]))
+        let preferred: Vec<_> = can.iter().copied()
+            .filter(|t| wanted.is_none() || language(&t["language"]) == wanted).collect();
+        let fallback_tag = &by["fallbackLanguage"];
+        let fallback = language(fallback_tag);
+        if wanted.is_some() && fallback.is_some() && wanted != fallback
+            && (mode == "always" || sound != fallback)
+            && preferred.iter().all(|t| yes(&t["forced"])) {
+            let best = within(&fallback, false).into_iter()
+                .filter(|t| preferred.is_empty() || !yes(&t["forced"]))
+                .min_by_key(|t| rank(t, fallback_tag));
+            if best.is_some() { return best }
+        }
+        preferred.into_iter().min_by_key(|t| rank(t, &by["preferredLanguage"]))
+            .or_else(|| forced(&by["audioLanguage"]))
     })()?;
     num(&found["selectionIndex"]).map(|n| n as i64)
 }
@@ -771,6 +783,39 @@ mod tests {
         let mut forced = tracks;
         forced[1]["forced"] = true.into();
         assert_eq!(pick("pt-BR", forced), Some(4));
+    }
+
+    #[test]
+    fn fallback_subtitles_respect_the_wanted_language_audio_and_playable_tracks() {
+        let tracks = [
+            json!({"selectionIndex":0,"language":"fr","forced":true}),
+            json!({"selectionIndex":1,"language":"fra","source":"embedded","codec":"srt"}),
+            json!({"selectionIndex":2,"language":"pt-PT","source":"embedded"}),
+            json!({"selectionIndex":3,"language":"por_BR","source":"external"}),
+            json!({"selectionIndex":4,"language":"pt-BR","unplayable":true}),
+            json!({"selectionIndex":5,"language":"en","forced":true}),
+        ];
+        let mut context = json!({"preferredLanguage":"fr","fallbackLanguage":"pt-BR","audioLanguage":"en",
+            "showForced":true,"mode":"always"});
+        assert_eq!(subtitle(&tracks,&context),Some(1));
+        let without_full: Vec<_> = tracks.iter().filter(|row| row["selectionIndex"] != 1).cloned().collect();
+        assert_eq!(subtitle(&without_full,&context),Some(3));
+        // Only Auto drops the fallback for matching sound.
+        context["audioLanguage"] = "pt-PT".into();
+        assert_eq!(subtitle(&without_full,&context),Some(3));
+        context["mode"] = "auto".into();
+        assert_eq!(subtitle(&without_full,&context),Some(0));
+        context["audioLanguage"] = "fra".into();
+        assert_eq!(subtitle(&without_full,&context),Some(0));
+        context["mode"] = "off".into();
+        context["audioLanguage"] = "en".into();
+        assert_eq!(subtitle(&without_full,&context),Some(5));
+        context["mode"] = "always".into();
+        context["signature"] = json!({"language":"en","forced":true});
+        assert_eq!(subtitle(&without_full,&context),Some(5));
+        context["signature"] = Value::Null;
+        context["preferredLanguage"] = "".into();
+        assert_eq!(subtitle(&without_full,&context),None);
     }
 
     fn film() -> Value {

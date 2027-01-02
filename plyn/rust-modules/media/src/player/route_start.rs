@@ -512,6 +512,11 @@ fn start_bufferfeed_prepared(
         pa.open_abort(ps);
         return Err(crate::route::RouteStartResult::StartFailed);
     }
+    if plx_base::diag::timing::TIMELINE.enabled() {
+        if let Some(ticket) = crate::spool::about().and_then(|about| about.timing) {
+            plx_base::diag::timing::TIMELINE.bind(ticket, (attempt.owner(), attempt.generation()));
+        }
+    }
     if let Some(inbox) = abr_inbox {
         pa.bind_abr_inbox(route_attempt, inbox);
     }
@@ -739,6 +744,13 @@ fn reload_start_outcome(
 }
 
 
+fn timed_reload(ps: &crate::route::PlaybackSession, seek: bool) -> Option<plx_base::diag::timing::Ticket> {
+    let timeline = &plx_base::diag::timing::TIMELINE;
+    if !seek || !timeline.enabled() { return None }
+    let attempt = ps.attempt_view().attempt()?.contract_id();
+    timeline.dispatch((attempt.owner(), attempt.generation()), ps.readout().seek_epoch(), true)
+}
+
 fn reload_transcode_start(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter, offset_ns: i64) -> Option<BufferfeedStartOutcome> {
     let ticket = prepare_reload_transaction()?;
     log(&format!(
@@ -746,7 +758,9 @@ fn reload_transcode_start(ps: &mut crate::route::PlaybackSession, pa: &mut super
         offset_ns / 1_000_000_000
     ));
     let reload_is_seek = ps.readout().unconfirmed_seek_target().is_some();
+    let timing = timed_reload(ps, reload_is_seek);
     teardown(ps, pa, Teardown::Reload, plx_playback_contract::StopReason::Replace); // keep the session; reload mode
+    if let Some(ticket) = timing { ticket.mark(plx_base::diag::timing::Step::Closed); }
     if reload_is_seek {
         ps.step_readout(super::readout::ReadoutEvent::ReloadSeek { target_ns: offset_ns });
     }
@@ -806,7 +820,9 @@ pub fn reload_at(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter
         target_ns / 1_000_000_000
     ));
     let reload_is_seek = ps.readout().unconfirmed_seek_target().is_some();
+    let timing = timed_reload(ps, reload_is_seek);
     teardown(ps, pa, Teardown::Reload, plx_playback_contract::StopReason::Replace); // reload mode: preserve the session (no url-clear / stop-scrobble)
+    if let Some(ticket) = timing { ticket.mark(plx_base::diag::timing::Step::Closed); }
     if reload_is_seek {
         ps.step_readout(super::readout::ReadoutEvent::ReloadSeek { target_ns });
     }

@@ -35,6 +35,11 @@ impl State {
 
     // Older replies can still establish the rollback value until a newer
     // edit succeeds. After that, even a shared renewal must not replay them.
+    pub(super) fn confirmed_setting(&self, key: &str) -> Option<(Value, String)> {
+        let Snapshot::Setting(Some(value),Some(source)) = &self.pending.get(key)?.confirmed else { return None };
+        (!source.is_empty()).then(|| (value.clone(),source.clone()))
+    }
+
     pub(super) fn awaiting(&self, key: &str, revision: u64) -> bool {
         self.pending.get(key).is_some_and(|batch| batch.waiting.contains(&revision))
     }

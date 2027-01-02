@@ -20,6 +20,185 @@ fn load(tv: &mut Tv) {
 }
 
 #[test]
+fn cold_home_failure_reveals_retry_and_does_not_cache_success() {
+    let mut tv = Tv::new();
+    tv.show("rails","home");
+    tv.answer("/images/capabilities",json!({}));
+    let read = tv.fetch("/home/layout");
+    tv.f.answer(read,503,json!({}));
+    let failed = tv.last("rails");
+    assert_eq!(failed["empty"]["title"],"Something went wrong");
+    let now = std::time::Instant::now();
+    let mut app = crate::pages::App::new(crate::core::Core::fixture());
+    app.take(crate::view::Message::Start(crate::start::Step { kind:crate::start::Kind::None, ..Default::default() }),now);
+    app.take(crate::view::Message::read("rails","home".into(),&failed.to_string()).unwrap(),now);
+    assert!(app.launch_ready());
+    assert!(!app.home_visible());
+
+    tv.show("grid","search");
+    tv.show("rails","home");
+    assert!(tv.pages("rails").is_empty(), "failed Home was reused as cached content");
+    tv.answer("/home/layout",json!({"sections":[]}));
+    let empty = tv.last("rails");
+    assert_eq!(empty["empty"]["title"],"Nothing to watch yet");
+}
+
+#[test]
+fn simultaneous_home_retries_issue_one_read_and_recover_with_rows() {
+    let mut tv = Tv::new();
+    tv.show("rails","home");
+    tv.answer("/images/capabilities",json!({}));
+    let failed = tv.fetch("/home/layout");
+    tv.f.answer(failed,503,json!({}));
+    tv.last("rails");
+
+    tv.act("railsRetry",&[]);
+    tv.act("railsRetry",&[]);
+    let read = tv.fetch("/home/layout");
+    assert!(!tv.queue.iter().any(|(_, work)| matches!(work,Work::Fetch { url, .. } if url.ends_with("/home/layout"))));
+    tv.f.answer(read,200,layout());
+    tv.answer("/home/sections/cw/items",episode("Recovered"));
+    let frame = tv.last("rails");
+    assert_eq!(frame["rows"][0]["cards"][0]["id"],"e");
+    assert!(frame["empty"].is_null());
+}
+
+#[test]
+fn home_retry_paints_the_title_immediately_and_holds_it_through_quick_presses() {
+    use crate::{draw, view::Message, Key};
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let mut tv = Tv::new();
+    tv.show("rails", "home");
+    tv.answer("/images/capabilities", json!({}));
+    let failure = tv.fetch("/home/layout");
+    tv.f.answer(failure, 503, json!({}));
+
+    let mut app = crate::pages::App::new(crate::core::Core::fixture());
+    app.take(Message::Start(crate::start::Step { kind: crate::start::Kind::None, ..Default::default() }), now);
+    let deliver = |app: &mut crate::pages::App, data: Value, when| {
+        app.take(Message::read("rails", "home".into(), &data.to_string()).unwrap(), when);
+    };
+    let mut ui = draw::Ui::fixture();
+    let mut paint = |app: &mut crate::pages::App, ms| {
+        ui.now = at(ms);
+        draw::paint_text(|| app.draw(&mut ui))
+    };
+    deliver(&mut app, tv.last("rails"), now);
+    assert!(paint(&mut app, 0).iter().any(|run| run.text == "Retry"));
+    assert!(app.key(Key::Ok, at(1)));
+    tv.act("railsRetry", &[]);
+    tv.answer("/home/layout", layout());
+    let items: Vec<_> = (0..3).map(|n| json!({
+        "content_id": format!("film{n}"), "type": "movie", "title": format!("Film {n}"),
+        "backdrop_url": format!("/picture{n}"), "logo_url": format!("/logo{n}")
+    })).collect();
+    tv.answer("/home/sections/cw/items", json!({ "items": items }));
+    let recovered = tv.last("rails");
+    let cards = recovered["rows"][0]["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 3);
+    assert!(cards.iter().all(|card| !text(&card["hero"]["backdrop"]).is_empty()));
+    let titles: Vec<_> = cards.iter().map(|card| text(&card["hero"]["title"]).to_owned()).collect();
+    assert!(titles.iter().all(|title| !title.is_empty()));
+    deliver(&mut app, recovered, at(100));
+
+    // Nothing completes in the fixture cache. Only the hero uses this title face.
+    let mut heading = |app: &mut crate::pages::App, ms| -> Vec<String> {
+        paint(app, ms).into_iter().filter_map(|run| (run.font == draw::face(76, 900)).then_some(run.text)).collect()
+    };
+    assert_eq!(heading(&mut app, 100), [titles[0].clone()]);
+    for ms in [115, 145] {
+        assert!(app.key(Key::Right, at(ms)));
+        assert_eq!(heading(&mut app, ms), [titles[0].clone()]);
+    }
+    assert_eq!(heading(&mut app, 344), [titles[0].clone()]);
+    assert_eq!(heading(&mut app, 345), [titles[2].clone()]);
+}
+
+#[test]
+fn home_draws_episode_heading_with_blank_series_name_on_first_load() {
+    paint_episode_heading("cold");
+}
+
+#[test]
+fn home_draws_episode_heading_with_blank_series_name_after_refill() {
+    paint_episode_heading("refill");
+}
+
+#[test]
+fn home_draws_episode_heading_with_blank_series_name_after_retry() {
+    paint_episode_heading("retry");
+}
+
+fn paint_episode_heading(path: &str) {
+    use crate::{draw, pictures::Fit, view::Message, Key};
+    use std::time::{Duration, Instant};
+
+    for logo in ["missing", "failed", "late"] {
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let mut tv = Tv::new();
+        tv.show("rails", "home");
+        tv.answer("/images/capabilities", json!({}));
+        // Resolve the viewer's appearance setting before exercising logo completion.
+        tv.answer("/settings/values/effective", json!({"items":[]}));
+        let mut app = crate::pages::App::new(crate::core::Core::fixture());
+        app.take(Message::Start(crate::start::Step { kind: crate::start::Kind::None, ..Default::default() }), now);
+        let deliver = |app: &mut crate::pages::App, data: &Value, when| {
+            app.take(Message::read("rails", "home".into(), &data.to_string()).unwrap(), when);
+        };
+        let mut ui = draw::Ui::fixture();
+        ui.now = now;
+        if path == "retry" {
+            let read = tv.fetch("/home/layout");
+            tv.f.answer(read, 503, json!({}));
+            deliver(&mut app, &tv.last("rails"), now);
+            assert!(draw::paint_text(|| app.draw(&mut ui)).iter().any(|run| run.text == "Retry"));
+            assert!(app.key(Key::Ok, at(1)));
+            tv.act("railsRetry", &[]);
+        } else if path == "refill" {
+            let mut empty = Tv::new();
+            empty.show("rails", "home");
+            empty.answer("/images/capabilities", json!({}));
+            empty.answer("/home/layout", json!({"sections":[]}));
+            deliver(&mut app, &empty.last("rails"), now);
+            draw::paint_text(|| app.draw(&mut ui));
+        }
+        tv.answer("/home/layout", layout());
+        let mut row = episode("Episode name");
+        let item = &mut row["items"][0];
+        item["series_title"] = json!(if logo == "missing" { "" } else { " \t" });
+        item["series_backdrop_url"] = json!("/picture");
+        if logo == "missing" { item.as_object_mut().unwrap().remove("logo_url"); }
+        tv.answer("/home/sections/cw/items", row);
+        let populated = tv.last("rails");
+        let hero = &populated["rows"][0]["cards"][0]["hero"];
+        assert!(text(&hero["backdrop"]).ends_with("/picture"));
+        let url = text(&hero["logo"]);
+        assert_eq!(url.is_empty(), logo == "missing");
+        if logo == "failed" { ui.art.seed(url, 880, 162, Fit::Whole, None, now); }
+        deliver(&mut app, &populated, at(100));
+        for ms in [100, 301] {
+            ui.now = at(ms);
+            let words = draw::paint_text(|| app.draw(&mut ui));
+            let headings: Vec<_> = words.iter().filter(|run| run.font == draw::face(76, 900)
+                && run.x == 88.0 && (260.0..422.0).contains(&run.y))
+                .map(|run| run.text.as_str()).collect();
+            assert_eq!(headings, ["Episode name"], "{path}, {logo}, draw at {ms} ms");
+            // The first Continue Watching card is 198 px high at y=680.
+            let captions: Vec<_> = words.iter().filter(|run| run.font == draw::face(22, 600)
+                && run.x == 88.0 && run.y == 899.0).map(|run| run.text.as_str()).collect();
+            assert_eq!(captions, ["Episode name"], "{path}, {logo}, draw at {ms} ms");
+            let metadata: Vec<_> = words.iter().filter(|run| run.font == draw::face(24, 500)
+                && run.y == 435.0).map(|run| run.text.as_str()).collect();
+            assert_eq!(metadata, ["S01 · E02"], "{path}, {logo}, draw at {ms} ms");
+        }
+    }
+}
+
+#[test]
 fn partial_home_retries_only_the_same_viewers_missing_progress_and_respects_empty_rows() {
     let mut tv = Tv::new();
     let mut rows = layout();
@@ -81,12 +260,14 @@ fn appearance_retries_transient_failures_and_old_servers_can_read_only_the_logo_
     tv.show("rails","home");
     let second = tv.fetch("/settings/");
     tv.f.answer(second,422,json!({}));
+    let unsupported = tv.fetch("/settings/values/effective?keys=catalog.hide_unwatched_episode_images");
+    tv.f.answer(unsupported,422,json!({}));
     let (third,work) = tv.work(|w| matches!(w,Work::Fetch { url,.. } if url.contains("/settings/")));
     assert!(matches!(work,Work::Fetch { url,.. } if url.ends_with("?keys=ui.title_art")));
     tv.f.answer(third,200,json!({"items":[{"key":"ui.title_art","value":false}]}));
     let frame = tv.last("rails");
     assert_eq!(frame["rows"][0]["cards"][0]["hero"]["logo"],"");
-    assert_eq!(frame["rows"][0]["cards"][0]["image"],"");
+    assert!(text(&frame["rows"][0]["cards"][0]["image"]).ends_with("/frame"));
 }
 
 #[test]
@@ -186,7 +367,7 @@ fn undo_a_dismissal_refreshes_both_progress_rows_and_retires_the_earlier_refresh
     tv.answer("/home/sections/cw/items",episode("First"));
     tv.answer("/home/sections/next/items",next.clone());
     tv.act("cardMenu",&[json!("cw"),json!("e")]);
-    tv.choose(0);
+    tv.choose(1);
     let removed = tv.fetch("/home/dismissals/continue_watching/e");
     tv.f.answer(removed,204,Value::Null);
     assert!(list(&tv.last("rails")["rows"]).is_empty());
@@ -261,7 +442,7 @@ fn dismissal_restores_on_refusal_and_removes_from_cache_only_on_success() {
     let who = tv.app.ui.session().unwrap();
     for status in [403,204] {
         tv.act("cardMenu",&[json!("cw"),json!("e")]);
-        tv.choose(0);
+        tv.choose(1);
         assert_eq!(tv.last("rails")["rows"],json!([]));
         assert_eq!(tv.app.recent_home_rails(&who).len(),1);
         let id = tv.fetch("/home/dismissals/continue_watching/e");
@@ -655,3 +836,163 @@ fn show_links_need_an_episode_and_respect_the_viewer() {
         else { assert_eq!(tv.last("go"), json!(["series","s"])); }
     }
 }
+
+#[test]
+fn progress_menu_uses_local_play_and_preserves_focus_when_membership_arrives() {
+    let mut tv = Tv::new();
+    load(&mut tv);
+    tv.act("cardMenu", &[json!("cw"),json!("e")]);
+    let panel = tv.last("panel");
+    assert_eq!(panel["lines"][0]["label"], "Play");
+    assert_eq!(panel["lines"][1]["label"], "Remove from Continue Watching");
+    let page = tv.app.page().unwrap();
+    let item = json!({"Id":"e","Type":"Episode","UserData":{"PlaybackPositionTicks":600000000},"RunTimeTicks":6000000000_i64});
+    tv.app.menu(&page, &item, Some("Continue Watching"));
+    assert_eq!(tv.last("panel")["lines"][0]["label"], "Resume");
+}
+
+#[test]
+fn episode_membership_appends_to_the_live_menu_and_late_reads_cannot_reopen_it() {
+    for stale in [false, true] {
+        let mut tv = Tv::new();
+        load(&mut tv);
+        tv.act("cardMenu", &[json!("cw"),json!("e")]);
+        let before = tv.last("panel");
+        tv.reply("personalLists", json!(true));
+        if stale { tv.back(); tv.pages(""); }
+        for _ in 0..2 {
+            let (ticket, Work::Silo { command, .. }) = tv.work(|w| matches!(w,
+                Work::Silo { command, .. } if command["op"] == "membership")) else { unreachable!() };
+            assert_eq!(command["id"], "e");
+            tv.f.reply(ticket, json!({"ok":command["list"] == "favorites"}));
+        }
+        if stale {
+            assert!(tv.pages("panel").is_empty());
+            continue
+        }
+        let after = tv.last("panel");
+        let choices = list(&after["lines"]);
+        assert!(choices.starts_with(list(&before["lines"])));
+        assert_eq!(choices[choices.len()-2]["label"], "Add to Watchlist");
+        assert_eq!(choices.last().unwrap()["label"], "Remove from Favorites");
+        tv.choose(choices.len()-1);
+        let (_, Work::Silo { command, .. }) = tv.work(|w| matches!(w,
+            Work::Silo { command, .. } if command["op"] == "setMembership")) else { unreachable!() };
+        assert_eq!(command["id"], "e");
+        assert_eq!(command["list"], "favorites");
+        assert_eq!(command["enabled"], false);
+    }
+}
+
+#[test]
+fn media_play_resolves_the_focused_copy_and_cancels_on_another_visit() {
+    for stale in [false,true] {
+        let mut tv = Tv::new();
+        let ui = tv.app.ui.clone();
+        ui.begin_page("grid","search");
+        let who = ui.session().unwrap();
+        let cards = ui.cards(&who).unwrap();
+        for library in ["east","west"] {
+            let item = json!({"Id":"m","Name":"Title","Type":"Movie","LibraryId":library});
+            cards.borrow_mut().card(&item, false, false).unwrap();
+        }
+        tv.act("focusedPlay", &[json!("m"),json!("east")]);
+        let (watch, Work::Silo { command,.. }) = tv.work(|w| matches!(w,
+            Work::Silo { command,.. } if command["op"] == "watch")) else { unreachable!() };
+        assert_eq!(command["library"], "east");
+        let detail = tv.native("catalogItem");
+        if stale { ui.begin_page("rails","home"); }
+        tv.f.reply(watch, json!({"ok":{"versions":[{"file_id":1}],"user_data":{"position_seconds":0}}}));
+        tv.f.reply(detail, json!({"ok":{"content_id":"m","title":"Title","type":"movie"}}));
+        let mut started = false;
+        while let Some(effect) = ui.take() {
+            if let Effect::PlayReady(_, item, ..) = effect {
+                assert_eq!(item["LibraryId"], "east");
+                started = true;
+            }
+        }
+        assert_eq!(started, !stale);
+    }
+}
+
+#[test]
+fn sidebar_retains_switch_and_preferences_and_filters_household_actions() {
+    for kind in ["child","unknown","adult","first"] { for pin in [false,true] {
+        let mut session = viewer();
+        if kind=="child" { session["profileIsChild"]=true.into(); }
+        if kind=="unknown" || kind=="first" { session.as_object_mut().unwrap().remove("profileIsChild"); }
+        if kind=="first" {
+            for k in ["profileId","profileToken"] { session.as_object_mut().unwrap().remove(k); }
+        }
+        let tv=Tv::as_viewer(session);
+        if pin { tv.f.saved.store.borrow_mut().set("silo-webos-child-pin-v1".into(),"set".into()); }
+        tv.app.bar();
+        let bar=tv.last("bar");
+        let actions=bar["menu"][1].as_array().unwrap();
+        let has=|call:&str| actions.iter().any(|a| a["call"]==call);
+        assert!(has("switchProfile") && actions.iter().any(|a| a["icon"]=="settings"));
+        let limited = !pin && matches!(kind,"child"|"unknown");
+        assert_eq!(has("changeAccount"),!limited);
+        assert_eq!(has("signOut"),!limited);
+    }}
+}
+
+fn progress_hold(scope: Option<&str>, refresh: Option<&str>) {
+    let mut tv = Tv::new();
+    let load = |tv: &mut Tv, library: Option<&str>, cold: bool| {
+        tv.show("rails","home");
+        if cold { tv.answer("/images/capabilities",json!({})); }
+        tv.answer("/home/layout",layout());
+        tv.answer("/home/sections/cw/items",json!({"library_id":library,"items":[{
+            "content_id":"m","type":"movie","title":"Known","progress_updated_at":"2026-02-11T00:00:00Z",
+            "duration_seconds":600,"position_seconds":65
+        }]}));
+        tv.last("rails")
+    };
+    let frame = load(&mut tv, scope, true);
+    let card = serde_json::from_value(frame["rows"][0]["cards"][0].clone()).unwrap();
+    let crate::pages::Did::Title(_, _, Some(menu)) = crate::pages::Did::card(&card) else { panic!() };
+    if refresh.is_some() { load(&mut tv, refresh, false); }
+    tv.act(&menu.name, &menu.args);
+    if refresh.is_some() && refresh != scope {
+        assert!(tv.pages("panel").is_empty(), "replacement offered Resume");
+        assert_eq!(tv.app.ui.current_panel(), 0);
+        return
+    }
+    assert_eq!(tv.last("panel")["lines"][0]["label"], "Resume");
+    tv.choose(0);
+    for op in ["watch","catalogItem"] {
+        let (id,Work::Silo { command,.. }) = tv.work(|w| matches!(w,Work::Silo { command,.. } if command["op"] == op)) else { panic!() };
+        assert_eq!(command["library"].as_str(), scope);
+        let data = if op == "watch" { json!({"versions":[{"file_id":11}],"user_data":{"position_seconds":65}}) }
+            else { json!({"content_id":"m","type":"movie","title":" "}) };
+        tv.f.reply(id,json!({"ok":data}));
+    }
+    tv.f.tasks.drain();
+    while let Some(effect) = tv.app.ui.take() {
+        if let Effect::PlayReady(_, item, start, _, watch) = effect {
+            assert_eq!(item["LibraryId"].as_str(), scope);
+            assert_eq!(start.as_f64(), Some(65.0));
+            assert_eq!(watch["versions"][0]["file_id"], 11);
+            assert_eq!(item["Name"], "Known");
+            return
+        }
+    }
+    panic!("missing Resume");
+}
+
+#[test]
+fn whole_class_progress_scoped() {
+    progress_hold(Some("4"), Some("5"));
+    progress_hold(Some("4"), Some("4"));
+    progress_hold(Some("4"), None);
+}
+
+#[test]
+fn whole_class_progress_global() {
+    progress_hold(None, Some("5"));
+    progress_hold(None, None);
+}
+
+#[test]
+fn whole_class_resume_blank_catalog() { progress_hold(Some("4"), None); }

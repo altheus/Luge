@@ -166,16 +166,22 @@ impl Browse {
         if crate::runtime::inbox::available(who) {
             first.push(json!({"label":"Notifications","icon":"requests","call":"openInbox"}));
         }
+        if self.ui.room_player().is_some() && crate::runtime::rooms::offered(&self.ui, &p.who) {
+            first.push(json!({"label":"Watch Together","icon":"screens","call":"openWatchTogether"}));
+        }
         if self.ui.has_screens() {
             first.push(json!({"label":"Other Screens","icon":"screens","call":"openScreens"}));
         }
         let mut last = vec![if child { json!({"label":"Settings","icon":"settings","call":"openSettings"}) }
             else { link("Settings","settings","settings","") }];
-        if people.as_ref().is_none_or(|rows| rows.len() > 1) {
+        let limited = crate::runtime::account::child::limited(&self.ui.saved().store.borrow(),Some(who));
+        if limited || people.as_ref().is_none_or(|rows| rows.len() > 1) {
             last.push(json!({"label":"Switch Profile","icon":"switch","call":"switchProfile"}));
         }
+        if !limited {
         last.push(json!({"label":"Change Account","icon":"server","call":"changeAccount"}));
         last.push(json!({"label":"Sign Out","icon":"out","call":"signOut"}));
+        }
         let name = text(&who["username"]);
         let image = picture(who, people.as_deref());
         let initial = avatars::avatar_text(if image.is_empty() { who["profileAvatar"].as_str() } else { None }, name);

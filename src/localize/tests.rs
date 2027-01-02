@@ -89,3 +89,17 @@ fn every_shipped_locale_has_working_rules_and_templates() {
         assert_eq!(Language::lookup(bad), None, "{bad:?}");
     }
 }
+
+
+#[test]
+fn missing_episode_count_uses_cardinal_forms_and_the_requested_locale() {
+    let lang = Language::lookup("ar").unwrap();
+    assert_eq!(lang.missing_episodes(1), "حلقة مفقودة واحدة");
+    assert_eq!(lang.missing_episodes(4), "4 حلقات مفقودة");
+    assert_eq!(Language::lookup("de").unwrap().missing_episodes(4), "4 fehlende Folgen");
+    for &(tag, _) in LANGUAGES.iter() {
+        let label = Language::lookup(tag).unwrap().missing_episodes(6);
+        assert!(!label.is_empty());
+        assert!(!label.contains("{count"));
+    }
+}

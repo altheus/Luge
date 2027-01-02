@@ -244,13 +244,13 @@ mod tests {
     }
 
     #[test]
-    fn episode_press_stays_with_its_tile_and_does_not_defer_play() {
+    fn episode_press_stays_with_its_tile_and_preserves_both_targets() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut page = Page::new(series(&[("One", &["a", "b"], 0)], 0), start);
         page.point((EPISODE, 1), false, start);
         let before = page.lifts.bounds(1, 784.0, 696.0, at(300), true);
-        assert_eq!(page.key(Key::Ok, at(300)), Did::Call(crate::action::Action::two("playEpisode", "b", false)));
+        assert_eq!(page.key(Key::Ok, at(300)), Did::HoldAction(Some(crate::action::Action::two("playEpisode", "b", false)), crate::action::Action::two("episodeMenu", "s", "b")));
         page.press(true, at(300));
         assert!((page.lifts.opacity(1, at(360), true) - 0.965).abs() < 0.00001);
         assert_eq!(page.lifts.opacity(1, at(420), true), 0.96);

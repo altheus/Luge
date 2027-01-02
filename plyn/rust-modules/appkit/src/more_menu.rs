@@ -79,6 +79,11 @@
 //! the picture already satisfies does nothing at all. That is a user-initiated switch and not an
 //! adaptive one — nothing measures a link or moves a rung on its own.
 #![allow(non_upper_case_globals)]
+
+mod return_sleep;
+use plx_media::spool::{SleepChoice, SleepState, UndoReceipt};
+use crate::player_hud::web_words;
+
 use plx_ui::a11y::{A11y, A11yPath};
 use plx_ui::geom::IndexElem;
 use plx_machine::machine::GroupId;
@@ -102,6 +107,10 @@ pub enum Action {
     /// select a playback speed, in thousandths (one of [`plx_media::player::PLAY_RATES`];
     /// [`plx_media::player::set_play_rate`])
     SetSpeed(i32),
+    ConfirmNext { attempt: plx_media::route::RouteStartAttempt },
+    ReturnToPosition { playback: u32, epoch: u32 },
+    SetAutoplay { attempt: plx_media::route::RouteStartAttempt, enabled: bool },
+    SetSleep { playback: u32, choice: SleepChoice },
     /// **Lab builds only** — snapshot and upload the diagnostic ring (`crate::lab`). Here as well
     /// as in `account_menu` because the account menu is unreachable during playback, and playback
     /// is what a Cloud Test Lab session is usually reproducing.
@@ -179,6 +188,9 @@ pub enum MorePage {
     /// The playback speeds, slowest first, Normal checked by default ([`MoreRow::Act`] of a
     /// [`Action::SetSpeed`]).
     Speed,
+    Sleep,
+    /// Direct entry only. Back dismisses this root without visiting More.
+    Next(plx_media::route::RouteStartAttempt),
 }
 
 impl MorePage {
@@ -186,6 +198,8 @@ impl MorePage {
     fn title(self) -> String {
         match self {
             Self::Quality => plx_os::i18n::msg::widgets_menu_quality().to_string(),
+            Self::Next(_) => web_words::now().play.clone(),
+            Self::Sleep => web_words::now().sleep_timer.clone(),
             Self::Speed => plx_os::i18n::msg::widgets_menu_speed().to_string(),
         }
     }
@@ -195,6 +209,8 @@ impl MorePage {
         match self {
             Self::Quality => 1,
             Self::Speed => 2,
+            Self::Sleep => 3,
+            Self::Next(_) => 4,
         }
     }
 }
@@ -207,6 +223,7 @@ pub enum MoreRow {
     OpenQuality,
     /// The root's Playback speed row ([`MorePage::Speed`]): reads out the current speed.
     OpenSpeed,
+    OpenSleep,
     Act(Action),
 }
 
@@ -232,6 +249,9 @@ pub struct MoreMenuState {
 
 /// **What More's pages are built from.**
 struct MoreCore {
+    next_root: bool,
+    next: Option<NextPrompt>,
+    controls: PlaybackControls,
     /// The row set the form was last built from (what [`rows_for`] answered), so a live change to
     /// it — Auto's readiness gate opening, Force Direct Play flipping — is noticed and the panel
     /// rebuilt and RESIZED ([`MoreMenuState::refresh`]) rather than left showing a ladder that has moved.
@@ -301,7 +321,15 @@ impl FormId for Action {
             // MoreRow reserves 3 and 4 for the Quality and Speed pages.
             Action::OpenWatchParty => 5,
             Action::Signal => 6,
-            // 30..=45: the folded commands, one key each (the ones a package can never fold are listed so a
+            Action::ReturnToPosition { .. } => 7,
+            Action::ConfirmNext { .. } => 9,
+            Action::SetAutoplay { .. } => 49,
+            Action::SetSleep { choice, .. } => match choice {
+                SleepChoice::Off => 50,
+                SleepChoice::EndOfEpisode => 51,
+                SleepChoice::Minutes(n) => 52 + u32::from(*n),
+            },
+            // 30..=48: the folded commands, one key each (the ones a package can never fold are listed so a
             // new command cannot compile without claiming one)
             Action::Hud(command) => match command {
                 HudCommand::Previous => 30,
@@ -317,6 +345,9 @@ impl FormId for Action {
                 HudCommand::ToggleStats => 43,
                 HudCommand::Close => 44,
                 HudCommand::WebPlayer => 45,
+                HudCommand::Shelf(crate::player_hud::command::ShelfKind::Episodes) => 46,
+                HudCommand::Shelf(crate::player_hud::command::ShelfKind::OnDeck) => 47,
+                HudCommand::ReturnTitle => 48,
             },
             Action::SetQuality(Quality::Auto) => 10,
             Action::SetQuality(Quality::Original) => 11,
@@ -339,6 +370,7 @@ impl FormId for MoreRow {
             // free in `Action`'s key space (0..=2, 10..=16 and 20..=29)
             MoreRow::OpenQuality => RowKey(3),
             MoreRow::OpenSpeed => RowKey(4),
+            MoreRow::OpenSleep => RowKey(8),
             MoreRow::Act(a) => a.key(),
         }
     }
@@ -358,7 +390,16 @@ impl MoreRow {
         match self {
             MoreRow::OpenQuality => path.name("quality"),
             MoreRow::OpenSpeed => path.name("speed"),
+            MoreRow::OpenSleep => path.name("sleep"),
             MoreRow::Act(action) => match action {
+                Action::ConfirmNext { .. } => path.name("confirm_next"),
+                Action::SetAutoplay { .. } => path.name("auto_play_next"),
+                Action::ReturnToPosition { .. } => path.name("return_position"),
+                Action::SetSleep { choice, .. } => match choice {
+                    SleepChoice::Off => path.name("sleep_off"),
+                    SleepChoice::EndOfEpisode => path.name("sleep_end"),
+                    SleepChoice::Minutes(n) => path.name("sleep_minutes").index(usize::from(*n)),
+                },
                 Action::None => path.name("none"),
                 Action::ToggleStats => path.name("stats"),
                 Action::Signal => path.name("signal"),
@@ -385,6 +426,7 @@ impl MoreRow {
                     HudCommand::TogglePlay => "play_pause",
                     HudCommand::Seek(_) => "seek",
                     HudCommand::OpenMore(_) => "more",
+                    HudCommand::Shelf(_) | HudCommand::ReturnTitle => command.a11y_word(),
                     HudCommand::ToggleStats => "stats",
                     HudCommand::Close => "close",
                     HudCommand::WebPlayer => "web_player",
@@ -463,9 +505,61 @@ fn root_form(
     form.section(options)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct PlaybackControls {
+    autoplay: Option<(plx_media::route::RouteStartAttempt, bool)>,
+    undo: Option<UndoReceipt>,
+    timer: Option<SleepState>,
+}
+
+impl PlaybackControls {
+    fn read(ps: &plx_media::route::PlaybackSession) -> Self {
+        if !plx_media::spool::on() { return Self::default(); }
+        Self {
+            autoplay: plx_media::spool::autoplay(ps),
+            undo: plx_media::spool::undo_receipt(ps),
+            timer: plx_media::spool::sleep_state(ps),
+        }
+    }
+
+    fn sleep(self) -> Option<return_sleep::TimerMenu<SleepChoice>> {
+        let state = self.timer?;
+        return_sleep::timer_menu(&web_words::now(), Some(state.choice), SleepChoice::Off,
+            SleepChoice::Minutes, state.can_end_episode.then_some(SleepChoice::EndOfEpisode))
+    }
+
+    fn sleep_page(self) -> Option<Page<MoreRow, Action, MorePage>> {
+        let playback = self.timer?.playback;
+        let mut section = FormSection::new("");
+        let mut initial = None;
+        for (choice, row) in self.sleep()?.choices {
+            let action = Action::SetSleep { playback, choice };
+            let id = MoreRow::Act(action);
+            if row.checked { initial = Some(id); }
+            section = section.item(id, RowKind::Choice, action, row);
+        }
+        Some(Page::new(Form::new().section(section), MorePage::Sleep.title()).initial(initial))
+    }
+
+    fn accept(&mut self, action: Action, current: Self) -> bool {
+        match action {
+            Action::SetAutoplay { attempt, enabled } =>
+                return_sleep::take_current(&mut self.autoplay, current.autoplay) == Some((attempt, !enabled)),
+            Action::ReturnToPosition { playback, epoch } =>
+                return_sleep::take_current(&mut self.undo, current.undo)
+                    .is_some_and(|r| (r.playback, r.epoch) == (playback, epoch)),
+            Action::SetSleep { playback, choice } =>
+                return_sleep::take_current(&mut self.timer, current.timer)
+                    .is_some_and(|t| t.playback == playback && choice.allowed(t.can_end_episode)),
+            _ => true,
+        }
+    }
+}
+
 /// **The root in Spool's look**: the web player's own rows in its order ([`web_rows`], Picture, Playback), and the
 /// speed, which only this player has. `Stats` opens over the menu's place, so it has no On and Off to tell.
 fn web_root_form(
+    controls: PlaybackControls,
     ps: &plx_media::route::PlaybackSession,
     rows: &[Action],
     forced: bool,
@@ -475,7 +569,14 @@ fn web_root_form(
     folded: &[FoldedRow],
 ) -> MoreForm {
     use plx_os::i18n::msg;
-    let top = folded.iter().fold(FormSection::new(""), |section, row| {
+    let mut top = FormSection::new("");
+    if let Some(r) = controls.undo {
+        let act = Action::ReturnToPosition { playback: r.playback, epoch: r.epoch };
+        if let Some(row) = return_sleep::return_row(&web_words::now(), Some(r.auto_intro)) {
+            top = top.item(MoreRow::Act(act), RowKind::Button, act, row);
+        }
+    }
+    let top = folded.iter().fold(top, |section, row| {
         let act = Action::Hud(row.command);
         let item = Row::new(row.label);
         section.item(MoreRow::Act(act), RowKind::Button, act, if row.value.is_empty() { item } else { item.value(row.value.clone()) })
@@ -493,6 +594,14 @@ fn web_root_form(
         Action::None,
         Row::new(msg::widgets_menu_speed()).value(speed_label(speed)),
     );
+    let playback = if let Some((attempt, on)) = controls.autoplay {
+        let act = Action::SetAutoplay { attempt, enabled: !on };
+        playback.item(MoreRow::Act(act), RowKind::Toggle, act, row_for(ps, act))
+    } else { playback };
+    let playback = match controls.sleep() {
+        Some(menu) => playback.item(MoreRow::OpenSleep, RowKind::Nav(MorePage::Sleep), Action::None, menu.root),
+        None => playback,
+    };
     let playback = rows.iter().copied().filter(|a| !matches!(a, Action::SetQuality(_))).fold(playback, |section, a| {
         let row = if a == Action::ToggleStats { Row::new(msg::widgets_menu_stats_short()) } else { row_for(ps, a) };
         section.item(MoreRow::Act(a), RowKind::Button, a, row)
@@ -568,6 +677,62 @@ fn quality_form(
     Form::new().section(sec)
 }
 
+/// Spool fixes its adjacent item for the lifetime of an order. Retain only
+/// the two display strings and local identities, never a media link.
+#[derive(PartialEq, Eq)]
+pub struct NextPrompt {
+    pub attempt: plx_media::route::RouteStartAttempt,
+    pub order: String,
+    show: String,
+    episode: String,
+}
+
+impl NextPrompt {
+    fn active(ps: &plx_media::route::PlaybackSession) -> bool {
+        use plx_media::player::{state, PlaybackState};
+        let facts = ps.attempt_view().facts();
+        !ps.finished && facts.ended != Some(true) && facts.runtime_failure.is_none()
+            && plx_media::route::failure(ps).is_none() && !plx_media::route::is_live(ps)
+            && matches!(state(ps), PlaybackState::Playing | PlaybackState::Paused)
+    }
+
+    pub fn read(ps: &plx_media::route::PlaybackSession) -> Option<Self> {
+        use plx_media::route::{cur_rk, up_next};
+        let attempt = ps.attempt_view().attempt()?;
+        if !Self::active(ps) {
+            return None;
+        }
+        let order = cur_rk(ps);
+        // Screen publications omit the queue but retain this single descriptor.
+        let row = up_next(ps)?;
+        if order.is_empty() || row.rk != format!("{order}:next") ||
+            (row.show_title.trim().is_empty() && row.ep_title.trim().is_empty()) {
+            return None;
+        }
+        Some(Self { attempt, order, show: row.show_title.clone(), episode: row.ep_title.clone() })
+    }
+
+    /// Only the owning session may authorize the displayed choice.
+    pub fn matches_queue(&self, ps: &plx_media::route::PlaybackSession) -> bool {
+        use plx_media::route::{queue_neighbor, QueueStep};
+        queue_neighbor(ps, QueueStep::Next).is_some_and(|row|
+            row.rk == format!("{}:next", self.order) && row.show_title == self.show && row.title == self.episode)
+    }
+
+    fn form(&self) -> MoreForm {
+        let action = Action::ConfirmNext { attempt: self.attempt };
+        // A mixed shuffle can offer a film. Give the episode its own line
+        // so a long series name cannot push it out of the card.
+        let row = if self.show.trim().is_empty() {
+            Row::new(self.episode.trim()).server_label()
+        } else {
+            Row::new(self.show.trim()).server_label().detail(self.episode.trim()).server_detail()
+        };
+        Form::new().section(FormSection::new(MorePage::Next(self.attempt).title())
+            .item(MoreRow::Act(action), RowKind::Button, action, row))
+    }
+}
+
 impl MoreCore {
     /// **The page builder of the one menu component** ([`plx_ui::menu::Build`]): `None` asks for the root. A page that
     /// is not offered for this playback (Quality under Force Direct Play or with an empty ladder, Speed when the playback
@@ -575,12 +740,15 @@ impl MoreCore {
     /// it back to the root ([`Event::Refresh`]).
     fn build(&self, ps: &plx_media::route::PlaybackSession, page: Option<MorePage>) -> Option<Page<MoreRow, Action, MorePage>> {
         match page {
-            None if self.web => Some(Page::root(web_root_form(ps, &self.rows, self.forced, self.current, self.speed, &self.speeds, &self.folded))),
+            None if self.next_root => Some(Page::root(self.next.as_ref().map_or_else(Form::new, NextPrompt::form))),
+            Some(MorePage::Next(_)) => None,
+            None if self.web => Some(Page::root(web_root_form(self.controls, ps, &self.rows, self.forced, self.current, self.speed, &self.speeds, &self.folded))),
             None => Some(Page::root(root_form(ps, &self.rows, self.forced, self.current, self.speed, &self.speeds, &self.folded, self.room.as_deref()))),
             Some(MorePage::Quality) => quality_offered(&self.rows, self.forced).then(|| {
                 Page::new(quality_form(ps, &self.rows, self.current), MorePage::Quality.title())
                     .initial(Some(MoreRow::Act(Action::SetQuality(self.current))))
             }),
+            Some(MorePage::Sleep) => self.controls.sleep_page(),
             Some(MorePage::Speed) => (self.speeds.len() > 1).then(|| {
                 Page::new(speed_form(ps, self.speed, &self.speeds), MorePage::Speed.title())
                     .initial(Some(MoreRow::Act(Action::SetSpeed(self.speed))))
@@ -593,9 +761,9 @@ impl MoreCore {
 /// sheet's dim weight (the player's Tracks menu is darker). The anchor is the rect the host names, the segment's
 /// ([`MoreMenuState::new_folded_with_quality`]); every page opens on the side the root's tallest shape holds
 /// ([`need_h`] of the `folded` rows it lists).
-fn host(anchor: Rect, folded: usize) -> Host {
+fn host(anchor: Rect, folded: usize, captions: bool) -> Host {
     if plx_media::spool::on() {
-        return Host::Web;
+        return crate::player_hud::web_look::menu_host(anchor, captions);
     }
     Host::Video {
         anchor: bits(anchor),
@@ -622,8 +790,12 @@ impl MoreMenuState {
         let speed = plx_media::player::selected_rate(ps).unwrap_or(plx_media::player::RATE_NORMAL);
         let speeds = plx_media::player::speed_offer(ps);
         // a short action list: BODY labels, like the profile menu
-        let mut menu = Menu::new(host(anchor, folded.len()), Class::Action, plx_ui::table_screen::BAND_BASE);
-        let core = MoreCore { web: plx_media::spool::on(), rows, forced, current, speed, speeds, folded, room: None };
+        let mut menu = Menu::new(host(anchor, folded.len(), plx_media::route::cur_sub_sid(ps) != 0), Class::Action, plx_ui::table_screen::BAND_BASE);
+        let next = match page {
+            Some(MorePage::Next(attempt)) => NextPrompt::read(ps).filter(|n| n.attempt == attempt),
+            _ => None,
+        };
+        let core = MoreCore { next_root: matches!(page, Some(MorePage::Next(_))), next, controls: PlaybackControls::read(ps), web: plx_media::spool::on(), rows, forced, current, speed, speeds, folded, room: None };
         menu.step(Event::ReplaceRoot { slide: None }, &mut |p| core.build(ps, p));
         let mut st = MoreMenuState { core, menu };
         // A page entry opens straight on that page, no slide. Quality (the failure screen's OK)
@@ -635,6 +807,8 @@ impl MoreMenuState {
             st.step(ps, Event::Enter(match page {
                 MorePage::Quality => MoreRow::OpenQuality,
                 MorePage::Speed => MoreRow::OpenSpeed,
+                MorePage::Sleep => MoreRow::OpenSleep,
+                MorePage::Next(_) => return st,
             }));
         }
         st
@@ -646,7 +820,15 @@ impl MoreMenuState {
     /// no tabs to switch, leaves alone); the title band's key pops. The pages are built from the panel's own read-outs.
     pub fn step(&mut self, ps: &plx_media::route::PlaybackSession, ev: Event<'_, MoreRow>) -> Out<Action> {
         let core = &self.core;
-        self.menu.step(ev, &mut |p| core.build(ps, p))
+        let out = self.menu.step(ev, &mut |p| core.build(ps, p));
+        if let Out::Picked(Action::ConfirmNext { .. }) = out {
+            let Some(shown) = self.core.next.take() else { return Out::Dismiss };
+            if NextPrompt::read(ps).as_ref() != Some(&shown) { return Out::Dismiss; }
+        }
+        if let Out::Picked(action @ (Action::SetAutoplay { .. } | Action::ReturnToPosition { .. } | Action::SetSleep { .. })) = out {
+            if !self.core.controls.accept(action, PlaybackControls::read(ps)) { return Out::Dismiss; }
+        }
+        out
     }
 
     /// **The one menu component** this panel is: the form, the stack of pages, the card and its motion
@@ -689,7 +871,13 @@ impl MoreMenuState {
         self.refresh_with_quality(ps, self.core.current)
     }
 
+    pub fn next_expired(&self, ps: &plx_media::route::PlaybackSession) -> bool {
+        self.core.next_root && !self.core.next.as_ref().is_some_and(|shown|
+            ps.attempt_view().attempt() == Some(shown.attempt) && NextPrompt::active(ps))
+    }
+
     pub fn refresh_with_quality(&mut self, ps: &plx_media::route::PlaybackSession, current: plx_media::route::Quality) -> bool {
+        if self.core.next_root { return false; }
         let forced = quality_withheld(ps);
         self.refresh_to(
             ps,
@@ -713,9 +901,14 @@ impl MoreMenuState {
         speeds: Vec<i32>,
     ) -> bool {
         let core = &mut self.core;
-        if forced == core.forced && rows == core.rows && current == core.current && speed == core.speed && speeds == core.speeds {
+        let mut controls = PlaybackControls::read(ps);
+        // A refresh during a press may withdraw the switch. Never retarget its
+        // stable focus key to a new attempt or reverse the action underneath it.
+        if controls.autoplay != core.controls.autoplay { controls.autoplay = None; }
+        if controls == core.controls && forced == core.forced && rows == core.rows && current == core.current && speed == core.speed && speeds == core.speeds {
             return false;
         }
+        core.controls = controls;
         (core.speeds, core.rows, core.forced, core.current, core.speed) = (speeds, rows, forced, current, speed);
         self.step(ps, Event::Refresh { keep: None });
         true
@@ -809,7 +1002,7 @@ impl MoreMenuState {
         let form = self.menu.form();
         match form.binding_at(form.index_of_key(RowKey(key.index()?))?)?.id {
             MoreRow::Act(action) => Some(action),
-            MoreRow::OpenQuality | MoreRow::OpenSpeed => None,
+            MoreRow::OpenQuality | MoreRow::OpenSpeed | MoreRow::OpenSleep => None,
         }
     }
 
@@ -865,12 +1058,13 @@ fn label(a: Action) -> std::borrow::Cow<'static, str> {
     match a {
         Action::ToggleStats => plx_os::i18n::msg::widgets_menu_stats().into(),
         Action::Signal => "Signal Information".into(),
+        Action::SetAutoplay { .. } => "Auto-play next".into(),
         // the rung names itself — rate and frame in one string, because the row already carries
         // the picker's leading mark (see this module's doc)
         Action::SetQuality(q) => q.label().into(),
         Action::SetSpeed(r) => speed_label(r).into(),
         Action::SendDiagnostics => plx_os::i18n::msg::widgets_menu_diagnostics().into(),
-        Action::None => "".into(),
+        Action::None | Action::ConfirmNext { .. } | Action::ReturnToPosition { .. } | Action::SetSleep { .. } => "".into(),
         NATIVE_PLAYER => "Native Player".into(),
         // a folded row is labelled by its `FoldedRow`, which knows the content
         Action::Hud(_) => "".into(),
@@ -910,11 +1104,12 @@ fn stats_on() -> bool {
 fn is_on(a: Action) -> bool {
     match a {
         Action::ToggleStats => stats_on(),
+        Action::SetAutoplay { enabled, .. } => !enabled,
         Action::Signal => SIGNAL_READER.get().is_some_and(|read| read()),
         // this is that player
         NATIVE_PLAYER => true,
         // a rung is not a switch — see `row_for`, which gives it the leading mark instead
-        Action::SetQuality(_) | Action::SetSpeed(_) | Action::SendDiagnostics | Action::Hud(_) | Action::None | Action::OpenWatchParty => false,
+        Action::ConfirmNext { .. } | Action::ReturnToPosition { .. } | Action::SetSleep { .. } | Action::SetQuality(_) | Action::SetSpeed(_) | Action::SendDiagnostics | Action::Hud(_) | Action::None | Action::OpenWatchParty => false,
     }
 }
 
@@ -1086,6 +1281,8 @@ mod tests {
             self.step(ps, Event::Enter(match page {
                 MorePage::Quality => MoreRow::OpenQuality,
                 MorePage::Speed => MoreRow::OpenSpeed,
+                MorePage::Sleep => MoreRow::OpenSleep,
+                MorePage::Next(_) => return,
             }));
         }
 
@@ -1117,8 +1314,8 @@ mod tests {
     fn menu(forced: bool, current: plx_media::route::Quality) -> MoreMenuState {
         let ps = plx_media::route::PlaybackSession::default();
         let rows = rows_for(forced);
-        let core = MoreCore { web: false, room: None, rows, forced, current, speed: plx_media::player::RATE_NORMAL, speeds: plx_media::player::PLAY_RATES.to_vec(), folded: Vec::new() };
-        let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect(), 0), Class::Action, plx_ui::table_screen::BAND_BASE);
+        let core = MoreCore { next_root: false, next: None, controls: Default::default(), web: false, room: None, rows, forced, current, speed: plx_media::player::RATE_NORMAL, speeds: plx_media::player::PLAY_RATES.to_vec(), folded: Vec::new() };
+        let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect(), 0, false), Class::Action, plx_ui::table_screen::BAND_BASE);
         menu.form_mut().set_or_open(root_form(&ps, &core.rows, forced, current, plx_media::player::RATE_NORMAL, &plx_media::player::PLAY_RATES, &[], None), None);
         MoreMenuState { core, menu }
     }
@@ -1290,9 +1487,110 @@ mod tests {
         }
     }
 
+    #[test]
+    fn autoplay_switch_fits_the_playback_panel_in_both_states() {
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
+        let _guard = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::default();
+        let attempt = plx_media::route::RouteStartAttempt::fixture();
+        let measure = plx_base::fontcov::advances::ShippedMeasure;
+        let mut widest = 0.0_f32;
+        let mut failures = Vec::new();
+        for language in SHIPPED {
+            let _language = language_on_this_thread_for_test(language);
+            for on in [true, false] {
+                let mut menu = MoreMenuState::new(&ps);
+                menu.core.web = true;
+                menu.core.controls.autoplay = Some((attempt, on));
+                menu.step(&ps, Event::ReplaceRoot { slide: None });
+                let form = menu.menu.form();
+                let action = Action::SetAutoplay { attempt, enabled: !on };
+                assert!(form.index_of(&MoreRow::Act(action)).is_some());
+                widest = widest.max(form.table.measured_width(&measure));
+                failures.extend(form.table.menu_cap_failure(&measure, language.tag()));
+                failures.extend(form.table.app_fit_failures_hugged(language.tag()));
+            }
+        }
+        eprintln!("Playback panel with autoplay: widest {widest} px, cap {} px", plx_ui::table::MENU_MAX_W);
+        plx_ui::table::assert_no_fit_failures(&failures);
+    }
+
+    #[test]
+    fn autoplay_switch_only_commits_the_confirmed_attempt_and_back_cancels() {
+        let _lock = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::default();
+        let attempt = plx_media::route::RouteStartAttempt::fixture();
+        for on in [false, true] {
+            let current = PlaybackControls { autoplay: Some((attempt, on)), ..Default::default() };
+            let act = Action::SetAutoplay { attempt, enabled: !on };
+            let mut menu = MoreMenuState::new(&ps);
+            menu.core.web = true;
+            menu.core.controls = current;
+            menu.step(&ps, Event::ReplaceRoot { slide: None });
+            let i = menu.menu.form().index_of(&MoreRow::Act(act)).unwrap();
+            assert_eq!(row_for(&ps, act).toggle, Some(on));
+            assert!(matches!(menu.menu.form().activate(i), Some(Activation::Action(got)) if got == act));
+            menu.step(&ps, Event::Focused(act.key().0));
+            assert!(matches!(menu.step(&ps, Event::Back), Out::Dismiss));
+            assert_eq!(menu.core.controls.autoplay, current.autoplay);
+            // The session has no live offer. A queued OK cannot save the old value.
+            assert!(matches!(menu.step(&ps, Event::Ok(act.key().0)), Out::Dismiss));
+            assert!(menu.core.controls.autoplay.is_none());
+            let mut shown = current;
+            assert!(shown.accept(act, current));
+            assert!(!shown.accept(act, current));
+            for autoplay in [None, Some((attempt, !on)), Some((plx_media::route::RouteStartAttempt::fixture_n(2), on))] {
+                let mut shown = current;
+                assert!(!shown.accept(act, PlaybackControls { autoplay, ..current }));
+            }
+            menu.core.controls = PlaybackControls::default();
+            menu.step(&ps, Event::ReplaceRoot { slide: None });
+            assert!(menu.menu.form().index_of(&MoreRow::Act(act)).is_none());
+        }
+    }
+
     /// **The Speed page is Plex Web's seven speeds, slowest first, with the current one marked.**
     /// It is offered on the root under Force Direct Play too — a speed changes how fast the
     /// picture plays, not what the server sends — and a row commits its own speed.
+    #[test]
+    fn sleep_page_checks_the_confirmed_row_and_rejects_replaced_or_repeated_presses() {
+        let _lock = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::default();
+        let state = SleepState { playback: 45, choice: SleepChoice::Minutes(90), can_end_episode: true };
+        let undo = UndoReceipt { playback: 3, epoch: 2, from_ns: 7, auto_intro: true };
+        let current = PlaybackControls { undo: Some(undo), timer: Some(state), ..Default::default() };
+        let mut menu = MoreMenuState::new(&ps);
+        menu.core.web = true;
+        menu.core.controls = current;
+        menu.step(&ps, Event::ReplaceRoot { slide: None });
+        let back = Action::ReturnToPosition { playback: 3, epoch: 2 };
+        assert!(menu.menu.form().index_of(&MoreRow::Act(back)).is_some());
+        menu.push_page(&ps, MorePage::Sleep);
+        assert_eq!(menu.page(), Some(MorePage::Sleep));
+        let sleep = |choice| Action::SetSleep { playback: 45, choice };
+        assert_eq!(menu.menu.form().selected_key(), Some(sleep(state.choice).key()));
+        let mut keys = std::collections::BTreeSet::new();
+        for choice in [SleepChoice::Off, SleepChoice::EndOfEpisode].into_iter()
+            .chain([5, 15, 30, 45, 60, 90, 120].map(SleepChoice::Minutes)) {
+            let action = sleep(choice);
+            let i = menu.menu.form().index_of(&MoreRow::Act(action)).unwrap();
+            assert!(keys.insert(action.key().0));
+            assert!(matches!(menu.menu.form().activate(i), Some(Activation::Action(got)) if got == action));
+            let mut shown = current;
+            assert!(shown.accept(action, current));
+            assert!(!shown.accept(action, current));
+        }
+        let mut shown = current;
+        let newer = PlaybackControls { timer: Some(SleepState { playback: 46, ..state }), ..current };
+        assert!(!shown.accept(sleep(SleepChoice::Off), newer));
+        assert!(!shown.accept(back, PlaybackControls { undo: None, ..current }));
+        let mut shown = current;
+        assert!(shown.accept(back, current));
+        assert!(!shown.accept(back, current));
+        assert!(menu.pop(&ps));
+        assert_eq!(menu.menu.form().selected_key(), Some(MoreRow::OpenSleep.key()));
+    }
+
     #[test]
     fn the_speed_page_offers_the_seven_speeds_with_the_current_one_checked() {
         plx_media::speed_audio::force_speed_decoder_for_test(true); // a host test loads no FFmpeg
@@ -1408,7 +1706,7 @@ mod tests {
         let mut rows = rows_for(false);
         rows.reverse();
         let core = MoreCore {
-            web: false,
+            next_root: false, next: None, controls: Default::default(), web: false,
             room: None,
             rows: rows.clone(),
             forced: false,
@@ -1417,7 +1715,7 @@ mod tests {
             speeds: plx_media::player::PLAY_RATES.to_vec(),
             folded: Vec::new(),
         };
-        let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect(), 0), Class::Action, plx_ui::table_screen::BAND_BASE);
+        let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect(), 0, false), Class::Action, plx_ui::table_screen::BAND_BASE);
         menu.form_mut().set(quality_form(&ps, &rows, Quality::Auto), None);
         let st = MoreMenuState { core, menu };
         for a in rows_for(false).into_iter().filter(|a| matches!(a, Action::SetQuality(_))) {
@@ -1791,7 +2089,7 @@ mod focus_tests {
         ];
         let said = |rows: &[Action]| {
             let mut form = MoreTable::with_class(plx_ui::table_screen::BAND_BASE, Class::Action);
-            form.set_or_open(web_root_form(&ps, rows, false, Quality::Auto, rate, &plx_media::player::PLAY_RATES, &folded), None);
+            form.set_or_open(web_root_form(Default::default(), &ps, rows, false, Quality::Auto, rate, &plx_media::player::PLAY_RATES, &folded), None);
             form.table.sections.iter().flat_map(|s| s.rows.iter().map(move |r| format!("{}: {}", s.header, r.label))).collect::<Vec<_>>()
         };
         assert_eq!(said(&[NATIVE_PLAYER, Action::ToggleStats]),
@@ -1803,7 +2101,7 @@ mod focus_tests {
     /// A menu showing `form`, with nothing else about it asked of a playback.
     fn menu_of(form: MoreTable) -> MoreMenuState {
         let core = MoreCore {
-            web: false,
+            next_root: false, next: None, controls: Default::default(), web: false,
             room: None,
             rows: Vec::new(),
             forced: false,
@@ -1812,7 +2110,7 @@ mod focus_tests {
             speeds: plx_media::player::PLAY_RATES.to_vec(),
             folded: Vec::new(),
         };
-        let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect(), 0), Class::Action, plx_ui::table_screen::BAND_BASE);
+        let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect(), 0, false), Class::Action, plx_ui::table_screen::BAND_BASE);
         *menu.form_mut() = form;
         MoreMenuState { core, menu }
     }
@@ -2454,6 +2752,7 @@ mod folded_tests {
     fn every_action_has_its_own_key() {
         use plx_media::route::QUALITY_LADDER;
         let mut all: Vec<Action> = vec![Action::None, Action::Signal, Action::ToggleStats, Action::SendDiagnostics, Action::OpenWatchParty];
+        all.push(Action::SetAutoplay { attempt: plx_media::route::RouteStartAttempt::fixture(), enabled: true });
         all.extend(QUALITY_LADDER.iter().map(|q| Action::SetQuality(*q)));
         all.extend(plx_media::player::PLAY_RATES.iter().map(|r| Action::SetSpeed(*r)));
         all.extend([
@@ -2555,7 +2854,7 @@ mod video_signal_tests {
         let mut table = FormTable::with_class(plx_ui::table_screen::BAND_BASE, Class::Action);
         let rows = [Action::SetQuality(Quality::Auto), NATIVE_PLAYER, Action::Signal, Action::ToggleStats];
         let menu = web_root_form(
-            &PlaybackSession::default(),
+            Default::default(), &PlaybackSession::default(),
             &rows,
             false,
             Quality::Auto,

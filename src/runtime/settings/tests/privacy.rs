@@ -114,29 +114,50 @@ fn sign_out_only_hands_off_the_still_active_account() {
 }
 
 #[test]
-fn opt_in_logs_are_bounded_allowlisted_local_and_clearable() {
-    let (mut f, app, _) = ready();
-    const LOGS: &str = "silo-webos-debug-logs";
-    app.log("warn", "film: private");
-    assert!(f.saved.store.borrow().get(LOGS).is_none());
+fn legacy_debug_consent_and_history_are_retired_at_start() {
+    let f = Fixture::writable(viewer());
+    let keys = ["silo-webos-debug-logs", "silo-webos-debug-logging"];
+    for key in keys { f.saved.store.borrow_mut().set(key.into(), "true".into()); }
+    let (f, app, _) = setup_with(f);
+    for key in keys { assert!(f.saved.store.borrow().get(key).is_none()); }
+    assert!(app.ui.debug_snapshot().is_none());
+}
+
+#[cfg(feature = "player")]
+#[test]
+fn debug_requires_a_current_primary_adult_even_for_direct_actions() {
+    let _guard = crate::runtime::DEBUG_TEST.lock().unwrap();
+    let (f, app, _) = ready();
+    let editor = app.editor().unwrap();
+    assert!(!rows(&page(&app)).any(|r| r["key"] == "diag-debug-logging"));
+    editor.run(Action::Logging(true));
+    assert!(app.ui.debug_snapshot().is_none());
+    let owner = json!({"id":"one","isPrimary":true,"isChild":false});
+    app.ui.lossless().observe(&app.ui,&editor.who,std::slice::from_ref(&owner));
+    app.state.borrow_mut().primary = true;
+    editor.run(Action::Logging(true));
+    assert!(app.ui.debug_snapshot().is_none(), "missing PIN flag cannot grant access");
+    let mut verified = owner;
+    verified["hasPin"] = true.into();
+    app.ui.lossless().observe(&app.ui,&editor.who,&[verified]);
+    editor.draw();
+    assert!(rows(&page(&app)).any(|r| r["key"] == "diag-debug-logging"));
     ok(&app, "diag-debug-logging");
-    let old = json!({"at":"2026-01-01T10:00:00Z","level":"private","message":"private"});
-    f.saved.store.borrow_mut().set(LOGS.into(), Value::Array(vec![old; 399]).to_string());
-    app.log("warn", "film: private");
-    app.log("info", "private");
-    let id = timer(&mut f, 500);
-    assert!(f.io.take().is_none());
-    elapsed(&mut f, id);
-    assert_eq!(row(&page(&app), "diag-view-logs")["value"], "400 entries");
-    let stored = f.saved.store.borrow().get(LOGS).unwrap();
-    assert!(!stored.contains("private") && stored.contains("Playback event"));
-    ok(&app, "diag-view-logs");
-    let doc = page(&app);
-    let lines = text(&doc["over"]["parts"][0][1]);
-    assert!(lines.contains("WARN Playback event") && lines.ends_with("INFO Application event"));
-    pick(&app, 1);
-    assert_eq!(page(&app)["over"]["parts"][0][1], "No logs recorded.");
-    assert!(f.saved.store.borrow().get(LOGS).is_none());
+    assert!(app.ui.debug_snapshot().is_some());
+    assert!(f.saved.store.borrow().get("silo-webos-debug-logging").is_none());
+    let job = app.ui.debug_play().unwrap();
+    editor.run(Action::Logs);
+    assert!(app.state.borrow().over.as_ref().unwrap().debug);
+    app.ui.lossless().observe(&app.ui, &editor.who, &[]);
+    assert!(!plx_base::diag::timing::TIMELINE.enabled());
+    app.expire_debug();
+    assert!(app.state.borrow().over.is_none());
+    editor.run(Action::Logs);
+    editor.run(Action::Logging(true));
+    plx_base::diag::timing::TIMELINE.mark(job,plx_base::diag::timing::Step::Picture);
+    assert!(app.ui.debug_snapshot().is_none());
+    assert!(app.state.borrow().over.is_none());
+    assert!(f.saved.store.borrow().get("silo-webos-debug-logs").is_none());
 }
 
 #[test]

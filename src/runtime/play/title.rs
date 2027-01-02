@@ -1,6 +1,6 @@
 use super::{json, list, playback, text, Play, Rc, Reading, Run, Session, Value};
 use crate::runtime::{
-    catalog::dates::episode_label, library::cards::{image_url, media_logo_url}, prefs::labels, titles,
+    catalog::dates::episode_label, library::cards::{heading_text, image_url, media_logo_url}, prefs::labels, titles,
 };
 
 fn key(value: &Value) -> String {
@@ -24,8 +24,8 @@ impl Play {
         let mut source = item.clone();
         if !watch["overview"].is_null() { source["Overview"] = watch["overview"].clone(); }
         let display = cards.for_display(&source);
-        let name = watch["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(text(&item["Name"]));
-        let series = watch["series_title"].as_str().filter(|s| !s.is_empty()).unwrap_or(text(&item["SeriesName"]));
+        let name = heading_text(&watch["title"]).unwrap_or_else(|| crate::runtime::library::cards::item_heading(item));
+        let series = heading_text(&watch["series_title"]).or_else(|| heading_text(&item["SeriesName"])).unwrap_or_default();
         let mut title = json!({"name":name, "logo":media_logo_url(who, item, cards.display.title_art),
             "overview":text(&display["Overview"]), "poster":image_url(who, &display)});
         if series.is_empty() {

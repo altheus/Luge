@@ -1,3 +1,6 @@
+mod standalone;
+#[cfg(feature = "player")]
+mod end;
 mod p7_consent;
 use super::*;
 use crate::runtime::{
@@ -25,6 +28,18 @@ impl Bridge {
 }
 
 impl Host for Bridge {
+    #[cfg(feature = "player")]
+    fn autoplay_current(&self, n: u64, order: &str) -> bool {
+        matches!((n,order), (1,"order-a") | (2,"order-b") | (3,"order-c") | (4,"order-d"))
+    }
+    #[cfg(feature = "player")]
+    fn shelf_current(&self, n: u64, order: &str) -> bool {
+        matches!((n,order), (1,"order-a") | (2,"order-b") | (3,"order-c") | (4,"order-d"))
+    }
+    #[cfg(feature = "player")]
+    fn shelf_origin(&self, n: u64, order: &str, at_ms: u64) -> Option<(String, String, f64)> {
+        self.shelf_current(n, order).then(|| ("8".into(), String::new(), at_ms as f64 / 1000.0))
+    }
     fn film(&self, message: Value) -> Value {
         let snapshot = message["do"] == "snapshot";
         self.record(message);
@@ -996,4 +1011,16 @@ pub(crate) fn borrowed_launch(guest: bool, detail: Value) -> [Value; 2] {
     }
     f.tasks.drain();
     [host.last("open"), host.last("watch")]
+}
+
+#[cfg(feature = "player")]
+mod shelf;
+
+#[test]
+fn whole_class_blank_watch_heading() {
+    let (_f, play, _host, who) = setup();
+    let item = json!({"Id":"e","Type":"Episode","Name":"Episode","SeriesName":"Known"});
+    let title = play.title(&who,&item,&json!({"title":" ","series_title":" "})).unwrap();
+    assert_eq!(title["main"],"Known");
+    assert_eq!(title["name"],"Episode");
 }

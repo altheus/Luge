@@ -4,6 +4,8 @@ use crate::runtime::catalog::{browse::*, metadata};
 mod filters;
 mod history;
 mod read;
+mod placement;
+mod share;
 mod render;
 
 pub(super) type Handle = Rc<RefCell<Grid>>;
@@ -21,6 +23,7 @@ enum Source {
     Section(Value),
     BoxSet(String, String),
     Personal(bool),
+    NotInterested,
     History,
     Person(String),
     Search,
@@ -59,10 +62,12 @@ pub(super) struct Grid {
     empty: [&'static str; 2],
     sort: String,
     order: String,
+    saved_sort: Option<(String, String)>,
     filters: Value,
     all: bool,
     letter: String,
     query: String,
+    search_type: Option<&'static str>,
     words: Vec<String>,
     person: Option<Value>,
     view: Value,
@@ -82,11 +87,27 @@ pub(super) struct Grid {
     search_params: Option<crate::runtime::library::Params>,
     pending_search: bool,
     saving_sort: bool,
+    restoring_recommendation: bool,
+    home_pin: Option<placement::Pin>,
+    sharing: Option<crate::runtime::library::Sharing>,
+    sharing_read: bool,
+    sharing_write: bool,
     shuffle: Option<GridQueue>,
     shuffle_allowed: bool,
 }
 
 impl Grid {
+    fn box_target(&self) -> Option<(&Value, bool)> {
+        let Source::BoxSet(library, _) = &self.source else { return None };
+        if self.busy || self.cursor.is_some() || !self.error.is_empty() { return None }
+        let movies = || self.items.iter().filter(|row| row["Type"] == "Movie"
+            && row["LibraryId"] == library.as_str() && !text(&row["Id"]).is_empty());
+        let played = |row: &Value| row["UserData"]["Played"] == true;
+        let unfinished = movies().find(|row| !played(row));
+        let started = unfinished.is_some() && movies().any(played);
+        unfinished.or_else(|| movies().next()).map(|row| (row, started))
+    }
+
     pub(super) fn mark(&mut self, change: &WatchMark) {
         self.prefix.clear();
         for item in &mut self.items { change.apply(item); }
@@ -109,16 +130,23 @@ impl Grid {
             id:id.into(), source:Source::Search, look:"collection", eyebrow:"", title:String::new(),
             items:vec![], prefix:vec![], cursor:None, paged:false, here:false, busy:false, ticket:0, error:String::new(),
             empty:["Nothing here yet","Titles show here once the server has some."],
-            sort:String::new(), order:"asc".into(), filters:json!({}), all:true, letter:String::new(),
-            query:String::new(), words:vec![], person:None, view:json!({"sort":"newest"}),
+            sort:String::new(), order:"asc".into(), saved_sort:None, filters:json!({}), all:true, letter:String::new(),
+            query:String::new(), search_type:None, words:vec![], person:None, view:json!({"sort":"newest"}),
             shown:json!({"sort":"newest"}), rest:None, counts:None, people:vec![], parts:SearchParts::default(), showing_people:false,
             library:Value::Null, kind:None, options:None, loading_options:None, ratings:Value::Null, scope:Value::Null, keep:None,
-            search_params:None, pending_search:false, saving_sort:false, shuffle:None, shuffle_allowed:false,
+            search_params:None, pending_search:false, saving_sort:false, restoring_recommendation:false,
+            home_pin:None, sharing:None, sharing_read:false, sharing_write:false, shuffle:None, shuffle_allowed:false,
         }
     }
 
     fn catalog_options(&self, cursor: Option<&str>) -> Value {
         let letter = (!self.letter.is_empty()).then_some(&self.letter);
+        if let Source::Personal(favorites) = self.source {
+            let (sort, order) = self.saved_sort.as_ref().map(|(sort,order)| (sort.as_str(),order.as_str()))
+                .unwrap_or(("collection", "desc"));
+            return json!({"sort":sort,"order":order,"limit":100,"groups":query_groups(&self.filters),
+                "match":if self.all {"all"} else {"any"}, "scope":{"source":if favorites {"favorites"} else {"watchlist"}}})
+        }
         json!({"type":self.kind,"sort":if self.scope.is_object() { "collection" } else { self.sort.as_str() },"order":self.order,"limit":100,
             "groups":query_groups(&self.filters),"match":if self.all { "all" } else { "any" },
             "scope":self.scope,"cursor":cursor,"letter":letter})
@@ -208,6 +236,13 @@ impl Browse {
                     "Save titles from their page and they’ll be ready for you here."];
                 Source::Personal(favorites)
             }
+            "not-interested" => {
+                let lang = self.ui.language();
+                grid.look = "personal";
+                grid.title = lang.word(crate::localize::Key::LugeBrowseNotInterestedTitle).into();
+                grid.empty = [lang.word(crate::localize::Key::LugeBrowseNotInterestedEmpty), ""];
+                Source::NotInterested
+            }
             "history" => {
                 grid.look = "personal";
                 grid.eyebrow = "Your Silo";
@@ -290,6 +325,8 @@ impl Browse {
             handle
         };
         self.discover_shuffle(p,&handle);
+        self.discover_placement(p,&handle);
+        self.discover_sharing(p,&handle);
         if handle.borrow().look == "search" {
             if id == "search" {
                 let words = recent_searches(&self.ui.saved().store.borrow(),p.who.fields());
@@ -303,7 +340,8 @@ impl Browse {
         // Never reuse a previous collection cursor or a card cached under another source.
         let redraw = self.ui.returning() && self.ui.before() == self.ui.open();
         if handle.borrow().here && (matches!(handle.borrow().source,Source::Personal(false)) || handle.borrow().scope.is_object() || handle.borrow().paged && !redraw
-            || matches!(handle.borrow().source, Source::Collections(_))) {
+            || handle.borrow().saved_sort.is_some() || matches!(handle.borrow().source,Source::Personal(_)) && !query_groups(&handle.borrow().filters).is_empty()
+            || matches!(handle.borrow().source, Source::Collections(_) | Source::NotInterested)) {
             self.anew(p,&handle);
             return Ok(())
         }
@@ -326,6 +364,49 @@ impl Browse {
         }
         self.read_grid(p,&handle,read::Mode::First);
         Ok(())
+    }
+
+    pub(super) fn not_interested_menu(&self, p: &Page, id: &str) {
+        use crate::localize::Key as K;
+        let Some(grid) = self.state.borrow().grids.get("not-interested").cloned() else { return };
+        if grid.borrow().restoring_recommendation { return }
+        let row = grid.borrow().items.iter().find(|row| row["Id"] == id).cloned();
+        let Some(row) = row.filter(|row| matches!(text(&row["Type"]),"Movie" | "Series")) else { return };
+        let lang = self.ui.language();
+        let (this,p,id) = (self.clone(),p.clone(),id.to_owned());
+        self.ui.panel(json!({"title":row["Name"],"action_menu":true,"lines":[
+            {"label":lang.word(K::LugeBrowseNotInterestedRestore)},
+            {"label":lang.caption(K::CommonCancel,"Cancel")}
+        ]}),move |n| {
+            if !this.current(&p) { return }
+            this.ui.close();
+            if n != 0 || grid.borrow().restoring_recommendation { return }
+            grid.borrow_mut().restoring_recommendation = true;
+            let (this,p,id,grid) = (this.clone(),p.clone(),id.clone(),grid.clone());
+            this.ui.clone().spawn(async move {
+                let current = || this.current(&p) && grid.borrow().items.iter().any(|row| row["Id"] == id);
+                let result = async {
+                    if !current() || titles::not_interested_available(this.ui.client(),&p.who).await != Ok(true) {
+                        return Err(Error::Changed)
+                    }
+                    titles::set_not_interested(this.ui.client(),&p.who,&id,false,&current).await
+                }.await;
+                grid.borrow_mut().restoring_recommendation = false;
+                if !current() { return }
+                match result {
+                    Ok(()) => {
+                        this.outdate_home_rails(&p.who);
+                        grid.borrow_mut().items.retain(|row| row["Id"] != id);
+                        this.draw_grid(&p,&grid);
+                    }
+                    Err(Error::Changed) => {}
+                    Err(error) => {
+                        this.ui.notice(error.reason());
+                        this.anew(&p,&grid);
+                    }
+                }
+            });
+        },None);
     }
 
     pub(super) fn grid_action(&self, name: &str, arg: &Value) {

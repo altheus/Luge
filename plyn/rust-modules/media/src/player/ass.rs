@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use plx_plex::plex::session::SubtitleFont;
+use super::text_style::TextStyle;
 
 mod mailbox;
 use mailbox::{Job, Mailbox, Rendered};
@@ -100,7 +101,7 @@ impl Origin {
     fn renderer_settings(self) -> Option<(f64, bool)> {
         match self {
             Origin::Authored => None,
-            Origin::Text(style) => Some((super::text_style::line_spacing_for(style.scale(), style.font), true)),
+            Origin::Text(style) => Some((style.line_spacing(), true)),
         }
     }
 }
@@ -870,7 +871,7 @@ impl Engine {
             if let Some(index) = super::ass_script::ScriptIndex::parse(bytes) {
                 if index.windowed() {
                     let window = index.window(now_ms);
-                    windowed = Some(Native::open_named(fonts, bytes, &window.text, 1, chosen_font(source))?);
+                    windowed = Some(Native::open_named(fonts, bytes, &window.text, 1, chosen_text_style(source))?);
                     self.script = Some(Scripted { index, window: Some((window.lo_ms, window.hi_ms)) });
                 } else {
                     self.script = Some(Scripted { index, window: None });
@@ -916,7 +917,7 @@ impl Engine {
         };
         // The new header may name a face the held renderer was not handed; the ones it holds stay.
         native.seed(source_fonts(source), track_text(source));
-        if let Some(font) = chosen_font(source) {
+        if let Some(font) = chosen_text_style(source) {
             native.choose(font);
         }
         match &source.content {
@@ -967,7 +968,7 @@ impl Engine {
         match self.native.as_mut() {
             Some(native) => native.replace_track(&window.text, 1),
             None => {
-                self.native = Some(Native::open_named(fonts, bytes, &window.text, 1, chosen_font(source))?);
+                self.native = Some(Native::open_named(fonts, bytes, &window.text, 1, chosen_text_style(source))?);
                 Ok(())
             }
         }
@@ -1321,6 +1322,9 @@ struct Native {
     shared: Vec<Arc<[u8]>>,
     /// The typeface picks whose faces this renderer was handed ([`Native::choose`]).
     chosen: Vec<SubtitleFont>,
+    chosen_families: Vec<spool_handoff::SubtitleFamily>,
+    active_family: Option<Arc<fonts::FamilyFace>>,
+    emoji_registered: bool,
     wave_probe: wave::SharedProbe,
     chosen_faces: Vec<Arc<[u8]>>,
     alias_wave: Option<bool>,
@@ -1334,9 +1338,9 @@ thread_local! {
 }
 
 /// The typeface pick a text track's header names; an authored track names its own fonts.
-fn chosen_font(source: &Source) -> Option<SubtitleFont> {
+fn chosen_text_style(source: &Source) -> Option<TextStyle> {
     match source.origin {
-        Origin::Text(style) => Some(style.font),
+        Origin::Text(style) => Some(style),
         Origin::Authored => None,
     }
 }
@@ -1398,28 +1402,80 @@ fn wave_dialogue(data: &[u8], chunk: bool) -> std::borrow::Cow<'_, [u8]> {
     result
 }
 
+/// Select the existing fallback families for missing glyph runs in synthesized captions.
+/// libass's default path covers CJK, but the Inter family also reaches the bundled script faces.
+fn caption_fallback(data: &[u8], chunk: bool, fallback: impl Fn(char) -> Option<&'static str>) -> Option<Vec<u8>> {
+    let source = std::str::from_utf8(data).ok()?;
+    let fields = if chunk { 8 } else { 9 };
+    let mut output = String::new();
+    let mut copied = 0;
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if !chunk && !line.starts_with("Dialogue:") { continue }
+        let Some(body) = line.splitn(fields + 1, ',').nth(fields) else { continue };
+        let body_start = start + line.len() - body.len();
+        let mut override_tag = false;
+        let mut escaped = false;
+        let mut active = None;
+        for (index, c) in body.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            // Joiners and variation selectors stay with the preceding glyph.
+            if matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0e}' | '\u{fe0f}') { continue }
+            let family = match c {
+                '\\' => { escaped = true; None }
+                '{' => { override_tag = true; None }
+                '}' => { override_tag = false; None }
+                _ if override_tag || c.is_whitespace() => None,
+                _ => fallback(c),
+            };
+            if family != active {
+                let at = body_start + index;
+                output.push_str(&source[copied..at]);
+                output.push_str(r"{\fn");
+                output.push_str(family.unwrap_or(""));
+                output.push('}');
+                copied = at;
+                active = family;
+            }
+        }
+        if active.is_some() {
+            output.push_str(&source[copied..offset]);
+            output.push_str(r"{\fn}");
+            copied = offset;
+        }
+    }
+    if output.is_empty() { return None }
+    output.push_str(&source[copied..]);
+    Some(output.into_bytes())
+}
+
 impl Native {
     fn open(source: &Source) -> Result<Self, Fault> {
         match &source.content {
             Content::Embedded { header, .. } => {
-                let mut native = Self::open_data(source_fonts(source), header, 0, chosen_font(source))?;
+                let mut native = Self::open_data(source_fonts(source), header, 0, chosen_text_style(source))?;
                 native.append(source, 0)?;
                 Ok(native)
             }
-            Content::Script { bytes, .. } => Self::open_data(source_fonts(source), bytes, 1, chosen_font(source)),
+            Content::Script { bytes, .. } => Self::open_data(source_fonts(source), bytes, 1, chosen_text_style(source)),
         }
     }
 
     /// A renderer holding `fonts` and the track `data` reads as: a script (`script` 1) or a codec
     /// private header (0). The track's own text names the fonts to hand libass.
-    fn open_data(fonts: &FontInventory, data: &[u8], script: i32, font: Option<SubtitleFont>) -> Result<Self, Fault> {
+    fn open_data(fonts: &FontInventory, data: &[u8], script: i32, font: Option<TextStyle>) -> Result<Self, Fault> {
         Self::open_named(fonts, data, data, script, font)
     }
 
     /// [`Native::open_data`] for a track `data` that is only a part of the text which names the
     /// fonts: one window of a long sidecar script, whose whole text is `named`, so a face a line
     /// outside the first window asks for is held before the window slides to it.
-    fn open_named(fonts: &FontInventory, named: &[u8], data: &[u8], script: i32, font: Option<SubtitleFont>) -> Result<Self, Fault> {
+    fn open_named(fonts: &FontInventory, named: &[u8], data: &[u8], script: i32, font: Option<TextStyle>) -> Result<Self, Fault> {
         #[cfg(test)]
         OPEN_DATA_CALLS.with(|c| c.set(c.get() + 1));
         static LOADED: OnceLock<bool> = OnceLock::new();
@@ -1446,6 +1502,9 @@ impl Native {
             bundled_bytes: 0,
             shared: Vec::new(),
             chosen: Vec::new(),
+            chosen_families: Vec::new(),
+            active_family: None,
+            emoji_registered: false,
             wave_probe: fonts.probe.clone(),
             chosen_faces: Vec::new(),
             // Inline ASS fonts are decoded privately by libass, outside our cmap reader.
@@ -1473,7 +1532,7 @@ impl Native {
         if let Some(font) = font {
             native.choose(font);
         }
-        let data = native.wave_text(data, false);
+        let data = native.subtitle_text(data, false);
         if unsafe { plx_ass_load(native.ptr, data.as_ptr(), data.len(), script) } < 0 {
             return Err(Fault::Unreadable);
         }
@@ -1549,7 +1608,7 @@ impl Native {
     /// face. Only for a track whose `[Fonts]` section is the first one's (a window of the same
     /// script, or a header without one): the new track's fonts are not extracted.
     fn replace_track(&mut self, data: &[u8], script: i32) -> Result<(), Fault> {
-        let data = self.wave_text(data, false);
+        let data = self.subtitle_text(data, false);
         if unsafe { plx_ass_replace_track(self.ptr, data.as_ptr(), data.len(), script) } < 0 {
             return Err(Fault::Unreadable);
         }
@@ -1569,7 +1628,20 @@ impl Native {
     /// Hand libass the faces of the viewer's typeface pick (`fonts::choice`), once per renderer: by
     /// reference, from the process-wide copy. A pick with no faces (Inter, or a file the set lacks)
     /// adds nothing, and the style's family falls back to "Inter".
-    fn choose(&mut self, font: SubtitleFont) {
+    fn choose(&mut self, style: TextStyle) {
+        self.active_family = None;
+        if let Some((pick, face)) = style.look.and_then(|look| look.family).zip(style.family_face()) {
+            if self.chosen_families.contains(&pick) {
+                self.active_family = Some(face);
+                return;
+            }
+            if self.font_shared(face.family, &face.bytes, false).is_ok() {
+                self.chosen_families.push(pick);
+                self.active_family = Some(face);
+                return;
+            }
+        }
+        let font = style.font;
         if self.chosen.contains(&font) {
             return;
         }
@@ -1604,6 +1676,30 @@ impl Native {
         Ok(())
     }
 
+    fn subtitle_text<'a>(&mut self, data: &'a [u8], chunk: bool) -> std::borrow::Cow<'a, [u8]> {
+        let waved = self.wave_text(data, chunk);
+        let Some(face) = self.active_family.clone() else { return waved };
+        if waved.is_ascii() { return waved }
+        let emoji = fonts::emoji(asset_dir()).filter(|(_, coverage)| {
+            std::str::from_utf8(&waved).is_ok_and(|text| text.chars().any(|c| {
+                let n = u32::from(c);
+                coverage.contains(n) && !face.coverage.contains(n)
+            }))
+        });
+        if let Some((bytes, _)) = emoji.filter(|_| !self.emoji_registered) {
+            self.emoji_registered = self.font_shared("appfont-emoji.ttf", bytes, false).is_ok();
+        }
+        let fallback = |c: char| {
+            let code = u32::from(c);
+            if face.coverage.contains(code) { return None }
+            if self.emoji_registered && emoji.is_some_and(|(_, coverage)| coverage.contains(code)) {
+                return Some("Noto Emoji");
+            }
+            Some("Inter")
+        };
+        caption_fallback(&waved, chunk, fallback).map_or(waved, Into::into)
+    }
+
     // Read only the cmap, and only on the first wave dash. An attached face
     // we cannot inspect may still work in FreeType, so leave its text alone.
     fn wave_text<'a>(&mut self, data: &'a [u8], chunk: bool) -> std::borrow::Cow<'a, [u8]> {
@@ -1635,7 +1731,7 @@ impl Native {
                     self.admit(fonts, &wanted);
                     self.log_fonts(fonts.len());
                 }
-                let payload = self.wave_text(&event.payload, true);
+                let payload = self.subtitle_text(&event.payload, true);
                 if unsafe {
                     plx_ass_chunk(
                         self.ptr,
@@ -1759,7 +1855,7 @@ impl Native {
     }
 }
 
-mod fonts;
+pub(super) mod fonts;
 
 #[cfg(test)]
 pub(crate) mod synth_fonts;

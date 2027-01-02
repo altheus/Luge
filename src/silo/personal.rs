@@ -5,15 +5,20 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 const CAPABILITY: &str = "/capabilities/personal-lists";
+const NOT_INTERESTED: &str = "/capabilities/not-interested";
 const WATCHED: &str = "/watched/:id";
 
 #[derive(Deserialize, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum List { Favorites, Watchlist }
+#[serde(rename_all = "kebab-case")]
+pub(super) enum List { Favorites, Watchlist, NotInterested }
 
 impl List {
     fn path(self) -> &'static str {
-        match self { List::Favorites => "/favorites/:id", List::Watchlist => "/watchlist/:id" }
+        match self {
+            List::Favorites => "/favorites/:id",
+            List::Watchlist => "/watchlist/:id",
+            List::NotInterested => "/not-interested/:id",
+        }
     }
     fn route(self, id: &str) -> Result<String> {
         Ok(self.path().replace(":id", &segment(self.path(), id)?))
@@ -24,6 +29,7 @@ impl List {
 #[serde(tag = "op", rename_all = "camelCase")]
 pub(super) enum Operation {
     PersonalLists { access: String, profile: Profile },
+    NotInterestedCapability { access: String, profile: Profile },
     Membership { access: String, profile: Profile, list: List, id: String, modern: bool },
     SetMembership { access: String, profile: Profile, list: List, id: String, enabled: bool },
     SetWatched { access: String, profile: Profile, id: String, enabled: bool },
@@ -40,7 +46,16 @@ impl Client<'_> {
                     Err(err) => Err(err),
                 }
             }
+            NotInterestedCapability { access, profile } => {
+                match self.json(NOT_INTERESTED, NOT_INTERESTED, Request::Get, Access::Viewer(&access, &profile)) {
+                    Ok(data) => Ok(json!(data["state"] == "available"
+                        && matches!(data["allowed"], Value::Null | Value::Bool(true)))),
+                    Err(err) if matches!(err.status, 403 | 404) => Ok(json!(false)),
+                    Err(err) => Err(err),
+                }
+            }
             Membership { access, profile, list, id, modern } => {
+                if matches!(list, List::NotInterested) { return Err(Failure::invalid(list.path())) }
                 let mut route = list.route(&id)?;
                 if modern { route.push_str("/membership"); }
                 match self.json(list.path(), &route, Request::Get, Access::Viewer(&access, &profile)) {
@@ -54,6 +69,7 @@ impl Client<'_> {
                 }
             }
             SetMembership { access, profile, list, id, enabled } => {
+                if matches!(list, List::NotInterested) { return Err(Failure::invalid(list.path())) }
                 let method = if enabled { Request::Put } else { Request::Delete };
                 self.json(list.path(), &list.route(&id)?, method, Access::Viewer(&access, &profile))
             }

@@ -5,6 +5,7 @@ mod captions;
 mod control;
 mod devices;
 mod parts;
+mod sleep;
 mod pinned;
 mod rc50_playback;
 #[path = "rooms/trial.rs"]
@@ -1400,4 +1401,123 @@ impl Trial {
         assert_eq!(matches!(self.player.last(), Some(Command::Pause)), paused);
         self.renew_base(session, track);
     }
+}
+
+#[test]
+fn playback_timings_are_local_even_when_the_order_crosses_a_wire() {
+    use plx_base::diag::timing::{Reason,Step,TIMELINE};
+    let _guard = crate::runtime::DEBUG_TEST.lock().unwrap();
+    let grant = TIMELINE.enable().unwrap();
+    let mut t = Trial::new();
+    let begin = |n, t: &mut Trial| {
+        let ticket = grant.play().unwrap();
+        let open = json!({"do":"open","n":n,"item":"m1","server":"https://silo.test",
+            "profile":"p","heads":{"Authorization":"private"},"title":{"main":"hidden"},"choices":{},"count":0});
+        t.films.tell_timed(t.now,&open,Kept { settings:t.settings.clone(),left:None },Some(ticket));
+        t.take();
+        ticket
+    };
+    let failed = begin(1, &mut t);
+    t.tell(json!({"do":"watch","n":1,"audioUnavailable":true}));
+    let mut t = Trial::new();
+    let job = begin(2, &mut t);
+    t.server();
+    t.watch(2);
+    let start = t.asked("/start");
+    t.answer(&start, 200, plan("s1",8,"/movie"));
+    t.dress(2);
+    t.extras(2,json!({}));
+    assert_eq!(t.order().timing,Some(job.order()));
+    let mut json = serde_json::to_value(t.order()).unwrap();
+    assert!(json.get("timing").is_none());
+    json["timing"] = json!([1,1,1]);
+    assert!(serde_json::from_value::<Order>(json).unwrap().timing.is_none());
+    failed.mark(Step::Picture);
+    let rows = grant.snapshot().unwrap().rows;
+    assert!(rows.iter().any(|r| r.ticket == failed && r.step == Step::Refused(Reason::MissingAudio)));
+    assert!(rows.iter().any(|r| r.ticket == job && matches!(r.step, Step::Choice {
+        copy: 2, copies: 2, reason: Reason::Resolution
+    })));
+    assert_eq!(rows.last().unwrap().step,Step::Route);
+}
+
+#[test]
+fn terminal_end_distinguishes_holds_from_disabled_autoplay() {
+    for (open, expected) in [
+        (json!({}), "natural"), (json!({"sleep":"end"}), "held"),
+        (json!({"count":3}), "held"), (json!({"guided":true}), "held"),
+        (json!({"recoveryUsed":true}), "interrupted"),
+        (json!({"shuffle":true}), "shuffle"),
+        (json!({"shuffle":true,"sleep":"end"}), "interrupted"),
+        (json!({"shuffle":true,"count":3}), "interrupted"),
+        (json!({"shuffle":true,"guided":true}), "interrupted"),
+        (json!({"shuffle":true,"room":4}), "interrupted"),
+        (json!({"shuffle":true,"temporary":true}), "interrupted"),
+        (json!({"shuffle":true,"recoveryUsed":true}), "interrupted"),
+    ] {
+        for next in [Value::Null, json!({"main":"B"})] {
+            let mut t = Trial::new();
+            t.open(1, open.clone());
+            t.server();
+            t.watch(1);
+            let start = t.asked("/start");
+            t.answer(&start, 200, plan("s1", 8, "/f"));
+            t.dress(1);
+            t.extras(1, json!({"plays_on":false,"next":next}));
+            t.picture();
+            t.event(Event::Ended {order_id:t.order().id.clone(), at_ms:120_000});
+            assert_eq!(t.over()["how"], "ended");
+            assert_eq!(t.over()["endCause"], expected, "{open}");
+        }
+    }
+    let mut t = Trial::playing("/f");
+    t.picture();
+    t.event(Event::Ended {order_id:t.order().id.clone(), at_ms:120_000});
+    assert_eq!(t.over()["how"], "next");
+    assert!(t.over().get("endCause").is_none());
+}
+
+#[test]
+fn shuffle_advance_stop_and_missing_picture_never_offer_a_terminal_pick() {
+    for (how, seen) in [("next",true), ("stop",true), ("ended",false), ("back",false), ("back",true)] {
+        let mut t = Trial::new();
+        t.open(1, json!({"shuffle":true,"count":1}));
+        t.server();
+        // An interrupted resume goes Back without replacing the bookmark.
+        // A fresh start without any picture reports an interrupted end.
+        if how == "ended" {
+            t.tell(json!({"do":"watch","n":1,"watch":{"versions":[file(8, "1080p")]}}));
+        } else { t.watch(1); }
+        let start = t.asked("/start");
+        t.answer(&start, 200, plan("s1", 8, "/f"));
+        t.dress(1);
+        t.extras(1, json!({"plays_on":true,"next":{"main":"B"}}));
+        if seen { t.picture(); }
+        let order_id = t.order().id.clone();
+        match how {
+            "stop" => { t.tell(json!({"do":"stop","n":1})); }
+            "back" if seen => t.event(Event::Closing { order_id: Some(order_id), at_ms: 43_000, exit_app: false }),
+            _ => t.event(Event::Ended { order_id, at_ms: 120_000 }),
+        }
+        assert_eq!(t.over()["how"], how);
+        if how == "next" { assert_eq!(t.over()["count"], 2); }
+        if how == "ended" { assert_eq!(t.over()["endCause"], "interrupted"); }
+        else { assert!(t.over().get("endCause").is_none()); }
+    }
+}
+
+#[test]
+fn terminal_end_after_a_recovered_picture_is_not_a_clean_finish() {
+    let mut t = Trial::playing("/f");
+    t.picture();
+    t.extras(1, json!({"plays_on":false}));
+    t.fails(Failure::Network);
+    let request = t.asked("/replan");
+    t.answer(&request, 200, plan("s1", 8, "/g"));
+    t.dress(1);
+    t.picture();
+    assert_eq!(t.orders(), 2);
+    t.event(Event::Ended {order_id:t.order().id.clone(), at_ms:120_000});
+    assert_eq!(t.over()["how"], "ended");
+    assert_eq!(t.over()["endCause"], "interrupted");
 }

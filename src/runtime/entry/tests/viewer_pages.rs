@@ -134,6 +134,63 @@ fn home_reads_all_appearance_keys_once_per_viewer_and_repaints_cached_text() {
     assert!(tv.pending.is_empty());
 }
 
+fn unmasked_episodes() -> Value {
+    // Successful reads release spoiler protection only after both values
+    // are confirmed. Omitted values remain unknown and keep content masked.
+    let [images, descriptions] = crate::runtime::titles::cards::EPISODE_SPOILERS;
+    json!({"items":[{"key":images,"value":false},{"key":descriptions,"value":false}]})
+}
+
+#[test]
+fn incomplete_success_keeps_spoilers_hidden_and_retry_available() {
+    use crate::runtime::titles::cards::{spoiler_values, EPISODE_SPOILERS};
+    let [images, descriptions] = EPISODE_SPOILERS;
+    for items in [json!([]), json!([{"key":images,"value":false}]),
+        json!([{"key":images,"value":false},{"key":descriptions,"value":"false"}])] {
+        let mut tv = Visits::new();
+        tv.enter_home();
+        let read = tv.appearance("one");
+        tv.episode();
+        tv.f.answer(read, 200, json!({"items":items}));
+
+        let who = tv.entry.ui.session().unwrap();
+        let cards = tv.entry.ui.cards(&who).unwrap();
+        let episode = json!({"Type":"Episode","PosterUrl":"/still","Overview":"Story"});
+        let masked = cards.borrow().for_display(&episode);
+        assert!(masked["PosterUrl"].is_null() && masked["Overview"].is_null());
+        assert!(cards.borrow().spoilers_unresolved());
+
+        let revision = cards.borrow_mut().begin_spoiler_retry().unwrap();
+        let confirmed = crate::runtime::prefs::settings::effective_rows(&unmasked_episodes()).unwrap();
+        assert!(cards.borrow_mut().finish_spoiler_retry(revision, spoiler_values(&confirmed)));
+        let visible = cards.borrow().for_display(&episode);
+        assert_eq!(visible["PosterUrl"],"/still");
+        assert_eq!(visible["Overview"],"Story");
+        assert!(!cards.borrow().spoilers_unresolved());
+    }
+}
+
+#[test]
+fn old_server_spoilers_require_a_separate_unsupported_response() {
+    for status in [422, 503, 200] {
+        let mut tv = Visits::new();
+        tv.enter_home();
+        let combined = tv.appearance("one");
+        tv.episode();
+        tv.f.answer(combined, 422, json!({}));
+        let only_spoilers = tv.fetch(concat!("/settings/values/effective?keys=catalog.hide_unwatched_episode_images",
+            "&keys=catalog.hide_unwatched_episode_overviews")).0;
+        assert_eq!(tv.still(),None);
+        tv.f.answer(only_spoilers,status,if status == 200 { unmasked_episodes() } else { json!({}) });
+        let art = tv.fetch("/settings/values/effective?keys=ui.title_art").0;
+        tv.f.answer(art,200,json!({"items":[{"key":"ui.title_art","value":true}]}));
+        assert_eq!(tv.still(),(status != 503).then(|| json!("/still")));
+        let who = tv.entry.ui.session().unwrap();
+        let cards = tv.entry.ui.cards(&who).unwrap();
+        assert_eq!(cards.borrow().spoilers_unresolved(),status == 503);
+    }
+}
+
 #[test]
 fn stale_preferences_cannot_reveal_stills_after_a_switch_or_a_newer_choice() {
     let mut tv = Visits::new();
@@ -145,14 +202,14 @@ fn stale_preferences_cannot_reveal_stills_after_a_switch_or_a_newer_choice() {
     tv.enter_home();
     let second = tv.appearance("two");
     tv.episode();
-    tv.f.answer(first, 200, json!({"items":[]}));
+    tv.f.answer(first, 200, unmasked_episodes());
     assert_eq!(tv.still(), None);
     while let Some(event) = tv.entry.ui.take() {
         assert!(!matches!(event, Effect::Page(k, _, _) if k == "rails"));
     }
     tv.browse.choose_title_art(false);
     tv.browse.choose_spoilers(true, false);
-    tv.f.answer(second, 200, json!({"items":[]}));
+    tv.f.answer(second, 200, unmasked_episodes());
     assert_eq!(tv.still(), None);
     let frame = tv.last("rails");
     assert_eq!(frame["rows"][0]["cards"][0]["hero"]["overview"], "Story");
@@ -162,7 +219,7 @@ fn stale_preferences_cannot_reveal_stills_after_a_switch_or_a_newer_choice() {
     tv.enter_home();
     let third = tv.appearance("three");
     tv.episode();
-    tv.f.answer(third, 200, json!({"items":[]}));
+    tv.f.answer(third, 200, unmasked_episodes());
     assert_eq!(tv.still(), Some(json!("/still")));
     assert!(tv.last("rails")["rows"][0]["cards"][0]["hero"]["logo"].as_str().unwrap().ends_with("/logo"));
     tv.switch("four");
@@ -182,7 +239,7 @@ fn transient_appearance_failure_keeps_stills_hidden_until_home_retries_successfu
     let retry = tv.appearance("one");
     tv.episode();
     assert_eq!(tv.still(), None);
-    tv.f.answer(retry, 200, json!({"items":[]}));
+    tv.f.answer(retry, 200, unmasked_episodes());
     assert_eq!(tv.still(), Some(json!("/still")));
 }
 
@@ -529,7 +586,7 @@ impl Visits {
         self.f.replace(legacy);
         self.enter_home();
         let art = self.appearance("one");
-        self.f.answer(art, 200, json!({"items":[]}));
+        self.f.answer(art, 200, unmasked_episodes());
         assert_eq!(self.episode()["hero"]["overview"], "Story");
         self.take(|w| matches!(w, Work::Silo { command, .. } if command["op"] == "profiles")).0
     }

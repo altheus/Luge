@@ -1,6 +1,8 @@
 //! The core owns one Ui per runtime. A viewer change and a page visit are
 //! different boundaries: navigating back must never restore an old account.
+pub(crate) mod theme;
 mod panel;
+mod debug;
 mod services;
 pub(crate) use services::Screens;
 mod clock;
@@ -35,15 +37,29 @@ pub(crate) enum Effect {
     Bar,
     RestrictViewer,
     PhonesAway,
+    RetireHouseholds,
     PhonesFor,
     DropPlay,
     Youtube(String),
 }
 
+pub(super) struct TitleLink {
+    source: u64,
+    who: Session,
+    target: Page,
+    pub library: Option<String>,
+    pub name: Option<String>,
+    pub verified: Option<Value>,
+    pub ordinary: bool,
+    pub anchor: Option<(String, Option<i64>)>,
+}
+
 #[derive(Default)]
 struct Location {
+    title_link: Option<TitleLink>,
     viewer: u64,
     visit: u64,
+    level_generation: u64,
     depth: usize,
     returning: bool,
     open: Page,
@@ -58,6 +74,11 @@ impl Location {
 }
 
 struct Inner {
+    debug: RefCell<Option<plx_base::diag::timing::Grant<'static>>>,
+    caption_cache: RefCell<super::play::device_captions::CaptionCache>,
+    theme_generation: Cell<u64>,
+    theme_foreground: Cell<bool>,
+    theme: RefCell<Option<std::rc::Weak<dyn theme::ThemeMusic>>>,
     room_player: RefCell<std::rc::Weak<super::play::Play>>,
     room_epoch: Cell<u64>,
     io: Transport,
@@ -89,9 +110,18 @@ impl Default for VideoSettings {
 #[derive(Clone)]
 pub(crate) struct Ui(Rc<Inner>);
 
+#[cfg(test)]
+thread_local!(pub(crate) static CAPTION_FACES: std::cell::Cell<Option<spool_handoff::SubtitleFamily>> =
+    const { std::cell::Cell::new(None) });
+
 impl Ui {
     pub fn new(io: Transport, spawner: Spawner, client: Client, saved: Rc<Saved>) -> Self {
         Self(Rc::new(Inner {
+            debug: RefCell::default(),
+            caption_cache: RefCell::default(),
+            theme_generation: Cell::new(0),
+            theme_foreground: Cell::new(true),
+            theme: RefCell::default(),
             room_player: RefCell::default(), room_epoch: Cell::new(0),
             io, spawner, client, saved,
             effects: RefCell::default(), location: RefCell::default(),
@@ -112,7 +142,11 @@ impl Ui {
     pub(super) fn bind_room_player(&self, play: &Rc<super::play::Play>) { self.0.room_player.replace(Rc::downgrade(play)); }
     pub(super) fn room_player(&self) -> Option<Rc<super::play::Play>> { self.0.room_player.borrow().upgrade() }
     pub(super) fn room_epoch(&self) -> u64 { self.0.room_epoch.get() }
-    pub(super) fn cancel_room(&self) { self.0.room_epoch.set(self.room_epoch().wrapping_add(1)); }
+    pub(super) fn cancel_room(&self) {
+        self.0.room_epoch.set(self.room_epoch().wrapping_add(1));
+        #[cfg(feature = "player")]
+        if let Some(play) = self.room_player() { play.dismiss_end(); }
+    }
 
     pub fn client(&self) -> &Client { &self.0.client }
     #[cfg(feature = "player")]
@@ -144,6 +178,8 @@ impl Ui {
     }
 
     pub fn viewer(&self) -> u64 { self.0.location.borrow().viewer }
+    // A settlement redraw gets a fresh visit but keeps the underlying level.
+    pub(super) fn level_generation(&self) -> u64 { self.0.location.borrow().level_generation }
     pub fn visit(&self) -> u64 { self.0.location.borrow().visit }
     pub fn open(&self) -> Page { self.0.location.borrow().open.clone() }
     pub fn before(&self) -> Page { self.0.location.borrow().before.clone() }
@@ -160,11 +196,50 @@ impl Ui {
         self.begin_level(kind, id, 1, false);
     }
 
+    // Keep the source on the core, for just the push caused by this press.
+    pub(super) fn go_title(&self, who: &Session, kind: &str, id: &str, library: Option<&str>,
+        name: &Value, anchor: Option<(String, Option<i64>)>) {
+        let link = TitleLink {
+            source: self.visit(), who: who.clone(), target: (kind.into(), id.into()),
+            library: library.map(String::from), anchor, verified: None, ordinary: false,
+            name: super::library::cards::heading_text(name).map(String::from),
+        };
+        self.0.location.borrow_mut().title_link = Some(link);
+        self.page("go", "", serde_json::json!([kind, id]));
+    }
+
+    pub(super) fn go_verified(&self, who: &Session, kind: &str, id: &str, item: Value) {
+        let link = TitleLink {
+            source: self.visit(), who: who.clone(), target: (kind.into(), id.into()),
+            library: item["LibraryId"].as_str().map(String::from),
+            verified: Some(item), ordinary: false, name: None, anchor: None,
+        };
+        self.0.location.borrow_mut().title_link = Some(link);
+        self.page("go", "", serde_json::json!([kind, id]));
+    }
+
+    pub(super) fn select_copy(&self, who: &Session, target: Page, library: Option<String>) {
+        let link = TitleLink {
+            source: self.visit(), who: who.clone(), target, library, ordinary: true,
+            verified: None, name: None, anchor: None,
+        };
+        self.0.location.borrow_mut().title_link = Some(link);
+    }
+
+    pub(super) fn take_title_link(&self, who: &Session) -> Option<TitleLink> {
+        let mut here = self.0.location.borrow_mut();
+        here.title_link.take().filter(|link| !here.returning && link.target == here.open
+            && link.source.checked_add(1) == Some(here.visit) && link.who.same_page_scope(who))
+    }
+
     pub fn begin_level(&self, kind: &str, id: &str, depth: usize, returning: bool) {
+        self.set_theme_music(None);
         let mut here = self.0.location.borrow_mut();
         // Settlement redraws the visible level. Leaving it, including a
         // fresh push of the same page, permanently retires the old press.
-        if !returning || here.depth != depth.max(1) || here.open.0 != kind || here.open.1 != id {
+        let changed = !returning || here.depth != depth.max(1) || here.open.0 != kind || here.open.1 != id;
+        if changed {
+            here.level_generation += 1;
             self.cancel_pick_start();
         }
         here.visit += 1;
@@ -172,6 +247,11 @@ impl Ui {
         here.returning = returning;
         here.before = std::mem::replace(&mut here.open, (kind.into(), id.into()));
         if kind != "rails" || id != "home" { here.finish_home() }
+        drop(here);
+        #[cfg(feature = "player")]
+        if changed {
+            if let Some(play) = self.room_player() { play.dismiss_end(); }
+        }
     }
 
     fn emit(&self, event: Effect) { self.0.effects.borrow_mut().push_back(event) }
@@ -216,14 +296,17 @@ impl Ui {
     pub fn notice(&self, words: &str) { self.emit(Effect::Notice(words.into())) }
     pub fn bar(&self) { self.emit(Effect::Bar) }
     pub fn restrict_viewer(&self) {
+        self.end_debug();
         #[cfg(feature = "player")]
         self.lossless().end_viewer();
         super::inbox::dismiss(self);
         self.emit(Effect::RestrictViewer)
     }
     pub fn phones_away(&self) {
+        self.end_debug();
         self.emit(Effect::PhonesAway)
     }
+    pub fn retire_households(&self) { self.emit(Effect::RetireHouseholds); }
     pub fn phones_for(&self) { self.emit(Effect::PhonesFor) }
     pub fn drop_play(&self) { self.emit(Effect::DropPlay) }
     pub fn youtube(&self, key: &str) { self.emit(Effect::Youtube(key.into())) }
@@ -268,14 +351,23 @@ impl Ui {
         self.0.effects.borrow_mut().retain(|e| !matches!(e, Effect::PlayReady(..)));
     }
 
+    pub(super) fn device_caption_cache(&self) -> &RefCell<super::play::device_captions::CaptionCache> {
+        &self.0.caption_cache
+    }
+
     pub fn forget(&self) {
+        self.end_debug();
+        self.clear_device_caption_style();
+        self.set_theme_music(None);
         #[cfg(feature = "player")]
         self.lossless().end_viewer();
         self.cancel_pick_start();
         self.cancel_play_ready();
         {
             let mut here = self.0.location.borrow_mut();
+            here.title_link = None;
             here.viewer += 1;
+            here.level_generation += 1;
             here.visit += 1;
             here.depth = 0;
             here.returning = false;
@@ -289,11 +381,32 @@ impl Ui {
         // Keep cleanup effects and user notices in order. Never deliver
         // pending page content, launches or selections to another viewer.
         self.0.effects.borrow_mut().retain(|event| matches!(event,
-            Effect::Notice(_) | Effect::DropPlay | Effect::PhonesAway | Effect::Forget
+            Effect::Notice(_) | Effect::DropPlay | Effect::PhonesAway | Effect::RetireHouseholds | Effect::Forget
         ) || matches!(event,
             Effect::Page(kind, _, Value::Null) if kind == "panel"
         ));
         self.close();
         self.emit(Effect::Forget);
+    }
+}
+
+
+impl Ui {
+    pub fn caption_font_family_available(&self) -> bool {
+        use spool_handoff::SubtitleFamily::{Monospace, Serif};
+        self.supports_caption_font_family(Serif) || self.supports_caption_font_family(Monospace)
+    }
+
+    pub fn supports_caption_font_family(&self, family: spool_handoff::SubtitleFamily) -> bool {
+        if family == spool_handoff::SubtitleFamily::SansSerif {
+            return true;
+        }
+        // The player loads its faces at startup. Tests name theirs.
+        #[cfg(test)]
+        if CAPTION_FACES.with(|faces| faces.get() == Some(family)) { return true }
+        #[cfg(feature = "player")]
+        return plxnative_modules::host::caption_font_family_available(family);
+        #[cfg(not(feature = "player"))]
+        false
     }
 }

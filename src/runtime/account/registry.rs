@@ -3,6 +3,9 @@ use crate::store::Store;
 use serde_json::{json, Value};
 use std::{collections::{BTreeSet, HashMap, HashSet}, rc::{Rc, Weak}};
 
+mod relocate;
+pub(crate) use relocate::network_disabled;
+
 const SERVERS: &str = "silo-webos-servers-v1";
 const SELECTED: &str = "silo-webos-active-server-v1";
 
@@ -40,6 +43,7 @@ pub(crate) struct Registry {
     lifetimes: HashMap<Slot, Installed>,
     deferred: HashMap<Slot, Pending>,
     retry_after: u64,
+    credentials: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -323,10 +327,12 @@ impl Registry {
         }
         hold.append(&mut changes);
         if let Some((url, departed)) = removal {
+            let retiring = self.departing_child(store,url,departed)?;
             // The candidate already contains the new registry. Inspect it
             // without touching the live registry's pending grant overlays.
             let edits = serde_json::to_string(&changes).map_err(|_| Error::Save)?;
             if !store.commit_account_with(&edits, |candidate| {
+                if let Some(owner) = retiring { Self::hold_network(candidate,owner); }
                 // Keep chooser evidence for surviving slots only. Never copy
                 // bearer tokens or deferred changes into the staging registry.
                 let mut after = Registry::default();
@@ -343,6 +349,9 @@ impl Registry {
                     after.stage_departure(candidate, url, user, &ids).is_ok()
                 })
             }) { return Err(Error::Save) }
+        } else if login && self.restoring(store) {
+            let edits = serde_json::to_string(&changes).map_err(|_| Error::Save)?;
+            if !Self::restore_network(store,&edits) { return Err(Error::Save); }
         } else if login && store.provisional() {
             let edits = serde_json::to_string(&changes).map_err(|_| Error::Save)?;
             if !store.first_login(&edits) { return Err(Error::Save) }
@@ -468,6 +477,23 @@ impl Registry {
         let mut rows = self.read(store)?;
         let i = server(&mut rows, url, name, now)?;
         self.select(store, rows, i, None, Selection::Restore, now)
+    }
+
+    pub(crate) fn rename_server(&mut self, store: &mut Store, id: &str, url: &str,
+                                before: &str, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() || name.encode_utf16().count() > 80 || name.chars().any(|c| c.is_control()) {
+            return Err(Error::InvalidIdentity);
+        }
+        let mut rows = self.read(store)?;
+        let mut matching = rows.iter_mut().filter(|row| row["id"] == id || row["url"] == url);
+        let row = matching.next().ok_or(Error::Changed)?;
+        if matching.next().is_some() || row["id"] != id || row["url"] != url || row["name"] != before {
+            return Err(Error::Changed);
+        }
+        if name == before { return Ok(()) }
+        row["name"] = json!(name);
+        self.persist(store, &rows, None, &Hold::Keep)
     }
 
     pub(crate) fn activate(&mut self, store: &mut Store, id: &str, now: u64) -> Result<Option<Value>> {
@@ -622,6 +648,8 @@ impl Registry {
         } else {
             Hold::Keep
         };
+        let keep_child = active && login && super::child::limited(store,row["accounts"][n].get("session"));
+        let prior_hold = if keep_child { expiry_hold(store,row,&row["accounts"][n],&row["accounts"][n]["session"])? } else { Hold::Keep };
         let account = &mut row["accounts"][n];
         if (login && text(next, "username").is_some()) || text(account, "username").is_none() {
             if let Some(name) = next.get("username") {
@@ -646,6 +674,7 @@ impl Registry {
         }
         let hold = match mode {
             Save::Recover => Hold::Recover,
+            Save::Verified if keep_child => prior_hold,
             Save::Verified if store.protected() => Hold::Keep,
             Save::Verified if activate && !profile::childs_app(&snapshot) => Hold::Release,
             Save::ReplaceProfile(_) if text(&snapshot, "profileId").is_none() => previous,

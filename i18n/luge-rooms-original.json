@@ -1,0 +1,275 @@
+{
+  "en": {
+    "luge.roomsUnknownCode": "Room not found.",
+    "luge.roomsStopFirst": "Finish playback first.",
+    "luge.roomsChanged": "The room changed or ended.",
+    "luge.roomsUnconfirmed": "Room update unconfirmed.",
+    "luge.roomsOtherVersion": "The server chose another version of this title."
+  },
+  "es": {
+    "luge.roomsUnknownCode": "No se encontró la sala.",
+    "luge.roomsStopFirst": "Detén primero la reproducción.",
+    "luge.roomsChanged": "La sala ha cambiado o ha terminado.",
+    "luge.roomsUnconfirmed": "No se pudo confirmar el cambio en la sala.",
+    "luge.roomsOtherVersion": "El servidor eligió otra versión de este título."
+  },
+  "de": {
+    "luge.roomsUnknownCode": "Raum nicht gefunden.",
+    "luge.roomsStopFirst": "Beende zuerst die Wiedergabe.",
+    "luge.roomsChanged": "Der Raum wurde geändert oder beendet.",
+    "luge.roomsUnconfirmed": "Änderung am Raum nicht bestätigt.",
+    "luge.roomsOtherVersion": "Der Server hat eine andere Version dieses Titels gewählt."
+  },
+  "fr": {
+    "luge.roomsUnknownCode": "Salon introuvable.",
+    "luge.roomsStopFirst": "Arrêtez d’abord la lecture.",
+    "luge.roomsChanged": "Le salon a changé ou a pris fin.",
+    "luge.roomsUnconfirmed": "Modification du salon non confirmée.",
+    "luge.roomsOtherVersion": "Le serveur a choisi une autre version de ce titre."
+  },
+  "pt-BR": {
+    "luge.roomsUnknownCode": "Sala não encontrada.",
+    "luge.roomsStopFirst": "Pare a reprodução primeiro.",
+    "luge.roomsChanged": "A sala mudou ou foi encerrada.",
+    "luge.roomsUnconfirmed": "Não foi possível confirmar a alteração na sala.",
+    "luge.roomsOtherVersion": "O servidor escolheu outra versão deste título."
+  },
+  "nl": {
+    "luge.roomsUnknownCode": "Kamer niet gevonden.",
+    "luge.roomsStopFirst": "Stop eerst het afspelen.",
+    "luge.roomsChanged": "De kamer is gewijzigd of beëindigd.",
+    "luge.roomsUnconfirmed": "Wijziging van de kamer niet bevestigd.",
+    "luge.roomsOtherVersion": "De server heeft een andere versie van deze titel gekozen."
+  },
+  "it": {
+    "luge.roomsUnknownCode": "Stanza non trovata.",
+    "luge.roomsStopFirst": "Prima interrompi la riproduzione.",
+    "luge.roomsChanged": "La stanza è cambiata o è stata chiusa.",
+    "luge.roomsUnconfirmed": "Modifica della stanza non confermata.",
+    "luge.roomsOtherVersion": "Il server ha scelto un’altra versione di questo titolo."
+  },
+  "pl": {
+    "luge.roomsUnknownCode": "Nie znaleziono pokoju.",
+    "luge.roomsStopFirst": "Najpierw zatrzymaj odtwarzanie.",
+    "luge.roomsChanged": "Pokój się zmienił lub został zamknięty.",
+    "luge.roomsUnconfirmed": "Nie potwierdzono zmiany w pokoju.",
+    "luge.roomsOtherVersion": "Serwer wybrał inną wersję tego tytułu."
+  },
+  "tr": {
+    "luge.roomsUnknownCode": "Oda bulunamadı.",
+    "luge.roomsStopFirst": "Önce oynatmayı durdurun.",
+    "luge.roomsChanged": "Oda değişti veya sona erdi.",
+    "luge.roomsUnconfirmed": "Oda güncellemesi doğrulanamadı.",
+    "luge.roomsOtherVersion": "Sunucu bu yapımın başka bir sürümünü seçti."
+  },
+  "sv": {
+    "luge.roomsUnknownCode": "Rummet hittades inte.",
+    "luge.roomsStopFirst": "Stoppa uppspelningen först.",
+    "luge.roomsChanged": "Rummet har ändrats eller avslutats.",
+    "luge.roomsUnconfirmed": "Ändringen av rummet kunde inte bekräftas.",
+    "luge.roomsOtherVersion": "Servern valde en annan version av den här titeln."
+  },
+  "da": {
+    "luge.roomsUnknownCode": "Rummet blev ikke fundet.",
+    "luge.roomsStopFirst": "Stop afspilningen først.",
+    "luge.roomsChanged": "Rummet er ændret eller afsluttet.",
+    "luge.roomsUnconfirmed": "Ændringen af rummet blev ikke bekræftet.",
+    "luge.roomsOtherVersion": "Serveren valgte en anden version af denne titel."
+  },
+  "nb": {
+    "luge.roomsUnknownCode": "Fant ikke rommet.",
+    "luge.roomsStopFirst": "Stopp avspillingen først.",
+    "luge.roomsChanged": "Rommet er endret eller avsluttet.",
+    "luge.roomsUnconfirmed": "Endringen av rommet ble ikke bekreftet.",
+    "luge.roomsOtherVersion": "Serveren valgte en annen versjon av denne tittelen."
+  },
+  "fi": {
+    "luge.roomsUnknownCode": "Huonetta ei löytynyt.",
+    "luge.roomsStopFirst": "Lopeta toisto ensin.",
+    "luge.roomsChanged": "Huone on muuttunut tai päättynyt.",
+    "luge.roomsUnconfirmed": "Huoneen muutosta ei voitu vahvistaa.",
+    "luge.roomsOtherVersion": "Palvelin valitsi tästä teoksesta toisen version."
+  },
+  "cs": {
+    "luge.roomsUnknownCode": "Místnost nenalezena.",
+    "luge.roomsStopFirst": "Nejprve zastavte přehrávání.",
+    "luge.roomsChanged": "Místnost se změnila nebo skončila.",
+    "luge.roomsUnconfirmed": "Změna místnosti nebyla potvrzena.",
+    "luge.roomsOtherVersion": "Server vybral jinou verzi tohoto titulu."
+  },
+  "hr": {
+    "luge.roomsUnknownCode": "Soba nije pronađena.",
+    "luge.roomsStopFirst": "Najprije zaustavite reprodukciju.",
+    "luge.roomsChanged": "Soba se promijenila ili je zatvorena.",
+    "luge.roomsUnconfirmed": "Promjena sobe nije potvrđena.",
+    "luge.roomsOtherVersion": "Poslužitelj je odabrao drugu verziju ovog naslova."
+  },
+  "ru": {
+    "luge.roomsUnknownCode": "Комната не найдена.",
+    "luge.roomsStopFirst": "Сначала остановите воспроизведение.",
+    "luge.roomsChanged": "Комната изменилась или закрыта.",
+    "luge.roomsUnconfirmed": "Изменение комнаты не подтверждено.",
+    "luge.roomsOtherVersion": "Сервер выбрал другую версию этого названия."
+  },
+  "uk": {
+    "luge.roomsUnknownCode": "Кімнату не знайдено.",
+    "luge.roomsStopFirst": "Спочатку зупиніть відтворення.",
+    "luge.roomsChanged": "Кімната змінилася або закрита.",
+    "luge.roomsUnconfirmed": "Зміну кімнати не підтверджено.",
+    "luge.roomsOtherVersion": "Сервер вибрав іншу версію цієї назви."
+  },
+  "ja": {
+    "luge.roomsUnknownCode": "ルームが見つかりません。",
+    "luge.roomsStopFirst": "先に再生を終了してください。",
+    "luge.roomsChanged": "ルームが変更されたか、終了しました。",
+    "luge.roomsUnconfirmed": "ルームの更新を確認できませんでした。",
+    "luge.roomsOtherVersion": "サーバーがこのタイトルの別のバージョンを選択しました。"
+  },
+  "ko": {
+    "luge.roomsUnknownCode": "방을 찾을 수 없습니다.",
+    "luge.roomsStopFirst": "먼저 재생을 종료하세요.",
+    "luge.roomsChanged": "방이 변경되었거나 종료되었습니다.",
+    "luge.roomsUnconfirmed": "방 변경 사항을 확인할 수 없습니다.",
+    "luge.roomsOtherVersion": "서버에서 이 작품의 다른 버전을 선택했습니다."
+  },
+  "zh-Hans": {
+    "luge.roomsUnknownCode": "未找到房间。",
+    "luge.roomsStopFirst": "请先停止播放。",
+    "luge.roomsChanged": "房间已更改或已结束。",
+    "luge.roomsUnconfirmed": "无法确认房间是否已更新。",
+    "luge.roomsOtherVersion": "服务器选择了此影片的另一个版本。"
+  },
+  "zh-Hant": {
+    "luge.roomsUnknownCode": "找不到房間。",
+    "luge.roomsStopFirst": "請先停止播放。",
+    "luge.roomsChanged": "房間已變更或已結束。",
+    "luge.roomsUnconfirmed": "無法確認房間是否已更新。",
+    "luge.roomsOtherVersion": "伺服器選擇了此影片的另一個版本。"
+  },
+  "ar": {
+    "luge.roomsUnknownCode": "الغرفة غير موجودة.",
+    "luge.roomsStopFirst": "أوقف التشغيل أولًا.",
+    "luge.roomsChanged": "تغيّرت الغرفة أو انتهت.",
+    "luge.roomsUnconfirmed": "لم يتم تأكيد تحديث الغرفة.",
+    "luge.roomsOtherVersion": "اختار الخادم نسخة أخرى من هذا العنوان."
+  },
+  "hu": {
+    "luge.roomsUnknownCode": "A szoba nem található.",
+    "luge.roomsStopFirst": "Előbb állítsa le a lejátszást.",
+    "luge.roomsChanged": "A szoba megváltozott vagy megszűnt.",
+    "luge.roomsUnconfirmed": "A szoba módosítása nincs megerősítve.",
+    "luge.roomsOtherVersion": "A kiszolgáló a cím egy másik változatát választotta."
+  },
+  "ro": {
+    "luge.roomsUnknownCode": "Camera nu a fost găsită.",
+    "luge.roomsStopFirst": "Opriți mai întâi redarea.",
+    "luge.roomsChanged": "Camera s-a modificat sau s-a închis.",
+    "luge.roomsUnconfirmed": "Modificarea camerei nu a fost confirmată.",
+    "luge.roomsOtherVersion": "Serverul a ales altă versiune a acestui titlu."
+  },
+  "sk": {
+    "luge.roomsUnknownCode": "Miestnosť sa nenašla.",
+    "luge.roomsStopFirst": "Najprv zastavte prehrávanie.",
+    "luge.roomsChanged": "Miestnosť sa zmenila alebo skončila.",
+    "luge.roomsUnconfirmed": "Zmena miestnosti nebola potvrdená.",
+    "luge.roomsOtherVersion": "Server vybral inú verziu tohto titulu."
+  },
+  "sl": {
+    "luge.roomsUnknownCode": "Sobe ni bilo mogoče najti.",
+    "luge.roomsStopFirst": "Najprej ustavite predvajanje.",
+    "luge.roomsChanged": "Soba se je spremenila ali zaprla.",
+    "luge.roomsUnconfirmed": "Spremembe sobe ni bilo mogoče potrditi.",
+    "luge.roomsOtherVersion": "Strežnik je izbral drugo različico tega naslova."
+  },
+  "bg": {
+    "luge.roomsUnknownCode": "Стаята не е намерена.",
+    "luge.roomsStopFirst": "Първо спрете възпроизвеждането.",
+    "luge.roomsChanged": "Стаята е променена или затворена.",
+    "luge.roomsUnconfirmed": "Промяната на стаята не е потвърдена.",
+    "luge.roomsOtherVersion": "Сървърът избра друга версия на това заглавие."
+  },
+  "el": {
+    "luge.roomsUnknownCode": "Το δωμάτιο δεν βρέθηκε.",
+    "luge.roomsStopFirst": "Διακόψτε πρώτα την αναπαραγωγή.",
+    "luge.roomsChanged": "Το δωμάτιο άλλαξε ή έκλεισε.",
+    "luge.roomsUnconfirmed": "Η αλλαγή στο δωμάτιο δεν επιβεβαιώθηκε.",
+    "luge.roomsOtherVersion": "Ο διακομιστής επέλεξε άλλη έκδοση αυτού του τίτλου."
+  },
+  "ca": {
+    "luge.roomsUnknownCode": "No s’ha trobat la sala.",
+    "luge.roomsStopFirst": "Atureu primer la reproducció.",
+    "luge.roomsChanged": "La sala ha canviat o s’ha tancat.",
+    "luge.roomsUnconfirmed": "No s’ha confirmat el canvi a la sala.",
+    "luge.roomsOtherVersion": "El servidor ha triat una altra versió d’aquest títol."
+  },
+  "lt": {
+    "luge.roomsUnknownCode": "Kambarys nerastas.",
+    "luge.roomsStopFirst": "Pirmiausia sustabdykite atkūrimą.",
+    "luge.roomsChanged": "Kambarys pasikeitė arba buvo uždarytas.",
+    "luge.roomsUnconfirmed": "Kambario pakeitimas nepatvirtintas.",
+    "luge.roomsOtherVersion": "Serveris parinko kitą šio pavadinimo versiją."
+  },
+  "lv": {
+    "luge.roomsUnknownCode": "Istaba nav atrasta.",
+    "luge.roomsStopFirst": "Vispirms apturiet atskaņošanu.",
+    "luge.roomsChanged": "Istaba ir mainīta vai aizvērta.",
+    "luge.roomsUnconfirmed": "Istabas izmaiņas nav apstiprinātas.",
+    "luge.roomsOtherVersion": "Serveris izvēlējās citu šī nosaukuma versiju."
+  },
+  "et": {
+    "luge.roomsUnknownCode": "Tuba ei leitud.",
+    "luge.roomsStopFirst": "Kõigepealt peatage taasesitus.",
+    "luge.roomsChanged": "Tuba on muutunud või suletud.",
+    "luge.roomsUnconfirmed": "Toa muudatust ei õnnestunud kinnitada.",
+    "luge.roomsOtherVersion": "Server valis sellest teosest teise versiooni."
+  },
+  "vi": {
+    "luge.roomsUnknownCode": "Không tìm thấy phòng.",
+    "luge.roomsStopFirst": "Hãy dừng phát trước.",
+    "luge.roomsChanged": "Phòng đã thay đổi hoặc đã kết thúc.",
+    "luge.roomsUnconfirmed": "Chưa xác nhận được thay đổi của phòng.",
+    "luge.roomsOtherVersion": "Máy chủ đã chọn một phiên bản khác của nội dung này."
+  },
+  "pt-PT": {
+    "luge.roomsUnknownCode": "Sala não encontrada.",
+    "luge.roomsStopFirst": "Pare primeiro a reprodução.",
+    "luge.roomsChanged": "A sala foi alterada ou terminou.",
+    "luge.roomsUnconfirmed": "Não foi possível confirmar a alteração na sala.",
+    "luge.roomsOtherVersion": "O servidor escolheu outra versão deste título."
+  },
+  "id": {
+    "luge.roomsUnknownCode": "Ruang tidak ditemukan.",
+    "luge.roomsStopFirst": "Hentikan pemutaran terlebih dahulu.",
+    "luge.roomsChanged": "Ruang telah berubah atau berakhir.",
+    "luge.roomsUnconfirmed": "Perubahan ruang belum dikonfirmasi.",
+    "luge.roomsOtherVersion": "Server memilih versi lain dari judul ini."
+  },
+  "ms": {
+    "luge.roomsUnknownCode": "Bilik tidak ditemui.",
+    "luge.roomsStopFirst": "Hentikan main balik dahulu.",
+    "luge.roomsChanged": "Bilik telah berubah atau tamat.",
+    "luge.roomsUnconfirmed": "Perubahan bilik belum disahkan.",
+    "luge.roomsOtherVersion": "Pelayan memilih versi lain bagi tajuk ini."
+  },
+  "he": {
+    "luge.roomsUnknownCode": "החדר לא נמצא.",
+    "luge.roomsStopFirst": "יש להפסיק קודם את הניגון.",
+    "luge.roomsChanged": "החדר השתנה או נסגר.",
+    "luge.roomsUnconfirmed": "עדכון החדר לא אושר.",
+    "luge.roomsOtherVersion": "השרת בחר גרסה אחרת של הכותר הזה."
+  },
+  "hi": {
+    "luge.roomsUnknownCode": "रूम नहीं मिला।",
+    "luge.roomsStopFirst": "पहले प्लेबैक बंद करें।",
+    "luge.roomsChanged": "रूम बदल गया है या समाप्त हो गया है।",
+    "luge.roomsUnconfirmed": "रूम में बदलाव की पुष्टि नहीं हो सकी।",
+    "luge.roomsOtherVersion": "सर्वर ने इस शीर्षक का कोई दूसरा वर्शन चुना।"
+  },
+  "th": {
+    "luge.roomsUnknownCode": "ไม่พบห้อง",
+    "luge.roomsStopFirst": "หยุดการเล่นก่อน",
+    "luge.roomsChanged": "ห้องมีการเปลี่ยนแปลงหรือสิ้นสุดแล้ว",
+    "luge.roomsUnconfirmed": "ยืนยันการอัปเดตห้องไม่ได้",
+    "luge.roomsOtherVersion": "เซิร์ฟเวอร์เลือกเวอร์ชันอื่นของเรื่องนี้"
+  }
+}

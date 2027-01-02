@@ -84,6 +84,135 @@ fn menu_is_independent_and_only_home_can_fall_back_to_local_rows() {
     tv.idle();
 }
 
+fn capture_layout(name: &str, data: &Value) {
+    if let Some(folder) = std::env::var_os("LUGE_CAPTURE_HOLDS") {
+        let path = std::path::PathBuf::from(folder).join(format!("{name}-runtime.json"));
+        std::fs::write(path,data.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn reset_requires_confirmation_and_verifies_only_the_selected_scope() {
+    let mut tv = Tv::new();
+    tv.home();
+    let editor = tv.page();
+    assert_eq!(editor["resettable"],true);
+    capture_layout("layout-editor",&editor);
+    tv.act("arrangeReset",&[]);
+    let Some(Effect::Page(panel,_,input)) = tv.app.ui.take() else { panic!("expected confirmation") };
+    assert_eq!(panel,"panel");
+    assert_eq!(input["lines"][0]["label"],"Cancel");
+    capture_layout("reset-layout",&input);
+    tv.idle();
+    let revision = tv.app.ui.current_panel();
+    tv.app.ui.choose(revision,1);
+    tv.f.tasks.drain();
+    assert!(matches!(tv.app.ui.take(),Some(Effect::Page(kind,_,data)) if kind == "panel" && data.is_null()));
+    assert_eq!(tv.page()["resettable"],false);
+    let (ticket, work) = tv.f.fetch();
+    assert!(matches!(work,Work::Fetch {method:"DELETE",url,..} if url.ends_with(RAW)));
+    tv.f.answer(ticket,204,Value::Null);
+    tv.snapshot(rows(),json!([]));
+    let frame = tv.page();
+    assert_eq!(frame["resettable"],true);
+    assert_eq!(frame["rows"][0]["id"],"a");
+    tv.idle();
+}
+
+#[test]
+fn add_and_delete_a_collection_row_without_changing_other_overrides() {
+    let mut tv = Tv::new();
+    tv.home();
+    tv.page();
+    tv.act("arrangeAdd",&[]);
+    let Some(Effect::Page(kind,_,menu)) = tv.app.ui.take() else { panic!("expected add menu") };
+    assert_eq!(kind,"panel");
+    capture_layout("add-row",&menu);
+    let pick = tv.app.ui.current_panel();
+    assert_ne!(pick,0);
+    tv.app.ui.choose(pick,0);
+    tv.f.tasks.drain();
+    tv.answer("/collections/capabilities",json!({"state":"available","allowed":true}));
+    tv.answer("/collections",json!({"items":[{"id":"games","name":"Board Games"}]}));
+    let pick = tv.app.ui.current_panel();
+    tv.app.ui.choose(pick,0);
+    tv.f.tasks.drain();
+    while tv.app.ui.take().is_some() {}
+    let unrelated = json!({"id":"preserved","section_id":"unlisted","hidden":true});
+    tv.snapshot(rows(),json!([unrelated]));
+    let (ticket,body) = tv.put();
+    let record = body["overrides"][0].clone();
+    let id = record["id"].as_str().unwrap().to_owned();
+    assert_eq!(body["listed_ids"],json!([id]));
+    assert_eq!(record["section_id"],"");
+    assert_eq!(record["is_user_added"],true);
+    assert_eq!(record["user_config"],json!({"user_collection_id":"games"}));
+    tv.f.answer(ticket,204,Value::Null);
+    let mut saved = rows();
+    saved["items"].as_array_mut().unwrap().push(json!({
+        "id":id,"title":"Board Games","is_custom":true,"position":2,
+        "section_type":"collection","config":{"user_collection_id":"games"}
+    }));
+    tv.answer(SETTINGS,saved.clone());
+    assert_eq!(tv.page()["rows"][2]["custom"],true);
+    tv.act("arrangeDelete",&[json!(id)]);
+    let Some(Effect::Page(kind,_,panel)) = tv.app.ui.take() else { panic!("expected delete confirmation") };
+    assert_eq!(kind,"panel");
+    capture_layout("delete-row",&panel);
+    let confirm = tv.app.ui.current_panel();
+    tv.app.ui.choose(confirm,1);
+    tv.f.tasks.drain();
+    while tv.app.ui.take().is_some() {}
+    tv.snapshot(saved,json!([unrelated,record]));
+    let (ticket,body) = tv.put();
+    assert_eq!(body,json!({"listed_ids":[id],"overrides":[]}));
+    tv.f.answer(ticket,204,Value::Null);
+    assert_eq!(tv.page()["rows"].as_array().unwrap().len(),2);
+    tv.idle();
+}
+
+#[test]
+fn unpin_removes_only_the_selected_collection_rows_in_the_selected_library() {
+    let mut tv = Tv::new();
+    let ui = tv.app.ui.clone();
+    let browse = tv.app.browse.clone();
+    let who = ui.session().unwrap();
+    let job = tv.f.launch(|_| async move {
+        Layout::collection_pin(ui,browse,who,layout::Scope::Library(7),
+            &json!({"source":"library","id":"games","title":"Board Games"}),Some(false),&|| true).await
+    });
+    let matching = json!({"items":[
+        {"id":"a","title":"Admin","section_type":"collection","config":{"library_collection_id":"games"}},
+        {"id":"c","title":"Custom","position":1,"section_type":"collection","is_custom":true,
+            "config":{"library_collection_id":"games"}},
+        {"id":"b","title":"Independent","position":2}
+    ]});
+    tv.answer(FLAGS,json!({"scoped_override_replace":true}));
+    tv.answer(LIBRARY,matching.clone());
+    let read = tv.get(LIBRARY);
+    let raw = tv.get("/profile/sections?scope=library&library_id=7");
+    tv.f.answer(raw,200,json!({"items":[
+        {"id":"c","section_id":"","is_user_added":true,"position":1,"hidden":false},
+        {"id":"preserved","section_id":"unlisted","hidden":true}
+    ]}));
+    tv.f.answer(read,200,matching);
+    let (ticket,work) = tv.f.fetch();
+    let Work::Fetch {method:"PUT",url,body,..} = work else { panic!("expected library layout write") };
+    assert!(url.ends_with("/profile/sections?scope=library&library_id=7"));
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["listed_ids"],json!(["a","c"]));
+    assert_eq!(body["overrides"].as_array().unwrap().len(),1);
+    assert_eq!(body["overrides"][0]["section_id"],"a");
+    assert_eq!(body["overrides"][0]["hidden"],true);
+    tv.f.answer(ticket,204,Value::Null);
+    tv.answer(LIBRARY,json!({"items":[
+        {"id":"a","title":"Admin","hidden":true,"section_type":"collection","config":{"library_collection_id":"games"}},
+        {"id":"b","title":"Independent","position":2}
+    ]}));
+    assert_eq!(job.take(),Ok(false));
+    tv.idle();
+}
+
 #[test]
 fn local_server_uses_populated_home_rows_and_preserves_absent_choices() {
     let mut tv = Tv::new();

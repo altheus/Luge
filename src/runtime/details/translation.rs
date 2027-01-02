@@ -38,8 +38,9 @@ impl Page {
             for delay in [1000, 2000, 4000, 8000, 15000, 30000] {
                 if delay != 1000 || job["status"] != "completed" { ui.delay(delay).await; }
                 if !page.current() { return }
+                let logo_width = ui.library(&page.who).is_ok_and(|api| api.knows_logo_width());
                 let Ok(data) = titles::get_title_details(ui.client(), &page.who, &caps,
-                    &page.id, scope.as_deref(), titles::Place::Page).await else { return };
+                    &page.id, scope.as_deref(), titles::Place::Page { logo_width }).await else { return };
                 if !page.current() || data["item"]["Id"] != page.id { return }
                 if data["pendingTranslationLanguage"] == target { continue }
                 if !data["pendingTranslationLanguage"].is_null() { return }

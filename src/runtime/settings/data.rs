@@ -47,6 +47,19 @@ impl Editor {
         });
     }
 
+    pub(super) fn discover_not_interested(&self) {
+        if self.state.borrow().not_interested_available.is_some() { return }
+        self.state.borrow_mut().not_interested_available = Some(false);
+        self.spawn(|e| async move {
+            if !e.visible() { return }
+            let available = crate::runtime::titles::not_interested_available(e.ui.client(),&e.who).await == Ok(true);
+            if available && e.visible() {
+                e.state.borrow_mut().not_interested_available = Some(true);
+                e.draw();
+            }
+        });
+    }
+
     // Every profile read can withdraw access, including a device confirmation.
     pub(super) fn observe_viewer(&self, rows: &[Value]) -> Option<Session> {
         // Learning the restriction invalidates the current editor too.
@@ -67,7 +80,14 @@ impl Editor {
     }
 
     pub(super) fn load(&self) {
-        self.state.borrow_mut().overlay_config = None;
+        let read = {
+            let mut s = self.state.borrow_mut();
+            s.overlay_config = None;
+            s.reads += 1;
+            // This read covers the skips, including a retry that has not finished.
+            if s.video_skips != Check::Read { s.video_skips = Check::Running; }
+            s.reads
+        };
         let before = self.state.borrow().writes.clone();
         self.spawn(move |e| async move {
             if !e.visible() { return }
@@ -82,6 +102,7 @@ impl Editor {
                 Err(error) => {
                     let mut s = e.state.borrow_mut();
                     s.retrying = false;
+                    if s.reads == read && s.contract.is_some() { s.video_skips = Check::Failed; }
                     if s.contract.is_some() { s.error = error.text("Couldn't load settings."); }
                     else { s.load_error = error.text("Silo couldn't load these settings."); }
                     drop(s);
@@ -98,6 +119,7 @@ impl Editor {
             {
                 let mut s = e.state.borrow_mut();
                 s.retrying = false;
+                if s.reads == read { s.video_skips = Check::Read; }
                 s.load_error.clear();
                 s.contract = Some(contract);
                 if s.unchanged(style::BRIGHTNESS_KEY, &before) { s.brightness = brightness; }
@@ -140,6 +162,43 @@ impl Editor {
         });
     }
 
+    // Reads the video pair again under this viewer. A failure changes nothing else.
+    pub(super) fn retry_video_skips(&self) {
+        let keys = VIDEO_SKIPS;
+        let (read, before) = {
+            let mut s = self.state.borrow_mut();
+            if s.video_skips != Check::Failed { return }
+            s.video_skips = Check::Running;
+            (s.reads, s.writes.clone())
+        };
+        self.draw();
+        self.spawn(move |e| async move {
+            if !e.visible() { return }
+            let reply = e.ui.effective(&e.who, &keys).await;
+            if !e.visible() { return }
+            {
+                let mut s = e.state.borrow_mut();
+                if s.reads != read { return }
+                let Ok(rows) = reply else {
+                    s.video_skips = Check::Failed;
+                    drop(s);
+                    return e.draw();
+                };
+                for key in keys {
+                    // A choice made since the check was asked for is newer than its answer.
+                    if !s.unchanged(key, &before) || s.saving.contains(key) { continue }
+                    match rows[key].get("value").filter(|v| !v.is_null()) {
+                        Some(value) => s.values[key] = value.clone(),
+                        None => { s.values.as_object_mut().unwrap().remove(key); }
+                    }
+                    s.sources.insert(key.into(), text(&rows[key]["source"]).into());
+                }
+                s.video_skips = Check::Read;
+            }
+            e.draw();
+        });
+    }
+
     pub(super) fn video_supported(&self, s: &State, key: &str) -> bool {
         !self.who.temporary() && !text(&self.who.fields()["profileId"]).is_empty()
             && s.field(key).is_some_and(|field| permits_device(field) && !api::is_client_local(field)
@@ -163,7 +222,7 @@ impl Editor {
                 }
             }
             for (key, value) in s.values.as_object().unwrap() {
-                if !s.unchanged(key, before) || (NEWER.contains(&key.as_str()) && got.get(key).is_none()) {
+                if !s.unchanged(key, before) || ((NEWER.contains(&key.as_str()) || THEME.contains(&key.as_str())) && got.get(key).is_none()) {
                     got[key] = value.clone();
                 }
             }
@@ -199,8 +258,9 @@ impl Editor {
     pub(super) fn apply_spoilers(&self) {
         let (images, descriptions) = {
             let s = self.state.borrow();
-            let hide = |key: &str| s.saving.contains(key) || s.values[key] == true;
-            (hide(IMAGES), hide(DESCRIPTIONS))
+            let Some(images) = s.values[IMAGES].as_bool() else { return };
+            let Some(descriptions) = s.values[DESCRIPTIONS].as_bool() else { return };
+            (images || s.saving.contains(IMAGES), descriptions || s.saving.contains(DESCRIPTIONS))
         };
         self.host.browse().choose_spoilers(images, descriptions);
     }
@@ -210,6 +270,7 @@ impl Editor {
         let Ok(rows) = self.ui.effective(&self.who, &[key]).await else { return };
         if !self.current(key, rev) || (visit_only && !self.visible()) { return }
         if HOME_ROWS.contains(&key) && rows[key]["value"].is_null() { return }
+        if matches!(key, APP_LANGUAGE | FALLBACK) && rows[key].get("value").is_none() { return }
         let value = rows[key].get("value").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| device_default(key));
         {
             let mut s = self.state.borrow_mut();
@@ -217,6 +278,7 @@ impl Editor {
             s.sources.insert(key.into(), text(&rows[key]["source"]).into());
         }
         if key == ART { self.host.browse().choose_title_art(value != false); }
+        if key == CARD_PRESENTATION { self.ui.accept_poster_size(&self.who, &rows[key]); }
         if key == QUALITY {
             if rows[key]["value"].is_string() { self.accept_quality(&rows); }
             else { self.ui.load_resolution(&self.who); }
@@ -239,12 +301,17 @@ impl Editor {
     }
 
     pub(super) async fn submit_until(&self, change: Value, retired: &dyn Fn() -> bool) -> Result<()> {
+        self.submit_change(change,retired,true).await
+    }
+
+    pub(super) async fn submit_change(&self, change: Value, retired: &dyn Fn() -> bool, replay: bool) -> Result<()> {
         if !self.live() { return Err(Error::Changed) }
         let mut request = Request::get(text(&change["path"])).television();
         request.method = match text(&change["method"]) {
             "PUT" => "PUT", "DELETE" => "DELETE", _ => return Err(Error::invalid()),
         };
         request.body = change["body"].as_str().map(String::from);
+        if !replay { request = request.without_replay(); }
         match self.request_until(request, retired).await {
             Err(e) if e.answered(404) && api::change_succeeded(&change, 404) => Ok(()),
             result => result.map(|_| ()),

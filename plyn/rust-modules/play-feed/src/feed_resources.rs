@@ -193,6 +193,10 @@ impl FeedResources {
         self.engine.is_some()
     }
 
+    pub(crate) fn seek_picture(&self) -> Option<(u32, std::time::Instant)> {
+        self.engine.as_ref()?.seek_picture.confirmed
+    }
+
     pub fn load_raw(&self) -> LoadRaw {
         let Some(engine) = self.engine.as_ref() else {
             return LoadRaw::IDLE;

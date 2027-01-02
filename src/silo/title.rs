@@ -19,11 +19,11 @@ pub(super) const AUDIO: &str = "/audio-prefs/:id";
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub(super) enum Operation {
-    TitleDetails { access: String, profile: Profile, id: String, library: Option<String>, photo: Option<Photo> },
+    TitleDetails { access: String, profile: Profile, id: String, library: Option<String>, photo: Option<Photo>, #[serde(default, rename = "logoWidth")] logo_width: bool },
     PhotoWidths { access: String, profile: Profile },
     Watch { access: String, profile: Profile, id: String, library: Option<String>, device: String },
     Markers { access: String, profile: Profile, id: String },
-    Similar { access: String, profile: Profile, id: String },
+    Similar { access: String, profile: Profile, id: String, #[serde(default, rename = "logoWidth")] logo_width: bool },
     RateTitle { access: String, profile: Profile, id: String, rating: f64 },
     ClearSeriesAudio { access: String, profile: Profile, id: String },
     SeriesAudio { access: String, profile: Profile, id: String, index: i64, track: Value },
@@ -44,10 +44,10 @@ impl Client<'_> {
                     Err(e) => Err(e),
                 }
             }
-            TitleDetails { access, profile, id, library, photo } => {
+            TitleDetails { access, profile, id, library, photo, logo_width } => {
                 // film.rs and Plyn's web_cast.rs draw different circles.
                 let width = photo.map(|p| match p { Photo::Page => 200, Photo::Player => 124 });
-                let item = self.item(Access::Viewer(&access, &profile), &id, library, width)?;
+                let item = self.item(Access::Viewer(&access, &profile), &id, library, width, logo_width)?;
                 Ok(details::page(self.server, item))
             }
             Watch { access, profile, id, library, device } => {
@@ -69,8 +69,9 @@ impl Client<'_> {
                     other => other,
                 }
             }
-            Similar { access, profile, id: source } => {
-                let url = format!("/recommendations/similar/{}?limit=12", segment(SIMILAR, &source)?);
+            Similar { access, profile, id: source, logo_width } => {
+                let mut url = format!("/recommendations/similar/{}?limit=12", segment(SIMILAR, &source)?);
+                if logo_width { url.push_str(&format!("&logo_width={}", crate::TITLE_LOGO_WIDTH)); }
                 let mut rows = self.json(SIMILAR, &url, Request::Get, Access::Viewer(&access, &profile))?;
                 if !rows.is_array() { rows = rows.get_mut("items").ok_or_else(|| Failure::invalid(SIMILAR))?.take() }
                 let items = rows.as_array_mut().ok_or_else(|| Failure::invalid(SIMILAR))?;

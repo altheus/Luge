@@ -8,7 +8,7 @@
 //! mirror the maths `player_hud::caption_geometry_for`/`caption_layout` use, kept with hard-coded
 //! constants so a tie test in appkit can pin that the two cannot drift apart.
 
-use spool_handoff::{Paint, SubtitleLook};
+use spool_handoff::{Paint, SubtitleFamily, SubtitleLook};
 use plx_plex::plex::session::{SubtitleBackground, SubtitleEdge, SubtitleFont, SubtitlePosition, SubtitleSize, SubtitleTone};
 
 /// The logical canvas a text-origin subtitle frame is rendered into (`PlayResX/Y` of the header).
@@ -658,7 +658,8 @@ impl TextStyle {
     }
 
     /// `look` in the television's own face, which Spool's pages are drawn in too.
-    pub fn ordered(look: SubtitleLook, system: Option<Drawn>) -> Self {
+    pub fn ordered(mut look: SubtitleLook, system: Option<Drawn>) -> Self {
+        look.family = look.family.filter(|&family| caption_font_family_available(family));
         Self {
             size: SubtitleSize::ordered(look.size_px),
             position: SubtitlePosition::from_gap_px(look.gap_px.into()),
@@ -666,6 +667,21 @@ impl TextStyle {
             look: Some(look),
             ..Self::default()
         }
+    }
+
+    pub(super) fn family_face(&self) -> Option<std::sync::Arc<super::ass::fonts::FamilyFace>> {
+        super::ass::fonts::family(self.look?.family?)
+    }
+
+    pub(super) fn font_size(&self) -> f64 {
+        match self.family_face() {
+            Some(face) => CAPTION_FACE as f64 * self.scale() as f64 * INTER_CAP_EM * face.size_ratio,
+            None => font_size_for(self.scale(), self.font),
+        }
+    }
+
+    pub(super) fn line_spacing(&self) -> f64 {
+        CAPTION_LINE_PITCH as f64 * self.scale() as f64 - self.font_size()
     }
 
     /// The header's text, outline and back colours, where Spool's order names them.
@@ -739,7 +755,7 @@ impl TextStyle {
         let pad = self.edges().boxed?.pad;
         let bottom = SCR_H as f64 - f64::from(self.bottom_margin_v());
         let pitch = CAPTION_LINE_PITCH as f64 * self.scale() as f64;
-        let height = lines.saturating_sub(1) as f64 * pitch + font_size_for(self.scale(), self.font);
+        let height = lines.saturating_sub(1) as f64 * pitch + self.font_size();
         Some(((bottom - height - pad) as f32, (bottom + pad) as f32))
     }
 
@@ -753,6 +769,14 @@ impl TextStyle {
             None => 0.0,
         }
     }
+}
+
+/// Start the allowlisted font inventory on a worker before settings are shown.
+pub fn warm_caption_families() { super::ass::fonts::warm_families(); }
+
+/// Whether a requested family has a usable TV face. The existing face always covers sans serif.
+pub fn caption_font_family_available(family: SubtitleFamily) -> bool {
+    super::ass::fonts::family(family).is_some()
 }
 
 /// The generation of the picks as the preferences hold them now (see [`TextStyle::generation`]).
@@ -1024,7 +1048,7 @@ mod tests {
     #[test]
     fn an_ordered_look_is_drawn_as_it_says() {
         let paint = |rgb, alpha| Paint { rgb, alpha };
-        let plain = SubtitleLook { size_px: 86, gap_px: 250, top: false, text: paint([125, 102, 11], 255), outline: None, shadow: false, boxed: None };
+        let plain = SubtitleLook { family: None, size_px: 86, gap_px: 250, top: false, text: paint([125, 102, 11], 255), outline: None, shadow: false, boxed: None };
         let style = |look| TextStyle::ordered(look, None);
         assert_eq!((style(plain).size.px(), style(plain).at_top()), (86, false));
         assert_eq!(style(plain).colours(), Some(["&H000B667D".into(), "&HFF000000".into(), "&HFF000000".into()]));

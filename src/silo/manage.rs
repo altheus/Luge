@@ -25,6 +25,10 @@ fn editable(item: &Value) -> Result<Value> {
     if let Some(age @ 1..=21) = item["max_advisory_age"].as_u64() {
         row["maxAdvisoryAge"] = age.into();
     }
+    // Preserve absence separately from an explicit unlimited (null) value.
+    for key in ["max_advisory_age", "require_advisory_age", "max_playback_quality", "is_primary"] {
+        if let Some(value) = item.get(key) { row[key] = value.clone(); }
+    }
     for (field, key) in [
         ("max_content_rating", "maxContentRating"), ("quality_preference", "qualityPreference"),
         ("subtitle_mode", "subtitleMode")
@@ -71,6 +75,8 @@ impl Client<'_> {
                 };
                 return Ok(json!({
                     "profiles": rows,
+                    "ageSupported": data["max_advisory_age_supported"] == true,
+                    "requireAgeSupported": data["require_advisory_age_supported"] == true,
                     "farmAvatarsSupported": data["farm_avatars_supported"] == true,
                     "requestsAllowedSupported": data["requests_allowed_supported"] == true,
                     "excludedTagsSupported": data["excluded_tags_supported"] == true,
@@ -123,8 +129,9 @@ mod tests {
             assert!(headers.contains("Authorization: Bearer account"));
             assert!(!headers.contains("X-Profile-"));
             let data = match url.strip_prefix("https://silo.test/api/v2").unwrap() {
-                LIST => json!({"requests_allowed_supported":true,"farm_avatars_supported":true,"excluded_tags_supported":true,"items":[
-                    {"id":"child","is_child":true,"has_pin":false,"requests_allowed":false,"max_content_rating":"PG",
+                LIST => json!({"max_advisory_age_supported":true,"require_advisory_age_supported":true,"requests_allowed_supported":true,"farm_avatars_supported":true,"excluded_tags_supported":true,"items":[
+                    {"id":"child","is_child":true,"has_pin":false,"is_primary":false,"requests_allowed":false,
+                     "max_advisory_age":12,"require_advisory_age":true,"max_playback_quality":null,"max_content_rating":"PG",
                      "library_restrictions_enabled":true,"allowed_library_ids":["3",4],"excluded_tags":["violence"]},
                     {"id":"parent","is_primary":true,"has_pin":false,"is_child":false,"subtitle_mode":"auto","quality_preference":"high"}
                 ]}),
@@ -135,6 +142,12 @@ mod tests {
             reply(200, data)
         }};
         let profiles = call(&client, json!({"op":"editableProfiles"})).ok().unwrap();
+        assert_eq!(profiles["ageSupported"],true);
+        assert_eq!(profiles["requireAgeSupported"],true);
+        assert_eq!(profiles["profiles"][0]["max_advisory_age"],12);
+        assert_eq!(profiles["profiles"][0]["require_advisory_age"],true);
+        assert_eq!(profiles["profiles"][0].get("max_playback_quality"),Some(&Value::Null));
+        assert!(profiles["profiles"][1].get("max_playback_quality").is_none());
         assert_eq!(profiles["farmAvatarsSupported"], true);
         assert_eq!(profiles["requestsAllowedSupported"], true);
         assert_eq!(profiles["excludedTagsSupported"], true);

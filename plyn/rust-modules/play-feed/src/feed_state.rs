@@ -97,10 +97,24 @@ pub struct SegmentLanding {
     pub(crate) play: Option<SegmentPlay>,
 }
 
-pub(crate) struct SegmentPlay {
-    pub position_tick: u32,
-    pub displayed: u32,
-    pub waiting_since: Option<u32>,
+/// Evidence for the offer to return. This observer never delays Play or starts recovery.
+#[derive(Default)]
+pub struct SeekPicture {
+    pub(crate) waiting: Option<SegmentLanding>,
+    pub(crate) confirmed: Option<(u32, std::time::Instant)>,
+}
+
+impl SeekPicture {
+    pub(crate) fn arm(&mut self, epoch: u32) {
+        self.waiting = Some(SegmentLanding { epoch, play: None });
+        self.confirmed = None;
+    }
+}
+
+pub struct SegmentPlay {
+    pub(crate) position_tick: u32,
+    pub(crate) displayed: u32,
+    pub(crate) waiting_since: Option<u32>,
 }
 
 /// What the progressive hold keeps between ticks (`feed_pump::maybe_begin_progressive_rebuffer`):
@@ -123,6 +137,18 @@ impl ProgressiveHoldWatch {
 
 /// MAIN-THREAD-CONFINED. No worker thread ever names an Engine field.
 pub struct Engine {
+    pub seek_picture: SeekPicture,
+    // The media crate constructs its neutral test engine with both fields absent.
+    #[cfg(not(feature = "test-support"))]
+    pub(crate) timing: Option<plx_base::diag::timing::Ticket>,
+    #[cfg(feature = "test-support")]
+    pub timing: Option<plx_base::diag::timing::Ticket>,
+    /// Independent presentation witness for timed in-place seeks. Does not
+    /// participate in transport, gates or the segment recovery deadline.
+    #[cfg(not(feature = "test-support"))]
+    pub(crate) timing_play: Option<SegmentPlay>,
+    #[cfg(feature = "test-support")]
+    pub timing_play: Option<SegmentPlay>,
     /// Physical callback mailbox for this feed executor; common owns its lifetime and reset.
     pub shared: &'static PhysicalShared,
     /// Exact reducer attempt which constructed this native object. A duplicate start for this

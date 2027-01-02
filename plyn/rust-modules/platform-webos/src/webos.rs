@@ -89,6 +89,20 @@ pub fn signal_info() -> Option<plx_os::tv::signal::Picture> {
     None
 }
 
+/// One read of only the caption style fields Luge can interpret. Call off-thread.
+#[cfg(feature = "spool-only")]
+pub fn caption_style_reply(budget: std::time::Duration) -> Option<serde_json::Value> {
+    let deadline = std::time::Instant::now() + budget;
+    ls2::with_signal(|call| {
+        let wait = deadline.checked_duration_since(std::time::Instant::now())?;
+        if wait.is_zero() { return None }
+        let raw = call("luna://com.webos.settingsservice/getSystemSettings",
+            r#"{"category":"caption","keys":["captionStyle","captionSize","captionTextColor","captionTextOpacity","captionBgColor","captionBgOpacity","captionEdgeType","captionEdgeColor"]}"#, wait)?;
+        if raw.len() > 4096 || std::time::Instant::now() > deadline { return None }
+        serde_json::from_str(&raw).ok()
+    })
+}
+
 /// Called off the UI thread, only from the open audio report. The shared
 /// diagnostics registration gate covers failures and stalled service calls.
 #[cfg(feature = "spool-only")]

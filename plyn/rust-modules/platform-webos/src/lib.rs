@@ -37,7 +37,7 @@ mod system;
 mod webos;
 
 #[cfg(feature = "spool-only")]
-pub use webos::audio_report;
+pub use webos::{audio_report, caption_style_reply};
 
 /// Luge can start loading its private store before the player's main loop.
 #[cfg(all(feature = "spool-only", target_os = "linux"))]

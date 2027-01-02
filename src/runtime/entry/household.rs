@@ -5,6 +5,7 @@ mod allowances;
 mod editor;
 mod exclusions;
 mod save;
+mod limits;
 
 use super::*;
 use crate::runtime::{account::access::{self, Limits}, catalog::browse, tasks::Shared};
@@ -39,6 +40,7 @@ struct Form {
     category: Option<String>,
     category_shown_at: u64,
     last_avatar_refresh: u64,
+    caps: Option<limits::Edit>,
     access: Limits,
     loaded: Limits,
     pin_on: bool,
@@ -85,6 +87,7 @@ impl Entry {
     }
 
     fn manager(&self) -> Option<(Session, Value)> {
+        if self.family_limited() { return None; }
         let who = self.chooser()?;
         let first = self.primary()?;
         let proof = self.state.borrow().managing.proof.clone()?;
@@ -95,6 +98,7 @@ impl Entry {
     }
 
     pub(super) fn manage(&self, add: bool) {
+        if self.family_limited() { return; }
         self.leave(if add { "add a profile" } else { "manage profiles" }, move |app| {
             let Some(first) = app.primary().filter(|_| app.chooser().is_some()) else {
                 return app.choose("Select the primary profile to manage this household.");
@@ -200,6 +204,9 @@ impl Entry {
                             if person["id"] == live.fields()["profileId"] { person["isChild"] = true.into(); }
                         }
                         return app.present_profiles(live, login, people, true, "");
+                    }
+                    if let (Some(id), Some((_, proof))) = (&form.id, app.manager()) {
+                        form.caps = limits::Edit::read(&data, &proof, id, live.fields(), live.temporary() || app.locked());
                     }
                     form.requests = data["requestsAllowedSupported"] == true;
                     if data["excludedTagsSupported"] == true { form.tags = Some(vec![]); }

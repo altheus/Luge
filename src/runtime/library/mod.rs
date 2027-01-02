@@ -1,6 +1,8 @@
 //! One handle per active session. Clones share image capability discovery.
 //! The client owns viewer checks, authentication, retries and transport.
 pub(crate) mod browse;
+mod collection_sharing;
+pub(crate) use collection_sharing::Sharing;
 pub(crate) mod cards;
 pub(crate) mod discovery;
 #[cfg(test)]
