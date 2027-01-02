@@ -70,6 +70,14 @@ impl Play {
     async fn answer(&self, run: &Run, message: &Value) {
         let mut reply = json!({"do":"answer", "id":message["id"], "status":0, "body":"", "wait":null, "heads":{}});
         if let Some(req) = request(message, self.current(run)) {
+            // Start the independent defaults read alongside the first plan.
+            // Keep the timeout at dress, and skip loans and copies with a declared DV profile.
+            if req.method == "POST" && req.path == "/playback/start" && run.item["Type"] == "Movie"
+                && !run.who.temporary() && run.opening_subtitles.borrow().is_none()
+                && run.watch.ready().flatten().is_some_and(|watch| super::list(&watch["versions"])
+                    .iter().all(|file| file["video_tracks"][0]["dv_profile"].is_null())) {
+                run.opening_subtitles.replace(self.host.details().begin_subtitle_preferences(&run.who));
+            }
             // The final position can outlive the controls. Only a validated
             // stop may renew after close, and only for the same live owner.
             let stop = req.stop();

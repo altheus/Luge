@@ -659,7 +659,7 @@ fn older_defaults_cannot_win_and_ready_shares_the_inflight_read() {
     let second = f.fetch().0;
     let details = pages.clone();
     let ready = f.launch(move |client| async move {
-        details.subtitle_preferences_ready(&client.session().unwrap()).await
+        details.subtitle_preferences_ready(&client.session().unwrap(), None).await
     });
     let (_, Work::Timer(duration)) = f.io.take().unwrap() else { panic!("expected readiness deadline") };
     assert_eq!(duration.as_millis(), 1000);

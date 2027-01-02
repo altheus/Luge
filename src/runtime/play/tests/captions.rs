@@ -84,3 +84,57 @@ fn a_saved_download_uses_label_language_and_accessibility_not_its_old_number() {
     ]);
     assert_eq!(selected(info, tracks), 9);
 }
+
+#[test]
+fn film_start_overlaps_one_preference_read_and_preserves_resume() {
+    for case in ["success", "failure", "refused", "back", "pending"] {
+        let (mut f, play, host, who) = setup();
+        let mut info = watch();
+        info["versions"][0]["video_tracks"] = json!([{"codec":"hevc"}]);
+        let choices = json!({"fileId":"8","pinsVersion":true,"audioIndex":4});
+        play.start_ready(who, movie(), json!(90), choices.clone(), info.clone());
+        queued(&mut f);
+        assert_eq!(host.last("open")["start"], 90);
+        assert_eq!(host.last("open")["choices"], choices);
+        assert_eq!(host.last("watch")["watch"], info);
+        play.event(&json!({"is":"ask","id":9,"n":1,"method":"POST","path":"/playback/start","body":"{}"}));
+        let work = queued(&mut f);
+        let one = |part: &str| {
+            let ids = work.iter().filter_map(|(id, w)| match w {
+                Work::Fetch { url, .. } if url.contains(part) => Some(*id),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(ids.len(), 1, "{part} while start is outstanding");
+            ids[0]
+        };
+        let start = one("/playback/start");
+        let prefs = one("playback.subtitle_language");
+        assert_eq!(work.len(), 2);
+        if case == "back" {
+            play.drop_play(false);
+            play.event(&json!({"is":"dress","n":1,"file":"8","sound":4,"inventory":[]}));
+        }
+        if case != "pending" {
+            f.answer(prefs, if case == "failure" { 503 } else { 200 },
+                json!({"items":[{"key":"playback.subtitle_language","value":"de"}]}));
+        }
+        f.answer(start, if case == "refused" { 403 } else { 200 }, json!({}));
+        assert_eq!(host.all("answer").len(), 1);
+        assert!(queued(&mut f).is_empty());
+        if case == "refused" { assert_eq!(host.last("answer")["status"], 403); }
+        if matches!(case, "refused" | "back") {
+            assert!(host.all("dress").is_empty());
+            continue
+        }
+        play.event(&json!({"is":"dress","n":1,"file":"8","sound":4,"inventory":[]}));
+        if case == "pending" {
+            let work = queued(&mut f);
+            assert!(matches!(work.as_slice(), [(_, Work::Timer(t))] if t.as_millis() == 1000));
+            assert!(host.all("dress").is_empty());
+            f.answer(prefs, 200, json!({"items":[]}));
+        }
+        assert!(queued(&mut f).is_empty());
+        assert_eq!(host.all("dress").len(), 1);
+        if case == "success" { assert_eq!(host.last("dress")["dress"]["language"], "de"); }
+    }
+}

@@ -75,16 +75,20 @@ impl Details {
         if let Some(read) = request { self.read_subtitles(who, read).wait().await; }
     }
 
-    pub(crate) async fn subtitle_preferences_ready(&self, who: &Session) {
-        let Some(viewer) = self.viewer(who) else { return };
+    pub(crate) fn begin_subtitle_preferences(&self, who: &Session) -> Option<Shared<()>> {
+        let viewer = self.viewer(who)?;
         let ready = self.captions.viewers.borrow_mut().ready(viewer);
-        let signal = match ready {
+        match ready {
             Some(Ready::Load(read)) => Some(self.read_subtitles(who, read)),
             Some(Ready::Wait(read)) => self.captions.loading.borrow().iter()
                 .find(|(ticket, _)| *ticket == read).map(|(_, done)| done.clone()),
             _ => None,
-        };
-        if let Some(signal) = signal {
+        }
+    }
+
+    pub(crate) async fn subtitle_preferences_ready(&self, who: &Session, early: Option<Shared<()>>) {
+        // Even a failed early read has settled. Do not retry it at first dress.
+        if let Some(signal) = early.or_else(|| self.begin_subtitle_preferences(who)) {
             until(&self.ui, signal, u64::from(subtitles::READY_TIMEOUT_MS)).await;
         }
     }

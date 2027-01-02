@@ -51,7 +51,7 @@ impl Play {
 
     pub(super) async fn dress(&self, run: &Run, message: &Value) {
         let details = self.host.details();
-        details.subtitle_preferences_ready(&run.who).await;
+        details.subtitle_preferences_ready(&run.who, run.opening_subtitles.take()).await;
         let reading = run.watch.wait().await;
         if !self.current(run) { return }
         let watch = reading.as_deref().unwrap_or(&Value::Null);

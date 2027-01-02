@@ -69,6 +69,7 @@ struct Run {
     choices: Value,
     cap: u32,
     watch: Reading,
+    opening_subtitles: RefCell<Option<Shared<()>>>,
     closed: Shared<()>,
     #[cfg(feature = "player")]
     autoplay: Cell<Option<bool>>,
@@ -246,6 +247,7 @@ impl Play {
             n, cap: self.ui.resolution_for(&who), who, item, choices, viewer: self.ui.viewer(),
             shuffle: launch.shuffle, captions: RefCell::default(),
             info: RefCell::new(info), settle: Cell::new(false), watch: Reading::default(), closed: Shared::default(),
+            opening_subtitles: RefCell::default(),
             facts: RefCell::default(), cast: RefCell::default(), next: RefCell::default(),
             previous: RefCell::default(), seen: RefCell::default(),
         });
