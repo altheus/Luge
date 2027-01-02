@@ -325,8 +325,8 @@ impl Renderer {
 
     /// Draw straight to the surface. While opaque a clear replaces both
     /// full-screen passes. During reveal only the dark veil covers the page.
-    /// `exit` is when the mark leaves, infinite while there is no page to reveal.
-    pub fn draw(&mut self, ms: f32, exit: f32, opacity: f32, brand: f32, width: i32, height: i32) -> bool {
+    /// `exit` is the mark’s fixed departure time, including on Skip.
+    pub fn draw(&mut self, ms: f32, exit: f32, opacity: f32, width: i32, height: i32) -> bool {
         if width <= 0 || height <= 0 || !ms.is_finite() || exit.is_nan() || !(0.0..=1.0).contains(&opacity) {
             return false;
         }
@@ -345,7 +345,7 @@ impl Renderer {
             }
         }
         let start = self.vertices.len();
-        motion::scene(ms.max(0.), exit, brand, &mut self.vertices);
+        motion::scene(ms.max(0.), exit, &mut self.vertices);
         for vertex in &mut self.vertices[start..] { vertex.color[3] *= opacity; }
         let count = self.vertices.len() as i32;
         unsafe {

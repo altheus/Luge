@@ -167,11 +167,12 @@ struct Queue {
     /// A logo that passed is still holding its reservation.
     passing: bool,
     closed: bool,
+    paused: bool,
 }
 
 impl Queue {
     fn take(&mut self) -> Option<Wish> {
-        if self.active == MAX_RESULTS { return None }
+        if self.paused || self.active == MAX_RESULTS { return None }
         let free = OUTPUT_BYTES - self.reserved;
         let mut next = self.best(|_| true)?;
         if self.pending[next].key.bytes() > free {
@@ -341,6 +342,7 @@ pub struct Pictures {
     frame: u64,
     offscreen_cover: bool,
     animating: bool,
+    paint_only: bool,
     /// Something is still coming or appearing.
     pub busy: bool,
 }
@@ -378,8 +380,18 @@ impl Pictures {
         Self { all: HashMap::new(), return_card: None, drawing: None, returning: false, card_logo: None,
             card_logo_seen: false, clipped_cover: false,
             front: PageArt::default(), protected: HashMap::new(), wishes, frame: 0,
-            offscreen_cover: false, animating: false, busy: false }
+            offscreen_cover: false, animating: false, paint_only: false, busy: false }
     }
+
+    pub(crate) fn pause_jobs(&self, paused: bool) {
+        let mut queue = self.wishes.0.lock().unwrap();
+        if queue.paused == paused { return }
+        queue.paused = paused;
+        if !paused { self.wishes.1.notify_all(); }
+    }
+
+    pub(crate) fn paint_only(&mut self, enabled: bool) { self.paint_only = enabled; }
+    pub(crate) fn painting_only(&self) -> bool { self.paint_only }
 
     pub(crate) fn prepare_pages<'a>(&mut self, front: Option<&PageArt>, behind: impl IntoIterator<Item = &'a PageArt>) {
         self.front.0.clear();
@@ -480,6 +492,7 @@ impl Pictures {
     }
 
     pub(crate) fn select_home(&mut self, url: &str, neighbours: &[Option<&str>]) {
+        if self.paint_only { return }
         let mut stale = Vec::new();
         for (key, e) in &mut self.all {
             let Key::Remote(name, _, _, Fit::Home) = key else { continue };
@@ -521,6 +534,7 @@ impl Pictures {
     }
 
     pub(crate) fn warm_home(&mut self, url: &str, w: u32, h: u32) -> bool {
+        if self.paint_only { return false }
         let key = Key::Remote(url.into(), w, h, Fit::Home);
         if url.is_empty() || self.all.contains_key(&key) { return true }
         // A budget refusal is final for this focus. Only a busy queue retries.
@@ -529,6 +543,7 @@ impl Pictures {
     }
 
     pub(crate) fn select_home_logos(&mut self, current: &str, neighbours: &[Option<&str>]) {
+        if self.paint_only { return }
         let mut stale = Vec::new();
         for (key, entry) in &mut self.all {
             let Key::Remote(url, 880, 162, Fit::Whole) = key else { continue };
@@ -544,6 +559,7 @@ impl Pictures {
     }
 
     pub(crate) fn warm_logo(&mut self, url: &str) -> bool {
+        if self.paint_only { return false }
         self.warm_logo_key(Key::Remote(url.into(), 880, 162, Fit::Whole))
     }
 
@@ -645,6 +661,7 @@ impl Pictures {
         for _ in 0..limit {
             let Done { job, made, ambient } = {
                 let mut q = self.wishes.0.lock().unwrap();
+                if q.paused { break; }
                 let index = self.upload_index(&q.done, start.elapsed());
                 let Some(i) = index else { break };
                 q.done.remove(i)
@@ -730,6 +747,7 @@ impl Pictures {
     /// The page has offered its current title artwork, including cache hits
     /// and missing URLs. A title left over from the previous draw can yield now.
     pub(crate) fn finish_focus(&mut self) {
+        if self.paint_only { return }
         let mut queue = self.wishes.0.lock().unwrap();
         queue.focus_submitted = true;
         if queue.pending.iter().any(|job| job.frame < queue.frame && job.priority >= Priority::Logo) {
@@ -781,10 +799,11 @@ impl Pictures {
             // Reuse the lookup string on every frame.
             if let Key::Remote(_, x, y, _) = &mut key { (*x, *y) = (880, 162) }
             if let Some(Entry { state: State::Ready { tex, w: tw, h: th, .. }, used }) = self.all.get_mut(&key) {
-                *used = self.frame;
+                if !self.paint_only { *used = self.frame; }
                 let scale = (w as f64 / *tw as f64).min(h as f64 / *th as f64);
                 let fit = |v: u32| (v as f64 * scale).round().max(1.0) as f32;
                 let picture = Picture { tex: *tex, w: fit(*tw), h: fit(*th), shown: 1.0 };
+                if self.paint_only { return Some(picture) }
                 // A previously queued detail decode must not fade over visible art.
                 if priority >= Priority::Logo && self.drawing.is_some() { self.record_visible(key.clone()); }
                 if let Key::Remote(_, x, y, _) = &mut key { (*x, *y) = (w, h) }
@@ -801,6 +820,12 @@ impl Pictures {
     pub fn settings(&mut self, now: Instant) -> Option<Picture> { self.ask(Key::Settings, now, Reveal::Regular, Priority::Visible) }
 
     fn ask(&mut self, key: Key, now: Instant, requested: Reveal, priority: Priority) -> Option<Picture> {
+        if self.paint_only {
+            return match &self.all.get(&key)?.state {
+                State::Ready { tex, w, h, .. } => Some(Picture { tex: *tex, w: *w as f32, h: *h as f32, shown: 1.0 }),
+                _ => None,
+            }
+        }
         let frame = self.frame;
         if let Some(e) = self.all.get_mut(&key) {
             let previous = std::mem::replace(&mut e.used, frame);
@@ -848,7 +873,7 @@ impl Pictures {
     /// A page drawing fallback text may skip the regular image lookup.
     pub fn failed(&mut self, url: &str, w: u32, h: u32, fit: Fit) -> bool {
         if let Some(Entry { state: State::Failed, used }) = self.all.get_mut(&Key::Remote(url.to_string(), w, h, fit)) {
-            *used = self.frame;
+            if !self.paint_only { *used = self.frame; }
             return true;
         }
         false
@@ -1316,6 +1341,56 @@ mod tests {
         art.all.get_mut(&saved.0[0]).unwrap().used = art.frame - 1;
         art.start_page(Some(&saved));
         assert_eq!(art.get("wall", 256, 384, Fit::Cover, now).unwrap().shown, 1.0);
+    }
+
+    #[test]
+    fn paused_launch_keeps_twelve_finishes_in_order_and_starts_no_new_job() {
+        let now = Instant::now();
+        let mut art = Pictures::new(Arc::default());
+        let keys: Vec<_> = (0..MAX_RESULTS).map(|id| Key::Remote(id.to_string(), 16, 24, Fit::Cover)).collect();
+        for key in &keys { assert!(art.enqueue(key.clone(), Reveal::Regular, false, Priority::Visible)); }
+        let active: Vec<_> = {
+            let mut queue = art.wishes.0.lock().unwrap();
+            (0..MAX_RESULTS).map(|_| queue.take().unwrap()).collect()
+        };
+        let next = Key::Remote("next".into(), 16, 24, Fit::Cover);
+        assert!(art.enqueue(next.clone(), Reveal::Regular, false, Priority::Visible));
+        art.pause_jobs(true);
+        {
+            let mut queue = art.wishes.0.lock().unwrap();
+            for job in active.into_iter().rev() { queue.finish(job, None, None); }
+        }
+        // Completed workers can publish while paused, but neither a new job
+        // nor a previously completed upload can be taken from the queue.
+        art.pump(now, MAX_RESULTS);
+        {
+            let mut queue = art.wishes.0.lock().unwrap();
+            assert!(queue.take().is_none());
+            assert!(queue.done.iter().map(|d| &d.job.key).eq(&keys));
+        }
+        art.pause_jobs(false);
+        for (i, key) in keys.iter().enumerate() {
+            art.pump(now, 1);
+            assert!(matches!(art.all[key].state, State::Failed));
+            assert_eq!(art.wishes.0.lock().unwrap().done.len(), MAX_RESULTS - i - 1);
+        }
+        assert!(art.wishes.0.lock().unwrap().take().unwrap().key == next);
+    }
+
+    #[test]
+    fn rehearsal_reads_resident_posters_without_touching_their_age_or_reveal() {
+        let now = Instant::now();
+        let mut art = logo_cache(now, 300, 90);
+        let key = resident(&mut art, "ready", 16, 24, Fit::Cover, now);
+        art.all.get_mut(&key).unwrap().used = 6;
+        art.paint_only(true);
+        assert_eq!(art.get("ready", 16, 24, Fit::Cover, now).unwrap().shown, 1.0);
+        assert!(art.get("missing", 16, 24, Fit::Cover, now).is_none());
+        assert_eq!(art.all[&key].used, 6);
+        assert!(!art.animating());
+        assert!(art.wishes.0.lock().unwrap().pending.is_empty());
+        art.paint_only(false);
+        assert_eq!(art.get("ready", 16, 24, Fit::Cover, now).unwrap().shown, 0.0);
     }
 
     #[test]

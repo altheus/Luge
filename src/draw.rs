@@ -27,7 +27,7 @@ pub fn put(s: &str, x: f32, y: f32, f: i32, ink: Ink) -> f32 {
     #[cfg(test)]
     PAINTED_TEXT.with(|painted| {
         if let Some(runs) = painted.borrow_mut().as_mut() {
-            runs.push(PaintedText { text: s.to_owned(), font: f, x, y });
+            runs.push(PaintedText { alpha: ink[3], text: s.to_owned(), font: f, x, y });
         }
     });
     text::draw_text(c(s).as_ptr(), x.round(), top(y, f), f, ink.as_ptr(), 0, 0, Zoom::NONE)
@@ -36,6 +36,7 @@ pub fn put(s: &str, x: f32, y: f32, f: i32, ink: Ink) -> f32 {
 #[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct PaintedText {
+    pub alpha: f32,
     pub text: String,
     pub font: i32,
     pub x: f32,
@@ -276,6 +277,7 @@ impl Move {
 }
 
 #[derive(Default)]
+#[derive(Clone)]
 struct Lifts {
     // At most the visible cards that are growing or returning to rest.
     active: Vec<(Spot, Move, bool)>,
@@ -314,7 +316,9 @@ impl Ui {
             clock.set(end);
             end
         });
-        crate::perf::drawn(view, frame.motion || self.art.animating(), frame.focus, !frame.clipped);
+        if self.saved_lifts.is_none() {
+            crate::perf::drawn(view, frame.motion || self.art.animating(), frame.focus, !frame.clipped);
+        }
     }
     pub fn animate(&self) { mark(true, true) }
     pub fn animate_art(&self) { mark(true, false) }
@@ -539,20 +543,32 @@ pub struct Ui {
     posters: crate::pictures::LaunchPosters,
     preparation: Preparation,
     lifts: Lifts,
+    saved_lifts: Option<Lifts>,
+    pub(crate) hide_loading: bool,
     icons: HashMap<(Icon, i32, i32), u32>,
 }
 impl Ui {
     pub fn new() -> Ui { Self::with_art(Pictures::start()) }
-    fn with_art(art: Pictures) -> Ui { Ui { now: Instant::now(), away: false, notice: false, art, posters: Default::default(), preparation: Default::default(), lifts: Lifts::default(), icons: HashMap::new() } }
+    fn with_art(art: Pictures) -> Ui { Ui { now: Instant::now(), away: false, notice: false, art, posters: Default::default(), preparation: Default::default(), lifts: Lifts::default(), saved_lifts: None, hide_loading: false, icons: HashMap::new() } }
     #[cfg(test)]
     pub(crate) fn fixture() -> Ui { Self::with_art(Pictures::fixture()) }
     pub(crate) fn launch_frame(&mut self, home: bool) {
         self.posters.begin(home);
         self.preparation.begin(self.now, home);
     }
-    pub(crate) fn launch_upload(&mut self) -> bool {
-        self.art.pump(self.now, 1);
-        self.posters.refresh(&self.art)
+    pub(crate) fn launch_upload(&mut self, now: Instant) {
+        self.art.pump(now, 1);
+        self.posters.refresh(&self.art);
+    }
+    pub(crate) fn begin_launch_paint(&mut self, hide_loading: bool) {
+        self.hide_loading = hide_loading;
+        self.saved_lifts = Some(self.lifts.clone());
+        self.art.paint_only(true);
+    }
+    pub(crate) fn end_launch_paint(&mut self) {
+        self.art.paint_only(false);
+        self.lifts = self.saved_lifts.take().unwrap();
+        self.hide_loading = false;
     }
     pub(crate) fn launch_rebuild(&mut self) {
         self.preparation.through = 0;
@@ -595,7 +611,7 @@ impl Ui {
     fn paint_art(&mut self, url: &str, size: (u32, u32), grown: (f32, f32, f32, f32), r: f32, ground: Ink) -> Option<Picture> {
         let (x, y, w, h) = grown;
         let got = self.art.get(url, size.0, size.1, Fit::Cover, self.now);
-        self.posters.observe(&self.art, url, size, grown, got);
+        if !self.art.painting_only() { self.posters.observe(&self.art, url, size, grown, got); }
         if got.is_none_or(|p| p.shown < 1.0) { fill(x, y, w, h, r, ground) }
         if let Some(p) = got { picture(p, x, y, w, h, r, p.shown) }
         got
@@ -625,7 +641,7 @@ pub fn card(ui: &mut Ui, slot: Spot, card: &crate::view::Card, x: f32, top: f32,
     let (ax, ay, aw, ah) = (x - gx, top - gy, w + 2.0 * gx, h + if w > h { (1.8 * gy).round() } else { 2.0 * gy });
     if on { fill(ax - 3.0, ay - 3.0, aw + 6.0, ah + 6.0, 16.0, white(0.92)) }
     let art = ui.paint_art(card.image.as_deref().unwrap_or(""), (w as u32, h as u32), (ax, ay, aw, ah), 13.0, rgb(26, 29, 39));
-    if on && !ui.away {
+    if on && !ui.away && !ui.art.painting_only() {
         if ui.art.return_card.is_none() { ui.art.return_card = art.map(|p| p.tex); }
         if let Some(url) = card.logo.as_deref().filter(|url| !url.is_empty()) {
             let height = match card.open.0.as_str() {

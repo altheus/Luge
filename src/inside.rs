@@ -53,9 +53,9 @@ struct Inside {
     painted: bool,
     began: Instant,
     home_drawn: bool,
-    first_visit: bool,
     launching: bool,
-    fading: bool,
+    locked: bool,
+    deferred: Vec<Message>,
     rebuilt: bool,
     /// When Play was pressed.
     asked: Arc<Mutex<Option<Instant>>>,
@@ -90,8 +90,19 @@ impl Inside {
         !self.visible || !matches!(self.wake, Return::Open | Return::Presenting)
     }
 
-    fn input_blocked(&self) -> bool {
-        self.blocked() || matches!(self.wake, Return::Presenting)
+    fn neutral(&mut self) {
+        plx_gfx::gfx::frame_clear(7.0 / 255.0, 8.0 / 255.0, 9.0 / 255.0);
+        crate::draw::no_spots();
+        self.painted = false;
+    }
+
+    fn presented_page(&self) -> bool {
+        self.painted && self.visible && matches!(self.wake, Return::Open)
+    }
+
+    fn presented(&mut self, ready: bool) {
+        self.painted = ready;
+        if ready && matches!(self.wake, Return::Presenting) { self.wake = Return::Open; }
     }
 
     fn availability(&mut self) {
@@ -113,9 +124,9 @@ impl Pages for Inside {
     fn peer(&mut self) -> Box<dyn Peer> {
         Box::new(Line { commands: self.commands.take().expect("one line to the player"), core: self.app.core.clone(), asked: self.asked.clone() })
     }
-    fn page_input_blocked(&self) -> bool { self.input_blocked() }
+    fn page_input_blocked(&self) -> bool { self.launching || !self.presented_page() }
     fn key(&mut self, key: Pressed, edge: Edge) {
-        if self.input_blocked() { return }
+        if self.page_input_blocked() { return }
         // A held key from before concealment has no down edge on this page.
         let held = self.pressed.iter().position(|&k| k == key);
         match edge {
@@ -128,7 +139,7 @@ impl Pages for Inside {
             _ => {}
         }
         if matches!(key, Pressed::Play | Pressed::PlayPause) {
-            if edge == Edge::Down && self.painted && !self.launching { self.dirty |= self.app.focused_play(); }
+            if edge == Edge::Down { self.dirty |= self.app.focused_play(); }
             return
         }
         let key = match key { Pressed::Up => Key::Up, Pressed::Down => Key::Down, Pressed::Left { .. } => Key::Left, Pressed::Right { .. } => Key::Right, Pressed::Ok => Key::Ok, Pressed::Back => Key::Back, _ => return self.app.forget() };
@@ -145,14 +156,14 @@ impl Pages for Inside {
         if std::mem::take(&mut self.app.leave) && plx_os::tv::home::take_root_press() { say("back at the first page"); plx_os::tv::home::go_home() }
     }
     fn point(&mut self, x: f32, y: f32, edge: PointerEdge) {
-        if self.input_blocked() { return }
+        if self.page_input_blocked() { return }
         let (now, press) = (Instant::now(), edge == PointerEdge::Down);
         if edge == PointerEdge::Up { self.dirty |= !self.app.spent(Key::Ok) && self.app.release(now); return }
         if press { *self.asked.lock().unwrap() = Some(now); say(&format!("pressed at {x:.0},{y:.0}")) }
         self.dirty |= self.app.point(x, y, press, now);
     }
-    fn wheel(&mut self, down: bool) { if self.input_blocked() { return } self.dirty |= self.app.wheel(down, Instant::now()) }
-    fn keyboard(&self) -> bool { !self.input_blocked() && voice::keyboard() }
+    fn wheel(&mut self, down: bool) { if self.page_input_blocked() { return } self.dirty |= self.app.wheel(down, Instant::now()) }
+    fn keyboard(&self) -> bool { !self.page_input_blocked() && voice::keyboard() }
     fn foreground(&mut self, visible: bool) {
         if !visible { self.app.conceal_start(); self.dirty = true; }
         if self.visible != visible {
@@ -173,8 +184,11 @@ impl Pages for Inside {
     fn shutdown_app_audio(&mut self) { self.app.core.shutdown_theme(); }
     fn reader_stopped(&mut self, final_close: bool) { self.app.core.reader_stopped(final_close); }
     fn measuring(&self) -> bool { crate::perf::enabled() }
-    fn launch_accepts_input(&self) -> bool { !self.input_blocked() && !self.dirty && self.app.launch_ready() && self.ui.as_ref().is_some_and(|ui| !ui.partial()) }
-    fn launch_first_visit(&self) -> bool { self.first_visit }
+    fn launch_accepts_input(&self) -> bool {
+        self.presented_page() && self.app.launch_ready()
+            && (self.locked || (!self.dirty && self.ui.as_ref().is_some_and(|ui| !ui.partial())))
+    }
+    fn launch_usable(&self) -> bool { self.app.launch_usable() }
     fn launch_ready(&self) -> bool {
         self.front && self.launch_accepts_input() && self.ui.as_ref().is_some_and(|ui| {
             !self.app.home_visible() || ui.launch_ready()
@@ -184,11 +198,49 @@ impl Pages for Inside {
         self.launching = true;
         say(&format!("launch submitted after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3));
     }
-    fn launch_fading(&mut self) { self.fading = true; }
+    fn launch_lock(&mut self) {
+        if self.locked { return }
+        self.locked = true;
+        if let Some(ui) = &mut self.ui {
+            ui.art.pause_jobs(true);
+            // A Skip can reveal a page changed by this turn's messages
+            // before a preparation draw had a chance to retire its old art.
+            if self.dirty { self.app.prepare_art(ui); }
+        }
+    }
+    fn launch_clear(&mut self) {
+        self.launching = false;
+        self.locked = false;
+        self.dirty = true;
+        if let Some(ui) = &mut self.ui { ui.art.pause_jobs(false); }
+    }
+    fn launch_paint(&mut self, hide_loading: bool) {
+        // Keep expensive page rebuilds out of motion. Look through refreshes
+        // before each reveal draw, including Clear. An entry change retires
+        // the old drawing immediately. Apply the whole batch after unlock.
+        if self.locked {
+            self.deferred.extend(self.messages.try_iter());
+            if self.deferred.iter().any(|m| matches!(m, Message::Start(_) | Message::Panel(_))) {
+                return self.neutral()
+            }
+        }
+        if self.blocked() { return self.neutral() }
+        let locked = self.locked;
+        let ui = self.ui.get_or_insert_with(|| {
+            let ui = Ui::new();
+            if locked { ui.art.pause_jobs(true); }
+            ui
+        });
+        // Keep the last preparation paint's time and focus while warming
+        // the complete path. A picture lookup here only samples the cache.
+        ui.begin_launch_paint(hide_loading);
+        self.app.draw(ui);
+        ui.end_launch_paint();
+        // Skip can reach Clear without an ordinary preparation draw.
+        self.presented(self.app.launch_ready());
+    }
     fn launch_marker(&mut self, phase: &'static str, frames: u32, stalls: u32, worst_ms: u32) {
         if phase == "cancel" { self.painted = false; self.dirty = true; }
-        self.launching = !matches!(phase, "cancel" | "reveal");
-        self.fading = self.launching;
         say(&format!("launch {phase} after {} ms frames={frames} stalls={stalls} gap={worst_ms}", self.began.elapsed().as_millis()));
     }
     fn suspended(&mut self, hidden: bool) {
@@ -206,7 +258,7 @@ impl Pages for Inside {
                         hud: bool, focus: bool, picker: bool) {
         crate::perf::submitted(now, period, hud, focus, picker);
     }
-    fn text(&mut self, text: Option<&str>) { if self.input_blocked() { return } self.dirty |= self.app.write(text, Instant::now()) }
+    fn text(&mut self, text: Option<&str>) { if self.page_input_blocked() { return } self.dirty |= self.app.write(text, Instant::now()) }
     fn tick(&mut self, front: bool) -> bool {
         let now = Instant::now();
         if front != std::mem::replace(&mut self.front, front) {
@@ -221,6 +273,7 @@ impl Pages for Inside {
                 _ => say(if front { "the pages have the screen" } else { "the player has the screen" }),
             }
         }
+        if self.locked { return front }
         // Poll before draining. An acknowledged turn has already enqueued
         // all of its entry screens. A second absence drops the old receiver.
         if matches!(&self.wake, Return::Waiting(rx) if rx.try_recv().is_ok()) {
@@ -228,7 +281,8 @@ impl Pages for Inside {
             self.dirty = true;
         }
         self.rebuilt = false;
-        for m in self.messages.try_iter() {
+        for m in self.deferred.drain(..).chain(self.messages.try_iter()) {
+            if matches!(m, Message::Start(_) | Message::Panel(_)) { self.painted = false; }
             self.rebuilt |= self.launching && matches!(m, Message::Page(..));
             self.app.take(m, now);
             self.dirty = true;
@@ -240,7 +294,7 @@ impl Pages for Inside {
         }
         if !front { self.app.covered(); voice::stop(); voice::no_keyboard(); }
         self.availability();
-        if front && !self.input_blocked() { self.dirty |= self.app.held(now) | self.app.hear(now) }
+        if front && !self.page_input_blocked() { self.dirty |= self.app.held(now) | self.app.hear(now) }
         // The clock on Home.
         let minute = unsafe { libc::time(std::ptr::null_mut()) } as i64 / 60;
         self.dirty |= minute != std::mem::replace(&mut self.minute, minute);
@@ -249,35 +303,32 @@ impl Pages for Inside {
     }
     fn draw(&mut self) {
         if self.blocked() {
-            plx_gfx::gfx::frame_clear(7.0 / 255.0, 8.0 / 255.0, 9.0 / 255.0);
-            crate::draw::no_spots();
+            self.neutral();
             self.dirty = false;
             return
         }
         let now = Instant::now();
         let ui = self.ui.get_or_insert_with(|| { say(&format!("first drawing after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3)); Ui::new() });
-        ui.now = now;
         self.app.prepare_art(ui);
-        let covered = self.launching && !self.fading;
-        if covered {
+        if self.launching {
             if self.rebuilt { ui.launch_rebuild(); return }
             if !self.app.launch_ready() { ui.warm_one(); return }
-            // After a complete slice, service one upload without repainting.
-            // The final visible completion starts the fade on this very turn.
-            if !self.dirty && !ui.launch_upload() { return }
-        }
-        if self.launching {
-            ui.art.begin_limited(now, usize::from(self.fading && !self.rebuilt));
+            if !self.dirty {
+                ui.launch_upload(now);
+                return
+            }
+            ui.art.begin_limited(now, 1);
         } else {
             ui.art.begin(now);
         }
-        ui.launch_frame(covered && self.app.home_visible() && self.dirty);
+        ui.now = now;
+        ui.launch_frame(self.launching && self.app.home_visible());
         self.dirty = false;
         self.app.draw(ui);
         ui.end_launch_frame();
         if ui.partial() { self.dirty = true; return }
-        self.painted = true;
-        if matches!(self.wake, Return::Presenting) { self.wake = Return::Open; }
+        if self.launching && self.app.home_visible() { ui.launch_ready(); }
+        self.presented(true);
         if self.visible && self.front && self.app.mark_home(&mut self.home_drawn) {
             say(&format!("Home drawn after {:.0} ms", self.began.elapsed().as_secs_f64() * 1e3));
         }
@@ -333,7 +384,6 @@ impl Pages for Inside {
 
 /// Luge's code started, and its pages handed to the player. Call it before the player starts.
 pub fn begin(store: Store) {
-    let first_visit = store.first_visit;
     let began = Instant::now();
     let (tx, messages) = channel();
     let (orders, commands) = channel();
@@ -342,7 +392,7 @@ pub fn begin(store: Store) {
     let core = Core::start(store, tx, orders);
     core.begin();
     set_pages(Box::new(Inside { app: App::new(core), ui: None, messages, commands: Some(commands), dirty: true, minute: 0, front: true, visible: false, hidden: false, availability: None, wake: Return::Open, pressed: Vec::new(), painted: false,
-        began, home_drawn: false, first_visit, launching: false, fading: false, rebuilt: false, asked: Arc::default(), named: None }));
+        began, home_drawn: false, launching: false, locked: false, deferred: Vec::new(), rebuilt: false, asked: Arc::default(), named: None }));
 }
 
 #[cfg(feature = "sim")]
@@ -392,6 +442,28 @@ fn retry_offer_clear_is_scoped_to_run_order_and_generation() {
     }
     update_offer(&mut offer, &event);
     assert!(offer.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn launch_home_waits_for_title_art_preference() {
+    let now = Instant::now();
+    let mut inside = Inside {
+        app: App::new(Core::fixture()), ui: None, messages: channel().1, commands: None,
+        dirty: false, minute: 0, front: true, visible: false, hidden: false,
+        availability: None, wake: Return::Open, pressed: Vec::new(), painted: false, began: now, home_drawn: false,
+        launching: true, locked: false, deferred: Vec::new(), rebuilt: false, asked: Arc::default(), named: None,
+    };
+    inside.app.take(Message::Start(crate::start::Step { kind: crate::start::Kind::None, ..Default::default() }), now);
+    let mut home = serde_json::json!({"rows":[{"title":"Continue", "wide":true, "cards":[{
+        "id":"film", "open":["film","film"], "title":"Film", "meta":"", "progress":0, "watched":false
+    }]}], "title_art_pending":true});
+    for pending in [true, false] {
+        home["title_art_pending"] = pending.into();
+        inside.app.take(Message::read("rails", "home".into(), &home.to_string()).unwrap(), now);
+        assert!(inside.app.home_visible());
+        assert_eq!(inside.launch_usable(), !pending);
+    }
 }
 
 #[cfg(test)]

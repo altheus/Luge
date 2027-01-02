@@ -1,3 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
-  <rect width="1920" height="1080" fill="#10121D"/>
+  <rect width="1920" height="1080" fill="#030406"/>
+  <g transform="translate(858.03 488.09) scale(0.52973)" fill="none" stroke="#fff" stroke-width="23" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M19 17V114Q19 134 39 134"/>
+    <path transform="translate(70)" d="M0 56V100C0 147 74 148 74 96V56M74 56V134"/>
+    <path transform="translate(177)" d="M80 95A40 40 0 1 1 0 95A40 40 0 1 1 80 95M80 56V137C80 179 36 192 7 170"/>
+    <path transform="translate(289)" d="M3 92H77C77 39 0 37 0 95C0 137 47 145 69 128"/>
+  </g>
 </svg>

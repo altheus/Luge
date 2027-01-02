@@ -249,6 +249,57 @@ fn first_paint_waits_for_neither_settings_nor_logos_and_late_preferences_lose() 
 }
 
 #[test]
+fn launch_home_marks_title_art_ready_on_reply_and_keeps_it_for_cached_rows() {
+    for show in [false, true] {
+        let mut tv = Tv::new();
+        load(&mut tv);
+        assert_eq!(tv.last("rails")["title_art_pending"], true);
+
+        tv.answer("/settings/values/effective", json!({"items":[{"key":"ui.title_art","value":show}]}));
+        let frame = tv.last("rails");
+        assert_eq!(frame["title_art_pending"], false);
+        assert_eq!(text(&frame["rows"][0]["cards"][0]["hero"]["logo"]).ends_with("/logo"), show);
+
+        // The next visit can paint the cached rows without making another appearance request.
+        tv.show("rails", "home");
+        assert_eq!(tv.last("rails")["title_art_pending"], false);
+        tv.drain();
+        assert!(!tv.queue.iter().any(|(_, work)| matches!(work,
+            Work::Fetch { url, .. } if url.contains("/settings/values/effective") && url.contains("ui.title_art"))));
+    }
+}
+
+#[test]
+fn launch_home_releases_title_art_wait_after_a_failed_read_and_can_retry() {
+    for legacy in [false, true] {
+        let mut tv = Tv::new();
+        load(&mut tv);
+        assert_eq!(tv.last("rails")["title_art_pending"], true);
+
+        let read = tv.fetch("/settings/");
+        tv.f.answer(read, if legacy { 422 } else { 503 }, json!({}));
+        if legacy {
+            let spoilers = tv.fetch("/settings/values/effective?keys=catalog.hide_unwatched_episode_images");
+            tv.f.answer(spoilers, 503, json!({}));
+            let art = tv.fetch("/settings/values/effective?keys=ui.title_art");
+            tv.f.answer(art, 503, json!({}));
+        }
+        let fallback = tv.last("rails");
+        assert_eq!(fallback["title_art_pending"], false);
+        assert!(text(&fallback["rows"][0]["cards"][0]["hero"]["logo"]).ends_with("/logo"));
+
+        tv.show("rails", "home");
+        let retrying = tv.last("rails");
+        assert_eq!(retrying["title_art_pending"], false);
+        assert_eq!(retrying["rows"][0]["cards"][0]["hero"]["logo"], "");
+        tv.answer("/settings/values/effective", json!({"items":[{"key":"ui.title_art","value":true}]}));
+        let updated = tv.last("rails");
+        assert_eq!(updated["title_art_pending"], false);
+        assert!(text(&updated["rows"][0]["cards"][0]["hero"]["logo"]).ends_with("/logo"));
+    }
+}
+
+#[test]
 fn appearance_retries_transient_failures_and_old_servers_can_read_only_the_logo_key() {
     let mut tv = Tv::new();
     load(&mut tv);

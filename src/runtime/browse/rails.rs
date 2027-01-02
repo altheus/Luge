@@ -21,6 +21,7 @@ pub(super) struct Rails {
     confirmed_during_read: Option<Vec<Value>>,
     sequence: u64,
     art_read: bool,
+    art_settled: bool,
     art_revision: u64,
 }
 
@@ -116,14 +117,14 @@ impl Browse {
     pub(crate) fn choose_title_art(&self, show: bool) {
         let Ok(p) = self.page() else { return };
         let Ok(cards) = self.ui.cards(&p.who) else { return };
-        {
+        let readiness_changed = {
             let mut state = self.state.borrow_mut();
             state.rails.art_read = true;
             state.rails.art_revision += 1;
-        }
-        if cards.borrow().display.title_art == show { return }
-        cards.borrow_mut().display.title_art = show;
-        self.repaint_home(&p);
+            !std::mem::replace(&mut state.rails.art_settled, true)
+        };
+        let display_changed = std::mem::replace(&mut cards.borrow_mut().display.title_art, show) != show;
+        if display_changed || readiness_changed { self.repaint_home(&p); }
     }
 
     pub(crate) fn choose_spoilers(&self, images: bool, descriptions: bool) {
@@ -214,7 +215,9 @@ impl Browse {
             "settings": id == "home"
         }));
         let poster_size = cards.borrow().poster_size;
-        self.ui.page("rails", id, json!({"rows":rows, "empty":empty, "poster_size":poster_size}));
+        let title_art_pending = id == "home" && !self.state.borrow().rails.art_settled;
+        self.ui.page("rails", id, json!({"rows":rows, "empty":empty, "poster_size":poster_size,
+            "title_art_pending":title_art_pending}));
         if self.current(p) && self.ui.at("rails", id) {
             let (this, page, id) = (self.clone(), p.clone(), id.to_owned());
             self.ui.read_card_badges(&p.who, false, move |enabled| {

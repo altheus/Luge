@@ -124,6 +124,8 @@ impl PosterSize {
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct Rails {
     #[serde(default)]
+    pub title_art_pending: bool,
+    #[serde(default)]
     pub poster_size: PosterSize,
     pub rows: Vec<Row>,
     #[serde(default)]

@@ -113,6 +113,7 @@ pub trait Screen: Send {
     fn write(&mut self, _text: Option<&str>, _anew: bool) -> Did { Did::Nothing }
     fn surface(&self) -> crate::perf::Surface { crate::perf::Surface::Browse }
     fn has_rails(&self) -> bool { false }
+    fn title_art_pending(&self) -> bool { false }
     fn awaiting_search(&self) -> bool { false }
     fn search_failed(&mut self, _words: String) {}
     /// The bar stands over it.
@@ -262,6 +263,11 @@ impl App {
             return page.data.kind != start::Kind::Wait || !page.data.error.is_empty()
         }
         self.notice.is_some() || !self.waiting()
+    }
+    #[cfg(feature = "player")]
+    pub fn launch_usable(&self) -> bool {
+        self.launch_ready()
+            && !(self.home_visible() && self.top().is_some_and(|screen| screen.title_art_pending()))
     }
     pub fn mark_home(&self, reported: &mut bool) -> bool {
         if *reported || !self.home_visible() { return false }
@@ -573,6 +579,11 @@ impl App {
                 crate::perf::focus_replaced(false);
                 self.cover_page();
                 match &mut self.panel { Some(p) => p.renew(list, now), None => self.panel = Some(Panel::new(list)) }
+                // A root chooser is the page itself. Present the focused row
+                // immediately, even when the opening freezes the paint clock.
+                if self.start.as_ref().is_some_and(|p| p.data.kind == start::Kind::Wait) {
+                    if let Some(panel) = &mut self.panel { self.overlay.show_root(panel); }
+                }
             }
             Message::Page(open, data) => {
                 let empty_series = empty_series(&data);
@@ -659,27 +670,34 @@ impl App {
             crate::perf::hide_artwork();
         }
         ui.begin_motion(self.depressed || self.hold.is_some());
-        self.expire_notice(ui.now);
+        if !ui.art.painting_only() { self.expire_notice(ui.now); }
         ui.notice = self.notice.is_some();
         gfx::frame_clear(7.0 / 255.0, 8.0 / 255.0, 9.0 / 255.0);
         draw::no_spots();
-        if let Some(s) = &mut self.start {
+        let waiting_at_start = !self.launch_ready() && self.stack.last().is_none_or(|level| level.screen.is_none());
+        if waiting_at_start {
+            if !ui.hide_loading {
+                let loading = crate::localize::active().word(crate::localize::Key::CommonLoading);
+                draw::centred(loading, 960.0, 524.0, draw::face(27, 400), draw::faint(draw::TEXT, 0.7));
+            }
+        } else if let Some(s) = &mut self.start {
             s.draw(ui);
-        } else if self.stack.is_empty() && self.panel.is_none() && self.notice.is_none() {
-            // The core can still be preparing its first message after a skip.
-            draw::centred("Loading…", 960.0, 524.0, draw::face(27, 400), draw::faint(draw::TEXT, 0.7));
         } else {
             ui.away = self.up || self.panel.is_some();
             let barred = self.barred();
             if let Some(level) = self.stack.last_mut() {
                 match &mut level.screen {
                     Some(s) => {
-                        let returning = std::mem::take(&mut level.returning);
-                        ui.art.start_page(returning.then_some(&level.art));
-                        s.draw(ui);
-                        ui.art.warm_card_logo(ui.now);
-                        let art = ui.art.finish_page();
-                        if !ui.partial() { level.art = art; }
+                        if ui.art.painting_only() {
+                            s.draw(ui);
+                        } else {
+                            let returning = std::mem::take(&mut level.returning);
+                            ui.art.start_page(returning.then_some(&level.art));
+                            s.draw(ui);
+                            ui.art.warm_card_logo(ui.now);
+                            let art = ui.art.finish_page();
+                            if !ui.partial() { level.art = art; }
+                        }
                     }
                     None if !level.words.is_empty() => {
                         draw::centred(&level.words, 960.0, 490.0, draw::face(27, 400), draw::TEXT);

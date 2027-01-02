@@ -478,6 +478,7 @@ impl Screen for Page {
         self.data.rows.get(self.row).and_then(|r| r.cards.get(*self.cols.get(self.row)?))
             .map_or(Did::Nothing, Did::play_card)
     }
+    fn title_art_pending(&self) -> bool { self.data.title_art_pending }
     fn has_rails(&self) -> bool { self.data.rows.iter().any(|row| !row.cards.is_empty()) }
     fn key(&mut self, key: crate::Key, now: Instant) -> Did {
         use crate::Key::*;

@@ -210,6 +210,14 @@ impl Overlay {
         Self { menu: Move::at(0.0), scrim: Move::at(0.0), height: 0.0, action_entry: None }
     }
 
+    pub(crate) fn show_root(&mut self, panel: &mut Panel) {
+        if panel.action_entry.is_some() || panel.input.is_some() { return }
+        panel.slide = Move::at(panel.wanted());
+        self.action_entry = None;
+        self.menu = Move::at(1.0);
+        self.scrim = Move::at(1.0);
+    }
+
     fn sample(&mut self, height: Option<f32>, now: Instant) -> (f32, f32) {
         if let Some(h) = height { self.height = h }
         let target = if height.is_some() { 1.0 } else { 0.0 };

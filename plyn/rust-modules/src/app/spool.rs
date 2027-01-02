@@ -53,8 +53,6 @@ pub trait Pages: Send {
     fn reader_stopped(&mut self, _final_close: bool) {}
     /// The app-owned SDL teardown waits for the page audio worker before quitting SDL.
     fn shutdown_app_audio(&mut self) {}
-    /// The pages are waiting for a return decision or its first draw.
-    fn page_input_blocked(&self) -> bool { false }
     /// A key while they are in front: pressed, repeated because it is held, or released. A release
     /// comes only for a press they were given, and not at all when a film took the screen between the two.
     fn key(&mut self, key: plx_ui::consts::Key, edge: Edge);
@@ -111,17 +109,20 @@ pub trait Pages: Send {
     /// Once a frame. True: they want to be drawn. `front`: they are the ones on the screen.
     fn tick(&mut self, front: bool) -> bool;
     fn draw(&mut self);
-    /// After drawing, is the host ready to replace the launch artwork?
     /// The local loading view has no target. Do not pass an unseen press
     /// through to a later page, even if the animation was never created.
+    fn page_input_blocked(&self) -> bool { false }
+    /// After drawing, is the host ready to replace the launch artwork?
     fn launch_accepts_input(&self) -> bool { true }
+    fn launch_usable(&self) -> bool { self.launch_accepts_input() }
     fn launch_ready(&self) -> bool { true }
-    /// Checked before package defaults are seeded, without a new stored identifier.
-    fn launch_first_visit(&self) -> bool { false }
     /// The first launch frame has been submitted to the window.
     fn launch_presented(&mut self) {}
-    /// Skip or deadline requires a complete page on this frame.
-    fn launch_fading(&mut self) {}
+    /// Full paint under the held word or during the fade.
+    fn launch_paint(&mut self, _hide_loading: bool) { self.draw(); }
+    /// Stop consuming page messages and starting picture work.
+    fn launch_lock(&mut self) {}
+    fn launch_clear(&mut self) {}
     /// Only phase timing and aggregate frame counts. No viewer data.
     fn launch_marker(&mut self, _phase: &'static str, _frames: u32, _stalls: u32, _worst_ms: u32) {}
     /// The picture behind the page on the screen, for the start screen to begin with. It keeps it until it is drawn again.
@@ -179,20 +180,22 @@ pub(super) fn route_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> Opti
     let spool = app.spool.as_mut()?;
     use plx_ui::consts::Key;
     let key = plx_ui::consts::classify(sym, wcode);
-    if (key == Key::Ok && spool.launch_input.ok(state, spool.launch.is_some()))
-        || spool.launch_input.media(key, state, spool.launch.is_some(), spool.pages_in_front()) {
-        if let Some(launch) = spool.launch.as_mut() { launch.skip(); }
-        damage(app);
-        return None;
-    }
     use launch::Owner;
-    let owner = if spool.pages_in_front() {
-        if spool.pages.as_ref().is_some_and(|p| p.page_input_blocked()) { Owner::Retired } else { Owner::Pages }
+    let owner = if spool.page_input_blocked() {
+        Owner::Retired
+    } else if spool.pages_in_front() {
+        Owner::Pages
     } else if (spool.recovery.covers() && matches!(key, Key::Back | Key::Stop | Key::Up | Key::Down | Key::Left { .. } | Key::Right { .. }))
         || (key == Key::Ok && (spool.recovery.current.is_some() || spool.recovery.covers())) {
         Owner::Recovery
     } else { Owner::Player };
-    let mut edge = spool.launch_input.return_key(key, state, owner)?;
+    let Some(mut edge) = spool.launch_input.return_key(key, state, owner) else {
+        if owner == Owner::Retired && state & 0xff == 1 && key != Key::PointerHidden {
+            if let Some(launch) = spool.launch.as_mut() { launch.skip(); }
+            damage(app);
+        }
+        return None;
+    };
     if owner == Owner::Player { return Some(edge) }
     if owner == Owner::Recovery {
         if edge == Edge::Down {
@@ -203,10 +206,6 @@ pub(super) fn route_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> Opti
             }
         }
         return None;
-    }
-    // Navigation and Back reach their usual owners during the faster fade.
-    if let Some(launch) = spool.launch.as_mut().filter(|_| state & 0xff == 1 && key != Key::PointerHidden) {
-        launch.skip();
     }
     if key == Key::Back {
         // LG starts repeating after about 500 ms, then every 50 ms (appkit/held_key).
@@ -256,8 +255,10 @@ fn page_key(app: &mut App, sym: u32, wcode: u32, state: u32) -> bool {
 /// The pointer is the pages'. They say themselves when they have to be drawn again.
 pub(super) fn page_point(app: &mut App, x: f32, y: f32, edge: PointerEdge) -> bool {
     if let Some(spool) = app.spool.as_mut() {
-        if spool.launch_input.pointer(edge, spool.launch.is_some()) {
-            if let Some(launch) = spool.launch.as_mut() { launch.skip(); }
+        if spool.launch_input.pointer(edge, spool.page_input_blocked()) {
+            if edge == PointerEdge::Down {
+                if let Some(launch) = spool.launch.as_mut() { launch.skip(); }
+            }
             damage(app);
             return true;
         }
@@ -288,7 +289,7 @@ pub(super) fn page_point(app: &mut App, x: f32, y: f32, edge: PointerEdge) -> bo
 
 pub(super) fn page_wheel(app: &mut App, dy: i32) -> bool {
     if let Some(launch) = app.spool.as_mut().and_then(|s| s.launch.as_mut()) { launch.skip(); }
-    if app.spool.as_ref().is_some_and(|s| s.recovery.covers()) { return true }
+    if app.spool.as_ref().is_some_and(|s| s.page_input_blocked() || s.recovery.covers()) { return true }
     let Some(pages) = app.spool.as_mut().filter(|spool| spool.pages_in_front()).and_then(|spool| spool.pages.as_mut()) else { return false };
     app.last_input = super::clock::now();
     // One turn of the wheel is many of these.
@@ -301,6 +302,7 @@ pub(super) fn page_wheel(app: &mut App, dy: i32) -> bool {
 
 /// The television's keyboard wrote something, and the pages have the screen.
 pub(super) fn page_text(app: &mut App, text: &str) -> bool {
+    if app.spool.as_ref().is_some_and(|s| s.page_input_blocked()) { return true }
     let Some(pages) = app.spool.as_mut().filter(|spool| spool.pages_in_front()).and_then(|spool| spool.pages.as_mut()) else { return false };
     app.last_input = super::clock::now();
     pages.text(Some(text));
@@ -311,12 +313,32 @@ pub(super) fn page_text(app: &mut App, text: &str) -> bool {
 pub(super) fn draw_pages(spool: &mut Option<Spool>) -> bool {
     let Some(spool) = spool.as_mut().filter(|s| s.pages_in_front()) else { return false };
     let Some(pages) = spool.pages.as_mut() else { return false };
-    if spool.launch.as_mut().is_some_and(launch::Launch::begin_frame) {
-        pages.launch_fading();
-    }
-    pages.draw();
-    if spool.launch_input.before_page && spool.boot_events.is_empty() && pages.launch_accepts_input() {
-        spool.launch_input.before_page = false;
+    if let Some(launch) = spool.launch.as_mut() {
+        use launch::Paint;
+        match launch.begin_frame(pages.as_mut()) {
+            Paint::Prepare => {
+                pages.draw();
+                launch.prepared(pages.as_ref());
+            }
+            Paint::Rehearse => pages.launch_paint(false),
+            Paint::Covered => pages.launch_lock(),
+            Paint::Fade { hide_loading } => {
+                pages.launch_lock();
+                pages.launch_paint(hide_loading);
+            }
+            Paint::Clear => {
+                pages.launch_paint(false);
+                spool.launch_input.before_page = !spool.boot_events.is_empty() || !pages.launch_accepts_input();
+                let launch = spool.launch.take().unwrap();
+                spool.end_launch(&launch, "reveal");
+                return true;
+            }
+        }
+    } else {
+        pages.draw();
+        if spool.launch_input.before_page && spool.boot_events.is_empty() && pages.launch_accepts_input() {
+            spool.launch_input.before_page = false;
+        }
     }
     true
 }
@@ -877,7 +899,10 @@ pub(super) fn quit(app: &mut App) {
     spool.retire_shelf();
     // Firmware can tear down the context concurrently with a close. Leave any
     // incomplete launch resources to process cleanup, like the glass surfaces.
-    if let Some(launch) = spool.launch.take() { std::mem::forget(launch); }
+    if let Some(launch) = spool.launch.take() {
+        spool.end_launch(&launch, "cancel");
+        std::mem::forget(launch);
+    }
     if let Some(server) = spool.server.take() {
         spool.close(false);
         server.finish(QUIT_FINISH);
@@ -1022,6 +1047,9 @@ impl Spool {
         self.return_title.controls(now, super::run::return_controls_visible(app, now));
         // Later launch parameters are not for a player that runs, and none of them are Plex's.
         drop(plx_os::tv::launch::take_all());
+        if matches!(self.phase, Phase::Leaving { .. }) {
+            if let Some(launch) = self.launch.take() { self.end_launch(&launch, "cancel"); }
+        }
         if let Phase::Leaving { until, stay, told } = &self.phase {
             let settled = self.pages.as_mut().is_none_or(|pages| { pages.foreground(false); pages.tick(false); pages.settled() });
             if (told.load(Ordering::Acquire) && settled && (due(now, *stay) || !plx_base::task::watchdog::foreground())) || due(now, *until) {
@@ -1036,6 +1064,7 @@ impl Spool {
         let front = self.pages_in_front();
         if let Some(pages) = self.pages.as_mut() { pages.foreground(app.window_activity.allow_present(true)); }
         if !front {
+            if let Some(launch) = self.launch.take() { self.end_launch(&launch, "cancel"); }
             self.pointer = PagePointer::default();
         }
         if self.pages.as_mut().is_some_and(|pages| pages.tick(front)) && front {
@@ -1854,6 +1883,7 @@ mod tests {
         let _serial = plx_base::testlock::serial();
 
         struct StubPages {
+            events: Arc<Mutex<Vec<&'static str>>>,
             keys: Arc<Mutex<Vec<(Key, Edge)>>>,
             kbd: Arc<AtomicBool>,
             blocked: Arc<AtomicBool>,
@@ -1866,8 +1896,9 @@ mod tests {
         impl Pages for StubPages {
             fn peer(&mut self) -> Box<dyn Peer> { Box::new(EmptyPeer) }
             fn key(&mut self, key: Key, edge: Edge) { self.keys.lock().unwrap().push((key, edge)); }
-            fn point(&mut self, _: f32, _: f32, _: PointerEdge) {}
-            fn wheel(&mut self, _: bool) {}
+            fn point(&mut self, _: f32, _: f32, _: PointerEdge) { self.events.lock().unwrap().push("point"); }
+            fn wheel(&mut self, _: bool) { self.events.lock().unwrap().push("wheel"); }
+            fn text(&mut self, _: Option<&str>) { self.events.lock().unwrap().push("text"); }
             fn keyboard(&self) -> bool { self.kbd.load(Ordering::Relaxed) }
             fn page_input_blocked(&self) -> bool { self.blocked.load(Ordering::Relaxed) }
             fn draw(&mut self) { self.blocked.store(false, Ordering::Relaxed); }
@@ -1876,13 +1907,14 @@ mod tests {
             fn settled(&self) -> bool { true }
         }
 
+        let events = Arc::new(Mutex::new(Vec::new()));
         let keys = Arc::new(Mutex::new(Vec::new()));
         let kbd = Arc::new(AtomicBool::new(false));
         let (platform, shell) = crate::app::platform::SwapShell::platform();
         let mut app = crate::app::run::lifecycle_rig_support::app_on(platform);
         let blocked = Arc::new(AtomicBool::new(false));
         let mut spool = Start::Pages(Box::new(StubPages {
-            keys: keys.clone(), kbd: kbd.clone(), blocked: blocked.clone(),
+            events: events.clone(), keys: keys.clone(), kbd: kbd.clone(), blocked: blocked.clone(),
         })).begin();
         spool.launch = None;
         app.spool = Some(spool);
@@ -1911,6 +1943,43 @@ mod tests {
             app.spool.as_mut().unwrap().show_pages();
         }
 
+
+        // Reduced motion and renderer cancellation have no GL owner.
+        // Boot replay must still wait for an uncovered, interactive draw.
+        for sym in [SDLK_RIGHT, SDLK_DOWN, SDLK_UP, SDLK_LEFT, SDLK_ESCAPE, plx_ui::consts::SDLK_RETURN] {
+            let spool = app.spool.as_mut().unwrap();
+            spool.launch_input = launch::Input::embedded();
+            spool.boot_events.push([0; 128]);
+            assert!(draw_pages(&mut app.spool));
+            assert!(page_key(&mut app, sym, 0, 1));
+            assert!(keys.lock().unwrap().is_empty(), "blind navigation reached a page");
+            app.spool.as_mut().unwrap().boot_events.clear();
+            assert!(draw_pages(&mut app.spool));
+            for state in [0x101, 0x101, 0] { assert!(page_key(&mut app, sym, 0, state)); }
+            assert!(keys.lock().unwrap().is_empty());
+            assert!(page_key(&mut app, sym, 0, 1));
+            page_key(&mut app, sym, 0, 0);
+            assert_eq!(keys.lock().unwrap().len(), 2);
+            keys.lock().unwrap().clear();
+        }
+        app.spool.as_mut().unwrap().launch_input = launch::Input::embedded();
+        assert!(page_point(&mut app, 500., 400., PointerEdge::Move));
+        assert!(page_point(&mut app, 500., 400., PointerEdge::Down));
+        assert!(page_text(&mut app, "z"));
+        app.ptr.last_wheel = super::super::clock::now().wrapping_sub(200);
+        assert!(page_wheel(&mut app, -1));
+        assert!(draw_pages(&mut app.spool));
+        assert!(page_point(&mut app, 510., 400., PointerEdge::Move));
+        assert!(page_point(&mut app, 510., 400., PointerEdge::Up));
+        assert!(events.lock().unwrap().is_empty());
+        assert!(page_point(&mut app, 510., 400., PointerEdge::Down));
+        assert!(page_point(&mut app, 510., 400., PointerEdge::Up));
+        assert!(page_wheel(&mut app, -1));
+        assert!(page_text(&mut app, "z"));
+        assert_eq!(*events.lock().unwrap(), ["point", "point", "wheel", "text"]);
+        app.spool.as_mut().unwrap().pointer = PagePointer::default();
+
+        let hides_before_back = shell.hides.load(Ordering::Relaxed);
         let back = |app: &mut App| {
             assert!(page_key(app, SDLK_ESCAPE, 0, 1));
             page_key(app, SDLK_ESCAPE, 0, 0);
@@ -1922,7 +1991,7 @@ mod tests {
         for state in [1, 0x101, 0x101, 0] {
             assert!(page_key(&mut app, SDLK_ESCAPE, 0, state));
         }
-        assert_eq!(shell.hides.load(Ordering::Relaxed), 1);
+        assert_eq!(shell.hides.load(Ordering::Relaxed), hides_before_back + 1);
         assert!(keys.lock().unwrap().is_empty());
         assert!(page_point(&mut app, 502., 402., PointerEdge::Move));
         assert!(app.ptr.cur_hidden);
@@ -1989,25 +2058,34 @@ mod tests {
         assert!(draw_pages(&mut app.spool));
 
         // A retired media key and a new one can both have symbol zero.
-        let mut overlaps = Vec::new();
-        for (old, fresh) in [(WCODE_PLAY, WCODE_PLAYPAUSE), (WCODE_PLAYPAUSE, WCODE_PLAY)] {
-            app.spool.as_mut().unwrap().phase = Phase::Playing;
-            assert!(!page_key(&mut app, 0, old, 1));
-            app.spool.as_mut().unwrap().show_pages();
-            assert!(draw_pages(&mut app.spool));
-            assert!(page_key(&mut app, 0, fresh, 1));
-            for state in [0x101, 0] {
-                assert!(page_key(&mut app, 0, old, state));
-                assert!(page_key(&mut app, 0, fresh, 0x101));
-            }
-            page_key(&mut app, 0, fresh, 0);
-            let key = plx_ui::consts::classify(0, fresh);
-            let got = std::mem::take(&mut *keys.lock().unwrap());
-            if got != [(key, Edge::Down), (key, Edge::Repeat), (key, Edge::Repeat), (key, Edge::Up)] {
-                overlaps.push((key, got));
+        for skip in [false, true] {
+            for (old, fresh) in [(WCODE_PLAY, WCODE_PLAYPAUSE), (WCODE_PLAYPAUSE, WCODE_PLAY)] {
+                let spool = app.spool.as_mut().unwrap();
+                if skip {
+                    spool.launch_input = launch::Input::embedded();
+                    spool.launch = Some(launch::Launch::without_gl());
+                    assert!(page_key(&mut app, 0, old, 1));
+                    assert!(draw_pages(&mut app.spool));
+                    app.spool.as_mut().unwrap().launch.as_mut().unwrap().finish_skip();
+                } else {
+                    spool.phase = Phase::Playing;
+                    assert!(!page_key(&mut app, 0, old, 1));
+                    app.spool.as_mut().unwrap().show_pages();
+                }
+                assert!(draw_pages(&mut app.spool));
+                assert!(app.spool.as_ref().unwrap().launch.is_none());
+                assert!(page_key(&mut app, 0, fresh, 1));
+                for state in [0x101, 0] {
+                    assert!(page_key(&mut app, 0, old, state));
+                    assert!(page_key(&mut app, 0, fresh, 0x101));
+                }
+                page_key(&mut app, 0, fresh, 0);
+                let key = plx_ui::consts::classify(0, fresh);
+                let got = std::mem::take(&mut *keys.lock().unwrap());
+                assert_eq!(got, [(key, Edge::Down), (key, Edge::Repeat), (key, Edge::Repeat),
+                    (key, Edge::Up)], "skip={skip}, fresh={key:?}");
             }
         }
-        assert!(overlaps.is_empty(), "expected one fresh press per gesture: {overlaps:?}");
 
         // Both keys are live. Test both release orders and repeat each
         // surviving key after the other comes up.
@@ -2079,6 +2157,12 @@ mod tests {
             assert_eq!(*keys.lock().unwrap(), [(key, Edge::Down), (key, Edge::Up)]);
             keys.lock().unwrap().clear();
         }
+
+        // Some drivers mark the very first down after release as a repeat.
+        assert!(page_key(&mut app, SDLK_RETURN, 0, 0x101));
+        page_key(&mut app, SDLK_RETURN, 0, 0);
+        assert_eq!(*keys.lock().unwrap(), [(Key::Ok, Edge::Down), (Key::Ok, Edge::Up)]);
+        keys.lock().unwrap().clear();
 
         // Even a Back restart timeout cannot transfer a pre-hide press.
         assert!(page_key(&mut app, SDLK_ESCAPE, 0, 1));

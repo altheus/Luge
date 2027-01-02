@@ -21,8 +21,8 @@ fn fixture(kind: &str) -> (Inside, Sender<Message>, impl Fn() -> Vec<Action>, Re
     let mut page = Inside {
         app: App::new(core), ui: Some(Ui::fixture()), messages, commands: None,
         dirty: true, minute: 0, front: true, visible: true, hidden: false, availability: None, wake: Return::Open, pressed: Vec::new(), painted: false,
-        began: Instant::now(), home_drawn: false, first_visit: false,
-        launching: false, fading: false, rebuilt: false, asked: Arc::default(), named: None,
+        began: Instant::now(), home_drawn: false,
+        launching: false, locked: false, deferred: Vec::new(), rebuilt: false, asked: Arc::default(), named: None,
     };
     tx.send(entry(Kind::None)).unwrap();
     tx.send(home(kind)).unwrap();
@@ -45,10 +45,11 @@ fn covered_media_requires_a_fresh_press() {
             page.launch_presented();
             page.key(key, Edge::Down);
             assert!(actions().is_empty(), "play under cover");
-            page.launch_fading();
-            paint(&mut page);
+            page.launch_lock();
+            reveal(&mut page);
             page.key(key, Edge::Down);
             assert!(actions().is_empty(), "play during fade");
+            page.launch_clear();
             page.launch_marker("reveal", 0, 0, 0);
             page.key(key, Edge::Repeat);
             page.key(key, Edge::Up);
@@ -72,26 +73,48 @@ fn return_holds_first_frame_and_first_press() {
     assert!(actions().is_empty(), "old Home accepted input");
 }
 
+fn reveal(page: &mut Inside) -> Vec<crate::draw::PaintedText> {
+    crate::draw::paint_text(|| page.launch_paint(false))
+}
+
 #[test]
 fn queued_entry_owns_first_fading_and_clear_draws() {
     for kind in [Kind::Server, Kind::Code, Kind::Profiles, Kind::Pin] {
-        for count in [1, 3] {
-            for phase in ["ready", "skip"] {
+        for phase in ["run", "fade", "skip"] {
+            for count in [1, 3] {
                 let (mut page, tx, actions, _pending) = fixture("film");
+                paint(&mut page);
+                let old = (0..1080).step_by(20).find_map(|y| {
+                    (0..1920).step_by(20).find_map(|x| {
+                        let at = (x as f32, y as f32);
+                        (crate::draw::spot_at(at.0, at.1) == Some((0, 0))).then_some(at)
+                    })
+                }).expect("Home card hit target");
                 page.launch_presented();
-                page.launch_marker(phase, 0, 0, 0);
+                if phase != "skip" { page.launch_lock(); }
+                if phase == "fade" { reveal(&mut page); }
                 for _ in 0..count { tx.send(home("film")).unwrap(); }
                 tx.send(entry(kind)).unwrap();
                 page.tick(true);
-                let first = paint(&mut page);
-                assert!(!page.app.home_visible(), "Home before queued entry");
-                assert!(page.rebuilt);
-                assert!(!first.is_empty() && !first.iter().any(|s| s.contains("Synthetic")));
+                page.launch_lock();
+                for _ in 0..2 {
+                    let words = reveal(&mut page);
+                    assert!(!words.iter().any(|r| r.text.contains("Synthetic")), "old Home during {phase}");
+                    if phase != "skip" {
+                        assert!(words.is_empty());
+                        assert!(crate::draw::spot_at(old.0, old.1).is_none());
+                        assert!(!page.launch_accepts_input());
+                    }
+                    page.tick(true);
+                }
+                page.launch_clear();
                 page.launch_marker("reveal", 0, 0, 0);
-                let clear = paint(&mut page);
-                assert!(!clear.is_empty() && !clear.iter().any(|s| s.contains("Synthetic")));
                 page.key(Pressed::Play, Edge::Down);
                 assert!(actions().is_empty());
+                page.tick(true);
+                assert!(!page.app.home_visible());
+                let clear = paint(&mut page);
+                assert!(!clear.is_empty() && !clear.iter().any(|s| s.contains("Synthetic")));
                 page.key(Pressed::Back, Edge::Down);
                 let back = if kind == Kind::Pin { "pinBack" } else { "startBack" };
                 assert_eq!(actions(), [Action::two("startAction", 42, back)]);
@@ -137,6 +160,7 @@ pub(crate) fn check_return(messages: Vec<Message>, due: bool) {
 fn busy_return_rechecks_before_drawing_pages_after_playback() {
     let (mut page, _tx, actions, pending) = fixture("film");
     page.launch_presented();
+    page.launch_clear();
     page.launch_marker("cancel", 0, 0, 0);
     page.foreground(false);
     page.foreground(true);
@@ -157,8 +181,9 @@ pub(crate) fn media_actions(key: Pressed) -> (Vec<Action>, Vec<Action>) {
     let (mut page, _tx, actions, _pending) = fixture("film");
     page.launch_presented();
     page.key(key, Edge::Down);
-    page.launch_fading();
-    paint(&mut page);
+    page.launch_lock();
+    reveal(&mut page);
+    page.launch_clear();
     page.launch_marker("reveal", 0, 0, 0);
     page.key(key, Edge::Repeat);
     page.key(key, Edge::Up);
@@ -172,16 +197,133 @@ pub(crate) fn media_actions(key: Pressed) -> (Vec<Action>, Vec<Action>) {
 fn same_viewer_overlay_cancellation_keeps_the_refreshed_page() {
     let (mut page, tx, actions, _pending) = fixture("film");
     page.launch_presented();
-    page.launch_fading();
+    page.launch_lock();
     tx.send(home("film")).unwrap();
     tx.send(Message::Start(Step { kind: Kind::Profiles, over: true, ..Step::default() })).unwrap();
     tx.send(entry(Kind::None)).unwrap();
     page.tick(true);
-    assert!(page.rebuilt && page.app.home_visible());
-    paint(&mut page);
+    reveal(&mut page);
+    page.launch_clear();
     page.launch_marker("reveal", 0, 0, 0);
+    page.tick(true);
+    assert!(page.app.home_visible());
+    paint(&mut page);
     page.key(Pressed::Play, Edge::Down);
     assert_eq!(actions(), [Action::two("focusedPlay","m","east")]);
+}
+
+fn accounts(revision: u64) -> Message {
+    let line = |label: &str| json!({"label":label,"heading":false,"value":"","more":false,"tick":0,
+        "round":false,"danger":false,"under":""});
+    let list = json!({"revision":revision,"reset":true,"eyebrow":"","title":"Accounts","text":"","at":1,
+        "lines":[line("First"),line(format!("Second {revision}").as_str())]});
+    Message::read("panel", String::new(), &list.to_string()).unwrap()
+}
+
+#[test]
+fn account_choice_needs_readable_current_focus_on_clear() {
+    for refresh in [false, true] {
+        for click in [false, true] {
+            let (mut page, tx, actions, _pending) = fixture("film");
+            page.launch_presented();
+            tx.send(Message::Start(Step { kind: Kind::Wait, ..Default::default() })).unwrap();
+            tx.send(accounts(1)).unwrap();
+            page.tick(true);
+            paint(&mut page);
+            let revision = if refresh {
+                tx.send(accounts(2)).unwrap();
+                page.tick(true);
+                paint(&mut page);
+                2
+            } else { 1 };
+            reveal(&mut page);
+            page.launch_lock();
+            reveal(&mut page);
+            let clear = reveal(&mut page);
+            assert!(page.launch_accepts_input());
+            page.launch_clear();
+            let focused = clear.iter().find(|r| r.text == format!("Second {revision}")).unwrap();
+            assert_eq!(focused.alpha, 1.0, "blind choice at Clear");
+            assert_eq!(crate::draw::spot_at(focused.x, focused.y), Some((0, 1)));
+            assert!(actions().is_empty());
+            if click {
+                page.point(focused.x, focused.y, PointerEdge::Down);
+                page.point(focused.x, focused.y, PointerEdge::Up);
+            } else {
+                page.key(Pressed::Ok, Edge::Down);
+                page.key(Pressed::Ok, Edge::Up);
+            }
+            assert_eq!(actions(), [Action::two("choose", revision, 1)]);
+        }
+    }
+}
+
+#[test]
+fn sleep_during_preparation_run_or_fade_requires_a_new_decision_and_paint() {
+    for phase in ["prepare", "run", "fade"] {
+        let (mut page, tx, actions, pending) = fixture("film");
+        page.launch_presented();
+        paint(&mut page);
+        if phase != "prepare" { page.launch_lock(); }
+        if phase == "fade" { reveal(&mut page); }
+        page.foreground(false);
+        page.launch_clear();
+        page.launch_marker("cancel", 0, 0, 0);
+        page.foreground(true);
+        page.key(Pressed::Back, Edge::Down);
+        page.tick(true);
+        assert!(paint(&mut page).is_empty());
+        assert!(actions().is_empty());
+        tx.send(entry(Kind::Profiles)).unwrap();
+        pending.try_recv().unwrap().1.send(()).unwrap();
+        page.tick(true);
+        page.key(Pressed::Back, Edge::Down);
+        assert!(actions().is_empty(), "input before first matching draw");
+        assert!(!paint(&mut page).is_empty());
+        page.key(Pressed::Back, Edge::Down);
+        assert_eq!(actions(), [Action::two("startAction", 42, "startBack")]);
+    }
+}
+
+#[test]
+fn covered_navigation_and_pointer_cannot_change_the_selected_account() {
+    for phase in ["hold", "run", "fade", "clear_refresh"] {
+        let (mut page, tx, actions, _pending) = fixture("film");
+        page.launch_presented();
+        tx.send(Message::Start(Step { kind: Kind::Wait, ..Default::default() })).unwrap();
+        tx.send(accounts(1)).unwrap();
+        page.tick(true);
+        paint(&mut page);
+        if phase != "hold" { page.launch_lock(); }
+        if phase == "fade" || phase == "clear_refresh" { reveal(&mut page); }
+        for key in [Pressed::Up, Pressed::Back, Pressed::Ok, Pressed::Play, Pressed::PlayPause] {
+            for edge in [Edge::Down, Edge::Repeat, Edge::Up] { page.key(key, edge); }
+        }
+        page.wheel(false);
+        for edge in [PointerEdge::Move, PointerEdge::Down, PointerEdge::Up] {
+            page.point(800., 540., edge);
+        }
+        assert!(actions().is_empty());
+        page.launch_lock();
+        if phase == "clear_refresh" {
+            tx.send(accounts(2)).unwrap();
+            assert!(reveal(&mut page).is_empty());
+            assert!(!page.launch_accepts_input());
+            page.launch_clear();
+            page.key(Pressed::Ok, Edge::Down);
+            page.point(800., 540., PointerEdge::Down);
+            assert!(actions().is_empty());
+            page.tick(true);
+            let restored = crate::draw::paint_text(|| page.draw());
+            assert!(restored.iter().any(|r| r.text == "Second 2" && r.alpha == 1.0));
+        } else {
+            reveal(&mut page);
+            page.launch_clear();
+        }
+        page.key(Pressed::Ok, Edge::Down);
+        let revision = if phase == "clear_refresh" { 2 } else { 1 };
+        assert_eq!(actions(), [Action::two("choose", revision, 1)]);
+    }
 }
 
 fn menu() -> Message {
@@ -458,6 +600,28 @@ fn mandatory_storage_question_is_usable_after_return_draw() {
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].name, "startAction");
     assert_eq!(retry[0].args, [json!(45), json!("act"), json!("retry")]);
+}
+
+#[test]
+fn skipped_launch_can_present_the_return_decision_without_a_preparation_draw() {
+    let (mut page, tx, actions, pending) = fixture("film");
+    page.foreground(false);
+    page.foreground(true);
+    page.launch_presented();
+    page.tick(true);
+    assert!(actions().is_empty());
+    tx.send(entry(Kind::Profiles)).unwrap();
+    pending.try_recv().unwrap().1.send(()).unwrap();
+    page.tick(true);
+    assert!(!page.launch_accepts_input());
+    page.launch_lock();
+    assert!(!reveal(&mut page).is_empty());
+    assert!(page.launch_accepts_input());
+    page.key(Pressed::Back, Edge::Down);
+    assert!(actions().is_empty());
+    page.launch_clear();
+    page.key(Pressed::Back, Edge::Down);
+    assert_eq!(actions(), [Action::two("startAction", 42, "startBack")]);
 }
 
 // Down A, tap B, repeat and release A. The router test checks this

@@ -22,12 +22,19 @@ const WORDMARK: std::ops::RangeInclusive<usize> = 3..=6;
 const PINK: Tint = [245. / 255., 11. / 255., 79. / 255., 1.];
 const ORANGE: Tint = [250. / 255., 118. / 255., 4. / 255., 1.];
 
-/// Where the runners' level cruise may end. Later while there is no page to go to.
-const EXIT: f32 = 925.;
 const CRUISE: f32 = 0.117;
-/// A held mark coasts to a stop, at most `CRUISE * COAST` further on.
-const COAST: f32 = 800.;
 const GONE: f32 = 725.;
+const WORD_DUCK: (f32, f32) = (95., 455.);
+const WORD_SLIDE: (f32, f32) = (840., 1220.);
+const WORD_FADE: (f32, f32) = (880., 1220.);
+const WORD_MID: f32 = 491.;
+const WORD_REST: f32 = 625.;
+const WORD_END: f32 = 721.;
+const WORD_SCALE: f32 = 0.44144;
+const SCREEN_SCALE: f32 = 1.2;
+// The atlas rectangles have one unit of transparent margin.
+const LETTER_LEFT: f32 = 7.5;
+const LETTER_TOP: f32 = 5.5;
 
 fn smooth(t: f32, start: f32, end: f32) -> f32 {
     let u = ((t - start) / (end - start)).clamp(0., 1.);
@@ -48,16 +55,11 @@ fn direction(a: Point, b: Point) -> Point {
     [x / length, y / length]
 }
 
-/// The mark's centre. `exit` is when it leaves, infinite while it is held. Both the position
-/// and the speed are continuous there.
+/// Position and speed are continuous at the mark's departure.
 fn centre(ms: f32, exit: f32) -> f32 {
     let q = (1. - (ms - 95.) / 530.).max(0.);
-    // A ready page can release the runners before the normal coast.
-    let held = (ms.min(exit) - EXIT).max(0.);
-    let after = (ms - exit).max(0.);
-    let coast = (-held / COAST).exp();
-    800. + CRUISE * (ms.min(EXIT).min(exit) - 790. + COAST * (1. - coast) + after * coast)
-        - 934. * q.powf(2.5) + 983. * (after / 480.).powf(2.7)
+    let r = ((ms - exit) / 480.).max(0.);
+    800. + CRUISE * (ms - 790.) - 934. * q.powf(2.5) + 983. * r.powf(2.7)
 }
 
 struct Painter<'a> {
@@ -229,38 +231,53 @@ pub(super) fn capacity() -> usize {
     3 * (2 * STROKE_TRIANGLES + top_mesh().len()) + 6 * WORDMARK.count()
 }
 
-pub(super) fn scene(ms: f32, exit: f32, brand: f32, out: &mut Vec<Vertex>) {
-    if ms - exit < GONE {
-        let base = centre(ms, exit);
-        let lead = 62. * (1. - smooth(ms, 120., 515.));
-        let split = 47. * (1. - smooth(ms, 175., 540.)) * SCALE;
-        let tail = 1. - smooth(ms, 545., 755.);
-        let top = smooth(ms, 510., 725.);
-        let origin = [base - 110. * SCALE, 450. - 89. * SCALE];
-        let mut painter = Painter { out, origin: [origin[0] + lead, origin[1] - split], color: PINK };
-        painter.stroke([159. - 69. * tail, 113. - 39. * tail], [159., 113.], [202., 137.3], [202., 99.3]);
-        painter.origin = [origin[0] - lead, origin[1] + split];
-        painter.color = ORANGE;
-        painter.stroke([17., 105.], [86., 144.], [129., 168.3], [129., 130.3]);
-        if top > 0. {
-            painter.origin = origin;
-            painter.color = [1., 1., 1., top];
-            for &triangle in top_mesh() {
-                painter.triangle(triangle);
-            }
-        }
+pub(super) fn scene(ms: f32, exit: f32, out: &mut Vec<Vertex>) {
+    if ms > WORD_DUCK.0 && ms - exit < GONE {
+        mark(ms, exit, out);
     }
-    if brand > 0. {
+    let (top, alpha) = word(ms);
+    if alpha > 0. {
         for id in WORDMARK {
-            letter(id, brand, out);
+            letter(id, top, alpha, out);
         }
     }
 }
 
-fn letter(id: usize, alpha: f32, out: &mut Vec<Vertex>) {
+fn mark(ms: f32, exit: f32, out: &mut Vec<Vertex>) {
+    let base = centre(ms, exit);
+    let lead = 62. * (1. - smooth(ms, 120., 515.));
+    let split = 47. * (1. - smooth(ms, 175., 540.)) * SCALE;
+    let tail = 1. - smooth(ms, 545., 755.);
+    let top = smooth(ms, 510., 725.);
+    let origin = [base - 110. * SCALE, 450. - 89. * SCALE];
+    let mut painter = Painter { out, origin: [origin[0] + lead, origin[1] - split], color: PINK };
+    painter.stroke([159. - 69. * tail, 113. - 39. * tail], [159., 113.], [202., 137.3], [202., 99.3]);
+    painter.origin = [origin[0] - lead, origin[1] + split];
+    painter.color = ORANGE;
+    painter.stroke([17., 105.], [86., 144.], [129., 168.3], [129., 130.3]);
+    if top > 0. {
+        painter.origin = origin;
+        painter.color = [1., 1., 1., top];
+        for &triangle in top_mesh() {
+            painter.triangle(triangle);
+        }
+    }
+}
+
+fn word(ms: f32) -> (f32, f32) {
+    let top = WORD_MID
+        + (WORD_REST - WORD_MID) * smooth(ms, WORD_DUCK.0, WORD_DUCK.1)
+        + (WORD_END - WORD_REST) * smooth(ms, WORD_SLIDE.0, WORD_SLIDE.1);
+    (top, 1. - smooth(ms, WORD_FADE.0, WORD_FADE.1))
+}
+
+fn letter(id: usize, top: f32, alpha: f32, out: &mut Vec<Vertex>) {
     let [x, y, w, h, l, t, r, b] = RECTS[id];
     let [a, b, c, d] = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|[u, v]| Vertex {
-        xy: [800. + 0.44 * (x + w * u - 192.5), 789. + 0.44 * (y + h * v - 99.)],
+        xy: [
+            862. / SCREEN_SCALE + WORD_SCALE * (x + w * u - LETTER_LEFT),
+            top / SCREEN_SCALE + WORD_SCALE * (y + h * v - LETTER_TOP),
+        ],
         uv: [l + u * (r - l), t + v * (b - t)],
         color: [1., 1., 1., alpha],
     });
@@ -271,12 +288,31 @@ fn letter(id: usize, alpha: f32, out: &mut Vec<Vertex>) {
 mod tests {
     use super::*;
 
-    const HELD: f32 = f32::INFINITY;
+    const EXIT: f32 = 840.;
 
-    fn drawn(ms: f32, exit: f32, brand: f32) -> Vec<Vertex> {
+    fn scene_at(ms: f32) -> Vec<Vertex> {
         let mut out = Vec::new();
-        scene(ms, exit, brand, &mut out);
+        scene(ms, EXIT, &mut out);
         out
+    }
+
+    fn mark_at(ms: f32) -> Vec<Vertex> {
+        let mut out = Vec::new();
+        mark(ms, EXIT, &mut out);
+        out
+    }
+
+    fn ends(vertices: &[Vertex], colour: Tint) -> [f32; 2] {
+        vertices.iter().filter(|v| v.color[..3] == colour[..3]).fold(
+            [f32::INFINITY, f32::NEG_INFINITY], |[left, right], v| {
+                let x = v.xy[0] * SCREEN_SCALE;
+                [left.min(x), right.max(x)]
+            },
+        )
+    }
+
+    fn near(actual: f32, expected: f32, ms: f32) {
+        assert!((actual - expected).abs() <= 1., "{ms} ms: {actual} vs {expected}");
     }
 
     fn area([a, b, c]: [Point; 3]) -> f32 {
@@ -296,54 +332,164 @@ mod tests {
         found
     }
 
-    #[test]
-    fn the_centre_follows_the_approved_study() {
-        for (ms, x) in [(120., -106.114), (755., 795.905), (925., 815.795)] {
-            assert!((centre(ms, EXIT) - x).abs() < 0.01, "{ms}");
+    fn clearance(mark: &[Vertex], top: f32) -> f32 {
+        let bottom = top + 99.;
+        let corners = [[862., top], [1058., top], [1058., bottom], [862., bottom]];
+        let mut nearest = f32::INFINITY;
+        for tri in mark.chunks_exact(3) {
+            let points: [Point; 3] = std::array::from_fn(|i| tri[i].xy.map(|v| v * SCREEN_SCALE));
+            // First test the box's axes. Only triangles whose boxes overlap
+            // also need the triangle's own axes to rule out contact.
+            let xs = points.map(|p| p[0]);
+            let ys = points.map(|p| p[1]);
+            let dx = (862. - xs.into_iter().fold(f32::NEG_INFINITY, f32::max))
+                .max(xs.into_iter().fold(f32::INFINITY, f32::min) - 1058.).max(0.);
+            let dy = (top - ys.into_iter().fold(f32::NEG_INFINITY, f32::max))
+                .max(ys.into_iter().fold(f32::INFINITY, f32::min) - bottom).max(0.);
+            if dx.hypot(dy) >= nearest { continue; }
+            let edges = [(points[0], points[1]), (points[1], points[2]), (points[2], points[0])];
+            if dx == 0. && dy == 0. && !edges.iter().any(|&(a, b)| {
+                let negative = corners.iter().all(|&p| area([a, b, p]) < 0.);
+                let positive = corners.iter().all(|&p| area([a, b, p]) > 0.);
+                (negative && points.iter().any(|&p| area([a, b, p]) > 0.))
+                    || (positive && points.iter().any(|&p| area([a, b, p]) < 0.))
+            }) {
+                return 0.;
+            }
+            for [x, y] in points {
+                let dx = x - x.clamp(862., 1058.);
+                let dy = y - y.clamp(top, bottom);
+                nearest = nearest.min(dx.hypot(dy));
+            }
+            for (a, b) in edges {
+                let [dx, dy] = [b[0] - a[0], b[1] - a[1]];
+                let length_squared = dx * dx + dy * dy;
+                if length_squared == 0. { continue; }
+                for [x, y] in corners {
+                    let [x, y] = [x - a[0], y - a[1]];
+                    let t = ((x * dx + y * dy) / length_squared).clamp(0., 1.);
+                    nearest = nearest.min((x - t * dx).hypot(y - t * dy));
+                }
+            }
         }
-        for ms in (0..=1650).map(|ms| ms as f32) {
-            let q = (1. - (ms - 95.) / 530.).max(0.);
-            let r = ((ms - 925.) / 480.).max(0.);
-            let x = 800. + (ms - 790.) * 0.117 - 934. * q.powf(2.5) + 983. * r.powf(2.7);
-            assert!((centre(ms, EXIT) - x).abs() < 0.01, "{ms}");
+        nearest
+    }
+
+    #[test]
+    fn held_scene_contains_only_the_centred_word() {
+        let out = scene_at(95.);
+        assert_eq!(out.len(), 6 * WORDMARK.count());
+        assert!(out.iter().all(|v| v.color == [1.; 4]));
+        let [left, right] = ends(&out, [1.; 4]);
+        let top = out.iter().map(|v| v.xy[1] * SCREEN_SCALE).fold(f32::INFINITY, f32::min);
+        let bottom = out.iter().map(|v| v.xy[1] * SCREEN_SCALE).fold(0., f32::max);
+        let margin = WORD_SCALE * SCREEN_SCALE;
+        near(left + margin, 862., 95.);
+        near(right - margin, 1058., 95.);
+        near(top + margin, 491., 95.);
+        near(bottom - margin, 590., 95.);
+    }
+
+    #[test]
+    fn word_and_runners_match_the_opening_table() {
+        let samples = [
+            (95., 491., 100., [-211., -95.], [-423., -307.]),
+            (115., 492., 100., [-105., 11.], [-317., -201.]),
+            (155., 501., 100., [87., 203.], [-122., -6.]),
+            (195., 516., 100., [252., 368.], [55., 171.]),
+            (255., 547., 100., [456., 572.], [284., 400.]),
+            (325., 585., 100., [633., 749.], [499., 616.]),
+            (395., 615., 100., [755., 871.], [659., 775.]),
+            (455., 625., 100., [825., 941.], [753., 869.]),
+            (465., 625., 100., [835., 951.], [765., 881.]),
+            (515., 625., 100., [872., 989.], [809., 925.]),
+            (755., 625., 100., [988., 1044.], [865., 981.]),
+            (840., 625., 100., [1000., 1056.], [877., 993.]),
+            (880., 628., 100., [1007., 1063.], [884., 1000.]),
+            (950., 644., 89., [1037., 1094.], [915., 1031.]),
+            (1000., 662., 71., [1083., 1139.], [960., 1076.]),
+            (1050., 681., 50., [1156., 1212.], [1033., 1149.]),
+            (1100., 698., 29., [1262., 1318.], [1139., 1255.]),
+            (1150., 712., 11., [1406., 1462.], [1283., 1399.]),
+            (1220., 721., 0., [1681., 1737.], [1558., 1674.]),
+            (1295., 721., 0., [2085., 2141.], [1962., 2078.]),
+            (1380., 721., 0., [2697., 2753.], [2574., 2690.]),
+        ];
+        for (ms, top, percent, pink, orange) in samples {
+            let (y, alpha) = word(ms);
+            near(y, top, ms);
+            assert!((100. * alpha - percent).abs() <= 0.51, "{ms}: {alpha}");
+            let mark = mark_at(ms);
+            for (colour, expected) in [(PINK, pink), (ORANGE, orange)] {
+                for (actual, expected) in ends(&mark, colour).into_iter().zip(expected) {
+                    near(actual, expected, ms);
+                }
+            }
+        }
+        for (ms, gap) in [
+            (115., 851.), (155., 659.), (195., 494.), (255., 292.), (325., 125.),
+            (395., 52.), (455., 17.), (465., 15.), (515., 19.), (755., 20.), (840., 20.),
+            (880., 23.), (950., 39.), (1000., 56.), (1050., 93.), (1100., 161.), (1150., 273.),
+        ] {
+            near(clearance(&mark_at(ms), word(ms).0), gap, ms);
         }
     }
 
     #[test]
-    fn a_held_mark_stays_in_view_and_leaves_without_a_jump() {
-        for ms in (925..20_000).step_by(16) {
-            let x = centre(ms as f32, HELD);
-            assert!((815.0..910.0).contains(&x), "{ms} {x}");
+    fn runners_keep_moving_and_visible_steps_stay_bounded() {
+        for step in [8, 17, 20, 33] {
+            for colour in [PINK, ORANGE] {
+                let mut last = ends(&mark_at(95.), colour);
+                for ms in (95 + step..=1380).step_by(step) {
+                    let next = ends(&mark_at(ms as f32), colour);
+                    assert!(next[0] > last[0] && next[1] > last[1], "{ms}: {last:?} to {next:?}");
+                    if next[0] >= 1920. { break; }
+                    last = next;
+                }
+            }
         }
-        for exit in [925., 1100., 1625., 6000.] {
-            let step = |ms| centre(ms + 1., exit) - centre(ms, exit);
-            assert_eq!(centre(exit, exit), centre(exit, HELD));
-            assert!((step(exit) - step(exit - 1.)).abs() < 0.002, "{exit}");
-            for after in 0..725 { assert!(step(exit + after as f32) >= 0.); }
-            // Out of the picture before its drawing stops.
-            assert!(centre(exit + GONE, exit) > 1600. + 160.);
-            assert!(!drawn(exit + GONE - 1., exit, 0.).is_empty());
-            assert!(drawn(exit + GONE, exit, 0.).is_empty());
+        for ms in (95..1295).map(|ms| ms as f32) {
+            let before = mark_at(ms);
+            let after = mark_at(ms + 34.);
+            for colour in [PINK, ORANGE] {
+                let last = ends(&before, colour);
+                let next = ends(&after, colour);
+                if next[0] < 1920. {
+                    assert!(next[0] - last[0] <= 199. && next[1] - last[1] <= 199., "{ms}");
+                }
+            }
+            assert!(word(ms + 34.).0 - word(ms).0 <= 20., "{ms}");
         }
+    }
+
+    #[test]
+    fn the_word_only_moves_down_and_clears_the_mark() {
+        let mut previous = word(95.);
+        for ms in (96..=1220).map(|ms| ms as f32) {
+            let (top, alpha) = word(ms);
+            assert!(top >= previous.0 && alpha <= previous.1);
+            if (455.0..=840.0).contains(&ms) { assert_eq!(top, 625.); }
+            if ms <= 880. { assert_eq!(alpha, 1.); }
+            previous = (top, alpha);
+            if alpha == 0. { continue; }
+
+            let gap = clearance(&mark_at(ms), top);
+            assert!(gap >= 14., "{ms}: {gap}");
+        }
+        assert_eq!(previous, (721., 0.));
     }
 
     #[test]
     fn runners_draw_level_as_the_pink_shortens_and_the_top_fades_in() {
-        let ends = |ms: f32, tint: Tint| {
-            let xs: Vec<_> = drawn(ms, EXIT, 0.).iter()
-                .filter(|v| v.color[..3] == tint[..3]).map(|v| v.xy).collect();
-            let low = |i: usize| xs.iter().map(|p| p[i]).fold(f32::INFINITY, f32::min);
-            let high = |i: usize| xs.iter().map(|p| p[i]).fold(f32::NEG_INFINITY, f32::max);
-            [low(0), high(0), low(1), high(1)]
-        };
-        // Equal runners: the same length until the pink closes.
-        let ([pl, pr, ..], [ol, or, ..]) = (ends(120., PINK), ends(120., ORANGE));
-        assert!(((pr - pl) - (or - ol)).abs() < 0.8, "{} {}", pr - pl, or - ol);
-        let ([_, pr, ..], [_, or, ..]) = (ends(540., PINK), ends(540., ORANGE));
-        assert!(((pr - or) - 73. * SCALE).abs() < 0.01);
-        assert!(ends(755., PINK)[0] > ends(540., PINK)[0] + 69. * SCALE);
+        let [pl, pr] = ends(&mark_at(120.), PINK);
+        let [ol, or] = ends(&mark_at(120.), ORANGE);
+        assert!(((pr - pl) - (or - ol)).abs() < 0.96);
+        let [_, pr] = ends(&mark_at(540.), PINK);
+        let [_, or] = ends(&mark_at(540.), ORANGE);
+        assert!(((pr - or) - 73. * SCALE * SCREEN_SCALE).abs() < 0.01);
+        assert!(ends(&mark_at(755.), PINK)[0] > ends(&mark_at(540.), PINK)[0] + 69. * SCALE * SCREEN_SCALE);
 
-        let white = |ms| drawn(ms, EXIT, 0.).iter().filter(|v| v.color[..3] == [1.; 3])
+        let white = |ms| mark_at(ms).iter().filter(|v| v.color[..3] == [1.; 3])
             .map(|v| v.color[3]).fold(0., f32::max);
         assert_eq!([white(510.), white(617.5), white(725.)], [0., 0.5, 1.]);
     }
@@ -378,19 +524,17 @@ mod tests {
         let mut out = Vec::with_capacity(capacity());
         let (pointer, room) = (out.as_ptr(), out.capacity());
         assert!(room < 4000, "{room}");
-        for ms in (0..=6000_u16).step_by(7).rev() {
-            for exit in [EXIT, 1625., HELD] {
-                out.clear();
-                scene(ms as f32, exit, 1., &mut out);
-                assert_eq!(out.len() % 3, 0);
-                assert!(out.iter().all(|v| v.xy.into_iter().all(f32::is_finite)
-                    && v.color.into_iter().all(|c| (0.0..=1.0).contains(&c))));
-            }
+        for ms in (95..=1600_u16).step_by(7).rev() {
+            out.clear();
+            scene(ms as f32, EXIT, &mut out);
+            assert_eq!(out.len() % 3, 0);
+            assert!(out.iter().all(|v| v.xy.into_iter().all(f32::is_finite)
+                && v.color.into_iter().all(|c| (0.0..=1.0).contains(&c))));
         }
         assert_eq!((out.as_ptr(), out.capacity()), (pointer, room));
         // Everything is on the screen while the pink is still closing.
         out.clear();
-        scene(700., HELD, 1., &mut out);
+        scene(700., EXIT, &mut out);
         assert_eq!(out.len(), capacity());
     }
 }
